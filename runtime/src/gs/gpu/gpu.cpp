@@ -2718,6 +2718,7 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
     const int fx1 = std::max(b.maxx, 0) / static_cast<int>(pw), fy1 = std::max(b.maxy, 0) / static_cast<int>(ph);
     int px0 = 1 << 30, py0 = 1 << 30, px1 = -1, py1 = -1;
     bool rect = fx1 < per_row;
+    bool reads_z = false;  // a texture reads depth pages the batch writes
     Range shared;
     for (std::uint32_t i = 0; i < prims; ++i) {
         const std::uint32_t *rec = b.prims.data() + i * kPrimWords;
@@ -2744,6 +2745,7 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         if (b.zwrite && t.overlaps(z.lo, z.hi)) {
             shared.add(std::max(t.lo, z.lo), std::min(t.hi, z.hi));
             rect = false;
+            reads_z = true;
         }
         if (!t.overlaps(fb.lo, fb.hi)) continue;
         shared.add(std::max(t.lo, fb.lo), std::min(t.hi, fb.hi));
@@ -2778,6 +2780,30 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
     lo = static_cast<std::uint32_t>(std::min<std::uint64_t>(shared.lo, kMemorySize) / 4);
     hi = static_cast<std::uint32_t>(std::min<std::uint64_t>(shared.hi, kMemorySize) / 4);
     if (hi <= lo) return 0;
+    // When no texture reads depth the batch writes, the words that are both written and read lie in the pages of the frame the batch's box covers:
+    // the rectangle fx0..fx1 x fy0..fy1 of the frame's page grid, and of it only the page rows that hold a word of `shared`. Copying that rectangle
+    // instead of the one range gives the textures the same values (a word they read outside it is one the batch never writes, the same in memory
+    // as in the copy), whatever layout they read it in. Taken when it is less than half the words: a texture that reads a small sprite's frame
+    // in another format or from another base (God of War's ship: 64 such copies a frame of up to 192k words for boxes of a few pages).
+    if (!reads_z && fx1 < per_row) {
+        const std::uint64_t row_words = static_cast<std::uint64_t>(fx1 - fx0 + 1) * 2048u;
+        const auto row_at = [&](int y) { return static_cast<std::uint64_t>(b.fbp) * 64 + (static_cast<std::uint64_t>(fx0) + static_cast<std::uint64_t>(y) * per_row) * 2048u; };
+        int y0 = fy0, y1 = fy1;
+        while (y0 <= y1 && row_at(y0) + row_words <= lo) ++y0;
+        while (y1 >= y0 && row_at(y1) >= hi) --y1;
+        if (y0 <= y1 && row_at(y1) + row_words <= kMemorySize / 4) {
+            const std::uint64_t rows = static_cast<std::uint64_t>(y1 - y0 + 1);
+            if (rows * row_words * 2 <= hi - lo) {
+                lo = static_cast<std::uint32_t>(row_at(y0));
+                run = static_cast<std::uint32_t>(row_words);
+                stride = static_cast<std::uint32_t>(per_row) * 2048u;
+                hi = static_cast<std::uint32_t>(row_at(y1) + row_words);
+                const std::uint32_t words = static_cast<std::uint32_t>(rows * row_words) * g_scale * g_scale;
+                dispatch_linear(kSnapshot, words, push_params({lo, words, stride, run}));
+                return words;
+            }
+        }
+    }
     stride = run = hi - lo;
     const std::uint32_t words = (hi - lo) * g_scale * g_scale;
     dispatch_linear(kSnapshot, words, push_params({lo, words, stride, run}));
@@ -4206,6 +4232,12 @@ void bench_run() {
                 std::size_t info = 0;
                 for (std::size_t n = 0; n < g_bench.subs[i].commands.size(); ++n) {
                     const Command &c = g_bench.subs[i].commands[n];
+                    if (c.pipeline == kUpload || c.pipeline == kLoadClut || c.pipeline == kDecode) {  // the other per-command work, timed the same way
+                        double t = 1e30;
+                        for (int trial = 0; trial < 3; ++trial) t = std::min(t, bench_one(bufs[i], c, count));
+                        std::fprintf(stderr, "[bench-run] %zu.%zu %s groups %u us %.1f\n", i, n, kEntryPoints[c.pipeline], c.x * c.y, std::max(0.0, t - base) * 1000.0 / count);
+                        continue;
+                    }
                     if (c.pipeline != kRaster && c.pipeline != kSnapshot) continue;
                     double t = 1e30;
                     for (int trial = 0; trial < 3; ++trial) t = std::min(t, bench_one(bufs[i], c, count));

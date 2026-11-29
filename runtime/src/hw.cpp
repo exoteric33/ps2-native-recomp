@@ -199,6 +199,7 @@ void reset() {
     gs::reset();
     gif::reset();
     vif::reset();
+    vu::cancel_vu0_poll();
     vu::reset();
     dmac::reset();
     ipu::reset();

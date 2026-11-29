@@ -271,10 +271,7 @@ bool simple(Cpu &c, const Insn &i) {
         if (i.fs()) v.vf[i.fs()] = c.r[rt];
         break;
     case Cfc2: set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs())); break;
-    case Ctc2:
-        if (i.fs() < 16) vu::set_vi(v, i.fs(), w(c, rt));
-        else ctc2(c, i.fs(), w(c, rt));
-        break;
+    case Ctc2: ctc2(c, i.fs(), w(c, rt)); break;
     case Vaddbc: vu::addbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;
     case Vsubbc: vu::subbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;
     case Vmaddbc: vu::maddbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;

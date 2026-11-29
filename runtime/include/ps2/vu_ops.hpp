@@ -97,6 +97,20 @@ inline bool is_branch(std::uint32_t lo) {
     const std::uint32_t op = lower_major(lo);
     return op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25 || (op >= 0x28 && op <= 0x2F && op != 0x2A && op != 0x2B);
 }
+// A VU0 IBEQ/IBNE that can only make progress when the EE changes a VI register.
+// Both upper slots and the lower delay slot must be NOPs, including the control bits.
+inline unsigned vu0_poll_mask(const std::uint8_t *code, std::uint32_t pc) {
+    std::uint32_t lo, hi, delay_lo, delay_hi;
+    std::memcpy(&lo, code + pc, 4);
+    std::memcpy(&hi, code + pc + 4u, 4);
+    std::memcpy(&delay_lo, code + ((pc + 8u) & 4095u), 4);
+    std::memcpy(&delay_hi, code + ((pc + 12u) & 4095u), 4);
+    const unsigned op = lo >> 25, is = (lo >> 11) & 15u, it = (lo >> 16) & 15u;
+    if ((op != 0x28 && op != 0x29) || is == it || (lo & 0x7ffu) != 0x7ffu ||
+        hi != 0x2ffu || delay_hi != 0x2ffu || delay_lo != 0x8000033cu) return 0;
+    return ((1u << is) | (1u << it)) & ~1u;
+}
+
 // A branch whose delay slot holds another branch: the compiled and the Wasm code leave it to the interpreter (upstream c243416).
 inline bool branch_in_delay_slot(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
     std::uint32_t lo, hi, next_lo, next_hi;

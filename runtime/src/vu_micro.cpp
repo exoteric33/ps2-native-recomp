@@ -37,6 +37,8 @@ static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &comp
 
 namespace {
 
+std::uint32_t vu0_wait_mask = 0;
+
 struct Unit {
     Vu0Regs *regs;
     std::uint8_t *code;
@@ -817,6 +819,9 @@ void set_tops(std::uint32_t top, std::uint32_t itop) {
     g_itop = itop;
 }
 
+bool vu0_polling() { return vu0_wait_mask != 0; }
+void cancel_vu0_poll() { vu0_wait_mask = 0; }
+
 void run_fast(int n, std::uint32_t address);
 
 std::unordered_map<std::uint64_t, ProgramFn> g_programs;
@@ -1499,8 +1504,15 @@ void run_fast(int n, std::uint32_t address) {
     }
 }
 
+void vu0_vi_written(unsigned reg) {
+    if (!(vu0_wait_mask & (1u << reg))) return;
+    vu0_wait_mask = 0;
+    run_reference(0, g_cpu.vu0.tpc);
+}
+
 void run(int n, std::uint32_t address) {
     if (n == 0) {
+        if (vu0_polling()) return;
         static const bool report = [] {
             if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) std::atexit([] {
                 std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",
@@ -1544,6 +1556,7 @@ void run_reference(int n, std::uint32_t address) {
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
     BranchView view;
+    std::uint32_t last_poll = ~0u, last_poll_step = 0;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
@@ -1573,6 +1586,20 @@ void run_reference(int n, std::uint32_t address) {
             std::uint32_t target = npc;
             lower(u, lo, current, target, branch);
             if (branch) npc = target;
+            if (branch && n == 0 && target == current && pc == ((current + 8u) & u.code_mask) && !ending) {
+                // See the branch taken twice, past any delayed VI write entering the loop.
+                if (current == last_poll && steps - last_poll_step == 2) {
+                    const unsigned mask = vu0_poll_mask(u.code, current);
+                    if (mask) {
+                        pipe.flush_q(r);
+                        r.tpc = current;
+                        vu0_wait_mask = mask;
+                        return;
+                    }
+                }
+                last_poll = current;
+                last_poll_step = steps;
+            }
             if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
         }
         u.branch_vi = nullptr;
@@ -1650,6 +1677,8 @@ void trace_dump(const char *path) {
 
 void state(ps2::state::Stream &s) {
     s.tag("vu");
+    if (s.version() >= 11) s.pod(vu0_wait_mask);
+    else if (s.loading()) cancel_vu0_poll();
     s.pod(g_vu1);
     s.pod(g_top);
     s.pod(g_itop);

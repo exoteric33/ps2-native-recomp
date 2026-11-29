@@ -693,6 +693,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     bool any_status = p.unit == 0, any_flags = false, any_q = false, any_status_low = false;
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+        // A synchronous compiled call cannot hand execution back to the EE mid-program.
+        if (p.unit == 0 && ps2::vu::vu0_poll_mask(p.code.data(), pc)) return {};
         Lower l;
         if (!(hi & 0x80000000u)) l = lower(lo, pc, kMask, p.unit == 0, p.unit == 1);
         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc)) l.supported = false;

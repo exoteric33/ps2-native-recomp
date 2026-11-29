@@ -106,6 +106,7 @@ else()
         runtime/src/iop/cdvd.cpp
         runtime/src/iop/sif.cpp
         runtime/src/iop/romdir.cpp
+        runtime/src/iop/mcfs.cpp
         runtime/src/iop/cdvdfsv.cpp)
     target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
     # the interpreter (runtime/src/interp.cpp) decodes with the recompiler's tables
@@ -453,6 +454,14 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2romdirtest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2romdirtest PRIVATE synchronization)
+    endif()
+    # files read from crafted memory card images by the runtime's card file system reader, and the damage it refuses (no game needed):
+    # ninja ps2cardfilestest
+    add_executable(ps2cardfilestest EXCLUDE_FROM_ALL tests/card_files.cpp)
+    target_include_directories(ps2cardfilestest PRIVATE runtime/src)
+    target_link_libraries(ps2cardfilestest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2cardfilestest PRIVATE synchronization)
     endif()
     # SMFLAG's SIFINIT, CMDINIT and BOOTEND while the IOP boots after a reset (public issue 61, no game needed): ninja ps2iopbootflagstest
     add_executable(ps2iopbootflagstest EXCLUDE_FROM_ALL tests/iop_boot_flags.cpp)

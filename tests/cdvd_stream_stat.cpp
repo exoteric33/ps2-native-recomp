@@ -26,11 +26,12 @@ constexpr std::uint32_t kArgs = 0x1E00200, kRecv = 0x1E00300, kList = 0x1E00000,
 constexpr std::uint32_t kSentinel = 0xFEEDFEEDu;
 
 // sceCdStream's call: five words (lbn, sectors, buffer, command, read mode); the answer is one word.
-std::uint32_t stream_call(std::uint32_t lbn, std::uint32_t sectors, std::uint32_t buffer, std::uint32_t command) {
+std::uint32_t call(std::uint32_t server, std::uint32_t method, std::uint32_t lbn, std::uint32_t sectors,
+                   std::uint32_t buffer, std::uint32_t command) {
     const std::uint32_t args[5] = {lbn, sectors, buffer, command, 0};
     std::memcpy(ps2::g_ram + kArgs, args, sizeof args);
     ps2::st32(kRecv, kSentinel);
-    std::uint32_t packet[14] = {56, 0, 0x8000000Au, 0, 0, 0, 0, 0, 9, sizeof args, kRecv, 4, 0, kNcmd ^ kXor};
+    std::uint32_t packet[14] = {56, 0, 0x8000000Au, 0, 0, 0, 0, 0, method, sizeof args, kRecv, 4, 0, server ^ kXor};
     std::memcpy(ps2::g_ram + kPacket, packet, sizeof packet);
     const std::uint32_t list[8] = {kArgs, 0xDEADBEF0u, sizeof args, 0, kPacket, 0x0001E000u, sizeof packet, 0};
     std::memcpy(ps2::g_ram + kList, list, sizeof list);
@@ -38,6 +39,10 @@ std::uint32_t stream_call(std::uint32_t lbn, std::uint32_t sectors, std::uint32_
     iop::run(4096);
     return ps2::ld32(kRecv);
 }
+std::uint32_t stream_call(std::uint32_t lbn, std::uint32_t sectors, std::uint32_t buffer, std::uint32_t command) {
+    return call(kNcmd, 9, lbn, sectors, buffer, command);
+}
+std::uint32_t drive_status() { return call(0x80000593u, 12, 0, 0, 0, 0); }
 }  // namespace
 
 int main() {
@@ -47,6 +52,11 @@ int main() {
     check(stream_call(0, 0, 0, 6) == 0, "set up but not started: nothing in the buffer");
     check(stream_call(1000, 0, 0, 1) == 1, "sceCdStStart answers 1");
     check(stream_call(0, 0, 0, 6) == 70, "started: the buffer is full, 7 of its 8 banks of 10 sectors (this answered 0 before)");
+    check(drive_status() == 0x0A, "a full stream buffer with no read in flight leaves the drive paused");
+    check(stream_call(0, 1, 0x100000, 2) == 1, "requested one sector from the stream");
+    check(drive_status() == 0x06, "drive is reading while the transfer is outstanding");
+    iop::run(1000000);
+    check(drive_status() == 0x0A, "drive is paused after the transfer, even before stream stop");
     check(stream_call(0, 0, 0, 3) == 1, "sceCdStStop answers 1");
     check(stream_call(0, 0, 0, 6) == 0, "stopped: nothing in the buffer");
     check(stream_call(64, 2, 0x100000, 5) == 1, "sceCdStInit again: 64 sectors in 2 banks");

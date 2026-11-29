@@ -130,7 +130,7 @@ void install_cdvdfsv() {
         case 0x03: set_ee32(ret, 0x14); break;
         case 0x04: set_ee32(ret, 0); break;
         case 0x05: set_ee32(ret, 1); set_ee32(ret + 4, 0); break;
-        case 0x0C: set_ee32(ret, g_streaming ? 0x12u : 0x0Au); break;
+        case 0x0C: set_ee32(ret, cd_status()); break;
         case 0x16: set_ee32(ret, 1); break;
         case 0x22: set_ee32(ret, 1); break;
         case 0x27:

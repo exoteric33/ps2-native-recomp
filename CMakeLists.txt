@@ -209,6 +209,9 @@ if(NOT EMSCRIPTEN)
     # the picture pace's hold (runtime/include/ps2/pace.hpp) with made-up games, no game and no runtime needed: ninja ps2pacetest
     add_executable(ps2pacetest EXCLUDE_FROM_ALL tests/pace.cpp)
     target_include_directories(ps2pacetest PRIVATE runtime/include)
+    # the pace's second sign of a new picture, for games that copy into one shown buffer (FRAME at the shown base): ninja ps2pacecopytest
+    add_executable(ps2pacecopytest EXCLUDE_FROM_ALL tests/pace_copy.cpp)
+    target_include_directories(ps2pacecopytest PRIVATE runtime/include)
     # the lines of the picture each video mode shows (480p must not be cut like a TV picture): ninja ps2displaylinestest
     add_executable(ps2displaylinestest EXCLUDE_FROM_ALL tests/display_lines.cpp)
     target_include_directories(ps2displaylinestest PRIVATE runtime/src)

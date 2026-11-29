@@ -780,18 +780,18 @@ void request_iop_sync() {
 static void setup_pace() {
     const std::string serial = pace::serial_of(g_options.program_path);
     if (const std::string setting = os::env("PS2_PACE"); !setting.empty()) {
-        if (const int every = pace::parse(setting)) {
+        if (const pace::Setting set = pace::parse_setting(setting); set.every) {
             const std::string from = os::env("PS2_PACE_FROM");
-            kernel::pace_setup(every, (from.empty() ? "PS2_PACE=" + setting : from + ": pace = " + setting).c_str());
+            kernel::pace_setup(set.every, set.sign, (from.empty() ? "PS2_PACE=" + setting : from + ": pace = " + setting).c_str());
             return;
         }
-        std::fprintf(stderr, "[pace] PS2_PACE=%s is not 30, 20, 15, 60 or off: ignored\n", setting.c_str());
+        std::fprintf(stderr, "[pace] PS2_PACE=%s is not 30, 20, 15, 60 or off (or one of them with 'copy' after it): ignored\n", setting.c_str());
     }
     if (const pace::Listed *l = pace::listed(serial)) {
-        kernel::pace_setup(l->every, ("built-in list for " + serial + ", " + l->why).c_str());
+        kernel::pace_setup(l->every, l->sign, ("built-in list for " + serial + ", " + l->why).c_str());
         return;
     }
-    kernel::pace_setup(1, "");
+    kernel::pace_setup(1, pace::Sign::flip, "");
 }
 
 void boot(std::uint32_t entry, const std::vector<std::string> &args) {

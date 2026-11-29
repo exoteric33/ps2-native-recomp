@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2/cpu.hpp"
+#include "ps2/pace.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -47,13 +48,19 @@ std::string interrupt_report(const char *prefix);
 std::string routine_report(const char *prefix);
 
 // The picture pace (ps2/pace.hpp). pace_setup sets the refreshes per picture (1 = off) and says where it came from
-// in the log; pace_picture is called when the game changes the buffer the TV shows (DISPFB1/2); pace_report prints the end-of-run line.
-void pace_setup(int every, const char *source);
+// in the log, `sign` which sign of a new picture the hold follows; pace_picture is called when the game changes the buffer the TV shows
+// (DISPFB1/2), pace_copy when it starts drawing into a shown buffer (FRAME_1/2 there, pace::into_shown); pace_report
+// prints the end-of-run line.
+void pace_setup(int every, pace::Sign sign, const char *source);
 int pace_every();
+pace::Sign pace_sign();
 void pace_picture();
+void pace_copy();
 void pace_report();
-// The running totals behind it: refreshes in which the shown buffer changed, and refreshes (the PS2_WAIT_STATS line uses them).
+// The running totals behind it: refreshes in which the shown buffer changed, refreshes, and refreshes in which the game drew into the
+// shown buffer (the PS2_WAIT_STATS line uses them).
 std::uint64_t pace_pictures();
 std::uint64_t pace_refreshes();
+std::uint64_t pace_copies();
 
 }

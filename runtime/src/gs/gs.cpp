@@ -921,7 +921,11 @@ void write(std::uint32_t reg, std::uint64_t value) {
     case 0x47: case 0x48: s.ctx[reg - 0x47].test = value; break;
     case 0x49: s.pabe = value; break;
     case 0x4A: case 0x4B: s.ctx[reg - 0x4A].fba = value; break;
-    case 0x4C: case 0x4D: s.ctx[reg - 0x4C].frame = value; break;
+    case 0x4C: case 0x4D:
+        s.ctx[reg - 0x4C].frame = value;
+        // one thread: PATH2 and PATH3 reach the GS here, unread by gif.cpp's scan (as SIGNAL below); PATH1's FRAME is the scan's then
+        if (!queue::active() && !g_path1_drawing) frame_set(trace::g_path, value);
+        break;
     case 0x4E: case 0x4F: s.ctx[reg - 0x4E].zbuf = value; break;
     case 0x50: s.bitbltbuf = value; break;
     case 0x51: s.trxpos = value; break;
@@ -1008,6 +1012,14 @@ void signal(std::uint32_t reg, std::uint64_t value) {
     }
     default: break;
     }
+}
+
+void frame_set(int path, std::uint64_t value) {
+    if (!pace::into_shown(value, g_pmode, g_dispfb[0], g_dispfb[1])) return;
+    if (trace_display())
+        std::fprintf(stderr, "[gs] frame 0x%llX into the shown buffer (path %d) f%llu\n", static_cast<unsigned long long>(value), path,
+                     static_cast<unsigned long long>(frame_count()));
+    kernel::pace_copy();  // the end-of-run count; the hold of a game with 'pace = 30 copy'
 }
 
 static void write_packed_generic(std::uint32_t reg, const Reg128 &q);
@@ -1899,7 +1911,7 @@ void post_present() {
     queue::post(queue::kPresent, static_cast<std::uint32_t>(frame_count()), 0, &regs, sizeof regs);
     ++g_posted_presents;
     queue::stats_vblank(static_cast<std::uint32_t>(frame_count()), g_posted_presents - g_presented.load(), kernel::pace_pictures(),
-                        kernel::pace_refreshes());   // PS2_WAIT_STATS only
+                        kernel::pace_refreshes(), kernel::pace_copies());   // PS2_WAIT_STATS only
     for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done, queue::Wait::Present);
 }
 

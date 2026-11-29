@@ -134,7 +134,9 @@ std::uint32_t g_osd_config = 0;
 // thread's place in its code is exact: the thread that changed the shown buffer, or, for a change made in an interrupt handler,
 // the thread that runs after the handler (-1 until then). g_pace_until is 0 when no hold is due.
 pace::Hold g_pace;
+pace::Sign g_pace_sign = pace::Sign::flip;  // which sign of a new picture feeds the hold (the counts below keep both)
 pace::Count g_pace_count;
+pace::Count g_copy_count;  // refreshes in which the game started drawing into the shown buffer (pace.hpp, into_shown)
 std::uint64_t g_pace_until = 0;
 int g_pace_thread = 0;
 std::uint64_t g_pace_decoded = 0;  // the decoder's commands at the last refresh
@@ -791,46 +793,75 @@ void on_vblank_start() {
 
 void wake_idle() { g_reschedule = true; }
 
-void pace_setup(int every, const char *source) {
+void pace_setup(int every, pace::Sign sign, const char *source) {
     g_pace.every = every > 1 ? every : 1;
-    if (g_pace.every > 1) std::fprintf(stderr, "[pace] holding the game to one picture every %d refreshes (%s)\n", g_pace.every, source);
+    g_pace_sign = sign;
+    const char *seen = sign == pace::Sign::copy ? ", a new picture seen as the game drawing into the shown buffer" : "";
+    if (g_pace.every > 1) std::fprintf(stderr, "[pace] holding the game to one picture every %d refreshes%s (%s)\n", g_pace.every, seen, source);
     else if (source && *source) std::fprintf(stderr, "[pace] off (%s)\n", source);
 }
 
 int pace_every() { return g_pace.every; }
+pace::Sign pace_sign() { return g_pace_sign; }
 
-void pace_picture() {
-    const std::uint64_t frame = frame_count();
-    g_pace_count.picture(frame);
-    if (g_pace.every <= 1) return;
-    const std::uint64_t until = g_pace.picture(frame);
+// A new picture by the sign the setting names (`until` from pace::Hold): the hold of a game with a picture pace.
+static void pace_hold(std::uint64_t until) {
     if (!until) return;
     g_pace_until = until;
     g_pace_thread = g_in_handler ? -1 : g_current;
     g_reschedule = true;  // served at the next safe point (service), at most one time slice later
 }
 
+void pace_picture() {
+    const std::uint64_t frame = frame_count();
+    g_pace_count.picture(frame);
+    if (g_pace.every > 1 && g_pace_sign == pace::Sign::flip) pace_hold(g_pace.picture(frame));
+}
+
+void pace_copy() {
+    const std::uint64_t frame = frame_count();
+    g_copy_count.picture(frame);
+    if (g_pace.every > 1 && g_pace_sign == pace::Sign::copy) pace_hold(g_pace.copied(frame));
+}
+
 std::uint64_t pace_pictures() { return g_pace_count.pictures; }
 std::uint64_t pace_refreshes() { return g_pace_count.refreshes; }
+std::uint64_t pace_copies() { return g_copy_count.pictures; }
 
+// The end-of-run line. A game that changes the shown buffer at least once every 8 refreshes swaps buffers: its pictures are those
+// changes (the line as it was before the copy sign). Otherwise, when it drew into the shown buffer, they are those refreshes.
 void pace_report() {
-    const pace::Count &n = g_pace_count;
+    const pace::Count &n = g_pace_count, &c = g_copy_count;
     if (!n.refreshes) return;
-    char pace[64];
-    if (g_pace.every > 1) std::snprintf(pace, sizeof pace, "pace: one picture every %d refreshes", g_pace.every);
+    char pace[96];
+    if (g_pace.every > 1) std::snprintf(pace, sizeof pace, "pace: one picture every %d refreshes%s", g_pace.every, g_pace_sign == pace::Sign::copy ? ", copy" : "");
     else std::snprintf(pace, sizeof pace, "pace: off");
+    auto line = [&](const pace::Count &k, const char *sign) {
+        std::fprintf(stderr, "[pace] %llu new pictures in %llu refreshes (one every %.2f%s); gaps of 1 refresh %llu, 2 %llu, 3 %llu, 4 or more %llu; "
+                             "held %llu times (%s)\n",
+                     static_cast<unsigned long long>(k.pictures), static_cast<unsigned long long>(n.refreshes),
+                     static_cast<double>(n.refreshes) / static_cast<double>(k.pictures), sign, static_cast<unsigned long long>(k.gaps[0]),
+                     static_cast<unsigned long long>(k.gaps[1]), static_cast<unsigned long long>(k.gaps[2]), static_cast<unsigned long long>(k.gaps[3]),
+                     static_cast<unsigned long long>(n.holds), pace);
+    };
+    if (n.pictures && n.pictures * 8 >= n.refreshes) {
+        line(n, "");
+        return;
+    }
+    if (c.pictures) {
+        char sign[192];
+        std::snprintf(sign, sizeof sign, ", seen as the game drawing into the shown buffer: it copies its pictures into one buffer, which changed %llu times",
+                      static_cast<unsigned long long>(n.pictures));
+        line(c, sign);
+        return;
+    }
     if (!n.pictures) {
-        std::fprintf(stderr, "[pace] the shown buffer (DISPFB) never changed in %llu refreshes: the game copies its pictures into one buffer "
-                             "(or showed none), so this count cannot tell how often it shows a new one (%s)\n",
+        std::fprintf(stderr, "[pace] the shown buffer (DISPFB) never changed in %llu refreshes and the game never drew into it: "
+                             "this count cannot tell how often it shows a new picture (%s)\n",
                      static_cast<unsigned long long>(n.refreshes), pace);
         return;
     }
-    std::fprintf(stderr, "[pace] %llu new pictures in %llu refreshes (one every %.2f); gaps of 1 refresh %llu, 2 %llu, 3 %llu, 4 or more %llu; "
-                         "held %llu times (%s)\n",
-                 static_cast<unsigned long long>(n.pictures), static_cast<unsigned long long>(n.refreshes),
-                 static_cast<double>(n.refreshes) / static_cast<double>(n.pictures), static_cast<unsigned long long>(n.gaps[0]),
-                 static_cast<unsigned long long>(n.gaps[1]), static_cast<unsigned long long>(n.gaps[2]), static_cast<unsigned long long>(n.gaps[3]),
-                 static_cast<unsigned long long>(n.holds), pace);
+    line(n, "");
 }
 
 // What a thread is doing, in words: the end-of-run list (dump) and the F9 report (thread_report) both use this. Not running: which

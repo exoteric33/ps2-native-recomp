@@ -6,24 +6,32 @@
 //
 // The setting: 'pace = 30' in the game's keys.ini (or PS2_PACE=30), which wins over the small built-in list below in both
 // directions ('pace = 60' or 'pace = off' turns a listed game's pace off). 30 means one picture every 2 refreshes, 20 every 3,
-// 15 every 4 (at 50 Hz the same number of refreshes). An optional word after the number names how a new picture is seen; only
-// 'flip' (the game changes DISPFB1 or DISPFB2, the buffer the TV shows) is built.
+// 15 every 4 (at 50 Hz the same number of refreshes). An optional word after the number names how a new picture is seen:
+// 'flip' (the default: the game changes DISPFB1 or DISPFB2, the buffer the TV shows) or 'copy' (for a game that copies each picture
+// into one shown buffer and never changes DISPFB: the game starts drawing into the shown buffer, into_shown below).
 //
 // Header only, no runtime state: the hold's rule (Hold) is tested without a game (tests/pace.cpp).
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace ps2::pace {
 
 // Games that get the pace without a keys.ini line, by the serial of their disc (the boot program's name, SLUS_205.92 ->
 // SLUS-20592). Each one comes from a player's report that compares with a real PS2.
+// How the hold sees a new picture (the word after the number in a setting).
+enum class Sign { flip, copy };
+
 struct Listed {
     const char *serial;
     int every;          // refreshes per picture
+    Sign sign;          // flip: the game swaps DISPFB; copy: it copies each picture into one shown buffer (into_shown)
     const char *why;
 };
 inline constexpr Listed kListed[] = {
-    {"SLUS-20592", 2, "HSX Hypersonic Xtreme (USA): about 30 pictures a second on a PS2, its speed tied to them (issue #44)"},
+    {"SLUS-20592", 2, Sign::flip, "HSX Hypersonic Xtreme (USA): about 30 pictures a second on a PS2, its speed tied to them (issue #44)"},
+    {"SLUS-21105", 2, Sign::copy, "Tom Clancy's Ghost Recon 2 (USA): locked to 30 in gameplay on PCSX2, its timers exact, too fast here; "
+                                  "copies its pictures into one shown buffer (#141)"},
 };
 
 // The serial from a boot program's path or name (".../SLUS_205.92;1" -> "SLUS-20592"), or "" when the name is not one.
@@ -47,9 +55,14 @@ inline const Listed *listed(const std::string &serial) {
     return nullptr;
 }
 
-// Reads a setting's value: "30", "30 flip", "20", "15", "60", "off". Returns the refreshes per picture (1 = off), or 0 when
-// the text is not a setting.
-inline int parse(std::string text) {
+struct Setting {
+    int every = 0;  // refreshes per picture (1 = off), 0 when the text is not a setting
+    Sign sign = Sign::flip;
+};
+
+// Reads a setting's value: "30", "30 flip", "30 copy", "20", "15", "60", "off".
+inline Setting parse_setting(std::string text) {
+    Setting out;
     std::string word;
     for (char c : text) word += c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     while (!word.empty() && (word.back() == ' ' || word.back() == '\t' || word.back() == '\r')) word.pop_back();
@@ -57,14 +70,30 @@ inline int parse(std::string text) {
     if (const std::size_t space = word.find_first_of(" \t"); space != std::string::npos) {
         std::string method = word.substr(space);
         while (!method.empty() && (method.front() == ' ' || method.front() == '\t')) method.erase(method.begin());
-        if (method != "flip") return 0;
+        if (method == "copy") out.sign = Sign::copy;
+        else if (method != "flip") return {};
         word.resize(space);
     }
-    if (word == "off" || word == "no" || word == "none" || word == "0" || word == "60" || word == "50") return 1;
-    if (word == "30" || word == "25") return 2;
-    if (word == "20") return 3;
-    if (word == "15") return 4;
-    return 0;
+    if (word == "off" || word == "no" || word == "none" || word == "0" || word == "60" || word == "50") out.every = 1;
+    else if (word == "30" || word == "25") out.every = 2;
+    else if (word == "20") out.every = 3;
+    else if (word == "15") out.every = 4;
+    else return {};
+    return out;
+}
+
+// The refreshes per picture of a setting (1 = off), or 0 when the text is not a setting.
+inline int parse(std::string text) { return parse_setting(std::move(text)).every; }
+
+// The second sign of a new picture, for games that copy each picture into one shown buffer (God of War II, Ghost Recon 2): a write of
+// FRAME_1 or FRAME_2 (GS registers 0x4C/0x4D, only ever sent by A+D in a GIF packet) whose frame buffer base is the base of a buffer
+// the TV shows. FRAME's FBP (bits 0-8) and DISPFB's FBP (bits 0-8) are both in units of 2048 words (GS manual, FRAME_1 and DISPFB1),
+// so the two compare as they are. A shown buffer is one whose read circuit PMODE enables (EN1 bit 0, EN2 bit 1). The game sets it to
+// copy a finished picture there. A game that draws into a second buffer and swaps may also set it just before a swap, which is why
+// the count prefers the swaps when there are any (kernel.cpp pace_report) and the hold uses this sign only when asked ('copy').
+inline bool into_shown(std::uint64_t frame, std::uint64_t pmode, std::uint64_t dispfb1, std::uint64_t dispfb2) {
+    const std::uint64_t fbp = frame & 0x1FFu;
+    return ((pmode & 1u) && (dispfb1 & 0x1FFu) == fbp) || ((pmode & 2u) && (dispfb2 & 0x1FFu) == fbp);
 }
 
 // Films (#44): a film is played through the video decoder (the IPU) and its speed is the number of pictures the game decodes
@@ -96,6 +125,12 @@ struct Hold {
         last = frame;
         return 0;
     }
+
+    // The copy sign (into_shown) in refresh `frame`: the game is copying a finished picture into the shown buffer, which the TV shows
+    // from the next vertical blank on, where a swapping game would have changed DISPFB. So it counts for frame + 1. Fed with `frame`
+    // itself, a game held until vertical blank V copies its next picture in refresh V, which the rule above would take for the picture
+    // the hold already counted at V: never held again, and still a picture every refresh (tests/pace_copy.cpp).
+    std::uint64_t copied(std::uint64_t frame) { return picture(frame + 1); }
 };
 
 // Counters for the end-of-run line of every game (cheap: touched only when the shown buffer changes and once a refresh).

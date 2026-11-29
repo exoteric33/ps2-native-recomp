@@ -205,8 +205,9 @@ void keep_path1(std::uint32_t reg, std::uint64_t value) {
 
 // `path1`: the packet is an XGKICK one, read by the thread that runs VU1. Its SIGNAL, FINISH and LABEL are kept for deliver_path1, and
 // the transfer registers are noted only on the emulation thread (they are its shadow; with the vector thread on it does not see them,
-// as before).
-void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc, bool path1 = false) {
+// as before). FRAME_1/2 (0x4C/0x4D) go where SIGNAL goes, in console time like it: the picture pace's second sign of a new picture
+// (gs::frame_set, ps2/pace.hpp into_shown). PATH1's are kept with the others, so the emulation thread compares them with the shown buffer.
+void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc, bool path1 = false, int path = 0) {
     std::uint32_t i = 0;
     while (i < qwc) {
         Reg128 q;
@@ -229,10 +230,13 @@ void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc, bool path1 = fal
         if (p.flg == 0 && p.address_data) {
             for (; i < qwc && p.active; ++i) {
                 const std::uint8_t *at = data + static_cast<std::size_t>(i) * 16;
-                if (((p.regs >> (p.reg * 4)) & 0xFu) == 0xEu && at[8] >= 0x50 && at[8] <= 0x62) {
+                if (((p.regs >> (p.reg * 4)) & 0xFu) == 0xEu && ((at[8] >= 0x50 && at[8] <= 0x62) || (at[8] & 0xFEu) == 0x4Cu)) {
                     std::uint64_t value;
                     std::memcpy(&value, at, 8);
-                    if (at[8] >= 0x60) {
+                    if (at[8] < 0x50) {
+                        if (path1) keep_path1(at[8], value);
+                        else gs::frame_set(path, value);
+                    } else if (at[8] >= 0x60) {
                         if (path1) keep_path1(at[8], value);
                         else gs::signal(at[8], value);
                     } else if (at[8] <= 0x53 && (!path1 || gs::queue::role() != gs::queue::Role::Vu)) {
@@ -290,15 +294,15 @@ bool hold_here() { return !gs::queue::vu_active() || gs::queue::role() == gs::qu
 // The emulation thread reads PATH2 and PATH3 packets for SIGNAL, FINISH and LABEL before it sends them on (the vector thread only passes
 // them on). PATH1 packets come only from the thread that runs VU1, which reads them itself (g_scan[1] is that thread's).
 void scan_here(int path, const std::uint8_t *data, std::uint32_t qwc) {
-    if (path == 1) scan(g_scan[1], data, qwc, true);
-    else if (gs::queue::role() != gs::queue::Role::Vu) scan(g_scan[path], data, qwc);
+    if (path == 1) scan(g_scan[1], data, qwc, true, 1);
+    else if (gs::queue::role() != gs::queue::Role::Vu) scan(g_scan[path], data, qwc, false, path);
 }
 
 void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!qwc) return;
     if (!gs::queue::active()) {
         if (path == 1) {  // one thread: PATH1's SIGNAL, FINISH and LABEL wait for deliver_path1 here too, so the run matches one with threads
-            scan(g_scan[1], data, qwc, true);
+            scan(g_scan[1], data, qwc, true, 1);
             gs::path1_drawing(true);
             render(path, data, qwc);
             gs::path1_drawing(false);
@@ -490,7 +494,7 @@ void transfer_ticket(int path, const gs::TripTicket &ticket, std::uint32_t qwc) 
     transfer(path | kTripFlag, reinterpret_cast<const std::uint8_t *>(&ticket), qwc);
 }
 
-void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(g_scan[path], data, qwc); }
+void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(g_scan[path], data, qwc, false, path); }
 
 namespace {
 std::uint64_t g_path1_waits = 0;  // deliveries that had to let the vector thread finish first (stats)
@@ -511,15 +515,23 @@ bool hand_on(bool all, std::uint32_t before) {
         g_path1.erase(g_path1.begin(), g_path1.begin() + static_cast<std::ptrdiff_t>(n));
         g_path1_count.store(static_cast<std::uint32_t>(g_path1.size()), std::memory_order_relaxed);
     }
+    // FRAME_1/2 are kept for the picture pace only: they do not make the run hand PATH1's on at every delivery point (g_path1_live), and a
+    // delivery of only them is no delivery to the callers (a game that sends no SIGNAL, FINISH or LABEL by PATH1 runs as before).
+    std::size_t signals = 0;
     for (const Found &f : found) {
+        if (f.reg < 0x60) {
+            gs::frame_set(1, f.value);
+            continue;
+        }
+        ++signals;
         if (trace_path1())
             std::fprintf(stderr, "[gif] PATH1 %s 0x%016llX handed to the GS at cycle %llu (frame %llu)\n", f.reg == 0x60 ? "SIGNAL" : f.reg == 0x61 ? "FINISH" : "LABEL",
                          static_cast<unsigned long long>(f.value), static_cast<unsigned long long>(now()), static_cast<unsigned long long>(frame_count()));
         gs::signal(f.reg, f.value);
     }
-    g_path1_delivered += found.size();
-    if (!found.empty()) g_path1_live = true;
-    return !found.empty();
+    g_path1_delivered += signals;
+    if (signals) g_path1_live = true;
+    return signals != 0;
 }
 
 // Everything the emulation thread sent before this point has been read for PATH1 writes: with the vector thread on, an empty queue

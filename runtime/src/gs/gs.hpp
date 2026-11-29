@@ -52,6 +52,9 @@ void state(ps2::state::Stream &s);
 void reset();
 void write(std::uint32_t reg, std::uint64_t value);
 void signal(std::uint32_t reg, std::uint64_t value);
+// Emulation thread, in console time: the game set FRAME_1 or FRAME_2 by A+D on GIF path `path` (1 to 3). When its base is a shown
+// buffer's, the game starts drawing into what the TV shows: the picture pace's sign of a new picture for one-buffer games (kernel::pace_copy).
+void frame_set(int path, std::uint64_t value);
 // With one thread, gif.cpp sends PATH1 packets through write() between path1_drawing(true) and (false): their SIGNAL, FINISH and LABEL
 // are left to gif::deliver_path1 then, as with threads.
 void path1_drawing(bool on);

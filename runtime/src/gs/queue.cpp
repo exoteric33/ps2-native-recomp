@@ -82,7 +82,7 @@ struct Timeline {
     double frames = 0, frame_ms = 0, to_finish_ms = 0, to_finish_wait = 0, after_finish_ms = 0, after_finish_wait = 0, to_draw_ms = 0, to_draw_wait = 0, finish_frames = 0, draw_frames = 0, in_flight = 0;
     double cpu_start = 0;
     std::uint64_t period_start = 0, seen_ns[2][kWaitKinds] = {}, seen_n[2][kWaitKinds] = {}, seen_window = 0;
-    std::uint64_t seen_pictures = 0, seen_refreshes = 0;            // the game's picture count (kernel pace counters) at the period start
+    std::uint64_t seen_pictures = 0, seen_refreshes = 0, seen_copies = 0;  // the game's picture counts (kernel pace counters) at the period start
 } g_tl;
 
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
@@ -475,7 +475,7 @@ void note_window_busy(std::uint64_t ns) {
     if (wait_stats()) g_window_busy_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
-void stats_vblank(std::uint32_t frame, std::uint32_t presents_in_flight, std::uint64_t pictures, std::uint64_t refreshes) {
+void stats_vblank(std::uint32_t frame, std::uint32_t presents_in_flight, std::uint64_t pictures, std::uint64_t refreshes, std::uint64_t copies) {
     if (!wait_stats() || g_role != Role::Emulation) return;
     Timeline &t = g_tl;
     const std::uint64_t now = now_ns(), w_now = emu_wait_total();
@@ -506,6 +506,7 @@ void stats_vblank(std::uint32_t frame, std::uint32_t presents_in_flight, std::ui
         t.cpu_start = hitch::thread_cpu_ms();
         t.seen_pictures = pictures;
         t.seen_refreshes = refreshes;
+        t.seen_copies = copies;
         return;
     }
     if (now - t.period_start < 1000000000ull) return;
@@ -526,13 +527,16 @@ void stats_vblank(std::uint32_t frame, std::uint32_t presents_in_flight, std::ui
     for (int k = 0; k < kWaitKinds; ++k) emu_total += per[0][k], vu_total += per[1][k];
     // The game's own picture rate this second: refreshes in which the shown buffer changed. Fewer pictures than refreshes while the frame
     // rate holds means the game itself drops pictures; a low frame rate means the PC falls behind. A game that copies every picture into
-    // one shown buffer never changes it (pictures stays 0 for the whole run): no count then.
-    char game[64];
-    if (pictures) std::snprintf(game, sizeof game, "game pictures %llu of %llu refreshes", static_cast<unsigned long long>(pictures - t.seen_pictures),
-                                static_cast<unsigned long long>(refreshes - t.seen_refreshes));
+    // one shown buffer never changes it: then the refreshes in which it drew into the shown buffer, marked "(copied)".
+    // No count when neither happened this second and the shown buffer never changed in the whole run.
+    char game[96];
+    const unsigned long long flips = pictures - t.seen_pictures, copied = copies - t.seen_copies, seconds_refreshes = refreshes - t.seen_refreshes;
+    if (flips || (pictures && !copied)) std::snprintf(game, sizeof game, "game pictures %llu of %llu refreshes", flips, seconds_refreshes);
+    else if (copied) std::snprintf(game, sizeof game, "game pictures %llu of %llu refreshes (copied)", copied, seconds_refreshes);
     else std::snprintf(game, sizeof game, "game pictures unknown (one shown buffer)");
     t.seen_pictures = pictures;
     t.seen_refreshes = refreshes;
+    t.seen_copies = copies;
     std::fprintf(stderr,
         "[wait-stats] f%u %.1f frames/s, %s, %.2f ms/frame; emulation thread waits %.2f ms/frame (present %.2f in %.2f waits, download %.2f in %.2f, vu-fence+other %.2f in %.2f, state %.2f, ring-full %.2f); "
         "vu thread ring-full wait %.2f ms/frame; window thread busy %.0f %%; pictures in flight at frame end %.2f\n",

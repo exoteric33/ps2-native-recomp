@@ -23,6 +23,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -55,6 +60,68 @@ void crash_chain(std::uint64_t fp) {
 }
 
 }  // namespace
+
+// PS2_VU_SAMPLE=1: a sampling profiler for one thread. Another thread stops it every millisecond, reads where it is and lets it go on;
+// every 5000 samples the most frequent places are printed as offsets from crash_marker (scripts/switch_crash.py names them).
+namespace {
+
+Handle g_sampled = 0;
+Thread g_sampler;
+
+void sampler(void *) {
+    static std::unordered_map<std::uint64_t, std::uint32_t> seen;
+    std::uint32_t total = 0;
+    const std::uint64_t base = reinterpret_cast<std::uint64_t>(&crash_marker);
+    for (;;) {
+        svcSleepThread(1000000);
+        if (R_FAILED(svcSetThreadActivity(g_sampled, ThreadActivity_Paused))) continue;
+        ThreadContext context{};
+        const Result got = svcGetThreadContext3(&context, g_sampled);
+        svcSetThreadActivity(g_sampled, ThreadActivity_Runnable);
+        if (R_FAILED(got)) continue;
+        ++seen[context.pc.x - base];
+        if (++total < 5000) continue;
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> top;
+        top.reserve(seen.size());
+        for (const auto &[where, n] : seen) top.emplace_back(n, where);
+        std::sort(top.rbegin(), top.rend());
+        for (std::size_t i = 0; i < top.size() && i < 60; ++i)
+            std::fprintf(stderr, "[sample] %u %lld\n", top[i].first, static_cast<long long>(top[i].second));
+        std::fprintf(stderr, "[sample] end of %u samples, %zu places\n", total, top.size());
+        seen.clear();
+        total = 0;
+    }
+}
+
+}  // namespace
+
+#ifdef PS2_PGO_GEN
+// Profile recording (a build with -fprofile-generate, linked with --wrap=fopen): libgcov names each profile by its path on the PC,
+// which the console cannot create. Each goes into sdmc:/tk5pgo under that path with its separators spelled out;
+// D:/ps2/pgo_collect.py puts them back.
+extern "C" std::FILE *__real_fopen(const char *path, const char *mode);
+extern "C" std::FILE *__wrap_fopen(const char *path, const char *mode) {
+    const std::size_t n = path ? std::strlen(path) : 0;
+    if (n < 5 || std::strcmp(path + n - 5, ".gcda") != 0) return __real_fopen(path, mode);
+    std::fprintf(stderr, "[pgo] asked for %s\n", path);
+    // numbered files (a name spelled from the PC's path crashed Ryujinx); the log says which number is which
+    static std::vector<std::string> names;
+    std::size_t number = std::find(names.begin(), names.end(), path) - names.begin();
+    if (number == names.size()) names.emplace_back(path);
+    char flat[64];
+    std::snprintf(flat, sizeof flat, "sdmc:/tk5pgo/%04u.gcda", static_cast<unsigned>(number));
+    std::FILE *opened = __real_fopen(flat, mode);
+    std::fprintf(stderr, "[pgo] file %u %s %s %s\n", static_cast<unsigned>(number), mode, opened ? "open" : "failed", path);
+    return opened;
+}
+#endif
+
+extern "C" void ps2_switch_sample_me() {
+    if (g_sampled) return;
+    g_sampled = threadGetCurHandle();
+    if (R_FAILED(threadCreate(&g_sampler, sampler, nullptr, nullptr, 0x10000, 0x2B, 0)) || R_FAILED(threadStart(&g_sampler)))
+        std::fprintf(stderr, "[sample] cannot start the sampling thread\n");
+}
 
 extern "C" {
 

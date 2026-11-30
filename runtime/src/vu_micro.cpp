@@ -1276,6 +1276,13 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
+            static const bool split = std::getenv("PS2_VU_SPLIT") != nullptr;
+            if (split) {
+                const auto t0 = std::chrono::steady_clock::now();
+                fn(g_vu1, g_vu1_mem);
+                g_vu1_run_ns += static_cast<std::uint64_t>((std::chrono::steady_clock::now() - t0).count());
+                return;
+            }
             static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
             if (timed) {
                 const std::uint64_t t0 = time_stamp();

@@ -16,6 +16,9 @@ namespace ps2::gs::gpu::deko {
 
 // The image formats gpu.cpp asks for. (Colour and depth targets, R32F for the depth upload, RGBA8Uint for the frame the compute
 // renderer keeps, RGBA8Unorm for the display.)
+// For the log: time the CPU spent waiting for the GPU, how often it waited, and how many readbacks were asked for.
+inline std::uint64_t g_wait_us = 0, g_wait_count = 0, g_read_count = 0;
+
 enum class Format { Rgba8Unorm, Rgba8Uint, R32Float, Depth32Float };
 
 // The deko3d format of one of those, or DkImageFormat_None for a format this layer does not know.
@@ -93,6 +96,7 @@ public:
     // Blocks until a back buffer is free. nullptr when the swap chain is not usable (the caller then draws nowhere).
     std::shared_ptr<Image> acquire();
     void present();
+    std::shared_ptr<Image> current() const { return m_slot < 0 ? nullptr : m_images[m_slot]; }
     std::uint32_t width() const { return m_width; }
     std::uint32_t height() const { return m_height; }
 

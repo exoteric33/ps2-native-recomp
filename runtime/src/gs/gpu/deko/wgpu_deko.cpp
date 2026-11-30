@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <functional>
 #include <cstdlib>
@@ -1146,10 +1147,79 @@ void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipelin
     if (!pipeline->blends.empty()) dkCmdBufBindBlendStates(cmd, 0, pipeline->blends.data(), static_cast<std::uint32_t>(pipeline->blends.size()));
 }
 
+// PS2_DEKO_SHOT=<n> with PS2_DEKO_SHOT_DIR=<folder>: every n-th present writes the back buffer (screen_*.ppm) and the pixels the blit
+// read (source_*.ppm), so a wrong picture can be traced to the drawing or to the way onto the screen.
+namespace {
+std::shared_ptr<ps2::gs::gpu::deko::Memory> g_blit_pixels, g_blit_uniform;
+std::uint64_t g_blit_pixels_at = 0, g_blit_uniform_at = 0;
+
+void note_blit(WGPUBindGroup group) {
+    if (!group) return;
+    for (const WGPUBindGroupImpl::Entry &e : group->entries) {
+        if (!e.is_buffer || !e.buffer || !e.buffer->memory) continue;
+        if (e.binding == 0) g_blit_pixels = e.buffer->memory, g_blit_pixels_at = e.offset;
+        if (e.binding == 1) g_blit_uniform = e.buffer->memory, g_blit_uniform_at = e.offset;
+    }
+}
+
+void write_ppm(const std::string &path, const std::uint8_t *rgba, std::uint32_t width, std::uint32_t height) {
+    std::FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "[deko] cannot write (errno %d, %s) %s\n", errno, std::strerror(errno), path.c_str());
+        return;
+    }
+    std::fprintf(f, "P6\n%u %u\n255\n", width, height);
+    std::vector<std::uint8_t> row(width * 3u);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) std::memcpy(&row[x * 3u], rgba + (y * width + x) * 4u, 3);
+        std::fwrite(row.data(), 1, row.size(), f);
+    }
+    std::fclose(f);
+}
+
+void take_shot(WGPUSurface s) {
+    static const char *every_text = std::getenv("PS2_DEKO_SHOT");
+    static const std::uint32_t every = every_text ? static_cast<std::uint32_t>(std::strtoul(every_text, nullptr, 10)) : 0u;
+    static std::uint32_t count = 0;
+    if (!every || ++count % every) return;
+    const char *dir = std::getenv("PS2_DEKO_SHOT_DIR");
+    ps2::gs::gpu::deko::Gpu &gpu = s->device->gpu;
+    char name[64];
+    if (const auto screen = s->swapchain.current()) {
+        const std::uint32_t width = screen->width, height = screen->height;
+        static std::shared_ptr<ps2::gs::gpu::deko::Memory> readback;
+        if (!readback) readback = gpu.allocate(std::uint64_t(width) * height * 4u, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        if (readback) {
+            DkCmdBuf cmd = gpu.begin();
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            const DkImageRect rect{0, 0, 0, width, height, 1};
+            const DkCopyBuf target{readback->gpu, 0, 0};
+            dkCmdBufCopyImageToBuffer(cmd, &screen->view, &rect, &target, 0);
+            gpu.submit(true);
+            gpu.sync_for_cpu_read();
+            std::snprintf(name, sizeof name, "/screen_%05u.ppm", count);
+            write_ppm(std::string(dir ? dir : ".") + name, readback->cpu, width, height);
+        }
+    }
+    if (g_blit_pixels && g_blit_uniform) {
+        std::uint32_t u[4];  // width, height, current, previous
+        std::memcpy(u, g_blit_uniform->cpu + g_blit_uniform_at, sizeof u);
+        const std::uint64_t first = g_blit_pixels_at + std::uint64_t(u[2]) * 4u, bytes = std::uint64_t(u[0]) * u[1] * 4u;
+        std::fprintf(stderr, "[deko] shot %u: source %ux%u at word %u (previous %u)\n", count, u[0], u[1], u[2], u[3]);
+        if (bytes && first + bytes <= g_blit_pixels->size) {
+            gpu.sync_for_cpu_read();
+            std::snprintf(name, sizeof name, "/source_%05u.ppm", count);
+            write_ppm(std::string(dir ? dir : ".") + name, g_blit_pixels->cpu + first, u[0], u[1]);
+        }
+    }
+}
+}  // namespace
+
 void wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder p, std::uint32_t, WGPUBindGroup group, std::size_t count,
                                        std::uint32_t const *offsets) {
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     bind_group(p->encoder->commands, group, false, count, offsets);
+    if (p->pipeline && p->pipeline->fragment_entry == "fs") note_blit(group);
 }
 
 void wgpuRenderPassEncoderSetViewport(WGPURenderPassEncoder p, float x, float y, float width, float height, float min_depth, float max_depth) {
@@ -1240,6 +1310,10 @@ void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const
         if (started == 0.0) started = now;
         std::fprintf(stderr, "[deko] %u submissions in %.1f s (%.1f a second): %u passes, %u draws, %u dispatches, %u skipped (no module)\n",
                      d->submits, now - started, d->submits / (now - started), d->passes, d->draws, d->dispatches, d->skipped);
+        using namespace ps2::gs::gpu::deko;
+        std::fprintf(stderr, "[deko] last 60: %.1f ms waiting for the GPU in %llu waits, %llu readbacks\n", g_wait_us / 1000.0,
+                     static_cast<unsigned long long>(g_wait_count), static_cast<unsigned long long>(g_read_count));
+        g_wait_us = g_wait_count = g_read_count = 0;
     }
 }
 
@@ -1344,6 +1418,7 @@ WGPUStatus wgpuSurfacePresent(WGPUSurface s) {
     static std::uint32_t presents = 0;
     if (presents < 4) std::fprintf(stderr, "[deko] present #%u\n", presents + 1);
     s->acquired = false;
+    take_shot(s);
     s->swapchain.present();
     if (presents < 4) std::fprintf(stderr, "[deko] present #%u done\n", ++presents);
     return WGPUStatus_Success;

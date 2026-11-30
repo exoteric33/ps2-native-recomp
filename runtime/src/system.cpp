@@ -1,4 +1,7 @@
 #include "ps2/part.hpp"
+#ifdef PS2_PGO_GEN
+extern "C" void __gcov_dump();
+#endif
 #include "dmac.hpp"
 #include "gs/gif.hpp"
 #include "vif.hpp"
@@ -850,6 +853,27 @@ void thread_tune(Who who) {
 
 // Called once per frame (emulation thread), per work item (vector-unit thread) or per loop (window thread); cheap.
 void core_sample(Who who) {
+#if defined(__SWITCH__) && defined(PS2_PGO_GEN)
+    // PS2_PGO_FRAME=<n>: writes the recorded profile once the emulation thread has run n frames (the program is never left cleanly)
+    if (who == Who::Emulation) {
+        static const long at = std::atol(os::env("PS2_PGO_FRAME").c_str());
+        static bool done = false;
+        if (at && !done && static_cast<long>(frames_run()) >= at) {
+            done = true;
+            std::fprintf(stderr, "[pgo] writing the profile at frame %ld\n", static_cast<long>(frames_run()));
+            // on a thread of its own: libgcov needs more stack than may be left here
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 8u << 20);
+            pthread_t writer;
+            if (pthread_create(&writer, &attr, [](void *) -> void * { __gcov_dump(); return nullptr; }, nullptr) == 0) {
+                pthread_join(writer, nullptr);
+                std::fprintf(stderr, "[pgo] profile written\n");
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+#endif
 #ifdef _WIN32
     static const bool on = !os::env("PS2_CORES").empty();
     if (!on) return;
@@ -977,11 +1001,19 @@ std::atomic<double> g_vu_idle_ms{0.0};
 double vu_thread_idle_ms() { return g_vu_idle_ms.load(); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 
+#ifdef __SWITCH__
+}
+extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
+namespace ps2 {
+#endif
 void run_vu_thread() {
     gs::queue::role() = gs::queue::Role::Vu;
     gs::queue::Ring &in = gs::queue::vu();
     crash::enter_thread(crash::Thread::VectorUnit);
     thread_tune(Who::Vu);
+#ifdef __SWITCH__
+    if (std::getenv("PS2_VU_SAMPLE")) ps2_switch_sample_me();
+#endif
     // PS2_VU_SPIN=<microseconds>: look for new work this long before going to sleep (a sleep and a wake-up cost a system call each)
     static const long spin_us = std::atol(os::env("PS2_VU_SPIN").c_str());
     // What this thread hands to the drawing thread goes in batches: the packets of the vector programs and of
@@ -995,7 +1027,13 @@ void run_vu_thread() {
         core_sample(Who::Vu);
         crash::test_poll(crash::Thread::VectorUnit);
         if (batch) out.hold();
+        // PS2_VU_SPLIT=1: every two seconds, where this thread's time went (VU1 programs run inside the VIF messages)
+        static const bool split = std::getenv("PS2_VU_SPLIT") != nullptr;
+        static std::uint64_t split_ns[3] = {};
+        static auto split_since = std::chrono::steady_clock::now();
         while (in.peek(h, payload)) {
+            const auto split_t0 = split ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const int split_kind = h.type == gs::queue::kVif1 || h.type == gs::queue::kVif1Write ? 0 : h.type == gs::queue::kGif ? 1 : 2;
             switch (h.type) {
             case gs::queue::kVif1: vif::transfer_words(1, reinterpret_cast<const std::uint32_t *>(payload), h.arg0); break;
             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
@@ -1016,6 +1054,18 @@ void run_vu_thread() {
             default: gs::queue::render().post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes); break;
             }
             in.pop(h);
+            if (split) {
+                const auto now = std::chrono::steady_clock::now();
+                split_ns[split_kind] += static_cast<std::uint64_t>((now - split_t0).count());
+                const double seconds = std::chrono::duration<double>(now - split_since).count();
+                if (seconds >= 2.0) {
+                    std::fprintf(stderr, "[vu split] per second: VIF1 %.0f ms (of it VU1 programs %.0f ms), GIF %.0f ms, other %.0f ms; VIF unpack %.0f ms, vu::run %.0f ms\n", split_ns[0] / 1e6 / seconds,
+                                 vu::g_vu1_run_ns.exchange(0) / 1e6 / seconds, split_ns[1] / 1e6 / seconds, split_ns[2] / 1e6 / seconds,
+                                 vu::g_unpack_ns.exchange(0) / 1e6 / seconds, vu::g_vurun_ns.exchange(0) / 1e6 / seconds);
+                    split_ns[0] = split_ns[1] = split_ns[2] = 0;
+                    split_since = now;
+                }
+            }
             if (batch == 1 || (h.type != gs::queue::kVif1 && h.type != gs::queue::kVif1Write && h.type != gs::queue::kGif && h.type != gs::queue::kPath3Idle)) {
                 out.flush();
                 if (batch) out.hold();

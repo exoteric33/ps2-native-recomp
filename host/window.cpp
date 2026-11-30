@@ -1627,15 +1627,18 @@ struct WaitLog {
     std::uint32_t frames = 0;
     std::uint64_t seen_polls = 0;
     static double ms(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
+    double seen_vu = 0;
     void emulation_frame() {
         shown.store(g_shown_ms.load());
         if (++frames < 60) return;
         const double seconds = std::chrono::duration<double>(Clock::now() - since).count();
         std::fprintf(stderr,
                      "[waits] %.1f frames/s; emulation thread per frame: waiting for the window thread %.2f ms, for the sound %.2f ms; window thread per "
-                     "second: rendering %.0f ms (showing the picture %.0f ms), polling %.0f ms in %.0f calls, no work %.0f ms\n",
+                     "second: rendering %.0f ms (showing the picture %.0f ms), polling %.0f ms in %.0f calls, no work %.0f ms; vector unit thread idle %.0f ms\n",
                      frames / seconds, post / frames, sound / frames, (working.load() - seen_working) / seconds, (shown.load() - seen_shown) / seconds,
-                     (polled.load() - seen_polled) / seconds, static_cast<double>(polls.load() - seen_polls) / seconds, (idle.load() - seen_idle) / seconds);
+                     (polled.load() - seen_polled) / seconds, static_cast<double>(polls.load() - seen_polls) / seconds, (idle.load() - seen_idle) / seconds,
+                     (ps2::vu_thread_idle_ms() - seen_vu) / seconds);
+        seen_vu = ps2::vu_thread_idle_ms();
         since = Clock::now();
         post = sound = 0;
         seen_working = working.load();

@@ -189,6 +189,7 @@ void flush_vu(int unit) {
     u.vu_pending = false;
     if (shadow(1)) return;
     vu::set_tops(u.top, u.itop);
+    const vu::SplitTimer timed{vu::g_vurun_ns};
     vu::run(1, u.vu_addr);
 }
 
@@ -212,6 +213,7 @@ void run_vu(int unit, std::uint32_t address, const Ctx &c) {
     } else {
         u.itop = u.itops;  // VU0 reads it from here (vif::itop); VU1's TOP and ITOP are not VU0's to change
     }
+    const vu::SplitTimer timed{vu::g_vurun_ns};
     vu::run(unit, address);
 }
 
@@ -565,6 +567,7 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
         if (bits == 8) return usn ? raw : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(raw)));
         return raw;
     };
+    const vu::SplitTimer timed{vu::g_unpack_ns};
     std::uint32_t cycle = 0;
     std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
     const std::uint32_t wrap = vu_qwords(unit);

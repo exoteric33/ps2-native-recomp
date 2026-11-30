@@ -1,4 +1,5 @@
 #include "deko_gpu.hpp"
+#include <switch.h>
 
 #include <array>
 #include <cstdio>
@@ -136,7 +137,10 @@ void Gpu::wait() {
     static std::uint32_t waits = 0;
     const bool loud = waits < 4;
     if (loud) std::fprintf(stderr, "[deko] waiting for submission #%u\n", ++waits);
+    const std::uint64_t before = armGetSystemTick();
     const DkResult result = dkFenceWait(&m_fence, 4000000000LL);  // four seconds
+    g_wait_us += armTicksToNs(armGetSystemTick() - before) / 1000;
+    ++g_wait_count;
     if (result != DkResult_Success) std::fprintf(stderr, "[deko] the GPU did not finish a submission (%d)\n", int(result));
     if (loud) std::fprintf(stderr, "[deko] submission #%u finished, queue %s\n", waits,
                            dkQueueIsInErrorState(m_queue) ? "IN ERROR" : "healthy");
@@ -148,6 +152,7 @@ bool Gpu::in_error() const { return m_queue && dkQueueIsInErrorState(m_queue); }
 void Gpu::note_cpu_write() { m_cpu_wrote = true; }
 
 void Gpu::sync_for_cpu_read() {
+    ++g_read_count;
     if (!m_queue || !m_commands) return;
     if (m_pending) wait();
     m_commands.clear();

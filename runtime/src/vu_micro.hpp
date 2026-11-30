@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include "ps2/cpu.hpp"
 
 #include <cstdint>
@@ -10,6 +12,13 @@ class Stream;
 }
 
 namespace ps2::vu {
+
+inline std::atomic<std::uint64_t> g_vu1_run_ns{0}, g_unpack_ns{0}, g_vurun_ns{0};  // PS2_VU_SPLIT
+struct SplitTimer {
+    std::atomic<std::uint64_t> &into;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~SplitTimer() { into += static_cast<std::uint64_t>((std::chrono::steady_clock::now() - t0).count()); }
+};
 
 void state(ps2::state::Stream &s);
 

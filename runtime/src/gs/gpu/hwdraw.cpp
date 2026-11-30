@@ -581,6 +581,7 @@ bool blend_of(const std::uint32_t *s, Look &l) {
     }
     // Rounding: the card rounds to nearest, the chip cuts down. If only the source is multiplied, the shader can do the product as an integer.
     // If the target is multiplied, only a fractional source factor lets a whole source level shift the result by less than one level (BMODE 1).
+    const bool dst_ok = blend_dst() && !(c == 2 && s[9] > 128);
     const bool exact = g_round > 0.0f;  // PS2_GPU_HW_ROUND=0 is the card's own rounding, as before this lane
     if (a == 0 && b == 2 && d == 1) exact ? (void)(l.src = kOne, l.dst = kOne, l.premul = 1) : (void)(l.src = cf, l.dst = kOne);
     else if (a == 0 && b == 1 && d == 1) l.src = cf, l.dst = ci;
@@ -588,12 +589,13 @@ bool blend_of(const std::uint32_t *s, Look &l) {
     else if (a == 2 && b == 0 && d == 1) exact ? (void)(l.src = kOne, l.dst = kOne, l.op = 2, l.premul = 2) : (void)(l.src = cf, l.dst = kOne, l.op = 2);
     else if (a == 0 && b == 1 && d == 2) l.src = cf, l.dst = cf, l.op = 1;
     else if (a == 0 && b == 2 && d == 2) exact ? (void)(l.src = kOne, l.dst = kZero, l.premul = 1) : (void)(l.src = cf, l.dst = kZero);
-    else if (a == 1 && b == 2 && d != 1 && blend_dst()) l.src = d == 0 ? kOne : kZero, l.dst = cf;
-    else if (a == 2 && b == 1 && blend_dst()) {
+    // The card's factor saturates at 1.0: a FIX over 0x80 (known before drawing, unlike As) stays with the painter for these forms.
+    else if (a == 1 && b == 2 && d != 1 && dst_ok) l.src = d == 0 ? kOne : kZero, l.dst = cf;
+    else if (a == 2 && b == 1 && dst_ok) {
         if (d == 1) l.src = kZero, l.dst = ci;
         else l.src = d == 0 ? kOne : kZero, l.dst = cf, l.op = 1;
     }
-    else if (a == 1 && b == 0 && d == 2 && blend_dst()) l.src = cf, l.dst = cf, l.op = 2;
+    else if (a == 1 && b == 0 && d == 2 && dst_ok) l.src = cf, l.dst = cf, l.op = 2;
     else {
         l.why = "blend equation";
         return false;

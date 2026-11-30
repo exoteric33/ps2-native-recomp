@@ -1191,8 +1191,10 @@ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
 //  - the compiler works out arithmetic on constants with the default rules, so no denormal constant may reach a float instruction:
 //    every value that becomes an operand goes through vopaque (no instruction, but the compiler no longer knows the value), except the
 //    constant vf00 and what comes from it alone (whole numbers) and the I register after a full vfix.
-// Without SSE4.1 (and on other processors) nothing changes: the helpers below are the old eager ones and vflush does nothing.
-#if defined(__SSE4_1__) && !defined(PS2_VU_NO_DAZ)
+// On AArch64 (the Switch) the bit is FZ of FPCR. It reads denormal operands as zeros like DAZ, and it also turns a denormal result
+// into a zero of its sign; vfix does that to every such result too, so the one difference is a product just below the smallest normal
+// number that rounding would lift onto it, which comes out as zero. Other processors keep the old eager helpers and vflush does nothing.
+#if (defined(__SSE4_1__) || defined(__aarch64__)) && !defined(PS2_VU_NO_DAZ)
 #define PS2_VU_DAZ 1
 #else
 #define PS2_VU_DAZ 0
@@ -1206,7 +1208,30 @@ PS2_VU_INLINE void vhop(std::uint32_t &hop, std::uint32_t pc) { hop = pc; }
 
 #if PS2_VU_DAZ
 #define PS2_VU_BODY static __attribute__((noinline))
+#if defined(__aarch64__)
+inline constexpr unsigned kMxcsrDaz = 1u << 24;  // FPCR.FZ
+PS2_VU_INLINE unsigned ps2_getcsr() {
+    std::uint64_t v;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(v));
+    return static_cast<unsigned>(v);
+}
+PS2_VU_INLINE void ps2_setcsr(unsigned v) { __asm__ __volatile__("msr fpcr, %0" : : "r"(static_cast<std::uint64_t>(v))); }
+PS2_VU_INLINE v4u vopaque(v4u x) {
+    __asm__("" : "+w"(x));
+    return x;
+}
+PS2_VU_INLINE v4u vclamp(v4u x) {
+    const uint32x4_t low = vminq_u32((uint32x4_t)x, vdupq_n_u32(0xFF7FFFFFu));
+    return (v4u)vminq_s32(vreinterpretq_s32_u32(low), vdupq_n_s32(0x7F7FFFFF));
+}
+PS2_VU_INLINE v4u vclamp_result(v4f x) {
+    const float32x4_t high = vminq_f32((float32x4_t)x, vreinterpretq_f32_u32(vdupq_n_u32(0x7F7FFFFFu)));
+    return (v4u)vmaxq_f32(high, vreinterpretq_f32_u32(vdupq_n_u32(0xFF7FFFFFu)));
+}
+#else
 inline constexpr unsigned kMxcsrDaz = 0x0040u;
+PS2_VU_INLINE unsigned ps2_getcsr() { return _mm_getcsr(); }
+PS2_VU_INLINE void ps2_setcsr(unsigned v) { _mm_setcsr(v); }
 PS2_VU_INLINE v4u vopaque(v4u x) {
     __m128i t = (__m128i)x;
     __asm__("" : "+x"(t));
@@ -1231,12 +1256,19 @@ PS2_VU_INLINE v4u vclamp(v4u x) {
 PS2_VU_INLINE v4u vclamp_result(v4f x) {
     return (v4u)_mm_max_ps(_mm_min_ps((__m128)x, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF))), _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))));
 }
+#endif
 // The second half, for the lanes in `lanes` (all bits of a lane set): exponent 0 becomes a zero with its sign.
 PS2_VU_INLINE v4u vflush_value(v4u x, v4u lanes) {
+#if defined(__aarch64__)
+    const v4u tiny = (v4u)((v4i)(x & 0x7FFFFFFFu) < (v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000});
+    return x & ~(tiny & lanes & 0x7FFFFFFFu);
+}
+#else
     const __m128i xi = (__m128i)x;
     const __m128i tiny = _mm_cmpgt_epi32(_mm_set1_epi32(0x00800000), _mm_and_si128(xi, _mm_set1_epi32(0x7FFFFFFF)));
     return (v4u)_mm_andnot_si128(_mm_and_si128(tiny, (__m128i)(lanes & 0x7FFFFFFFu)), xi);
 }
+#endif
 PS2_VU_INLINE void vflush(Reg128 &r, v4u lanes) { vstore(r, vflush_value(vload(r), lanes)); }
 // The second half done by the processor itself, where the generator knows the "denormals are zero" bit is set (`daz_in`): a
 // multiply by one reads a denormal as the zero with its sign it stands for and gives that zero; every other number comes out as
@@ -1261,39 +1293,43 @@ PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_resul
 // as it found them, so on one thread they are the same at every call unless some code switches the float mode of the thread for good,
 // and nothing in the runtime touches MXCSR. Builds with assertions check it at every call. The six status bits are free for any
 // function to change, so putting old ones back is allowed. (A value of 0, every float exception switched on, is read every time.)
+#if defined(__aarch64__)
+inline constexpr unsigned kMxcsrStatus = 0u;  // FPCR holds no status bits
+#else
 inline constexpr unsigned kMxcsrStatus = 0x003Fu;
+#endif
 inline thread_local unsigned t_vu_csr = 0;
 PS2_VU_INLINE unsigned vcsr() {
-    if (t_vu_csr == 0) [[unlikely]] t_vu_csr = _mm_getcsr();
-    assert((_mm_getcsr() | kMxcsrStatus) == (t_vu_csr | kMxcsrStatus));
+    if (t_vu_csr == 0) [[unlikely]] t_vu_csr = ps2_getcsr();
+    assert((ps2_getcsr() | kMxcsrStatus) == (t_vu_csr | kMxcsrStatus));
     return t_vu_csr;
 }
 struct VuDaz {
     unsigned csr;
     bool on = true;  // false once the body has put MXCSR back itself (vkick_last)
-    VuDaz() : csr(vcsr()) { _mm_setcsr(csr | kMxcsrDaz); }
+    VuDaz() : csr(vcsr()) { ps2_setcsr(csr | kMxcsrDaz); }
     ~VuDaz() {
-        if (on) _mm_setcsr(csr);
+        if (on) ps2_setcsr(csr);
     }
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
 inline __attribute__((noinline)) void vkick(unsigned csr, int unit, std::uint32_t address) {
-    _mm_setcsr(csr);
+    ps2_setcsr(csr);
     vu::kick(unit, address);
-    _mm_setcsr(csr | kMxcsrDaz);
+    ps2_setcsr(csr | kMxcsrDaz);
 }
 // The last XGKICK of a run: no add, subtract or multiply follows it on any path (the generator says so), so MXCSR stays as the caller
 // has it for the rest of the body.
 inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
-    _mm_setcsr(daz.csr);
+    ps2_setcsr(daz.csr);
     daz.on = false;
     vu::kick(unit, address);
 }
 inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    _mm_setcsr(csr);
+    ps2_setcsr(csr);
     efu(r, index, fs, fsf);
-    _mm_setcsr(csr | kMxcsrDaz);
+    ps2_setcsr(csr | kMxcsrDaz);
 }
 #else
 #define PS2_VU_BODY static inline __attribute__((always_inline))

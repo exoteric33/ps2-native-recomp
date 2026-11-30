@@ -503,6 +503,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2ipuoutendtest PRIVATE synchronization)
     endif()
+    # a write that stops a running DMA channel clears only STR, so libmpeg's suspend and restart of a toIPU chain keeps it a chain (Baldur's Gate: Dark Alliance, Suikoden IV, no game needed): ninja ps2dmachcrstoptest
+    add_executable(ps2dmachcrstoptest EXCLUDE_FROM_ALL tests/dma_chcr_stop.cpp)
+    target_include_directories(ps2dmachcrstoptest PRIVATE runtime/src)
+    target_link_libraries(ps2dmachcrstoptest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2dmachcrstoptest PRIVATE synchronization)
+    endif()
     # a sound stream sent by auto-DMA moves the IOP DMA channel's address on as the chip takes it in (issue 100, GTA Vice City, no game needed): ninja ps2admaprogresstest
     add_executable(ps2admaprogresstest EXCLUDE_FROM_ALL tests/adma_progress.cpp)
     target_include_directories(ps2admaprogresstest PRIVATE runtime/src)

@@ -350,6 +350,7 @@ void elf_tests() {
             put(elf, at + 0, 1u); put(elf, at + 4, off); put(elf, at + 8, vaddr);
             put(elf, at + 16, filesz); put(elf, at + 20, memsz); put(elf, at + 24, flags);
         };
+        put(elf, 52 + 56 * 32, 0x03E00008u);                      // jr ra: the code has instructions (zero bytes alone would be a window)
         add_ph(0, 52 + 56 * 32, 0x00100000u, 0x20u, 0x40u, 5u);   // main executable code
         add_ph(1, 0, 0x00000000u, 0u, 0u, 7u);                    // empty executable header at 0 (Champions of Norrath)
         add_ph(2, 0, 0x03000000u, 0u, 0x800u, 7u);                // empty executable header past 32 MiB (PES 6 / Onimusha)
@@ -366,6 +367,42 @@ void elf_tests() {
         check(img.segments().size() == 2 && img.segments()[0].address == 0x00100000u &&
               img.segments()[1].address == 0x00200000u && img.segments()[1].bytes.size() == 0x3000u,
               "Image::load: skips scratchpad/out-of-RAM headers and merges overlapping zero-file-size BSS segments");
+    }
+
+    // File bytes that are all zero are no code either: such an executable segment is a code window (Suikoden V links its overlays to
+    // 0x92A80 zero bytes at 0x00A51600 and the program calls into them), and an image there may reach to the end of the segment, past
+    // the usual 256 KiB. A zero-filled segment that is not executable stays data.
+    {
+        std::vector<std::uint8_t> elf(52 + 32 * 3 + 0x300);
+        std::memcpy(elf.data(), "\177ELF\1\1\1", 7);
+        put(elf, 24, 0x00100000u); put(elf, 28, 52u); put(elf, 42, std::uint16_t{32}); put(elf, 44, std::uint16_t{3});
+        const auto add_ph = [&](std::size_t idx, std::uint32_t off, std::uint32_t vaddr, std::uint32_t filesz, std::uint32_t memsz, std::uint32_t flags) {
+            const std::size_t at = 52 + idx * 32;
+            put(elf, at + 0, 1u); put(elf, at + 4, off); put(elf, at + 8, vaddr);
+            put(elf, at + 16, filesz); put(elf, at + 20, memsz); put(elf, at + 24, flags);
+        };
+        const std::uint32_t code = 52 + 32 * 3, zeros = code + 0x100, data = zeros + 0x100;
+        put(elf, code, 0x03E00008u);                                     // jr ra: the program has code
+        add_ph(0, code, 0x00100000u, 0x100u, 0x100u, 5u);
+        add_ph(1, zeros, 0x00A51600u, 0x100u, 0x92A80u, 7u);             // the overlay segment: zero bytes in the file
+        add_ph(2, data, 0x00300000u, 0x100u, 0x100u, 6u);                // zero-filled data
+
+        const auto wins = recomp::code_windows(elf);
+        check(wins.size() == 1 && wins[0] == 0x00A50000u, "code_windows: an executable segment of zero bytes is a window");
+        check(recomp::window_cap(elf, 0x00A50000u) == 0x98000u && recomp::window_cap(elf, 0x00100000u) == recomp::kWindowCap,
+              "window_cap: a window segment longer than kWindowCap reaches to its end, other places keep kWindowCap");
+        const auto img = recomp::Image::load(elf);
+        check(img.segments().size() == 2 && img.segments()[0].address == 0x00100000u && img.segments()[1].address == 0x00300000u,
+              "Image::load: the zero-filled window is not translated, zero-filled data is kept");
+        const auto code_segs = recomp::code_segments(elf), file_segs = recomp::file_segments(elf);
+        check(code_segs.size() == 1 && code_segs[0].first == 0x00100000u && file_segs.size() == 2 && file_segs[1].first == 0x00300000u,
+              "code_segments/file_segments: the zero-filled window is neither program code nor file contents");
+
+        std::vector<std::uint8_t> ram(0x00B00000u);
+        for (std::uint32_t a = 0x00A51600u; a < ram.size(); a += 0x100) ram[a] = 1;   // the overlay and the game's data past it
+        check(recomp::window_extent(ram.data(), static_cast<std::uint32_t>(ram.size()), 0x00A50000u) == recomp::kWindowCap &&
+                  recomp::window_extent(ram.data(), static_cast<std::uint32_t>(ram.size()), 0x00A50000u, recomp::window_cap(elf, 0x00A50000u)) == 0x98000u,
+              "window_extent: stops at its cap, the window's cap covers the whole overlay but not the memory past its segment");
     }
 }
 

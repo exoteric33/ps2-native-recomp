@@ -117,6 +117,7 @@ struct State {
     fs::path game_dir;      // the folder port.sh made, or empty (entries.txt, overlays\)
     fs::path compiler;
     std::vector<std::uint32_t> windows;   // bases of the code windows of the program
+    std::vector<std::uint32_t> window_caps;   // how far an image in each of them may reach (recomp::window_cap)
     std::vector<std::pair<std::uint32_t, std::uint32_t>> segments;   // the code the program itself has: {address, size}
     std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments;   // everything the executable's file fills, code or data: {address, size in memory}
     std::uint64_t stamp = 0;
@@ -238,6 +239,14 @@ bool is_cache_library(const fs::path &p, std::string &prefix) {
         if (!std::isxdigit(static_cast<unsigned char>(name[i]))) return false;
     prefix = name.substr(0, 8);
     return true;
+}
+
+// The memory the image in the window at base takes up now: window_extent with that window's cap from the executable (a window that
+// is not one of the program's, such as loaded code found without a segment, keeps the default cap).
+std::uint32_t extent_at(std::uint32_t base) {
+    for (std::size_t i = 0; i < g->windows.size(); ++i)
+        if (g->windows[i] == base) return recomp::window_extent(g_ram, kRamSize, base, g->window_caps[i]);
+    return recomp::window_extent(g_ram, kRamSize, base);
 }
 
 std::vector<std::uint8_t> read_file(const fs::path &p) {
@@ -1110,7 +1119,7 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
     // A result of a guess that went stale is dropped, never used: the window has to hold exactly the image that was translated, in size
     // and in every byte. (A library also checks every translated word of the code against the window each time it is entered, so a
     // wrong one could not run anyway; this keeps it from being loaded at all.)
-    const bool same = recomp::window_extent(g_ram, kRamSize, job->base) == size && std::memcmp(g_ram + job->base, job->image.data(), size) == 0;
+    const bool same = extent_at(job->base) == size && std::memcmp(g_ram + job->base, job->image.data(), size) == 0;
     if (!same) {
         say("dropped the background translation of window 0x%08X (image %s): the window changed while it was built", job->base, job->name.c_str());
         fs::remove(job->library, error);
@@ -1301,7 +1310,7 @@ void drop_stale_jobs() {
         // this code. A game that keeps data inside the code's 16 KiB units (Metal Gear Solid 3's stage images) changes the window all the time,
         // and before this the build of 60 to 90 s was ended every time, so that code stayed on the slower -O0 build for good.
         const bool state_ok = (job->state == kQueued || job->state == kRunning) && !job->upgrade;
-        if (state_ok && !job->cancel.load() && (recomp::window_extent(g_ram, kRamSize, job->base) != size || std::memcmp(g_ram + job->base, job->image.data(), size) != 0)) {
+        if (state_ok && !job->cancel.load() && (extent_at(job->base) != size || std::memcmp(g_ram + job->base, job->image.data(), size) != 0)) {
             job->cancel = true;
             if (job->state == kQueued) {
                 std::lock_guard lock(g->mutex);
@@ -1339,7 +1348,7 @@ void watch_windows() {
         const std::uint32_t base = g->windows[i];
         if (base >= kRamSize || kRamSize - base < recomp::kWindowUnit) continue;
         Watch &w = g->watch[i];
-        const std::uint32_t extent = recomp::window_extent(g_ram, kRamSize, base);
+        const std::uint32_t extent = recomp::window_extent(g_ram, kRamSize, base, g->window_caps[i]);
         const std::uint64_t hash = hash_words(g_ram + base, extent);
         if (hash != w.hash || extent != w.extent) {
             static const std::string trace = ps2::os::env("PS2_EE_LIVE_WATCH");   // debugging: hex bases of windows whose changes are said
@@ -1390,6 +1399,7 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     g->game_dir = ps2::os::path(game_dir);
     const auto &elf = g->program;
     g->windows = recomp::code_windows(elf);
+    for (const std::uint32_t base : g->windows) g->window_caps.push_back(recomp::window_cap(elf, base));
     g->segments = recomp::code_segments(elf);
     g->file_segments = recomp::file_segments(elf);
     if (elf.empty()) return;  // the program cannot be read (the runner will say so): nothing to translate for
@@ -1663,8 +1673,9 @@ bool translate_missing(std::uint32_t pc) {
     // Which window is it in: the same rule as scripts/windows.py capture (a window reaches as far as the game wrote to it).
     std::uint32_t base = 0, size = 0;
     bool found = false;
-    for (const std::uint32_t b : g->windows) {
-        const std::uint32_t extent = recomp::window_extent(g_ram, kRamSize, b);
+    for (std::size_t i = 0; i < g->windows.size(); ++i) {
+        const std::uint32_t b = g->windows[i];
+        const std::uint32_t extent = recomp::window_extent(g_ram, kRamSize, b, g->window_caps[i]);
         if (pc - b < extent && std::any_of(g_ram + b, g_ram + b + extent, [](std::uint8_t v) { return v != 0; })) {
             base = b;
             size = extent;

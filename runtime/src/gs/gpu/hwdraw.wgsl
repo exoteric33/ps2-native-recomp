@@ -10,10 +10,9 @@
 struct VIn {
     @location(0) pos: vec2<f32>,
     @location(1) z: f32,
-    @location(2) col: vec4<f32>,
-    @location(3) st: vec3<f32>,
-    @location(4) fog: f32,
-    @location(5) si: u32,
+    @location(2) st: vec3<f32>,
+    @location(3) col: u32,
+    @location(4) si_fog: u32,
 }
 
 struct VOut {
@@ -56,10 +55,10 @@ const CLUT_ENTRIES: u32 = 512u;
 fn vs(v: VIn) -> VOut {
     var o: VOut;
     o.pos = vec4<f32>((v.pos.x + 0.5) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + 0.5) / view.y * 2.0, v.z, 1.0);
-    o.col = v.col;
+    o.col = unpack(v.col);
     o.st = v.st;
-    o.fog = v.fog;
-    o.si = v.si;
+    o.fog = f32(v.si_fog >> 24u);
+    o.si = v.si_fog & 0xFFFFFFu;
     return o;
 }
 
@@ -520,18 +519,43 @@ fn fs_dual(in: VOut) -> DualOut {
 
 // ---- the depth of a target loaded from graphics memory. A depth texture cannot be written by a compute shader, so a full-screen
 // triangle (cut to the wanted rectangle by the scissor) writes the depth the chip's memory holds, 24 or 16 bits as the card's float (exact: 24 bits fit in a float).
-// The format words of the depth buffer (base, pages per row, table, bits, mask) are in the setup record whose number is in view.z (a float, exact below 2^24).
+// The format words of the depth buffer (base, pages per row, table, bits, mask) are in the setup record whose number is passed via instance_index.
+struct FullOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) si: u32,
+}
+
 @vertex
-fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs_full(@builtin(vertex_index) i: u32, @builtin(instance_index) si: u32) -> FullOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - vec2<f32>(1.0, 1.0), 0.0, 1.0);
+    var o: FullOut;
+    o.pos = vec4<f32>(p * 2.0 - vec2<f32>(1.0, 1.0), 0.0, 1.0);
+    o.si = si;
+    return o;
+}
+
+fn load_z_val(in: FullOut) -> f32 {
+    let b = in.si * STRIDE;
+    var t: Tex;
+    t.tf = Fmt(setups[b + 35u], setups[b + 36u], setups[b + 37u], setups[b + 38u], setups[b + 39u]);
+    let raw = raw_axes(t, axis_x(t, u32(in.pos.x)), axis_y(t, u32(in.pos.y)));
+    return f32(raw & 0xFFFFFFu) / 16777216.0;
 }
 
 @fragment
-fn fs_load_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
-    let b = u32(view.z + 0.5) * STRIDE;
-    var t: Tex;
-    t.tf = Fmt(setups[b + 35u], setups[b + 36u], setups[b + 37u], setups[b + 38u], setups[b + 39u]);
-    let raw = raw_axes(t, axis_x(t, u32(pos.x)), axis_y(t, u32(pos.y)));
-    return f32(raw & 0xFFFFFFu) / 16777216.0;
+fn fs_load_z(in: FullOut) -> @builtin(frag_depth) f32 {
+    return load_z_val(in);
+}
+
+struct LoadZColorOut {
+    @location(0) col: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+@fragment
+fn fs_load_z_color(in: FullOut) -> LoadZColorOut {
+    var o: LoadZColorOut;
+    o.col = vec4<f32>(0.0);
+    o.depth = load_z_val(in);
+    return o;
 }

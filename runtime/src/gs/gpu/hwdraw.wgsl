@@ -38,7 +38,7 @@ override DIRECT: bool = false;  // textures are read from graphics memory here i
 override BMODE: u32 = 0u;  // 0 as is, 1 shift for rounding, 2 / 3 floor / ceil(Cs * C), 4 the shader computes the whole blend
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
-override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
+override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (negative for reverse subtract, 0 = off)
 override DEPTH_ONLY: bool = false;  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
 const STRIDE: u32 = 48u;
@@ -483,8 +483,8 @@ fn shade(in: VOut) -> Shaded {
             let m = vec3<i32>(r & 255, g & 255, bl & 255) * cf + vec3<i32>(select(0, 127, BMODE == 3u));
             levels = vec3<f32>(min(m >> vec3<u32>(7u), vec3<i32>(255)));
         } else if (cf > 0) {
-            // The card's blender takes the colour and the factor in 8 bits and rounds to nearest; the chip cuts down. The blend adds Cs * F (F = n / 255), so moving the colour
-            // down by RND / F levels (a whole number: the card keeps no fraction of it) moves the result down by about RND, just under half a step.
+            // Shift Cs by RND / F whole levels (F = n / 255), so the card's result moves down by about half a level before rounding to nearest.
+            // For reverse subtract RND is negative: Cs goes up, and the card subtracts it from Cd.
             let n = floor(f32(min(cf, 128)) * 255.0 / 128.0 + 0.5);
             let fq = select(n, 255.0 - n, BINV) / 255.0;
             if (fq > 0.0) {

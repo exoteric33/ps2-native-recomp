@@ -36,7 +36,7 @@
 // Debug switches (all only with PS2_GPU_HW=1): PS2_GPU_HW_LOG=1 (why pictures are written back, what the card draws), PS2_GPU_HW_EAGER=1 (see above), PS2_GPU_HW_TIME=1
 // (processor time of each step), PS2_GPU_HW_MEMLOG=<n> (memory counters), PS2_GPU_HW_DEBUG_NO=<features> (bisecting: shapes with these features go to the painter),
 // PS2_GPU_HW_ONLY=<classes> (only those classes of shape, with PS2_GPU_BENCH), PS2_GPU_HW_ROUND=0 (the card's own blend rounding),
-// PS2_GPU_HW_BLEND_SHADER=0 (use the old blend table), PS2_GPU_HW_DUAL=0 (no dual-source
+// PS2_GPU_HW_BLEND_SHADER=0 (disable shader blends), PS2_GPU_HW_BLEND_DST=0 (disable the added destination blends), PS2_GPU_HW_DUAL=0 (no dual-source
 // blending), PS2_GPU_HW_ASYNC=0 (build a pipeline on first use and wait for it, instead of in the background), PS2_GPU_HW_PAL=0 (no palette
 // record), PS2_GPU_HW_LIVE=0 (no live drawing; only the replay benchmark), PS2_GPU_STAT=1 (hwstat.cpp: counts what the game draws, no drawing change). The replay benchmark is
 // PS2_GPU_BENCH=<vblank>,<reps> together with PS2_GPU_HW=1 (replays one captured frame on the painter and on the card path and prints the times).
@@ -521,6 +521,11 @@ bool blend_shader() {
     return on;
 }
 
+bool blend_dst() {
+    static const bool on = os::env("PS2_GPU_HW_BLEND_DST") != "0";
+    return on;
+}
+
 // The chip's blend equation is ((A - B) * C >> 7) + D with A, B, D one of Cs (shape colour), Cd (colour already there), 0 and C one of As, Ad, FIX
 // (0x80 counts as 1.0). The card's is src * srcFactor (op) dst * dstFactor. These are the cases that reduce to it directly (worked out on paper
 // from the two equations): with C = c, (A,B,D) =
@@ -530,7 +535,14 @@ bool blend_shader() {
 //   (0,Cs,Cd) = Cd - Cs*c              -> src c, dst 1, reverse subtract
 //   (Cs,Cd,0) = Cs*c - Cd*c            -> src c, dst c, subtract
 //   (Cs,0,0) = Cs*c                    -> src c, dst 0, add
-// and the cases that reduce to D (A = B). The shader also handles every equation that uses only Cs or 0 in A, B and D and As or FIX in C.
+// With PS2_GPU_HW_BLEND_DST on (also using As or FIX):
+//   (Cd,0,Cs) = Cs + Cd*c              -> src 1, dst c, add
+//   (Cd,0,0) = Cd*c                    -> src 0, dst c, add
+//   (0,Cd,Cs) = Cs - Cd*c              -> src 1, dst c, subtract
+//   (0,Cd,Cd) = Cd - Cd*c = Cd*(1-c)   -> src 0, dst 1-c, add
+//   (Cd,Cs,0) = Cd*c - Cs*c            -> src c, dst c, reverse subtract
+//   (0,Cd,0) = -Cd*c                   -> src 0, dst c, subtract (saturates to zero)
+// The card also handles cases that reduce to D (A = B). The shader handles every equation that uses only Cs or 0 in A, B and D and As or FIX in C.
 // It writes the finished RGB with factors One / Zero. Other equations and C = Ad (the card's alpha factor would be a/255, the chip's a/128) are left out.
 bool blend_of(const std::uint32_t *s, Look &l) {
     const std::uint32_t modes = s[7], a = (modes >> 12) & 3u, b = (modes >> 14) & 3u, c = (modes >> 16) & 3u, d = (modes >> 18) & 3u;
@@ -567,8 +579,8 @@ bool blend_of(const std::uint32_t *s, Look &l) {
         else l.src = kZero, l.dst = kZero;
         return true;
     }
-    // Rounding: the card's source and factor are 8-bit, its result is rounded to nearest, the chip's is cut down. The three forms in which the
-    // source is multiplied alone (nothing of the target is multiplied) are done exactly: the shader computes the whole product as an integer and the card adds it.
+    // Rounding: the card rounds to nearest, the chip cuts down. If only the source is multiplied, the shader can do the product as an integer.
+    // If the target is multiplied, only a fractional source factor lets a whole source level shift the result by less than one level (BMODE 1).
     const bool exact = g_round > 0.0f;  // PS2_GPU_HW_ROUND=0 is the card's own rounding, as before this lane
     if (a == 0 && b == 2 && d == 1) exact ? (void)(l.src = kOne, l.dst = kOne, l.premul = 1) : (void)(l.src = cf, l.dst = kOne);
     else if (a == 0 && b == 1 && d == 1) l.src = cf, l.dst = ci;
@@ -576,6 +588,12 @@ bool blend_of(const std::uint32_t *s, Look &l) {
     else if (a == 2 && b == 0 && d == 1) exact ? (void)(l.src = kOne, l.dst = kOne, l.op = 2, l.premul = 2) : (void)(l.src = cf, l.dst = kOne, l.op = 2);
     else if (a == 0 && b == 1 && d == 2) l.src = cf, l.dst = cf, l.op = 1;
     else if (a == 0 && b == 2 && d == 2) exact ? (void)(l.src = kOne, l.dst = kZero, l.premul = 1) : (void)(l.src = cf, l.dst = kZero);
+    else if (a == 1 && b == 2 && d != 1 && blend_dst()) l.src = d == 0 ? kOne : kZero, l.dst = cf;
+    else if (a == 2 && b == 1 && blend_dst()) {
+        if (d == 1) l.src = kZero, l.dst = ci;
+        else l.src = d == 0 ? kOne : kZero, l.dst = cf, l.op = 1;
+    }
+    else if (a == 1 && b == 0 && d == 2 && blend_dst()) l.src = cf, l.dst = cf, l.op = 2;
     else {
         l.why = "blend equation";
         return false;
@@ -2272,7 +2290,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     k[2].value = g_direct ? 1.0 : 0.0;
     k[3].key = sv("PROBE");
     k[3].value = static_cast<double>(g_probe);
-    // BMODE 2 / 3 = the shader computes the product floor / ceil(Cs * C) itself; BMODE 1 = the colour is moved down by whole levels so that the
+    // BMODE 2 / 3 = the shader computes the product floor / ceil(Cs * C) itself; BMODE 1 = the colour is shifted by whole levels so that the
     // card's rounding to nearest comes out as the chip's cutting down (the forms that multiply the target as well).
     // BMODE 4 computes all of RGB in the shader and needs no correction for the card's rounding.
     const bool colour_draw = !depth_only && !alpha_only;
@@ -2287,7 +2305,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     k[6].value = (l.src == kInvSrcA || l.src == kInvConst) ? 1.0 : 0.0;
     WGPUConstantEntry rk = WGPU_CONSTANT_ENTRY_INIT;
     rk.key = sv("RND");
-    rk.value = static_cast<double>(g_round);
+    rk.value = static_cast<double>(shifted && l.op == 2 ? -g_round : g_round);  // reverse subtract must raise Cs to lower the result
     k[7] = rk;
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;

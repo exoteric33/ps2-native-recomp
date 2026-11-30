@@ -255,6 +255,8 @@ bool window_reused(std::uint32_t base, std::uint32_t size) {
     return false;
 }
 
+bool module_in_place(const ModuleInfo &m) { return m.fixed_base && loaded_at(m, m.fixed_base); }
+
 bool window_module_in_place(std::uint32_t pc) { return instance_for(pc) != nullptr; }
 
 int serving_rank(std::uint32_t pc) {

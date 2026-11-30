@@ -5,7 +5,8 @@
 //   F    addiu v1, zero, 5; j G             (F's code goes on into G without the dispatcher)
 //   G    addiu v0, v1, 0x20; jr ra          F returns 0x25
 //   D    a word of data right after G's return that decodes as code: the translator takes it for a function (a place after a return)
-//   S    jr t0 to X                         a `jr` through a register can go to any entry of its 16 KiB unit, D's too
+//   S    jr t0 to X + a0                    a `jr` through a register the code does not bound can go to any entry of its 16 KiB unit,
+//                                           D's too (a jr to a constant or through a switch's table: tests/ee_live_reuse2.cpp)
 //   X    addiu v0, zero, 0x33; jr ra
 //   40 small functions in the second unit, T one of them
 // Steps:
@@ -80,8 +81,9 @@ void load_window() {
     poke(kD + 8, 0);
     poke(kS, 0x3C080000u | (kX >> 16));                       // lui t0, hi(X)
     poke(kS + 4, 0x35080000u | (kX & 0xFFFFu));               // ori t0, t0, lo(X)
-    poke(kS + 8, 0x01000008u);                                // jr t0
-    poke(kS + 12, 0);
+    poke(kS + 8, 0x01044021u);                                // addu t0, t0, a0 (a0 is 0 when the test runs S)
+    poke(kS + 12, 0x01000008u);                               // jr t0
+    poke(kS + 16, 0);
     poke(kX - 8, kJrRa);                                      // the end of something before X, so X follows a return
     poke(kX - 4, 0);
     poke(kX, 0x24020033u);                                    // addiu v0, zero, 0x33

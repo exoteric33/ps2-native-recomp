@@ -180,6 +180,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eelivereusetest PRIVATE synchronization)
     endif()
+    # A menu loaded again and again into one window, partly the same: a miss after a partial reuse translates only what is missing, and a
+    # C switch next to changed data is served (issue #148), a made-up program and window, needs a C++ compiler: ninja ps2eelivereuse2test
+    add_executable(ps2eelivereuse2test EXCLUDE_FROM_ALL tests/ee_live_reuse2.cpp)
+    target_link_libraries(ps2eelivereuse2test PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eelivereuse2test PRIVATE synchronization)
+    endif()
 endif()
 # the IOP thread manager tested through a synthetic module, no game needed: ninja ps2thbasetest
 if(NOT EMSCRIPTEN)

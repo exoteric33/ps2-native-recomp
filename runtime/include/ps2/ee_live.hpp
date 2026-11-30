@@ -81,5 +81,7 @@ std::vector<CoveringModule> modules_covering(std::uint32_t pc);
 void add_view_module(const ModuleInfo &view, int rank, bool covers);
 // Is a view that covers its module (add_view_module with `covers`) in place for the window at `base` over its first `size` bytes?
 bool window_reused(std::uint32_t base, std::uint32_t size);
+// Are all check words of the fixed base module m (a module or a view) what memory holds now? A question only, like window_covered().
+bool module_in_place(const ModuleInfo &m);
 
 }  // namespace ps2

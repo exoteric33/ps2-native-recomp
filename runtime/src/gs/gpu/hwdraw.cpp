@@ -13,7 +13,7 @@
 //
 // What works. Plain shapes: textured (palettes included) or not, alpha test, depth test and write (24-bit and the two 16-bit depth formats), the common blend forms, textures that are pictures the game drew itself
 // (sampled directly from the card's picture). Not on the card, drawn by the painter: lines and points, a blend factor taken from the destination alpha, colour
-// wrap-around with blending, a destination alpha test, some frame formats, the 32-bit depth format, a partial frame mask (the end-of-run summary lists them as "painter keeps"). By default the card also
+// wrap-around with fixed-function blending, a destination alpha test, some frame formats, the 32-bit depth format, a partial frame mask (the end-of-run summary lists them as "painter keeps"). By default the card also
 // takes only batches that need no per-pixel proof that the shapes of a run do not overlap (PS2_GPU_HW_INDEP_MAX) and that are big enough to be worth a switch
 // (PS2_GPU_HW_SWITCH_MIN, 256 shapes), so with the defaults it draws only a few percent of the shapes of a busy scene (God of War II hall: about 12,000 of 620,000 in one test).
 // "Wide routing" is PS2_GPU_HW=1 PS2_GPU_HW_INDEP_MAX=all PS2_GPU_HW_SWITCH_MIN=0: about 95 % of the plain shapes go to the card.
@@ -35,7 +35,8 @@
 //
 // Debug switches (all only with PS2_GPU_HW=1): PS2_GPU_HW_LOG=1 (why pictures are written back, what the card draws), PS2_GPU_HW_EAGER=1 (see above), PS2_GPU_HW_TIME=1
 // (processor time of each step), PS2_GPU_HW_MEMLOG=<n> (memory counters), PS2_GPU_HW_DEBUG_NO=<features> (bisecting: shapes with these features go to the painter),
-// PS2_GPU_HW_ONLY=<classes> (only those classes of shape, with PS2_GPU_BENCH), PS2_GPU_HW_ROUND=0 (the card's own blend rounding), PS2_GPU_HW_DUAL=0 (no dual-source
+// PS2_GPU_HW_ONLY=<classes> (only those classes of shape, with PS2_GPU_BENCH), PS2_GPU_HW_ROUND=0 (the card's own blend rounding),
+// PS2_GPU_HW_BLEND_SHADER=0 (use the old blend table), PS2_GPU_HW_DUAL=0 (no dual-source
 // blending), PS2_GPU_HW_ASYNC=0 (build a pipeline on first use and wait for it, instead of in the background), PS2_GPU_HW_PAL=0 (no palette
 // record), PS2_GPU_HW_LIVE=0 (no live drawing; only the replay benchmark), PS2_GPU_STAT=1 (hwstat.cpp: counts what the game draws, no drawing change). The replay benchmark is
 // PS2_GPU_BENCH=<vblank>,<reps> together with PS2_GPU_HW=1 (replays one captured frame on the painter and on the card path and prints the times).
@@ -499,12 +500,13 @@ static_assert(sizeof(Vtx) == 32);
 
 // How one setup (one state of the chip's registers) is drawn by the card.
 enum Factor { kZero, kOne, kSrcA, kInvSrcA, kConst, kInvConst };
+constexpr std::uint32_t kShaderBlend = 3;  // uses the spare value in the two-bit premul field of the pipeline key
 struct Look {
     bool ok = false, skip = false, two_pass = false, alpha_out = false, zwrite = false, alpha_two = false;
     const char *why = "";
     std::uint32_t src = kOne, dst = kZero, op = 0;  // blend: factors and operation (0 add, 1 subtract, 2 reverse subtract)
     bool blend = false;
-    std::uint32_t premul = 0;  // 1 the shader outputs floor(Cs * C) itself and the card only adds it, 2 the same with the next integer up (the subtract form)
+    std::uint32_t premul = 0;  // 1 floor(Cs * C), 2 ceil(Cs * C) for reverse subtract, 3 the shader computes the whole equation
     bool fix = false;          // the chip's factor C is FIX (setup word 9) and not the shape's alpha
     std::uint32_t ztest = 0;  // 0 always, 1 greater or equal, 2 greater
     std::uint32_t mask = 15;  // colour write mask: 1 red, 2 green, 4 blue, 8 alpha
@@ -513,6 +515,11 @@ struct Look {
         return ok == o.ok && skip == o.skip && two_pass == o.two_pass && alpha_out == o.alpha_out && alpha_two == o.alpha_two && zwrite == o.zwrite && src == o.src && dst == o.dst && op == o.op && blend == o.blend && premul == o.premul && fix == o.fix && ztest == o.ztest && mask == o.mask && constant == o.constant;
     }
 };
+
+bool blend_shader() {
+    static const bool on = os::env("PS2_GPU_HW_BLEND_SHADER") != "0";  // the replay can classify shapes before run(), so read this on first use
+    return on;
+}
 
 // The chip's blend equation is ((A - B) * C >> 7) + D with A, B, D one of Cs (shape colour), Cd (colour already there), 0 and C one of As, Ad, FIX
 // (0x80 counts as 1.0). The card's is src * srcFactor (op) dst * dstFactor. These are the cases that reduce to it directly (worked out on paper
@@ -523,14 +530,26 @@ struct Look {
 //   (0,Cs,Cd) = Cd - Cs*c              -> src c, dst 1, reverse subtract
 //   (Cs,Cd,0) = Cs*c - Cd*c            -> src c, dst c, subtract
 //   (Cs,0,0) = Cs*c                    -> src c, dst 0, add
-// and the ones that do not change anything (A = B). Everything else, and C = Ad (the card's alpha factor would be a/255, the chip's a/128), is left out.
+// and the cases that reduce to D (A = B). The shader also handles every equation that uses only Cs or 0 in A, B and D and As or FIX in C.
+// It writes the finished RGB with factors One / Zero. Other equations and C = Ad (the card's alpha factor would be a/255, the chip's a/128) are left out.
 bool blend_of(const std::uint32_t *s, Look &l) {
     const std::uint32_t modes = s[7], a = (modes >> 12) & 3u, b = (modes >> 14) & 3u, c = (modes >> 16) & 3u, d = (modes >> 18) & 3u;
+    const bool reserved = c == 3 || a == 3 || b == 3 || d == 3;
+    if (blend_shader() && !reserved && a != 1 && b != 1 && c != 1 && d != 1) {
+        // The shader can use As without routing it through the output alpha, so the draw keeps the normal alpha write.
+        l.premul = kShaderBlend;
+        l.fix = c == 2;
+        return true;
+    }
+    if (!(s[0] & 2048u) && l.mask != 0) {  // the card's blend saturates; with the clamp off the chip wraps around
+        l.why = "colour wrap-around (clamp off) with blending";
+        return false;
+    }
     if (c == 1) {
         l.why = "blend factor is destination alpha";
         return false;
     }
-    if (c == 3 || a == 3 || b == 3 || d == 3) {
+    if (reserved) {
         l.why = "blend reserved value";
         return false;
     }
@@ -609,10 +628,6 @@ Look classify(const std::uint32_t *s, bool decodable) {
     }
     l.zwrite = zwrite;
     if (flags & 8u) {
-        if (!(flags & 2048u) && l.mask != 0) {  // the card's blend saturates; with the clamp off the chip wraps around (the game adds to one channel that way)
-            l.why = "colour wrap-around (clamp off) with blending";
-            return l;
-        }
         if (!blend_of(s, l)) return l;
         if (!l.blend) l.alpha_out = false;  // a plain write (A = B = Cs...) uses no factor: the stored alpha is the raw one
     }
@@ -2258,11 +2273,14 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     k[3].key = sv("PROBE");
     k[3].value = static_cast<double>(g_probe);
     // BMODE 2 / 3 = the shader computes the product floor / ceil(Cs * C) itself; BMODE 1 = the colour is moved down by whole levels so that the
-    // card's rounding to nearest comes out as the chip's cutting down (the forms that multiply the target as well)
-    const bool colour_draw = !depth_only && !alpha_only && g_round > 0.0f;
-    const bool shifted = colour_draw && l.blend && !l.premul && l.src >= kSrcA;
+    // card's rounding to nearest comes out as the chip's cutting down (the forms that multiply the target as well).
+    // BMODE 4 computes all of RGB in the shader and needs no correction for the card's rounding.
+    const bool colour_draw = !depth_only && !alpha_only;
+    const bool shifted = l.blend && !l.premul && l.src >= kSrcA;
     k[4].key = sv("BMODE");
-    k[4].value = !colour_draw || !l.blend && !l.premul ? 0.0 : l.premul == 1 ? 2.0 : l.premul == 2 ? 3.0 : shifted ? 1.0 : 0.0;
+    k[4].value = 0.0;
+    if (colour_draw && l.premul == kShaderBlend) k[4].value = 4.0;
+    else if (colour_draw && g_round > 0.0f) k[4].value = l.premul == 1 ? 2.0 : l.premul == 2 ? 3.0 : shifted ? 1.0 : 0.0;
     k[5].key = sv("BFAC");
     k[5].value = l.fix ? 1.0 : 0.0;
     k[6].key = sv("BINV");
@@ -3565,6 +3583,7 @@ void load_pipeline_keys() {
         const bool depth_only = (k >> 17) & 1u, alpha_only = (k >> 18) & 1u, dual = (k >> 19) & 1u;
         l.alpha_two = dual;  // the key only holds "dual" (alpha_two with dual-source blending); a key made without it has alpha_only set or alpha_two is not part of it
         l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u;
+        if (l.premul == kShaderBlend && !blend_shader()) continue;
         if (pipe_key(l, depth_only, alpha_only) != k) continue;  // made on a device without dual-source blending: not this one's key
         if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true), ++made;
     }

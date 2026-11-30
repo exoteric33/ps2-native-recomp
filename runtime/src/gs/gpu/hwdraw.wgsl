@@ -2,7 +2,8 @@
 // The vertex stage places the corners (GS pixel x,y is the centre of pixel x,y here, hence the + 0.5), the fixed-function part covers the pixels
 // and interpolates colour, texture coordinates, fog and depth linearly in screen space (the chip does the same, w is 1 everywhere), and the
 // fragment stage does what the chip does to ONE pixel after that (gs.wgsl, plot()): texture read, texture function, fog, alpha test.
-// Blending, the depth test and the colour write mask are the card's own (render pipeline state), chosen per run by hw.cpp from the
+// The shader also blends RGB when the equation needs no destination. The remaining blending, the depth test and the colour write mask
+// are the card's own (render pipeline state), chosen per run by hwdraw.cpp from the
 // chip's ALPHA/TEST/ZBUF/FRAME registers. Textures come from the decoded copy (`decode` in gs.wgsl) in `decoded`, or, with DIRECT, are read
 // straight from graphics memory by this shader (the same swizzle and palette rules as gs.wgsl: addr, convert, expand16).
 // Rules used are the ones in gs.wgsl; nothing here comes from another emulator.
@@ -34,7 +35,7 @@ struct VOut {
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
 override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
-override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colour is moved down by whole levels (rounding), 2 / 3 the colour is the product floor / ceil(Cs * C)
+override BMODE: u32 = 0u;  // 0 as is, 1 shift for rounding, 2 / 3 floor / ceil(Cs * C), 4 the shader computes the whole blend
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
@@ -45,6 +46,7 @@ const F_TME: u32 = 2u;
 const F_FGE: u32 = 4u;
 const F_FST: u32 = 16u;
 const F_ATE: u32 = 64u;
+const F_COLCLAMP: u32 = 2048u;
 const F_TCC: u32 = 8192u;
 const F_BILINEAR: u32 = 16384u;
 const F_AEM: u32 = 32768u;
@@ -466,7 +468,16 @@ fn shade(in: VOut) -> Shaded {
     s.factor = f32(min(a, 128)) / 128.0;
     if (BMODE != 0u) {
         let cf = select(a, i32(setups[b + 9u]), BFAC == 1u);  // the chip's factor, 0x80 = 1.0
-        if (BMODE >= 2u) {
+        if (BMODE == 4u) {
+            // A, B and D can only be Cs or zero. Keep the product signed so a negative result shifts down as in gs.wgsl.
+            let cs = vec3<i32>(r, g, bl);
+            let zero = vec3<i32>(0);
+            let av = select(zero, cs, ((modes >> 12u) & 3u) == 0u);
+            let bv = select(zero, cs, ((modes >> 14u) & 3u) == 0u);
+            let dv = select(zero, cs, ((modes >> 18u) & 3u) == 0u);
+            let o = (((av - bv) * cf) >> vec3<u32>(7u)) + dv;
+            levels = vec3<f32>(select(o & vec3<i32>(255), clamp(o, zero, vec3<i32>(255)), (flags & F_COLCLAMP) != 0u));
+        } else if (BMODE >= 2u) {
             // The forms Cs * C added to or taken from the target: the product is computed here as the chip does ((Cs * C) >> 7, taken from below or above) and the card only
             // adds it (its factors are one), so nothing is rounded by the card. A product over 255 saturates the same way in the card.
             let m = vec3<i32>(r & 255, g & 255, bl & 255) * cf + vec3<i32>(select(0, 127, BMODE == 3u));

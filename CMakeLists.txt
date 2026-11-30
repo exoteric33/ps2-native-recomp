@@ -601,6 +601,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2path1signaltest PRIVATE synchronization)
     endif()
+    # PS2_TIME's wait for the drawing (gs::flush_and_wait) waits for the drawing thread instead of doing its work: ninja ps2timewaittest
+    add_executable(ps2timewaittest EXCLUDE_FROM_ALL tests/time_wait_drawing.cpp)
+    target_include_directories(ps2timewaittest PRIVATE runtime/src)
+    target_link_libraries(ps2timewaittest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2timewaittest PRIVATE synchronization)
+    endif()
     # the depth round trip (issue #122) sent back through VIF1 and GIF chains while VU1 kicks, in every thread mode:
     # ninja ps2depthtriptest, then PS2_DEPTH_TRIP=1 ps2depthtriptest vif (without "vif" it prints the lines tests/depth_trip.py compares)
     add_executable(ps2depthtriptest EXCLUDE_FROM_ALL tests/depth_trip.cpp)

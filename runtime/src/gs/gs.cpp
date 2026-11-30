@@ -1888,7 +1888,19 @@ bool copy_frame(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uin
 std::atomic<std::uint32_t> g_presented{0};
 std::uint32_t g_posted_presents = 0;
 
+std::atomic<std::uint32_t> g_idle_done{0};
+
+// Returns once everything sent to the GS so far is drawn. With a drawing thread (a window, PS2_THREADS=1) the graphics card's command
+// stream is that thread's: another thread (PS2_TIME) sends a kIdle message behind what it sent and waits for the answer, as a state does
+// (state() below). Calling gpu::wait_idle here as well flushed and submitted from two threads at once ("Encoding must not have ended",
+// a hung card), and without the graphics card it returned before the drawing thread had drawn anything.
 void flush_and_wait() {
+    if (queue::active() && queue::role() != queue::Role::Render) {
+        const std::uint32_t seen = g_idle_done.load();
+        queue::post(queue::kIdle, 0, 0, nullptr, 0);
+        while (g_idle_done.load() == seen) queue::wait(g_idle_done, seen);
+        return;
+    }
 #ifdef PS2_GPU
     if (gpu_on()) gpu::wait_idle();
 #endif
@@ -1962,6 +1974,11 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             break;
         }
         case queue::kState: serve_state(payload); break;
+        case queue::kIdle:
+            flush_and_wait();
+            g_idle_done.fetch_add(1);
+            queue::notify(g_idle_done);
+            break;
         case queue::kDownload: {
             std::uintptr_t target;
             std::memcpy(&target, payload, sizeof target);

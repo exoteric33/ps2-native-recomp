@@ -3741,14 +3741,15 @@ void submit(WGPUTextureView present_view = nullptr) {
         wt::Scope s(wt::kEncoder);
         enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
     }
+    if (card_work) hw::live_encode_stage(enc);
     WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
     writes.querySet = g_queries;
     writes.beginningOfPassWriteIndex = 0;
     writes.endOfPassWriteIndex = 1;
     WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
     if (measure) cd.timestampWrites = &writes;
-    WGPUComputePassEncoder pass;
-    {
+    WGPUComputePassEncoder pass = nullptr;
+    if (!card_work) {
         wt::Scope s(wt::kBeginPass);
         pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
     }
@@ -3767,12 +3768,16 @@ void submit(WGPUTextureView present_view = nullptr) {
     for (const Command &c : g_commands) {
         if (card_work && hw::live_before(command_index)) {  // the card's work that goes before this command (the order of the command stream)
             pass = hw::live_encode(enc, command_index, pass);  // may go on in this compute pass or end it
-            if (!pass) pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
             current = kPipelines;
         }
         ++command_index;
         ++g_dispatches[c.pipeline];
         if (skip & (1u << c.pipeline)) continue;
+        if (!pass) {
+            wt::Scope s(wt::kBeginPass);
+            pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
+            current = kPipelines;
+        }
         if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips) {
             wt::Scope s(wt::kSetPipeline);
             wgpuComputePassEncoderSetPipeline(pass, pipeline_of(c));

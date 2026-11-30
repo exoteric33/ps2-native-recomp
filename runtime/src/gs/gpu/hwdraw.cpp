@@ -11,9 +11,9 @@
 // drew and what stayed on the painter ("painter keeps: ..."). On Windows the path picks Vulkan (the card path was faster there than on Direct3D 12 in the one test made);
 // PS2_GPU_BACKEND still wins. It needs the internal scale 1 (no PS2_SCALE); at another scale the painter draws everything. The browser build compiles this file as empty stubs.
 //
-// What works. Plain shapes: textured (palettes included) or not, alpha test, depth test and write, the common blend forms, textures that are pictures the game drew itself
+// What works. Plain shapes: textured (palettes included) or not, alpha test, depth test and write (24-bit and the two 16-bit depth formats), the common blend forms, textures that are pictures the game drew itself
 // (sampled directly from the card's picture). Not on the card, drawn by the painter: lines and points, a blend factor taken from the destination alpha, colour
-// wrap-around with blending, a destination alpha test, some frame formats, a partial frame mask (the end-of-run summary lists them as "painter keeps"). By default the card also
+// wrap-around with blending, a destination alpha test, some frame formats, the 32-bit depth format, a partial frame mask (the end-of-run summary lists them as "painter keeps"). By default the card also
 // takes only batches that need no per-pixel proof that the shapes of a run do not overlap (PS2_GPU_HW_INDEP_MAX) and that are big enough to be worth a switch
 // (PS2_GPU_HW_SWITCH_MIN, 256 shapes), so with the defaults it draws only a few percent of the shapes of a busy scene (God of War II hall: about 12,000 of 620,000 in one test).
 // "Wide routing" is PS2_GPU_HW=1 PS2_GPU_HW_INDEP_MAX=all PS2_GPU_HW_SWITCH_MIN=0: about 95 % of the plain shapes go to the card.
@@ -573,7 +573,7 @@ Look classify(const std::uint32_t *s, bool decodable) {
     if ((modes >> 28) & 3u) { l.why = "scan mask"; return l; }
     if (fpsm != 0 && fpsm != 1 && fpsm != 2 && fpsm != 0x0A) { l.why = "frame format"; return l; }
     const bool zte = flags & 512u;
-    if (zte && s[6] != 0x31) { l.why = "depth format"; return l; }
+    if (zte && s[6] != 0x31 && s[6] != 0x32 && s[6] != 0x3A) { l.why = "depth format"; return l; }  // 24 and 16 bits fit the card's float depth exactly; 32 bits do not
     if ((flags & 2u) && !decodable) { l.why = "texture window or size"; return l; }
     l.mask = 0;
     if (fpsm <= 1) {
@@ -1116,10 +1116,11 @@ double shape_pixels(const std::uint32_t *r) {
     return (r[1] & 3u) == 0 ? std::fabs(0.5 / f(r[10])) : w * h;
 }
 
-void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si) {
+// zmax: the depth format's largest value (setup word 23: 0xFFFFFF for 24 bits, 0xFFFF for 16 bits), which the chip's depth never exceeds.
+void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si, double zmax) {
     Vtx v;
     v.x = x, v.y = y;
-    v.z = static_cast<float>(std::clamp(z, 0.0, 16777215.0) / 16777216.0);
+    v.z = static_cast<float>(std::clamp(z, 0.0, zmax) / 16777216.0);
     v.r = static_cast<float>(colour & 0xFFu), v.g = static_cast<float>((colour >> 8) & 0xFFu), v.b = static_cast<float>((colour >> 16) & 0xFFu), v.a = static_cast<float>(colour >> 24);
     v.s = s, v.t = t, v.q = q, v.fog = fog;
     v.si = si;
@@ -1432,21 +1433,22 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
             }
             const std::uint32_t si = base + r[0];
             const std::size_t before = P.vertices.size();
+            const double zmax = std::min(s[23], 0xFFFFFFu);
             if (kind == 0) {
                 for (int k = 0; k < 3; ++k) {
                     const double dz = k == 0 ? 0.0 : f(r[24 + k]);
-                    corner(P.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si);
+                    corner(P.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si, zmax);
                 }
             } else {
                 const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
                 const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
                 const double z = r[24];
-                corner(P.vertices, x0, y0, z, r[13], s0, t0, q, fog, si);
-                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
-                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-                corner(P.vertices, x1, y1, z, r[13], s1, t1, q, fog, si);
-                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
+                corner(P.vertices, x0, y0, z, r[13], s0, t0, q, fog, si, zmax);
+                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, zmax);
+                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, zmax);
+                corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, zmax);
+                corner(P.vertices, x1, y1, z, r[13], s1, t1, q, fog, si, zmax);
+                corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, zmax);
             }
             const std::uint32_t n = static_cast<std::uint32_t>(P.vertices.size() - before);
             cur.vertices += n;
@@ -3774,21 +3776,22 @@ bool batch(const LiveBatch &b) {
         }
         const std::uint32_t si = base + r[0];
         const std::size_t before = LV.vertices.size();
+        const double zmax = std::min(b.setups[static_cast<std::size_t>(r[0]) * kSetupWords + 23], 0xFFFFFFu);
         if (kind == 0) {
             for (int k = 0; k < 3; ++k) {
                 const double dz = k == 0 ? 0.0 : f(r[24 + k]);
-                corner(LV.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si);
+                corner(LV.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si, zmax);
             }
         } else {
             const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
             const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
             const double z = r[24];
-            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
+            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si, zmax);
+            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, zmax);
+            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, zmax);
+            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, zmax);
+            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si, zmax);
+            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, zmax);
         }
         const std::uint32_t n = static_cast<std::uint32_t>(LV.vertices.size() - before);
         cur.vertices += n;

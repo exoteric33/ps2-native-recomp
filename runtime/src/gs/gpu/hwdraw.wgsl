@@ -519,7 +519,7 @@ fn fs_dual(in: VOut) -> DualOut {
 //DUAL_END
 
 // ---- the depth of a target loaded from graphics memory. A depth texture cannot be written by a compute shader, so a full-screen
-// triangle (cut to the wanted rectangle by the scissor) writes the depth the chip's memory holds, 24 bits as the card's float (exact: 24 bits fit in a float).
+// triangle (cut to the wanted rectangle by the scissor) writes the depth the chip's memory holds, 24 or 16 bits as the card's float (exact: 24 bits fit in a float).
 // The format words of the depth buffer (base, pages per row, table, bits, mask) are in the setup record whose number is in view.z (a float, exact below 2^24).
 @vertex
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {

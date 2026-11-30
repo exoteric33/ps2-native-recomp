@@ -1,4 +1,5 @@
 #include "kernel.hpp"
+#include "sif.hpp"
 
 #include "ps2/disc.hpp"
 
@@ -262,7 +263,7 @@ void install_cdvd() {
         if (arg(c, 1)) write32(arg(c, 1), 0);
         c.r[2] = 1;
     });
-    def("cdvdman", 28, "sceCdStatus", [](Cpu &c) { c.r[2] = g_cd.busy ? 0x06u : 0x0Au; });
+    def("cdvdman", 28, "sceCdStatus", [](Cpu &c) { c.r[2] = cd_status(); });
     def("cdvdman", 37, "sceCdCallback", [](Cpu &c) { c.r[2] = g_cd.callback; g_cd.callback = arg(c, 0); });
     def("cdvdman", 38, "sceCdPause", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 39, "sceCdBreak", [](Cpu &c) { c.r[2] = 1; });
@@ -328,7 +329,12 @@ void install_cdvd() {
     });
 }
 
-bool cd_busy() { return g_cd.busy; }
+std::uint32_t cd_status() {
+    // Only reads keep these N commands outstanding. An open stream can sit full between transfers.
+    const auto method = sif::held_method(0x80000595u);
+    const bool reading = g_cd.busy || method == 0x01 || method == 0x09 || method == 0x0D;
+    return reading ? 0x06u : 0x0Au;  // SCECdStatRead / SCECdStatPause
+}
 
 }
 

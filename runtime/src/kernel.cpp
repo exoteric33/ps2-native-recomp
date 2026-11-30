@@ -1354,6 +1354,12 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     }
     case 0x4A: g_osd_config = ld32(arg(c, 0)); ret(c, 0); break;
     case 0x4B: st32(arg(c, 0), g_osd_config); ret(c, 0); break;
+    case 0x63: case 0x67: {
+        // GetCop0 / iGetCop0 use the same register values as MFC0, including the running Count.
+        const auto reg = arg(c, 0);
+        ret(c, reg < 32 ? static_cast<std::int32_t>(mfc0(c, reg, 0)) : 0);
+        break;
+    }
     case 0x64: case 0x68:
         // FlushCache(2) invalidates instructions; (3) invalidates both caches.
         // A rewritten window must be matched again before its native code runs.
@@ -1478,7 +1484,9 @@ const char *syscall_name(std::uint32_t n) {
     case 0x60: return "KSeg0";
     case 0x61: return "EnableCache";
     case 0x62: return "DisableCache";
+    case 0x63: return "GetCop0";
     case 0x64: return "FlushCache";
+    case 0x67: return "iGetCop0";
     case 0x6B: return "SifStopDma";
     case 0x68: return "iFlushCache";
     case 0x70: return "GsGetIMR";

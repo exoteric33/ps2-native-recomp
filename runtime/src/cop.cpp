@@ -115,8 +115,7 @@ std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
     case 24: return g_vi24;
     case 26: return v.tpc >> 3;
     case 27: return v.cmsar0;
-    // Neither unit is ever busy: a microprogram runs to its end inside the instruction that starts it.
-    case 29: return 0;
+    case 29: return vu::vu0_polling() ? 1u : 0u;
     case 31:  // VU1's own register, which the vector unit thread writes
         drain_vu_thread();
         return vu::regs(1).cmsar0;
@@ -126,7 +125,17 @@ std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
 
 void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value) {
     Vu0Regs &v = c.vu0;
+    if (reg < 16) {
+        if (reg) {
+            v.vi[reg] = static_cast<std::uint16_t>(value);
+            vu::vu0_vi_written(reg);
+        }
+        return;
+    }
     switch (reg) {
+    case 28:
+        if (value & 3u) vu::cancel_vu0_poll(); // VU0 force break or reset
+        break;
     case 16: v.status = (v.status & 0x3Fu) | (value & 0xFC0u); break;
     case 18: v.clip = value & 0xFFFFFFu; break;
     case 20: v.r = value & 0x7FFFFFu; break;
@@ -139,12 +148,12 @@ void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value) {
         start_vu1(value & 0xFFFFu);
         break;
     // MAC (17), the constant in 19, TPC (26) and VPU_STAT (29) are read only; the reserved registers
-    // (23, 25, 30) and FBRST (28) take no value.
+    // (23, 25, 30) take no value.
     default: break;
     }
 }
 
-bool vu0_busy(Cpu &) { return false; }
+bool vu0_busy(Cpu &) { return vu::vu0_polling(); }
 void vu0_wait(Cpu &) {}
 std::uint8_t *vu0_data() { return g_vu0_mem; }
 

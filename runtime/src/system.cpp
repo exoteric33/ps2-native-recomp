@@ -523,7 +523,7 @@ std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxe
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 10;
+constexpr std::uint32_t kStateVersion = 11;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -594,7 +594,8 @@ void machine_state(state::Stream &s) {
     // 8 adds the IOP's low-level hardware timers (AllocHardTimer, SetTimerCompare, SetTimerMode) that raise an interrupt;
     // 9 adds the count of GS FINISH events that wait until the game has cleared CSR.FINISH;
     // 10 adds the picture pace's last picture and a hold that is due (kernel.cpp, ps2/pace.hpp).
-    if (version != kStateVersion && !(s.loading() && (version >= 4 && version <= 9))) throw std::runtime_error("state file from another version");
+    // 11 preserves a VU0 program waiting for a VI write from the EE.
+    if (version != kStateVersion && !(s.loading() && (version >= 4 && version < kStateVersion))) throw std::runtime_error("state file from another version");
     s.set_version(version);
     s.tag("ee");
     s.pod(g_cpu);

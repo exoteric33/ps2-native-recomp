@@ -1852,6 +1852,12 @@ std::uint64_t unhandled_commands(std::uint32_t cid) {
     return it == g_unhandled_commands.end() ? 0 : it->second;
 }
 
+std::optional<std::uint32_t> held_method(std::uint32_t id) {
+    const auto it = g_held_calls.find(id);
+    if (it == g_held_calls.end()) return std::nullopt;
+    return it->second.rpc_number;
+}
+
 void complete_call(std::uint32_t id) {
     auto it = g_held_calls.find(id);
     if (it == g_held_calls.end()) return;

@@ -956,10 +956,7 @@ private:
             if (i.fs() < 16) set_w(rt, vi(i.fs()));
             else set_w(rt, std::format("cfc2(c, {}u)", i.fs()));
             break;
-        case Ctc2:
-            if (i.fs() < 16) line(std::format("vu::set_vi(c.vu0, {}u, {});", i.fs(), w(rt)));
-            else line(std::format("ctc2(c, {}u, {});", i.fs(), w(rt)));
-            break;
+        case Ctc2: line(std::format("ctc2(c, {}u, {});", i.fs(), w(rt))); break;
         case Vaddbc: vecbc("addbc", i, bcv(i)); break;
         case Vsubbc: vecbc("subbc", i, bcv(i)); break;
         case Vmaddbc: vecbc("maddbc", i, bcv(i)); break;

@@ -3998,6 +3998,13 @@ bool batch(const LiveBatch &b) {
         T.last_depth = D;
     }
     evict_for(&T, D);
+    // The depth picture is shared by every colour target with this zbp/fbw/zpsm. A batch whose colour lands in memory that picture holds would leave
+    // the old depth there for the other targets (step 2 below passes over the batch's own depth buffer): the painter draws it, and live_painter marks the depth stale.
+    if (D) {
+        Pg colour;
+        pages_of(b.fbp, b.fbw, b.fpsm, B.x0, B.y0, B.x1, B.y1, colour);
+        if ((D->zpages & colour).any()) return false;
+    }
     Gen &G = *T.g;
     DepthGen *DG = D ? D->g.get()
                      : (T.last_depth && T.last_depth->g && T.last_depth->g->w == G.w && T.last_depth->g->h == G.h
@@ -4450,8 +4457,15 @@ void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::u
     if (dpsm == 0 && bpp == 32 && lead_bits == 0 && rrw && pixels && size >= static_cast<std::size_t>(pixels) * 4) {
         const std::uint8_t *b = static_cast<const std::uint8_t *>(bytes);
         const bool aligned = (dbp & 31u) == 0 && dbw > 0;
+        // the upload shader wraps x and y at 2048 (gs.wgsl): an upload past the last row or column lands on pages the page walk below does not see
+        const bool wraps = rrw && (dsax + rrw > 2048u || dsay + (done + pixels - 1) / rrw > 2047u);
         bool changed = false;
-        if (aligned) {
+        if (wraps) {
+            for (std::uint32_t p = 0; p < 512; ++p) {
+                pg_mod[p] = e;
+                if (pg_aknown[p]) pg_aknown[p] = 0, changed = true;
+            }
+        } else if (aligned) {
             std::uint8_t u_lo = 255, u_hi = 0;
             std::uint32_t i = 0;
 #if defined(__AVX2__)

@@ -10,6 +10,11 @@
 
 namespace recomp {
 
+// No code from the file: an executable segment with no file contents, or with file contents that are all zero bytes, is a code
+// window the game fills while it runs. Suikoden V links its overlays to a segment of 0x92A80 zero bytes at 0x00A51600, and the
+// program calls into it directly: translating the zeros gave those calls a run of no-ops in place of the overlay that is there.
+bool no_file_code(std::span<const std::uint8_t> elf, std::uint32_t offset, std::uint32_t filesz);
+
 struct Segment {
     std::uint32_t address{};
     std::vector<std::uint8_t> bytes;

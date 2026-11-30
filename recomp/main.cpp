@@ -78,7 +78,7 @@ std::vector<Snr2Module> read_modules(const std::string &dir) {
 }
 
 // A code window the game rewrites at runtime is a segment of the executable
-// with no file contents. The pipeline captures what the game unpacks into it
+// with no code in the file (recomp::no_file_code). The pipeline captures what the game unpacks into it
 // as files named <base>_<name>.bin, one content per file, and this reads them
 // all as images of the one window, each a module to translate for that base.
 std::vector<Snr2Module> read_overlays(const std::string &dir) {

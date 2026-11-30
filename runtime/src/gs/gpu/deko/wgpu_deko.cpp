@@ -940,8 +940,10 @@ WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice d, WGPURenderPipeli
     p->depth.setDepthTestEnable(false).setDepthWriteEnable(false);
     if (descriptor->depthStencil) {
         p->depth.setDepthCompareOp(to_compare(descriptor->depthStencil->depthCompare));
-        p->depth.setDepthTestEnable(descriptor->depthStencil->depthCompare != WGPUCompareFunction_Always);
-        p->depth.setDepthWriteEnable(descriptor->depthStencil->depthWriteEnabled == WGPUOptionalBool_True);
+        const bool writes = descriptor->depthStencil->depthWriteEnabled == WGPUOptionalBool_True;
+        // The hardware writes depth only while the test is enabled, so "always pass, and write" still needs it on.
+        p->depth.setDepthTestEnable(writes || descriptor->depthStencil->depthCompare != WGPUCompareFunction_Always);
+        p->depth.setDepthWriteEnable(writes);
     }
     if (descriptor->fragment) {
         for (std::uint32_t i = 0; i < descriptor->fragment->targetCount; ++i) {
@@ -1113,6 +1115,14 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WG
                                 static_cast<float>(c.a));
     }
     if (depth && d->depthLoadOp == WGPULoadOp_Clear) dkCmdBufClearDepthStencil(cmd, true, d->depthClearValue, 0, 0);
+    // WebGPU starts every pass with the viewport and scissor over the whole attachment. deko3d keeps the queue's last ones, which left
+    // the blit onto the screen clipped to whatever rectangle the drawing before it had scissored to.
+    if (p->width && p->height) {
+        const DkViewport whole{0.0f, 0.0f, static_cast<float>(p->width), static_cast<float>(p->height), 0.0f, 1.0f};
+        const DkScissor all{0, 0, p->width, p->height};
+        dkCmdBufSetViewports(cmd, 0, &whole, 1);
+        dkCmdBufSetScissors(cmd, 0, &all, 1);
+    }
     // Every vertex comes from the storage buffers (hw_vs builds them from the vertex index): no attributes, no buffers.
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);

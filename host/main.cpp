@@ -712,6 +712,8 @@ std::vector<std::string> switch_arguments() {
                 args.push_back(line);
             }
         }
+        // A launch.txt in RomFS (an emulator build) names the folder on the SD card its relative paths and saves belong to.
+        if (const char *folder = std::getenv("PS2_CHDIR"); folder && chdir(folder) != 0) std::fprintf(stderr, "[switch] cannot enter %s\n", folder);
         return args;
     }
     // No launch.txt: the first PS2 program and the first disc image here or in disc/
@@ -797,7 +799,11 @@ int main(int argc, char **argv) {
         const std::size_t slash = self.find_last_of('/');
         if (slash != std::string::npos) chdir(self.substr(0, slash + 1).c_str());
     }
-    if (std::FILE *log = std::freopen("ps2run.log", "w", stderr)) std::setvbuf(log, nullptr, _IOLBF, 0);
+    // An emulator build carries romfs:/svclog: the log then goes to svcOutputDebugString, which the emulator writes to its own log at once.
+    if (access("romfs:/svclog", F_OK) == 0) {
+        consoleDebugInit(debugDevice_SVC);
+        std::setvbuf(stderr, nullptr, _IOLBF, 0);
+    } else if (std::FILE *log = std::freopen("ps2run.log", "w", stderr)) std::setvbuf(log, nullptr, _IOLBF, 0);
     // stdout too, and on descriptors 1 and 2 as well as the C streams: code that writes there directly (Mesa's shader compiler, in
     // Rust, with NAK_DEBUG) stopped the program when nothing was behind them
     if (std::FILE *out = std::freopen("ps2run.stdout.log", "w", stdout)) {
@@ -811,7 +817,8 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         switch_args = switch_arguments();
         if (switch_args.empty()) return switch_error("No PS2 program found: put launch.txt (scripts/switch_port.py writes one) or the game's ELF next to the .nro.");
-        switch_argv.push_back(argv[0]);
+        static char own_name[] = "ps2run";  // a loader that gives no arguments (Ryujinx) leaves argv[0] null
+        switch_argv.push_back(argc >= 1 && argv[0] ? argv[0] : own_name);
         for (std::string &a : switch_args) switch_argv.push_back(a.data());
         switch_argv.push_back(nullptr);
         argc = static_cast<int>(switch_argv.size()) - 1;

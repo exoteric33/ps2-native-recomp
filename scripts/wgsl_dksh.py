@@ -108,6 +108,14 @@ def add_bindings(glsl: str, wgsl: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def single_exit(glsl: str) -> str:
+    """main() calls the body, so that its early returns are lowered before code generation: a return in the middle of main itself
+    becomes the Maxwell instructions PRET/RET, which Ryujinx's shader translator lacks (the program then draws nothing there)."""
+    if glsl.count("void main()") != 1:
+        sys.exit("expected exactly one main() in naga's output")
+    return glsl.replace("void main()", "void ps2_body()") + "\nvoid main() {\n    ps2_body();\n}\n"
+
+
 def compile_program(naga, uam, wgsl_path: Path, wgsl_text: str, entry: str, stage: str, tmp: str):
     ext, uam_stage = STAGES[stage]
     glsl = Path(tmp) / f"{entry}.{ext}"
@@ -116,7 +124,7 @@ def compile_program(naga, uam, wgsl_path: Path, wgsl_text: str, entry: str, stag
                        capture_output=True, text=True)
     if r.returncode != 0 or not glsl.is_file():
         sys.exit(f"naga failed on {wgsl_path.name}:{entry}:\n{r.stdout}{r.stderr}")
-    glsl.write_text(add_bindings(glsl.read_text(encoding="utf-8"), wgsl_text), encoding="utf-8", newline="\n")
+    glsl.write_text(single_exit(add_bindings(glsl.read_text(encoding="utf-8"), wgsl_text)), encoding="utf-8", newline="\n")
     r = subprocess.run([uam, str(glsl), "-s", uam_stage, "-o", str(dksh)], capture_output=True, text=True)
     if r.returncode != 0 or not dksh.is_file():
         sys.exit(f"uam failed on {wgsl_path.name}:{entry}:\n{r.stdout}{r.stderr}")

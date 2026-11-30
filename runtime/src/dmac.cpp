@@ -749,7 +749,12 @@ void write(std::uint32_t a, std::uint32_t v) {
             const bool was = c.chcr & 0x100u;
             if (was && !(v & 0x100u) && trace_dma())
                 std::fprintf(stderr, "[dma] ch%d stopped by the program (chcr 0x%08X) at madr 0x%08X with %u qwords left\n", ch, v, c.madr, c.qwc);
-            c.chcr = v;
+            // A write that stops a running channel changes only STR: the mode, the tag bits and the rest stay, so a program can
+            // read CHCR back, keep it and later start the channel again where it stopped with the same value plus STR. Sony's
+            // libmpeg suspends toIPU this way (holds the DMAC, writes 1, reads MADR, TADR, QWC and CHCR) around each colour
+            // conversion; clearing the mode there turned a chain into a normal transfer, which ended at the first tag's
+            // last quadword. Baldur's Gate: Dark Alliance feeds its films as such a chain of two tags and stopped in the first film.
+            c.chcr = was && !(v & 0x100u) ? c.chcr & ~0x100u : v;
             if (!(v & 0x100u)) {
                 c.paused = false;
                 g_start_pending &= ~(1u << ch);

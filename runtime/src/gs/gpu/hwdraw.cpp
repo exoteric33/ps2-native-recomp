@@ -38,7 +38,8 @@
 // PS2_GPU_HW_ONLY=<classes> (only those classes of shape, with PS2_GPU_BENCH), PS2_GPU_HW_ROUND=0 (the card's own blend rounding),
 // PS2_GPU_HW_BLEND_SHADER=0 (disable shader blends), PS2_GPU_HW_BLEND_DST=0 (disable the added destination blends), PS2_GPU_HW_DUAL=0 (no dual-source
 // blending), PS2_GPU_HW_ASYNC=0 (build a pipeline on first use and wait for it, instead of in the background), PS2_GPU_HW_PAL=0 (no palette
-// record), PS2_GPU_HW_LIVE=0 (no live drawing; only the replay benchmark), PS2_GPU_STAT=1 (hwstat.cpp: counts what the game draws, no drawing change). The replay benchmark is
+// record), PS2_GPU_HW_PAL_LAZY=0 (eager alpha scans and the old palette bookkeeping), PS2_GPU_HW_LIVE=0 (no live drawing; only the replay benchmark),
+// PS2_GPU_STAT=1 (hwstat.cpp: counts what the game draws, no drawing change). The replay benchmark is
 // PS2_GPU_BENCH=<vblank>,<reps> together with PS2_GPU_HW=1 (replays one captured frame on the painter and on the card path and prints the times).
 //
 // Where things are: hwdraw.cpp (this file: classification of shapes, the card's pictures and their bookkeeping, pipelines, the live path, the replay), hwdraw.wgsl and
@@ -325,7 +326,8 @@ std::string hex(std::uint32_t v) {
     return b;
 }
 
-void pages_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1, std::bitset<512> &out) {
+template <typename Visit>
+void visit_pages(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1, Visit visit, bool spill = false) {
     std::uint32_t pw = 64, ph = 32;
     switch (psm) {
     case 0x02: case 0x0A: case 0x32: case 0x3A: pw = 64, ph = 64; break;
@@ -333,10 +335,18 @@ void pages_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int
     case 0x14: pw = 128, ph = 128; break;
     default: break;
     }
-    const std::uint64_t per_row = std::max<std::uint32_t>(1, bw * 64 / pw);
-    for (int py = std::max(y0, 0) / static_cast<int>(ph); py <= std::max(y1, 0) / static_cast<int>(ph); ++py)
-        for (int px = std::max(x0, 0) / static_cast<int>(pw); px <= std::max(x1, 0) / static_cast<int>(pw); ++px)
-            out.set(((static_cast<std::uint64_t>(bp) * 256 + (static_cast<std::uint64_t>(px) + static_cast<std::uint64_t>(py) * per_row) * 8192) >> 13) & 511u);
+    const std::uint32_t per_row = std::max<std::uint32_t>(1, bw * 64 / pw);
+    const std::uint32_t first_x = static_cast<std::uint32_t>(std::max(x0, 0)) / pw, last_x = static_cast<std::uint32_t>(std::max(x1, 0)) / pw;
+    const std::uint32_t first_y = static_cast<std::uint32_t>(std::max(y0, 0)) / ph, last_y = static_cast<std::uint32_t>(std::max(y1, 0)) / ph;
+    if (first_x > last_x) return;
+    for (std::uint32_t py = first_y; py <= last_y; ++py) {
+        const std::uint32_t row = (bp >> 5) + py * per_row;
+        for (std::uint32_t px = first_x; px <= last_x + spill; ++px) visit((row + px) & 511u);
+    }
+}
+
+void pages_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1, std::bitset<512> &out) {
+    visit_pages(bp, bw, psm, x0, y0, x1, y1, [&](std::uint32_t p) { out.set(p); });
 }
 
 std::bitset<512> g_drawn;  // pages of memory drawn into since the capture began
@@ -1394,6 +1404,7 @@ int alpha_outcome(const std::uint32_t *s, const std::uint32_t *r, int kind, cons
 namespace pal {
 constexpr std::uint32_t kWords = 1u << 20, kSlots = 2048;
 bool on = true;  // PS2_GPU_HW_PAL=0 turns the record off (every range unknown)
+bool lazy = true;  // PS2_GPU_HW_PAL_LAZY=0 walks the page bitsets and scans every aligned PSMCT32 upload
 struct Grp {
     std::uint8_t lo = 0, hi = 255, known = 0;
 };
@@ -1422,6 +1433,56 @@ void ensure() {
     rec.assign(kSlots, Rec());
 }
 inline bool word_known(std::uint32_t w) { return wseq[w] > pgseq[(w >> 11) & 511u]; }
+
+Grp upload_alpha(const std::uint8_t *b, std::uint32_t pixels) {
+    std::uint8_t lo = 255, hi = 0;
+    std::uint32_t i = 0;
+#if defined(__AVX2__)
+    if (pixels >= 8) {
+        __m256i vlo = _mm256_set1_epi8(-1), vhi = _mm256_setzero_si256();
+        for (; i + 8 <= pixels; i += 8) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + static_cast<std::size_t>(i) * 4));
+            vlo = _mm256_min_epu8(vlo, v);
+            vhi = _mm256_max_epu8(vhi, v);
+        }
+        alignas(32) std::uint8_t lo_a[32], hi_a[32];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(lo_a), vlo);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(hi_a), vhi);
+        for (int k = 3; k < 32; k += 4) lo = std::min(lo, lo_a[k]), hi = std::max(hi, hi_a[k]);
+    }
+#endif
+    for (; i < pixels; ++i) {
+        const std::uint8_t a = b[4 * i + 3];
+        lo = std::min(lo, a), hi = std::max(hi, a);
+    }
+    return {lo, hi, 1};
+}
+
+template <bool PagesStamped>
+void upload_words(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dsax, std::uint32_t dsay, std::uint32_t rrw, std::uint32_t done,
+                  std::uint32_t pixels, const std::uint8_t *bytes, std::uint32_t e, bool &changed) {
+    std::uint32_t x_off = done % rrw, y = dsay + done / rrw;
+    while (pixels) {
+        const std::uint32_t x = dsax + x_off, col = x & 63u;
+        const std::uint32_t span = std::min({pixels, rrw - x_off, 64u - col});
+        // A span shares the swizzle row and page base. Keep the original write order for aliased pages.
+        const std::uint32_t *offsets;
+        const std::uint32_t base = ps2::gs::address32_page_row(dbp, dbw, x, y, offsets) >> 2;
+        for (std::uint32_t i = 0; i < span; ++i) {
+            const std::uint32_t w = (base + (offsets[col + i] >> 2)) & (kWords - 1);
+            wseq[w] = e, walpha[w] = bytes[4 * i + 3];
+            if constexpr (!PagesStamped) {
+                const std::uint32_t p = w >> 11;
+                pg_mod[p] = e;
+                if (pg_aknown[p]) pg_aknown[p] = 0, changed = true;
+            }
+        }
+        pixels -= span;
+        bytes += 4 * span;
+        x_off += span;
+        if (x_off == rrw) x_off = 0, ++y;
+    }
+}
 }  // namespace pal
 
 // The alpha range of the texture a setup reads (constant for 24/16-bit textures without AEM, per-page for 32-bit textures, or from the palette record for 8/4-bit 32-bit palettes).
@@ -4511,41 +4572,35 @@ void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::u
                 if (pg_aknown[p]) pg_aknown[p] = 0, changed = true;
             }
         } else if (aligned) {
-            std::uint8_t u_lo = 255, u_hi = 0;
-            std::uint32_t i = 0;
-#if defined(__AVX2__)
-            if (pixels >= 8) {
-                __m256i vlo = _mm256_set1_epi8(-1), vhi = _mm256_setzero_si256();
-                for (; i + 8 <= pixels; i += 8) {
-                    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + static_cast<std::size_t>(i) * 4));
-                    vlo = _mm256_min_epu8(vlo, v);
-                    vhi = _mm256_max_epu8(vhi, v);
-                }
-                alignas(32) std::uint8_t lo_a[32], hi_a[32];
-                _mm256_store_si256(reinterpret_cast<__m256i *>(lo_a), vlo);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(hi_a), vhi);
-                for (int k = 3; k < 32; k += 4) u_lo = std::min(u_lo, lo_a[k]), u_hi = std::max(u_hi, hi_a[k]);
-            }
-#endif
-            for (; i < pixels; ++i) {
-                const std::uint8_t a = b[4 * i + 3];
-                u_lo = std::min(u_lo, a), u_hi = std::max(u_hi, a);
-            }
+            Grp range;
+            if (!lazy) range = upload_alpha(b, pixels);
             const std::uint32_t first_row = dsay + done / rrw;
             const std::uint32_t last_row = dsay + (done + pixels - 1) / rrw;
-            std::bitset<512> pg;
-            pages_of(dbp, dbw, 0, static_cast<int>(dsax), static_cast<int>(first_row), static_cast<int>(dsax + rrw - 1), static_cast<int>(last_row), pg);
             const bool full_pages = (dsax & 63u) == 0 && (rrw & 63u) == 0 && (done % rrw) == 0 && (first_row & 31u) == 0 && (pixels % (rrw * 32u)) == 0 && dsax + rrw <= dbw * 64u;
-            for (std::uint32_t p = 0; p < 512; ++p) {
-                if (!pg[p]) continue;
+            const auto update = [&](std::uint32_t p) {
                 pg_mod[p] = e;
+                if (!full_pages && !pg_aknown[p]) return;
+                if (!range.known) {
+                    // A partial upload cannot widen the full alpha range. Scan once if a page can use the result, while the bytes are still valid.
+                    if (!full_pages && pg_lo[p] == 0 && pg_hi[p] == 255) return;
+                    range = upload_alpha(b, pixels);
+                }
                 if (full_pages) {
-                    if (!pg_aknown[p] || pg_lo[p] != u_lo || pg_hi[p] != u_hi) changed = true;
-                    pg_lo[p] = u_lo, pg_hi[p] = u_hi, pg_aknown[p] = 1;
-                } else if (pg_aknown[p]) {
-                    const std::uint8_t nlo = std::min(pg_lo[p], u_lo), nhi = std::max(pg_hi[p], u_hi);
+                    if (!pg_aknown[p] || pg_lo[p] != range.lo || pg_hi[p] != range.hi) changed = true;
+                    pg_lo[p] = range.lo, pg_hi[p] = range.hi, pg_aknown[p] = 1;
+                } else {
+                    const std::uint8_t nlo = std::min(pg_lo[p], range.lo), nhi = std::max(pg_hi[p], range.hi);
                     if (nlo != pg_lo[p] || nhi != pg_hi[p]) pg_lo[p] = nlo, pg_hi[p] = nhi, changed = true;
                 }
+            };
+            const int x0 = static_cast<int>(dsax), x1 = static_cast<int>(dsax + rrw - 1);
+            const int y0 = static_cast<int>(first_row), y1 = static_cast<int>(last_row);
+            if (lazy) {
+                visit_pages(dbp, dbw, 0, x0, y0, x1, y1, update);
+            } else {
+                std::bitset<512> pg;
+                pages_of(dbp, dbw, 0, x0, y0, x1, y1, pg);
+                for (std::uint32_t p = 0; p < 512; ++p) if (pg[p]) update(p);
             }
         } else if (hi > lo) {
             for (std::uint64_t p = lo >> 13; p <= ((hi - 1) >> 13); ++p) {
@@ -4555,13 +4610,19 @@ void pal_upload(std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dpsm, std::u
             }
         }
         if (pixels <= 4096) {
-            for (std::uint32_t i = 0; i < pixels; ++i) {
-                const std::uint32_t p = done + i;
-                const std::uint32_t w = (ps2::gs::address32(dbp, dbw, dsax + p % rrw, dsay + p / rrw) >> 2) & (kWords - 1);
-                wseq[w] = e, walpha[w] = b[4 * i + 3];
-                const std::uint32_t wp = (w >> 11) & 511u;
-                pg_mod[wp] = e;
-                if (!aligned && pg_aknown[wp]) pg_aknown[wp] = 0, changed = true;
+            if (lazy) {
+                // Aligned words cannot spill outside the pages visited above. A wrapped upload has already stamped every page.
+                if (aligned || wraps) upload_words<true>(dbp, dbw, dsax, dsay, rrw, done, pixels, b, e, changed);
+                else upload_words<false>(dbp, dbw, dsax, dsay, rrw, done, pixels, b, e, changed);
+            } else {
+                for (std::uint32_t i = 0; i < pixels; ++i) {
+                    const std::uint32_t p = done + i;
+                    const std::uint32_t w = (ps2::gs::address32(dbp, dbw, dsax + p % rrw, dsay + p / rrw) >> 2) & (kWords - 1);
+                    wseq[w] = e, walpha[w] = b[4 * i + 3];
+                    const std::uint32_t wp = (w >> 11) & 511u;
+                    pg_mod[wp] = e;
+                    if (!aligned && pg_aknown[wp]) pg_aknown[wp] = 0, changed = true;
+                }
             }
             if (changed) ++tex_uid;
             return;
@@ -4586,21 +4647,24 @@ void pal_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, in
     using namespace pal;
     if (!on) return;
     ensure();
-    std::bitset<512> pg;
-    pages_of(bp, bw, psm, x0, y0, x1, y1, pg);
     const std::uint32_t e = ++ev;
     const bool unaligned = (bp & 31u) != 0;
     bool changed = false;
-    for (std::uint32_t p = 0; p < 512; ++p)
-        if (pg[p]) {
-            pgseq[p] = e, pg_mod[p] = e;
-            if (pg_aknown[p]) pg_aknown[p] = 0, changed = true;
-            if (unaligned) {
-                const std::uint32_t p1 = (p + 1u) & 511u;
-                pgseq[p1] = e, pg_mod[p1] = e;
-                if (pg_aknown[p1]) pg_aknown[p1] = 0, changed = true;
-            }
+    const auto invalidate = [&](std::uint32_t p) {
+        pgseq[p] = e, pg_mod[p] = e;
+        if (pg_aknown[p]) pg_aknown[p] = 0, changed = true;
+    };
+    if (lazy) {
+        // Each row touches consecutive pages. With an unaligned base, only its last spill page is outside that span.
+        visit_pages(bp, bw, psm, x0, y0, x1, y1, invalidate, unaligned);
+    } else {
+        std::bitset<512> pg;
+        pages_of(bp, bw, psm, x0, y0, x1, y1, pg);
+        for (std::uint32_t p = 0; p < 512; ++p) if (pg[p]) {
+            invalidate(p);
+            if (unaligned) invalidate((p + 1u) & 511u);
         }
+    }
     if (changed) ++tex_uid;
 }
 // A palette load into slot `to` (the entries come from the record of memory as it is now; the other entries of the slot stay what the slot `from` held).
@@ -5333,6 +5397,7 @@ bool live_init(Context &ctx) {
     g_gpu.ctx = &LV.ctx;
     g_dual = want_dual(ctx.device);
     pal::on = g_pal_refine = os::env("PS2_GPU_HW_PAL") != "0";
+    pal::lazy = os::env("PS2_GPU_HW_PAL_LAZY") != "0";
     g_direct = true;
     g_linear = true;
     g_check = true;

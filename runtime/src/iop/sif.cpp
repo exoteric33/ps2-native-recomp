@@ -1279,9 +1279,14 @@ bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::
 // is the mode at +0 and the name at +4, _fio_close_arg the fd, _fio_read_arg and _fio_write_arg the fd, the address and the size, _fio_lseek_arg
 // the fd, the offset and the whence, _fio_getstat_arg the address of the result at +0 and the name at +4; the answer is the call's own
 // reply). The newer one, which the runtime has used since it saw FILEIO 2.05, has a header of three words in front: fd, address, size at
-// +12, +16, +20, the open's mode at +12 and name at +20, the stat's result address at +12 and name at +16; it answers into the buffer
-// the EE gave with call 255 and announces it with command 0x80000011. A game library can speak the old layout to a FILEIO 2.05
-// (Quake III Revolution: "rom0:ROMVER" with "VER" read as the mode), so every packet is told apart by what it holds.
+// +12, +16, +20, the open's flags at +12, its mode at +16 and its name at +20, the stat's result address at +12 and name at +16; it answers
+// into the buffer the EE gave with call 255 and announces it with command 0x80000011. A game library can speak the old layout to a FILEIO
+// 2.05 (Quake III Revolution: "rom0:ROMVER" with "VER" read as the mode), so every packet is told apart by what it holds.
+// The vendor's own older EE library (the sceOpen of Dark Cloud, a game that reboots the IOP with IOPRP211.IMG) speaks the old layout
+// too, with one difference: its open is the newer one's fields without the header, the flags at +0, the mode at +4 and the name at +8
+// (the packet is the name's length plus 9 bytes, the answer is the call's own reply as in ps2sdk's layout; close, read and lseek are the
+// same as ps2sdk's). Read as the newer layout its name was cut to ".HD2;1" and its flags were "m0:\", the open failed and the game
+// stopped. Both old opens are recognised by the device name, at +4 or at +8 (fileio_open_name).
 // A device name: letters or digits, at least two, then ':' (rom0:, cdrom0:, mc0:, host:).
 bool ee_device_path(std::uint32_t at) {
     std::size_t length = 0;
@@ -1293,14 +1298,19 @@ bool ee_device_path(std::uint32_t at) {
     return false;
 }
 
-// Open and stat carry a name: the old layout has a device name at +4 and no device name where the newer one keeps its name. The calls with
-// only numbers (close, read, write, lseek) are old when the packet is too short for the newer layout (or, for write, no longer than the
-// old one's 28 bytes), the word at +0 can be a descriptor (the newer layout has the buffer's address there) and it is not that buffer.
+// Where an open in the old layout keeps its name: at +4 after the mode (ps2sdk), or at +8 after the flags and the mode (the vendor's
+// older library). Only a device name at +8 without one at +4 is the second form; anything else is read as ps2sdk's, as before.
+std::uint32_t fileio_open_name(std::uint32_t args) { return !ee_device_path(args + 4) && ee_device_path(args + 8) ? 8u : 4u; }
+
+// Open and stat carry a name: the old layout has a device name at +4 (the open of the vendor's older library at +8) and no device name
+// where the newer one keeps its name. The calls with only numbers (close, read, write, lseek) are old when the packet is too short for
+// the newer layout (or, for write, no longer than the old one's 28 bytes), the word at +0 can be a descriptor (the newer layout has the
+// buffer's address there) and it is not that buffer.
 bool fileio_old_layout(std::uint32_t method, std::uint32_t args, std::uint32_t size) {
     const std::uint32_t first = ee_read<std::uint32_t>(args);
     const bool descriptor = first < 256 && !(g_fileio_result && first == g_fileio_result);
     switch (method) {
-    case 0: return ee_device_path(args + 4) && !ee_device_path(args + 20);
+    case 0: return (ee_device_path(args + 4) || ee_device_path(args + 8)) && !ee_device_path(args + 20);
     case 12: return ee_device_path(args + 4) && !ee_device_path(args + 16);
     case 1: return descriptor && size < 16;
     case 2:
@@ -1502,10 +1512,12 @@ void install_servers() {
         const auto text = [args](int i) { return ee_text(args + 4u * static_cast<std::uint32_t>(i)); };
         std::int32_t result = 0;
         switch (method) {
-        case 0:
-            result = iop::io::open(text(1), word(0));
-            std::fprintf(stderr, "[fileio] open %s -> %d\n", text(1).c_str(), result);
+        case 0: {
+            const std::string name = ee_text(args + fileio_open_name(args));
+            result = iop::io::open(name, word(0));
+            std::fprintf(stderr, "[fileio] open %s -> %d\n", name.c_str(), result);
             break;
+        }
         case 1: result = iop::io::close(static_cast<int>(word(0))); break;
         case 2: {
             // Cut to what fits in EE memory from the destination, so a bad size does not ask the host for up to 4 GiB.

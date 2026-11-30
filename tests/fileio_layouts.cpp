@@ -4,7 +4,10 @@
 // (a header of three words, then fd/address/size at +12, +16, +20, the open's name at +20, the answer in the buffer the EE gave with call
 // 255), so "rom0:ROMVER" was read as the mode "VER" with an empty name and failed. Here the EE side is played with made-up packets, the
 // same two transfers the console's sceSifCallRpc makes (tests/sif_call_log.cpp), once in each layout, with the runtime in the newer
-// protocol (as after a reboot with IOPRP205.IMG), then with a made-up disc whose SYSTEM.CNF names an American game.
+// protocol (as after a reboot with IOPRP205.IMG), then with a made-up disc whose SYSTEM.CNF names an American game. Last comes the open
+// of the vendor's older EE library (Dark Cloud, after a reboot with IOPRP211.IMG): the flags at +0, the mode at +4, the name at +8 and a
+// packet of the name's length plus 9 bytes, answered as the call's own reply. Read as the newer layout its name was ".HD2;1" with the
+// flags "m0:\" and the game stopped; it is tried in the newer protocol and again in the synchronous one (no reboot).
 // Build: ninja ps2fileiolayoutstest, run build/.../ps2fileiolayoutstest (prints "FILEIO layouts: 0 failed").
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
@@ -99,6 +102,11 @@ void open_disc() {
     });
 }
 
+// The vendor's older library: sceOpen(name, flags, mode) sends the flags, the mode and the name, cut after its 0.
+std::vector<std::uint8_t> vendor_open(const std::string &name, std::uint32_t flags, std::uint32_t mode) {
+    return Packet(name.size() + 9).u32(0, flags).u32(4, mode).text(8, name).bytes;
+}
+
 std::string dest_text(std::size_t n) { return std::string(reinterpret_cast<const char *>(ps2::g_ram + kDest), n); }
 
 // ps2sdk SifIopReset("rom0:UDNL IOPRP205.IMG", 0): the reboot request that switches the runtime to the newer protocol.
@@ -171,6 +179,35 @@ int main() {
     fd = new_call(0, Packet(276).u32(0, kResult).u32(12, 1).text(20, "cdrom0:\\SYSTEM.CNF;1"));
     check(fd >= 3 && fd < 64, "newer layout: the same file opens");
     check(new_call(1, Packet(16).u32(0, kResult).u32(12, fd)) == 0, "newer layout: close");
+
+    // --- the vendor's older library in the newer protocol: the open's name at +8, the rest as in ps2sdk's layout
+    for (int i = 0; i < 12; ++i) ps2::st32(kResult + 4 * i, kSentinel);
+    fd = ee_call(0, vendor_open("cdrom0:\\SYSTEM.CNF;1", 1, 0x1FF));
+    check(fd >= 3 && fd < 64, "vendor layout: open with the name at +8 gives a descriptor (this failed with -2 before)");
+    check(result_untouched(), "vendor layout: nothing is written to the newer protocol's buffer");
+    check(ee_call(4, Packet(12).u32(0, fd).u32(4, 0).u32(8, 2).bytes) == sizeof kCnf - 1, "vendor layout: lseek to the end gives the size");
+    check(ee_call(4, Packet(12).u32(0, fd).u32(4, 0).u32(8, 0).bytes) == 0, "vendor layout: lseek back to the start");
+    std::memset(ps2::g_ram + kDest, 0, 32);
+    check(ee_call(2, Packet(16).u32(0, fd).u32(4, kDest).u32(8, 5).u32(12, kDest + 0x100).bytes) == 5, "vendor layout: read from the disc");
+    check(dest_text(5) == "BOOT2", "vendor layout: the disc file's bytes arrive");
+    check(ee_call(1, Packet(4).u32(0, fd).bytes) == 0, "vendor layout: close");
+    fd = ee_call(0, vendor_open("rom0:ROMVER", 1, 0));
+    check(fd >= 3 && fd < 64, "vendor layout: a short name opens too");
+    ee_call(1, Packet(4).u32(0, fd).bytes);
+    check(ee_call(0, vendor_open("cdrom0:\\NOSUCH.BIN;1", 1, 0x1FF)) == 0xFFFFFFFEu, "vendor layout: a missing file is -2");
+    check(result_untouched(), "vendor layout: still nothing in the newer protocol's buffer");
+
+    // --- the synchronous protocol (FILEIO before 2.0, no reboot): both old opens find their name
+    iop::reset();
+    fd = ee_call(0, vendor_open("cdrom0:\\SYSTEM.CNF;1", 1, 0x1FF));
+    check(fd >= 3 && fd < 64, "synchronous protocol: the vendor layout's open gives a descriptor");
+    std::memset(ps2::g_ram + kDest, 0, 32);
+    check(ee_call(2, Packet(16).u32(0, fd).u32(4, kDest).u32(8, 5).bytes) == 5 && dest_text(5) == "BOOT2",
+          "synchronous protocol: the vendor layout's file reads back");
+    ee_call(1, Packet(4).u32(0, fd).bytes);
+    fd = ee_call(0, Packet(260).u32(0, 1).text(4, "cdrom0:\\SYSTEM.CNF;1").bytes);
+    check(fd >= 3 && fd < 64, "synchronous protocol: ps2sdk's open (whose name holds \"m0:\" at +8) still reads the name at +4");
+    ee_call(1, Packet(4).u32(0, fd).bytes);
 
     std::printf("FILEIO layouts: %d failed\n", failed);
     return failed ? 1 : 0;

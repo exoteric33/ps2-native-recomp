@@ -34,7 +34,8 @@ fn hw_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     write_frame(s, addr(fmt_at(prm(0u) + 30u), x, y), 0u, o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u), 0u);
 }
 
-// hw_store_z writes the render target's depth back into the depth buffer's memory (24-bit depth in the low bits of each word, the top byte stays).
+// hw_store_z writes the render target's depth back into the depth buffer's memory in the buffer's format (24 bits in the low bits of each word, the top byte
+// stays; 16 bits in their half word). The value is kept to the format's largest (the location's mask), as the chip's depth is.
 @compute @workgroup_size(8, 8)
 fn hw_store_z(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= prm(3u) || gid.y >= prm(4u)) {
@@ -43,7 +44,8 @@ fn hw_store_z(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = prm(1u) + gid.x;
     let y = prm(2u) + gid.y;
     let d = textureLoad(depth_in, vec2<i32>(i32(x), i32(y)), 0);
-    store(addr(fmt_at(prm(0u) + 35u), x, y), 0u, u32(clamp(d * 16777216.0, 0.0, 16777215.0)));
+    let l = addr(fmt_at(prm(0u) + 35u), x, y);
+    store(l, 0u, min(u32(clamp(d * 16777216.0, 0.0, 16777215.0)), l.mask));
 }
 
 // hw_display: the display kernel of gs.wgsl, reading a target's picture instead of graphics memory. Same parameters as `display` (prm 0 to 8);

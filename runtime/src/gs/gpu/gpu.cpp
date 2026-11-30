@@ -2907,8 +2907,13 @@ void finish_tiles(bool all) {
     while (tiles::Job *job = tiles::next_finished(all)) place_tiles(job);
 }
 
-// The tile helper may build the lists (tiles.hpp); see flush_batch.
-bool tiles_to_helper() { return tiles::threaded() && !g_live && !g_bench.capturing && !g_profile_out && !hw::enabled(); }
+// Replay capture and profiling read the list counts at flush, so they build the lists there.
+bool tiles_to_helper() {
+    if (g_bench.capturing || g_profile_out) return false;
+    if (!g_live) return !hw::enabled() && tiles::threaded();  // keep replay runs as before, including before capture starts
+    static const bool on = os::env("PS2_GPU_HW_TILE_HELPER") != "0";
+    return on && tiles::threaded();
+}
 
 void flush_batch() {
     Batch &b = g_batch;
@@ -2930,9 +2935,8 @@ void flush_batch() {
         }
         hw::live_painter(lb);
     }
-    // The tile lists (tiles.cpp): which tiles every shape touches, and the table and lists the raster program reads. On a threaded run the helper builds them
-    // while this thread goes on with the batch, and finish_tiles fills in what they are for (the numbers in the parameter record and the command) when they are
-    // done; else they are built here, as they always were. The card path and the replay capture (PS2_GPU_BENCH) want the numbers at once, so they build here.
+    // Queue the painter command in order even when the helper builds its lists. The card path needs the command index now, while finish_tiles can
+    // fill in the list offsets and dispatch size later, before submit encodes either kind of work.
     finish_tiles(false);
     // A big batch whose lists the helper started while it was drawn (draw, kStreamStep): it gets the last records now (unless the lists are now wanted at once).
     if (g_stream && !tiles_to_helper()) drop_stream();
@@ -5369,11 +5373,11 @@ void draw(const State &st, const Vertex *v, int count) {
     rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
     const bool fresh_batch = b.prims.empty();
     b.prims.append(rec, kPrimWords);
-    // Every kStreamStep shapes of a big batch go to the tile helper at once (tiles.hpp), so its lists are mostly built when the batch ends.
+    // Stream big painter batches in kStreamStep chunks so their lists are mostly built at flush. A card batch only needs lists if it falls back there.
     if (const std::size_t words = b.prims.size(); words % (kPrimWords * tiles::kStreamStep) == 0) {
         const std::uint32_t shapes = static_cast<std::uint32_t>(words / kPrimWords);
         if (g_stream) tiles::feed(g_stream, b.prims.data(), shapes);
-        else if (tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
+        else if (b.route != 1 && tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
     }
     if (g_exact.pending_valid || g_exact.state == 1) exact_follow(rec, setup);  // it does nothing else (most shapes: a call saved)
     if (g_live && b.route == 1) hw::live_shape(cache.look, setup, rec, fresh_batch);  // the card's checks start now

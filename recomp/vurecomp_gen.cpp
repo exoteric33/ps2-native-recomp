@@ -94,8 +94,8 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         if (mode == kFlagsEnd) return std::format("fl.push_last<{}u, kSticky>({}); ", d, value);
         return late_flags ? std::format("fl.push<{}u, kSticky>({}); ", d, value) : std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", value, d);
     };
-    // the flags of a site are written when it is live, and of a VU1 program also when it is dead (its sticky bits)
-    const bool flags_out = flags_live || !exact;
+    // the flags of a site are written when it is live, and when it is dead its sticky bits (set_flags)
+    const bool flags_out = true;
     const unsigned dest = (hi >> 21) & 15u, ft = (hi >> 16) & 31u, fs = (hi >> 11) & 31u, fd = (hi >> 6) & 31u, bc = hi & 3u;
     const unsigned funct = hi & 63u;
     enum Kind { Nop, Add, Sub, Madd, Msub, Max, Min, Mul, Abs, Ftoi, Itof, Clip, Opmula, Opmsub } kind = Nop;
@@ -285,17 +285,24 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
             }
             slow += std::format("uv[{}] = {}; ", i, e);
         }
-        u.pre += std::format("if (__builtin_expect(vu::v4::tops(ub & {}) != 0u, 0)) {{ {}}} ", lane_mask(d), slow);
+        u.pre += std::format("const bool uslow = __builtin_expect(vu::v4::tops(ub & {}) != 0u, 0); if (uslow) {{ {}}} ", lane_mask(d), slow);
+        // The flags of a dead site (nothing reads its MAC or low status bits) are only its sticky status bits. A result of the
+        // four-lane helpers has no exponent of 255, so of those it can only add the sticky zero and sign bits (0xC0): once the status
+        // holds both, as it does in nearly every call, there is nothing to add. A result from fp:: above can set the sticky overflow bit
+        // too, so after it the site always does its sticky work.
+        const auto lane_flags = [&]() {
+            if (flags_live || late_flags) return set_flags("uv", d);
+            return std::format("if (__builtin_expect(uslow || (r.status & 0xC0u) != 0xC0u, 0)) {}", set_flags("uv", d));
+        };
         if (target == 0) {
-            u.post = std::format("{{ Reg128 uf; vstore(uf, vsel(v4u{{}}, uv, {})); ", lane_mask(d));
-            u.post += set_flags(late_flags ? "vload(uf)" : "uf", d) + "} ";
+            u.post = "{ " + lane_flags() + "} ";
             u.sets_flags = true;
             return u;
         }
         if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
         else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
         u.sets_flags = flags;
-        if (flags && flags_out) u.post += set_flags(late_flags ? std::format("vload({})", dst) : dst, d);
+        if (flags && flags_out) u.post += lane_flags();
         return u;
     }
     if (vector) {
@@ -747,7 +754,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (!plan.ok) return {};
     std::set<std::uint32_t> in(pcs.begin(), pcs.end());
     std::map<std::uint32_t, Lower> lowers;
-    bool any_status = p.unit == 0, any_flags = false, any_q = false, any_status_low = false;
+    // A VU0 program's MAC and status are read by the EE after it: every way out counts as a reader in live_in below, so the last flag
+    // sites before an end stay live; the others only add their sticky bits, as in a VU1 program.
+    bool any_status = false, any_flags = false, any_q = false, any_status_low = false;
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         // A synchronous compiled call cannot hand execution back to the EE mid-program.
@@ -1239,7 +1248,8 @@ namespace ps2::vurecomp {
 // 17: a read of Q decided from the program's own pairs only (q_read_kind with the entry), so one key always means one result.
 // 19: VU0 programs that poll the EE in a branch to themselves are built to park there and go on at the CTC2 (#152).
 // 20: the float arithmetic of VU0 programs on four lanes at once (vu::v4), lane by lane with fp:: when a lane is marked.
-const char *const kGeneratorVersion = "vurecomp 20";
+// 21: VU0 flag sites nothing reads keep only their sticky status bits; live ones work the flags out from the vector.
+const char *const kGeneratorVersion = "vurecomp 21";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

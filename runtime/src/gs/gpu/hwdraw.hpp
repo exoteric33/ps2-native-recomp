@@ -14,7 +14,7 @@ namespace ps2::gs::gpu::hw {
 
 bool enabled();  // PS2_GPU_HW=1
 bool match();    // PS2_GPU_HW_MATCH=1: the compute path leaves out the shapes the trial leaves out (to compare the two pictures like for like)
-bool left_out(const std::uint32_t *prim, const std::uint32_t *setup);
+bool left_out(const std::uint32_t *prim, const std::uint32_t *setup, std::uint32_t scale);
 
 // PS2_GPU_HW_CLASS=1 (with PS2_GPU_BENCH): every shape of the frame is sorted into one class and the compute path is timed without each class.
 bool class_enabled();

@@ -2967,6 +2967,16 @@ void flush_batch() {
         hw::pal_write(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);  // the palette record sees what this batch overwrites
         if (b.zwrite) hw::pal_write(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
         if (b.route == 1 && hw::live_batch(lb)) {
+            if (g_scale > 1u) {  // subsequent texture reads can see different values in the samples of each word
+                const Range color = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
+                mark_rendered(color);
+                if (g_dec_on) stamp_pages(color, true);
+                if (b.zwrite) {
+                    const Range depth = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
+                    mark_rendered(depth);
+                    if (g_dec_on) stamp_pages(depth, true);
+                }
+            }
             reset_batch();
             return;
         }
@@ -3061,7 +3071,7 @@ void flush_batch() {
     if (g_bench.capturing && hw::enabled() && hw::match())  // PS2_GPU_HW_MATCH=1: neutralise the shapes the trial does not draw, so both pictures lack them (after
         for (std::uint32_t i = 0; i < prims; ++i) {           // everything above has read the records as they were)
             std::uint32_t *rec = b.prims.data() + i * kPrimWords;
-            if (!hw::left_out(rec, b.setups.data() + rec[0] * kSetupWords)) continue;
+            if (!hw::left_out(rec, b.setups.data() + rec[0] * kSetupWords, g_scale)) continue;
             rec[2] = 0x7FFF7FFFu;
             rec[3] = 0;
         }

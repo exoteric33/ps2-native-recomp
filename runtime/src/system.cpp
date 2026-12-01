@@ -968,7 +968,12 @@ int run() {
             continue;
         }
         if (c.budget <= 0) refill(c);
-        dispatch(c, 0, 0);
+        for (;;) {
+            dispatch(c, 0, 0);
+            if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
+                g_halted || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind())
+                break;
+        }
     }
     quick::finish();  // a quick save or a report that is still being written to the disk
     kernel::dump();

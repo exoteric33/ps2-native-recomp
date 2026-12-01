@@ -600,6 +600,12 @@ bool blend_of(const std::uint32_t *s, Look &l) {
         l.why = "blend equation";
         return false;
     }
+    // The card's blend factors saturate at 1.0. A FIX over 0x80 (known before drawing, unlike As) in a form the card weighs with the factor
+    // itself (not a product the shader computes) would come out far off, so the painter keeps it.
+    if (c == 2 && s[9] > 128 && !l.premul && (l.src == kConst || l.src == kInvConst || l.dst == kConst || l.dst == kInvConst)) {
+        l.why = "blend equation";
+        return false;
+    }
     if (l.src == kOne && l.dst == kZero && l.op == 0) l.blend = false;
     return true;
 }

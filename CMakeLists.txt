@@ -196,6 +196,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2thbasetest PRIVATE synchronization)  # the GS queue's WaitOnAddress, which the wgpu line above adds only with wgpu
     endif()
+    # the IOP's current thread across switches, faults and save states, no game needed: ninja ps2iopcurrenttest
+    add_executable(ps2iopcurrenttest EXCLUDE_FROM_ALL tests/iop_current.cpp)
+    target_include_directories(ps2iopcurrenttest PRIVATE runtime/src)
+    target_link_libraries(ps2iopcurrenttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iopcurrenttest PRIVATE synchronization)
+    endif()
     # the emulation thread's big stack (host/big_stack_thread.hpp), no game and no runtime needed: ninja ps2bigstacktest
     add_executable(ps2bigstacktest EXCLUDE_FROM_ALL tests/big_stack.cpp)
     target_link_libraries(ps2bigstacktest PRIVATE pthread)

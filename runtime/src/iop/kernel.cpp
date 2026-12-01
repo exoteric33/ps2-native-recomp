@@ -71,6 +71,7 @@ int g_next_module = 1;
 
 std::map<int, Thread> g_threads;
 int g_current = 0;
+Thread *g_current_thread = nullptr;
 int g_next_thread = 1;
 std::uint64_t g_order = 0;
 std::uint64_t g_switch_count = 0;  // thread switches so far (statistics for ReferSystemStatus; not part of the save state)
@@ -89,6 +90,12 @@ bool g_suspended = false;
 std::uint32_t g_return_stub = 0;
 std::uint32_t g_exit_stub = 0;
 std::set<std::pair<std::string, std::uint32_t>> g_missing_reported;
+
+void set_current(int id) {
+    g_current = id;
+    const auto it = g_threads.find(id);
+    g_current_thread = it == g_threads.end() ? nullptr : &it->second;
+}
 
 Thread *best_ready() {
     Thread *best = nullptr;
@@ -112,11 +119,11 @@ void do_switch() {
     }
     if (next) {
         next->status = kRun;
-        g_current = next->id;
+        set_current(next->id);
         g_cpu = next->context;
         g_suspended = next->suspended;
     } else {
-        g_current = 0;
+        set_current(0);
         g_suspended = false;
     }
 }
@@ -275,7 +282,7 @@ void fault(const char *reason) {
     std::fprintf(stderr, "[iop] fault: %s (pc 0x%08X thread %d)\n", reason, g_cpu.pc, g_current);
     if (Thread *t = current()) {
         t->status = kDormant;
-        g_current = 0;
+        set_current(0);
     }
     g_switch = true;
 }
@@ -309,10 +316,7 @@ void schedule(std::uint64_t at, const Job &job) {
     g_events.push(Event{at, ++g_event_seq, job, nullptr});
 }
 
-Thread *current() {
-    auto it = g_threads.find(g_current);
-    return it == g_threads.end() ? nullptr : &it->second;
-}
+Thread *current() { return g_current_thread; }
 
 Thread *thread(int id) {
     if (id == 0) return current();
@@ -340,12 +344,15 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.attr = attr;
     t.option = option;
     g_threads[t.id] = t;
+    // A loaded current ID can name a thread that has not been created yet.
+    if (t.id == g_current) set_current(g_current);
     if (g_trace_modules) std::fprintf(stderr, "[iop] thread %d entry 0x%08X prio %d\n", t.id, entry, priority);
     return t.id;
 }
 
 bool delete_thread(int id) {
     auto it = g_threads.find(id);
+    // Other map nodes, including the cached current thread, survive this erase.
     if (it == g_threads.end() || it->second.status != kDormant || id == g_current) return false;
     if (it->second.stack) free(it->second.stack);
     g_threads.erase(it);
@@ -581,9 +588,9 @@ void boot() {
     g_modules.clear();
     g_module_paths.clear();
     g_threads.clear();
+    set_current(0);
     g_used.clear();
     while (!g_events.empty()) g_events.pop();
-    g_current = 0;
     g_next_thread = g_next_module = 1;
     g_kernel_top = kKernelBase;
     g_now = g_target = 0;
@@ -656,12 +663,12 @@ void run(std::uint64_t ee_cycles) {
     std::vector<Event> deferred;
     while (g_now < g_target) {
         deferred.clear();
-        const Thread *running = current();
+        const Thread *running = g_suspended ? current() : nullptr;
         // A thread inside CpuSuspendIntr cannot be preempted: interrupt delivery and thread
         // switching wait for CpuResumeIntr. The SPU2 and the DMA controller, however, keep
         // running: a game that enters a critical section to wait for a voice transfer or a
         // DMA to finish (Dynasty Warriors 4 does, polling a voice's NAX) must not deadlock.
-        const bool deliverable = !g_suspended || !running || running->status != kRun;
+        const bool deliverable = !running || running->status != kRun;
         while (!g_events.empty() && g_events.top().at <= g_now) {
             const Event due = g_events.top();
             const bool hardware = due.job.kind == kJobSpuTick || due.job.kind == kJobDmaDone;
@@ -683,6 +690,7 @@ void run(std::uint64_t ee_cycles) {
             deliver_interrupts();
             if (g_switch) do_switch();
         }
+        // Jobs and interrupt handlers can fault or change the current thread.
         if (!current()) {
             const std::uint64_t next = g_events.empty() ? g_target : std::min(g_target, g_events.top().at);
             g_now = std::max(g_now, next);
@@ -899,7 +907,7 @@ namespace ps2::iop::kernel {
 void state(ps2::state::Stream &s) {
     s.tag("iopkern");
     if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
-    s.map(g_threads, [&s](Thread &t) {
+    const auto thread_fields = [&s](Thread &t) {
         if (s.saving() && t.on_exit) throw std::runtime_error("an IOP module is still starting");
         s.pod(t.id);
         s.pod(t.status);
@@ -923,7 +931,21 @@ void state(ps2::state::Stream &s) {
         s.pod(t.event_result);
         s.pod(t.message_out);
         s.pod(t.suspended);
-    });
+    };
+    if (s.loading()) {
+        // Loading clears and rebuilds the map in place. If it stops halfway, look up
+        // the old ID in the part still present, just as on a successful map read.
+        g_current_thread = nullptr;
+        try {
+            s.map(g_threads, thread_fields);
+        } catch (...) {
+            set_current(g_current);
+            throw;
+        }
+        set_current(g_current);
+    } else {
+        s.map(g_threads, thread_fields);
+    }
     s.map(g_modules, [&s](Module &m) {
         s.pod(m.id);
         s.str(m.name);
@@ -952,7 +974,9 @@ void state(ps2::state::Stream &s) {
         while (!g_events.empty()) g_events.pop();
         for (const Event &e : events) g_events.push(e);
     }
-    s.pod(g_current);
+    int current_id = g_current;
+    s.pod(current_id);
+    if (s.loading()) set_current(current_id);
     s.pod(g_next_thread);
     s.pod(g_next_module);
     s.pod(g_order);

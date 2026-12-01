@@ -241,6 +241,63 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         default: u.pre += constant_lanes ? std::format("const v4u uv = vsubd(nacc, (v4u)((v4f){} * (v4f){})); ", ns, nb) : std::format("const v4u uv = vmsubd(nacc, {}, {}); ", ns, nb); break;
         }
     }
+    // The exact form (VU0) of ADD, SUB, MUL, MADD, MSUB, OPMULA and OPMSUB: all four lanes at once with the four-lane helpers of
+    // vu.hpp (vu::v4), which give the bits of fp::add/fp::mul for every lane they do not mark. A lane they mark (an exponent of 255
+    // as operand or result, the one product on the edge of underflow) sends the instruction to the scalar code below, on the operands
+    // read here, so the result is fp:: lane for lane either way. The store and the flags are the scalar form's.
+    if (arithmetic && exact && d != 0) {
+        std::string ns = vreg(fs), nb;
+        switch (src) {
+        case Vec: nb = vreg(ft); break;
+        case Bc: nb = std::format("vsplat({})", vf(ft, static_cast<int>(bc))); break;
+        case Q: nb = "vsplat(r.q)"; break;
+        default: nb = "vsplat(r.i)"; break;
+        }
+        if (outer) {
+            ns = std::format("vswz<1, 2, 0, 3>({})", ns);
+            nb = std::format("vswz<2, 0, 1, 3>({})", nb);
+        }
+        const bool with_acc = kind == Madd || kind == Msub || kind == Opmsub;
+        u.pre += std::format("const v4u us = {}, ut = {}; ", ns, nb);
+        if (with_acc) u.pre += "const v4u ua = vload(r.acc); ";
+        u.pre += "v4u ub{}; ";
+        std::string op;
+        switch (kind) {
+        case Add: op = "vu::v4::add(us, ut, ub)"; break;
+        case Sub: op = "vu::v4::sub(us, ut, ub)"; break;
+        case Mul:
+        case Opmula: op = "vu::v4::mul(us, ut, ub)"; break;
+        case Madd: op = "vu::v4::madd(ua, us, ut, ub)"; break;
+        default: op = "vu::v4::msub(ua, us, ut, ub)"; break;
+        }
+        u.pre += std::format("v4u uv = {}; ", op);
+        std::string slow;
+        for (int i = 0; i < 4; ++i) {
+            if (!lane(d, i)) continue;
+            std::string e;
+            switch (kind) {
+            case Add: e = std::format("fp::add(us[{0}], ut[{0}])", i); break;
+            case Sub: e = std::format("fp::sub(us[{0}], ut[{0}])", i); break;
+            case Mul:
+            case Opmula: e = std::format("fp::mul(us[{0}], ut[{0}])", i); break;
+            case Madd: e = std::format("fp::add(ua[{0}], fp::mul(us[{0}], ut[{0}]))", i); break;
+            default: e = std::format("fp::sub(ua[{0}], fp::mul(us[{0}], ut[{0}]))", i); break;
+            }
+            slow += std::format("uv[{}] = {}; ", i, e);
+        }
+        u.pre += std::format("if (__builtin_expect(vu::v4::tops(ub & {}) != 0u, 0)) {{ {}}} ", lane_mask(d), slow);
+        if (target == 0) {
+            u.post = std::format("{{ Reg128 uf; vstore(uf, vsel(v4u{{}}, uv, {})); ", lane_mask(d));
+            u.post += set_flags(late_flags ? "vload(uf)" : "uf", d) + "} ";
+            u.sets_flags = true;
+            return u;
+        }
+        if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
+        else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
+        u.sets_flags = flags;
+        if (flags && flags_out) u.post += set_flags(late_flags ? std::format("vload({})", dst) : dst, d);
+        return u;
+    }
     if (vector) {
         std::string vb;
         switch (src) {
@@ -1181,7 +1238,8 @@ namespace ps2::vurecomp {
 // are then left alone and built again (vu_live.cpp). 16: VU1 programs keyed by program_key_moved, with the shift `sh` in them.
 // 17: a read of Q decided from the program's own pairs only (q_read_kind with the entry), so one key always means one result.
 // 19: VU0 programs that poll the EE in a branch to themselves are built to park there and go on at the CTC2 (#152).
-const char *const kGeneratorVersion = "vurecomp 19";
+// 20: the float arithmetic of VU0 programs on four lanes at once (vu::v4), lane by lane with fp:: when a lane is marked.
+const char *const kGeneratorVersion = "vurecomp 20";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

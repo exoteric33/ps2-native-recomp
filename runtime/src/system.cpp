@@ -252,7 +252,12 @@ void time_frames() {
     }
 }
 
+// A program the boot program started (LoadExecPS2, ExecPS2) runs: the boot program's translation is off.
+bool g_other_program = false;
+void program_after_load();
+
 void apply_patches(bool boot) {
+    if (g_other_program) return;   // the patches are for the boot program's memory
     for (const Patch &p : g_options.patches) {
         if (boot ? p.place == 1 : p.place == 0) continue;
         switch (p.bytes) {
@@ -652,6 +657,7 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
     try {
         state::Reader r(data, size);
         machine_state(r);
+        program_after_load();
         g_resumed = true;
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
         return true;
@@ -705,10 +711,47 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
     return load_elf(data, entry);
 }
 
+namespace {
+
+// What is known of the program the console booted (the first load_elf), to tell it from a program it starts later.
+struct BootProgram {
+    bool known = false;
+    std::uint64_t hash = 0;   // of the whole file
+    struct Code {
+        std::uint32_t address, size;
+        std::uint64_t hash;   // of the segment's file contents
+    };
+    std::vector<Code> code;   // its executable segments in main memory
+};
+BootProgram g_boot_program;
+
+std::uint64_t fnv64(const std::uint8_t *p, std::size_t n) {
+    std::uint64_t h = 0xCBF29CE484222325ull;
+    for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+
+void note_boot_program(std::span<const std::uint8_t> data) {
+    const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
+    const auto u16 = [&](std::size_t o) { std::uint16_t v; std::memcpy(&v, data.data() + o, 2); return v; };
+    g_boot_program.known = true;
+    g_boot_program.hash = fnv64(data.data(), data.size());
+    for (std::uint32_t i = 0; i < u16(44); ++i) {
+        const std::uint64_t ph = u32(28) + std::uint64_t{i} * u16(42);
+        if (ph + 32 > data.size() || u32(ph) != 1 || !(u32(ph + 24) & 1u)) continue;
+        const std::uint32_t offset = u32(ph + 4), vaddr = physical(u32(ph + 8)), filesz = u32(ph + 16);
+        if (!filesz || vaddr >= kRamSize || std::uint64_t{vaddr} + filesz > kRamSize || std::uint64_t{offset} + filesz > data.size()) continue;
+        g_boot_program.code.push_back({vaddr, filesz, fnv64(data.data() + offset, filesz)});
+    }
+}
+
+}
+
 bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
     const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
     const auto u16 = [&](std::size_t o) { std::uint16_t v; std::memcpy(&v, data.data() + o, 2); return v; };
+    if (!g_boot_program.known) note_boot_program(data);
     entry = u32(24);
     const std::uint32_t phoff = u32(28);
     // The zero fill of every segment comes first and the file contents after it, so a later segment's zero fill (Tekken 5's
@@ -794,6 +837,201 @@ static void setup_pace() {
     }
     kernel::pace_setup(1, pace::Sign::flip, "");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Another program: LoadExecPS2 and ExecPS2 (EE system calls 0x06 and 0x07).
+//
+// On the console both end the running program: the kernel stops every thread and forgets its semaphores, handlers and alarms, and
+// starts the new program's main thread with the arguments. LoadExecPS2 also clears user memory and loads the ELF from the disc (that is
+// why ps2sdk's wrapper copies the file name and the arguments into kernel memory first, ee/kernel/src/exit.c, AFL-2.0). The IOP keeps
+// running as it is here, as it does when a game reboots it with an IOPRP image (iop/sif.cpp); the new program's start-up reboots it
+// and loads its modules again.
+//
+// The build's units serve the boot program's addresses without looking at memory, so they are switched off while another program runs
+// (set_program_units): its code is served by the build's module for it (port.sh translates a program the exploring runs saw started,
+// scripts/port.sh, recomp/main.cpp --programs), translated live (ee_live.cpp) or interpreted. Which program runs is part of a save state
+// without a new field: the argument list of a program another one started sits at kExecArgv, the boot program's at kBootArgv.
+
+namespace {
+
+constexpr std::uint32_t kBootArgv = 0x00000800u;
+constexpr std::uint32_t kExecArgv = 0x00002000u;
+constexpr std::uint32_t kUserMemory = 0x00080000u;   // below it: the kernel's own memory, which LoadExecPS2 keeps
+
+// The arguments as boot() lays them out: the pointers, a null, then the strings. Returns argc.
+std::uint32_t write_args(std::uint32_t argv, const std::vector<std::string> &args) {
+    std::uint32_t payload = argv + 4u * static_cast<std::uint32_t>(args.size() + 1);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        store<std::uint32_t>(g_ram + argv + 4 * i, payload);
+        std::memcpy(g_ram + payload, args[i].c_str(), args[i].size() + 1);
+        payload += static_cast<std::uint32_t>(args[i].size() + 1);
+    }
+    store<std::uint32_t>(g_ram + argv + 4 * args.size(), 0);
+    return static_cast<std::uint32_t>(args.size());
+}
+
+std::string upper_text(std::string s) {
+    for (char &ch : s) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+// The name the build gives a program on the disc (scripts/port.sh, recomp/main.cpp --programs): prog_ and the file name, every
+// character that is not a letter or digit made '_' ("cdrom0:\DATA\MAIN.ELF;1" is prog_MAIN_ELF).
+std::string program_module_name(const std::string &path) {
+    std::string name = path.substr(path.find_last_of(":\\/") + 1);
+    name = upper_text(name.substr(0, name.find(';')));
+    for (char &ch : name)
+        if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
+    return "prog_" + name;
+}
+
+// A file of the disc (cdrom0:\...), whole. False with why set when it is not there or is no program.
+bool read_disc_program(const std::string &path, std::vector<std::uint8_t> &bytes, std::string &why) {
+    const auto colon = path.find(':');
+    const std::string device = colon == std::string::npos ? std::string() : upper_text(path.substr(0, colon));
+    if (device == "ROM0") {
+        why = path + " is a program of the console's own ROM (the console's menu or a tool in it), and there is no ROM here";
+        return false;
+    }
+    if (device != "CDROM0" && device != "CDROM") {
+        why = path + ": only programs on the disc (cdrom0:) can be started";
+        return false;
+    }
+    if (!disc::is_open()) {
+        why = path + ": no disc image is open";
+        return false;
+    }
+    const auto entry = disc::find(path);
+    if (!entry || entry->directory || entry->size < 52 || entry->size > (128u << 20)) {
+        why = path + ": not found on the disc";
+        return false;
+    }
+    const std::uint32_t sectors = (entry->size + disc::kSector - 1) / disc::kSector;
+    bytes.assign(std::size_t{sectors} * disc::kSector, 0);
+    if (!disc::read(entry->sector, sectors, bytes.data())) {
+        why = path + ": the disc cannot be read there";
+        return false;
+    }
+    bytes.resize(entry->size);
+    if (std::memcmp(bytes.data(), "\x7f" "ELF\x01\x01", 6) != 0) {
+        why = path + ": not a PS2 program (ELF)";
+        return false;
+    }
+    return true;
+}
+
+// A copy of a started program in the game folder's programs\ (made when there is a game folder), so that the next port.sh build
+// translates it ahead of time like the code windows the runner saves into overlays\ (ee_live.cpp). Game data: the folder stays local.
+void keep_program_copy(const std::string &module, const std::string &path, const std::vector<std::uint8_t> &bytes) {
+    if (g_options.game_dir.empty()) return;
+    std::error_code error;
+    const std::filesystem::path dir = os::path(g_options.game_dir) / "programs";
+    std::string file = path.substr(path.find_last_of(":\\/") + 1);
+    file = upper_text(file.substr(0, file.find(';')));
+    const std::filesystem::path target = dir / os::path(file);
+    if (std::filesystem::exists(target, error) || (!std::filesystem::create_directories(dir, error) && !std::filesystem::is_directory(dir, error))) return;
+    std::ofstream(target, std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    std::fprintf(stderr, "[exec] kept a copy of %s in %s for the next build (%s)\n", path.c_str(), os::utf8(dir).c_str(), module.c_str());
+}
+
+// Is the boot program's code what memory holds now, word for word? (ExecPS2 of code already in memory: the boot program itself, or not.)
+bool boot_code_in_memory() {
+    if (!g_boot_program.known || g_boot_program.code.empty()) return false;
+    for (const BootProgram::Code &c : g_boot_program.code)
+        if (fnv64(g_ram + c.address, c.size) != c.hash) return false;
+    return true;
+}
+
+bool inside_boot_code(std::uint32_t pc) {
+    pc = physical(pc);
+    return std::any_of(g_boot_program.code.begin(), g_boot_program.code.end(), [&](const BootProgram::Code &c) { return pc - c.address < c.size; });
+}
+
+// Which program's translation serves from now on: the boot program's (its units), or another's (ee_live is told its ELF, empty when
+// only memory knows it, and the build's module name for it).
+void switch_program(bool boot_itself, std::span<const std::uint8_t> elf, const std::string &module) {
+    set_program_units(boot_itself);
+    g_other_program = !boot_itself;
+    if (boot_itself) ee::live::boot_program_runs();
+    else ee::live::program_changed(elf, module);
+}
+
+void start_program(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector<std::string> &args, bool boot_itself) {
+    const std::int32_t budget = c.budget;   // the time of this slice goes on (now() counts from it)
+    const std::uint64_t pcr_at = c.pcr_at;
+    kernel::reset();
+    const std::uint32_t argv = boot_itself ? kBootArgv : kExecArgv;
+    const std::uint32_t argc = write_args(argv, args);
+    kernel::start_main_thread(entry, gp, argc, argv);
+    if (&c != &g_cpu) c = g_cpu;
+    c.budget = budget;
+    c.pcr_at = pcr_at;
+    c.pc = entry | kUnwind;   // the old program's code returns to the main loop, which runs the new one from its entry
+}
+
+}  // namespace
+
+bool exec_file(Cpu &c, const std::string &path, const std::vector<std::string> &args, std::string &why) {
+    std::vector<std::uint8_t> bytes;
+    if (!read_disc_program(path, bytes, why)) return false;
+    const bool boot_itself = g_boot_program.known && fnv64(bytes.data(), bytes.size()) == g_boot_program.hash;
+    const std::string module = boot_itself ? std::string() : program_module_name(path);
+    std::fill(g_ram + kUserMemory, g_ram + kRamSize, std::uint8_t{0});
+    std::uint32_t entry = 0;
+    if (!load_elf(bytes, entry)) {
+        why = path + ": a damaged program (ELF)";
+        return false;
+    }
+    std::vector<std::string> list{path};
+    list.insert(list.end(), args.begin(), args.end());
+    if (boot_itself)
+        std::fprintf(stderr, "[exec] LoadExecPS2 started %s again, the boot program itself (entry 0x%08X, %zu arguments)\n", path.c_str(), entry, args.size());
+    else
+        std::fprintf(stderr, "[exec] started %s as program %s (entry 0x%08X, %zu bytes, %zu arguments): the boot program's translation is off\n", path.c_str(),
+                     module.c_str(), entry, bytes.size(), args.size());
+    start_program(c, entry, 0, list, boot_itself);
+    switch_program(boot_itself, bytes, module);
+    if (!boot_itself) keep_program_copy(module, path, bytes);
+    return true;
+}
+
+void exec_entry(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector<std::string> &args) {
+    const bool boot_itself = inside_boot_code(entry) && boot_code_in_memory();
+    std::fprintf(stderr, "[exec] ExecPS2 starts the code at 0x%08X (gp 0x%08X, %zu arguments)%s\n", entry, gp, args.size(),
+                 boot_itself ? ": the boot program itself" : ": the boot program's translation is off");
+    start_program(c, entry, gp, args, boot_itself);
+    // The argument list a loader passes usually names the program it loaded; a disc path gives the live translation its segments.
+    std::vector<std::uint8_t> bytes;
+    std::string why;
+    if (!boot_itself && !args.empty() && read_disc_program(args[0], bytes, why)) switch_program(false, bytes, program_module_name(args[0]));
+    else switch_program(boot_itself, {}, std::string());
+}
+
+namespace {
+
+// After a save state is loaded: the program it was saved in decides which translation serves (the address of its argument list).
+void program_after_load() {
+    const bool other = kernel::boot_argv() == kExecArgv;
+    if (!other && !g_other_program) return;   // the boot program, as before: nothing to do
+    if (!other) {
+        switch_program(true, {}, std::string());
+        std::fprintf(stderr, "[exec] the state was saved in the boot program: its translation is on again\n");
+        return;
+    }
+    std::string path;
+    for (std::uint32_t at = ld32(kExecArgv), k = 0; at && k < 256; ++k) {
+        const char ch = static_cast<char>(ld8(at + k));
+        if (!ch) break;
+        path += ch;
+    }
+    std::vector<std::uint8_t> bytes;
+    std::string why;
+    const bool known = read_disc_program(path, bytes, why);
+    switch_program(false, known ? std::span<const std::uint8_t>(bytes) : std::span<const std::uint8_t>(), known ? program_module_name(path) : std::string());
+    std::fprintf(stderr, "[exec] the state was saved in a program the boot program started (%s): the boot program's translation is off\n", path.empty() ? "code in memory" : path.c_str());
+}
+
+}  // namespace
 
 void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     init_watch();

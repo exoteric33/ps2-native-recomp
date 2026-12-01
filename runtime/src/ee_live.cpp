@@ -8,6 +8,8 @@ void start(const std::string &, const std::string &, const std::string &) {}
 void start(std::span<const std::uint8_t>, const std::string &, const std::string &) {}
 bool active() { return false; }
 bool translate_missing(std::uint32_t) { return false; }
+void program_changed(std::span<const std::uint8_t>, const std::string &) {}
+void boot_program_runs() {}
 void frame_tick() {}
 }  // namespace ps2::ee::live
 
@@ -140,6 +142,12 @@ struct State {
     std::set<std::string> whole;          // window images that were translated as a whole (marker files in the cache): later misses translate only what they reach
     std::set<std::uint32_t> flat_started; // bases of loaded-code runs (memory the program never mentions) that were translated as a whole in this run
     std::unique_ptr<recomp::StaticProgram> program_analysis;   // built at the first translation, for the calls into a window (under prep_mutex)
+    // A program the boot program started (LoadExecPS2, ExecPS2) is "the program" from then on. The boot program's ELF is
+    // kept to switch back; an analysis of a program left behind is kept alive (another thread may still read it) but not used.
+    std::vector<std::uint8_t> boot_program;
+    std::string program_module;           // empty: the boot program runs; else the build's module name of the running program (under prep_mutex)
+    std::uint32_t program_base = 0;       // where that module starts (the lowest executable segment), for its entries.txt lines
+    std::vector<std::unique_ptr<recomp::StaticProgram>> retired;
     std::vector<std::uint32_t> main_entries;
     bool analysed = false;
     std::size_t libraries = 0;            // loaded from the cache or made in this run
@@ -383,6 +391,7 @@ std::string save_overlay(const fs::path &dir, const std::string &name, std::uint
 // Puts what was found where port.sh keeps it, when the game folder has them: the entry point in entries.txt and the captured window
 // in overlays\, so that the next build of the game translates it ahead of time (scripts/windows.py capture does the same).
 void remember(const std::string &name, std::uint32_t base, const std::vector<std::uint8_t> &image, const std::vector<std::uint32_t> &entries, bool program) {
+    // (base is changed below for the entries of a started program)
     if (g->game_dir.empty()) return;
     std::error_code error;
     // The image that stands for this one in overlays\ (itself unless a near copy was saved before): entries go under its name.
@@ -397,13 +406,20 @@ void remember(const std::string &name, std::uint32_t base, const std::vector<std
     if (fs::is_regular_file(entries_file, error)) {
         std::set<std::uint32_t> known;
         const recomp::Entries have = recomp::read_entries(ps2::os::utf8(entries_file));
-        if (program) known.insert(have.main.begin(), have.main.end());
+        // A program the boot program started is a module of the build (port.sh, --programs): its entries are offsets under its name.
+        const bool started = program && !g->program_module.empty();
+        if (started) {
+            kept = g->program_module;
+            base = g->program_base;
+        }
+        if (program && !started) known.insert(have.main.begin(), have.main.end());
         else if (const auto it = have.modules.find(kept); it != have.modules.end()) known.insert(it->second.begin(), it->second.end());
         std::string text;
         for (const std::uint32_t entry : entries) {
-            if (!known.insert(program ? entry : entry - base).second) continue;
+            if (entry < base && (!program || started)) continue;
+            if (!known.insert(program && !started ? entry : entry - base).second) continue;
             char token[96];
-            if (program) std::snprintf(token, sizeof token, "%x\n", entry);   // an entry point of the program itself
+            if (program && !started) std::snprintf(token, sizeof token, "%x\n", entry);   // an entry point of the program itself
             else std::snprintf(token, sizeof token, "%s:%x\n", kept.c_str(), entry - base);
             text += token;
         }
@@ -441,13 +457,25 @@ void ensure_analysis() {
     std::lock_guard lock(g->prep_mutex);
     if (g->analysed) return;
     g->analysed = true;
-    if (!g->game_dir.empty() && fs::is_regular_file(g->game_dir / "entries.txt", error))
-        g->main_entries = recomp::read_entries(ps2::os::utf8(g->game_dir / "entries.txt")).main;
+    if (!g->game_dir.empty() && fs::is_regular_file(g->game_dir / "entries.txt", error)) {
+        const recomp::Entries have = recomp::read_entries(ps2::os::utf8(g->game_dir / "entries.txt"));
+        if (g->program_module.empty()) g->main_entries = have.main;
+        else if (const auto it = have.modules.find(g->program_module); it != have.modules.end())
+            for (const std::uint32_t off : it->second) g->main_entries.push_back(g->program_base + off);
+    }
+    if (g->program.empty()) return;   // code a program put in memory: there is no file to analyse
     try {
         g->program_analysis = std::make_unique<recomp::StaticProgram>(recomp::Image::load(g->program), g->main_entries);
     } catch (const std::exception &e) {
         say("cannot read the program for its calls into the window: %s", e.what());
     }
+}
+
+// The analysis of the program that runs now, or null. The pointer stays valid for good (a program change retires it, never frees it).
+const recomp::StaticProgram *current_analysis() {
+    ensure_analysis();
+    std::lock_guard lock(g->prep_mutex);
+    return g->program_analysis.get();
 }
 
 // How far code_stretch looks from a miss, each way. The stretch only bounds where pointers in memory may name a function (they must also
@@ -490,9 +518,9 @@ std::pair<std::uint32_t, std::uint32_t> code_stretch(std::uint32_t pc, std::uint
 // segment is data. A miss outside that stretch brings the code around it in too (code_stretch), so that the pointers in memory to its
 // neighbours count: a list of start-up routines then comes in one stop, not one stop per routine.
 void program_code_range(recomp::LiveRequest &request, const std::vector<std::uint32_t> &misses) {
-    ensure_analysis();
-    if (!g->program_analysis) return;
-    auto [begin, end] = g->program_analysis->code_range();
+    const recomp::StaticProgram *analysis = current_analysis();
+    if (!analysis) return;
+    auto [begin, end] = analysis->code_range();
     if (begin >= end) return;
     const std::uint32_t image_end = request.base + static_cast<std::uint32_t>(request.image.size());
     static const bool no_stretch = !ps2::os::env("PS2_EE_LIVE_NO_STRETCH").empty();   // debugging: the build's stretch only, as before issue 147
@@ -511,9 +539,8 @@ void program_code_range(recomp::LiveRequest &request, const std::vector<std::uin
 // of this image from before, as entry points of the first translation of the window.
 void add_window_entries(recomp::LiveRequest &request, std::size_t &static_calls, std::size_t &known_entries) {
     std::error_code error;
-    ensure_analysis();
-    if (g->program_analysis)
-        for (const std::uint32_t t : g->program_analysis->calls_into(request.base, static_cast<std::uint32_t>(request.image.size()))) {
+    if (const recomp::StaticProgram *analysis = current_analysis())
+        for (const std::uint32_t t : analysis->calls_into(request.base, static_cast<std::uint32_t>(request.image.size()))) {
             request.entries.push_back(t);
             ++static_calls;
         }
@@ -1653,6 +1680,48 @@ void frame_tick() {
     watch_windows();
 }
 
+namespace {
+
+void set_program(std::span<const std::uint8_t> elf, const std::string &module) {
+    {
+        std::lock_guard lock(g->prep_mutex);
+        if (g->program_analysis) g->retired.push_back(std::move(g->program_analysis));
+        g->analysed = false;
+        g->main_entries.clear();
+        g->program.assign(elf.begin(), elf.end());
+        g->program_module = module;
+    }
+    const auto &bytes = g->program;
+    g->windows = recomp::code_windows(bytes);
+    g->window_caps.clear();
+    for (const std::uint32_t base : g->windows) g->window_caps.push_back(recomp::window_cap(bytes, base));
+    g->segments = recomp::code_segments(bytes);
+    g->file_segments = recomp::file_segments(bytes);
+    g->program_base = 0;
+    if (!g->segments.empty()) {
+        g->program_base = UINT32_MAX;
+        for (const auto &[address, size] : g->segments) g->program_base = std::min(g->program_base, address & ~3u);
+    }
+    g->watch.assign(g->windows.size(), Watch{});
+    // What was tried or translated whole for the memory of the old program says nothing about the new one.
+    g->failed.clear();
+    g->flat_started.clear();
+}
+
+}  // namespace
+
+void program_changed(std::span<const std::uint8_t> elf, const std::string &name) {
+    if (!g) return;
+    set_program(elf, name);
+    say("the game started another program (%s): its code is translated from memory as it runs", name.empty() ? "code it put in memory" : name.c_str());
+}
+
+void boot_program_runs() {
+    if (!g || (g->program_module.empty() && g->program == g->boot_program)) return;
+    const std::vector<std::uint8_t> boot = g->boot_program;
+    set_program(boot, std::string());
+}
+
 void start(const std::string &program, const std::string &cache, const std::string &game_dir) {
     const auto elf = read_file(ps2::os::path(program));
     start(elf, cache, game_dir);
@@ -1662,6 +1731,7 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     if (g || cache.empty()) return;
     g = new State;
     g->program.assign(program.begin(), program.end());
+    g->boot_program = g->program;
     g->cache = ps2::os::path(cache);
     g->game_dir = ps2::os::path(game_dir);
     const auto &elf = g->program;

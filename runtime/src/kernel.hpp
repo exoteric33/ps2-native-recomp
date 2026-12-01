@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace ps2::state {
 class Stream;
@@ -18,6 +19,9 @@ std::function<void()> alarm_action(int id);
 
 void reset();
 void start_main_thread(std::uint32_t entry, std::uint32_t gp, std::uint32_t argc, std::uint32_t argv);
+// The argument list the running program was started with (start_main_thread): its address says whether the boot program runs or
+// one it started.
+std::uint32_t boot_argv();
 void handle_syscall(Cpu &c, std::uint32_t pc);
 void service(Cpu &c);
 bool must_unwind();
@@ -62,5 +66,15 @@ void pace_report();
 std::uint64_t pace_pictures();
 std::uint64_t pace_refreshes();
 std::uint64_t pace_copies();
+
+}
+
+namespace ps2 {
+
+// LoadExecPS2 and ExecPS2 (EE system calls 0x06 and 0x07, runtime/src/system.cpp). Both end the running program and
+// start another: exec_file reads `path` (cdrom0:\...) from the disc, clears user memory and loads it; exec_entry starts code already in
+// memory at `entry`. They return false (why says it) when nothing could be started; on success the caller's Cpu unwinds to the new program.
+bool exec_file(Cpu &c, const std::string &path, const std::vector<std::string> &args, std::string &why);
+void exec_entry(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector<std::string> &args);
 
 }

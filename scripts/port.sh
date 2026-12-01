@@ -198,7 +198,14 @@ if windows=$("${py[@]}" -I "$here/windows.py" list "$elf") && [ -n "$windows" ];
   "${py[@]}" -I "$here/windows.py" trim "$game/overlays" "$game/entries.txt" || true
 fi
 
-translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" --out "$generated" | tail -1; }
+# Programs the game starts with LoadExecPS2 sit in programs/: the exploring rounds extract the ones a run started,
+# the runner keeps a copy of the ones a person's play started. Each is translated as a module of its own.
+count_programs() { if [ -d "$game/programs" ]; then find "$game/programs" -type f | wc -l; else echo 0; fi; }
+translate() {
+  local programs=()
+  [ ! -d "$game/programs" ] || programs=(--programs "$game/programs")
+  "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
+}
 
 echo "== [3/6] machine code to C++"
 touch "$game/entries.txt"
@@ -230,6 +237,7 @@ if [ "$explore" = 1 ]; then
     build_native
     echo "[port] testing round $round of at most $rounds"
     rm -f "$game/misses.txt" "$game/explore.ps2" "$game/explore_ram.bin"
+    programs_before=$(count_programs)
     code=0
     PS2_DUMP="$game/explore_ram.bin" PS2_GPU_LOW_POWER=1 PS2_VU0_RECORD="$game/vu0" PS2_VU_RECORD="$game/vu1" "$native/ps2run" "$elf" --disc "$iso" --misses "$game/misses.txt" --memcard "$game/explore.ps2" \
       "${wide[@]}" "${patches[@]}" --frames "$frames" "${presses[@]}" --frames-dir "$game/shots" --frame-every 300 > "$game/explore.log" 2>&1 || code=$?
@@ -238,6 +246,11 @@ if [ "$explore" = 1 ]; then
     if [ ${#overlays[@]} -gt 0 ] && [ -f "$game/explore_ram.bin" ]; then
       captured=$("${py[@]}" -I "$here/windows.py" capture "$elf" "$game/explore_ram.bin" "$game/overlays" "$game/misses.txt" | grep -c '^captured' || true)
     fi
+    # a program the run started (LoadExecPS2) is extracted from the disc for the next translation, and a miss in it named as its entry
+    # (the runner itself keeps a copy of a program it started when it finds the game folder, so the new files of the round are counted)
+    fetched=$("${py[@]}" -I "$here/programs.py" fetch "$iso" "$game" "$game/explore.log" "$game/misses.txt") || true
+    [ -z "$fetched" ] || echo "$fetched"
+    started=$(( $(count_programs) - programs_before ))
     reason=$(sed -n 's/^\[ee\] halted: //p' "$game/explore.log" | head -1)
     added=$("${py[@]}" -I - "$game/entries.txt" "$game/misses.txt" <<'EOF'
 import os, sys
@@ -255,8 +268,8 @@ with open(entries, 'a') as out:
 print(len(new))
 EOF
 )
-    echo "round $round: ${reason:-ran to the end}, $added new entry points, $captured new window images"
-    [ "$added" -gt 0 ] || [ "$captured" -gt 0 ] || break
+    echo "round $round: ${reason:-ran to the end}, $added new entry points, $captured new window images$([ "${started:-0}" = 0 ] || echo ", $started new programs it started")"
+    [ "$added" -gt 0 ] || [ "$captured" -gt 0 ] || [ "${started:-0}" -gt 0 ] || break
     translate
   done
   echo "frames of the last run are in games/$name/shots, its log in games/$name/explore.log"

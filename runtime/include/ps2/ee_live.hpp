@@ -29,6 +29,14 @@ bool active();
 // looks again); false when that is not possible (nothing is changed; the reason is in the log).
 bool translate_missing(std::uint32_t pc);
 
+// The game started another program (LoadExecPS2 or ExecPS2): from now on "the program" whose segments, code windows
+// and analysis the translation uses is `elf` (empty: code put in memory by the game, nothing known of it). `name` is the module name the
+// build gives that program (port.sh: prog_<file name>), under which entry points of it go to entries.txt; empty for the boot program.
+// Emulation thread only.
+void program_changed(std::span<const std::uint8_t> elf, const std::string &name);
+// The boot program runs again (it started itself, or a state saved in it was loaded): the program is the one start() was given.
+void boot_program_runs();
+
 // Called by the emulation thread at every frame boundary (the vertical blank), after the frame's own work. It watches the code windows
 // (a few memory areas the game fills with different code as it goes); when the content of one has stopped changing and nothing
 // translated serves it, it starts translating that window on a thread of its own, so that the pause of translate_missing shrinks to
@@ -39,6 +47,11 @@ void frame_tick();
 }  // namespace ps2::ee::live
 
 namespace ps2 {
+
+// The translation of the boot program (its units) serves its addresses only while it runs: off while a program it started runs
+// (runtime/src/dispatch.cpp). program_units_on() says which.
+void set_program_units(bool on);
+bool program_units_on();
 
 // Is there a translated module in place for the code that sits in the window at `base` over its first `size` bytes? A question only
 // (runtime/src/dispatch.cpp): nothing is added or dropped and the spot-check cursor stays where it is, so asking does not change what

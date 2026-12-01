@@ -1154,6 +1154,33 @@ struct Attr {
 var<private> pix_fl: Loc;
 var<private> pix_zl: Loc;
 
+// A batch whose frame and depth buffer share memory (prm 11, its serial, is not 0; gpu.cpp, flush_batch). The frame and depth formats lay out
+// their blocks differently, so one pixel's colour can land in the word that holds another pixel's depth, and the two threads would write it in
+// no fixed order (God of War's ship: a different picture every run). Here each thread keeps its pixel's depth to itself: it starts from the
+// memory as it was before the batch (the batch copy, which then covers the shared words) and goes on with the depths this pixel's shapes write,
+// so the depth test sees exactly what it would see alone. The depth is written to the batch's list in `scratch` (prm 10) instead of to memory,
+// and zmerge writes it after all colours: where a word is both, the depth is written last, the same in every run.
+var<private> alias_serial: u32 = 0u;
+var<private> alias_z: u32 = 0u;
+var<private> alias_have = false;
+var<private> alias_written = false;
+
+// The depth now at the pixel's depth place: memory, or in a shared batch the thread's own copy.
+fn depth_at(k: u32) -> u32 {
+    if (alias_serial == 0u) {
+        return load_at(pix_zl, k);
+    }
+    if (!alias_have) {
+        alias_have = true;
+        if (in_snapshot(pix_zl.word)) {
+            alias_z = (scratch[(pix_zl.word - snapshot_lo) * SCALE * SCALE + k] >> pix_zl.shift) & pix_zl.mask;
+        } else {
+            alias_z = load_at(pix_zl, k);
+        }
+    }
+    return alias_z;
+}
+
 // The scissor, the scan mask and the depth test of a pixel, done by shade_at as soon as the shape's depth there is known, before its colour
 // and texture coordinates are worked out (plot then skips them). They only read, so doing them first changes nothing drawn; but in the God of
 // War fights every covered pixel of a third of the (shape, 8 x 2 group) pairs fails the depth test, and such a group now leaves before the
@@ -1176,7 +1203,7 @@ fn early(s: Setup, x: i32, y: i32, k: u32, zin: u32) -> bool {
         }
         if (ztst != 1u) {
             let z = min(zin, s.zmax);
-            let old = load_at(pix_zl, k) & s.zmax;
+            let old = depth_at(k) & s.zmax;
             if ((ztst == 2u && z < old) || (ztst == 3u && z <= old)) {
                 return false;
             }
@@ -1428,7 +1455,13 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         write_frame(s, fl, k, u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (out_a << 24u), mask);
     }
     if (write_z && zte) {
-        store(zl, k, z);
+        if (alias_serial != 0u) {
+            alias_z = z & zl.mask;
+            alias_have = true;
+            alias_written = true;
+        } else {
+            store(zl, k, z);
+        }
     }
 }
 
@@ -1727,6 +1760,28 @@ fn snapshot(@builtin(global_invocation_id) gid: vec3<u32>) {
     scratch[at] = atomicLoad(&vram[prm(0u) * SCALE * SCALE + at]);
 }
 
+// zmerge: the depths a shared batch kept back (raster, depth_at), written after its colours. prm 0 the batch's setups (its depth format words),
+// 1 the list in `scratch` (two words per sample of the batch's box: depth, serial), 2 the batch's serial, 3 / 4 the box's first sample column and row,
+// 5 its width and 6 its number of samples. With prm 2 = 0 (before the draw) it only clears the list's serials: a sample no shape reaches keeps
+// what an earlier user of `scratch` left there, which must not pass for this batch's serial.
+@compute @workgroup_size(64)
+fn zmerge(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x + gid.y * 64u * 1024u;
+    if (i >= prm(6u)) {
+        return;
+    }
+    if (prm(2u) == 0u) {
+        scratch[prm(1u) + i * 2u + 1u] = 0u;
+        return;
+    }
+    if (scratch[prm(1u) + i * 2u + 1u] != prm(2u)) {
+        return;
+    }
+    let sx = prm(3u) + i % prm(5u);
+    let sy = prm(4u) + i / prm(5u);
+    store(addr(fmt_at(prm(0u) + 35u), sx / SCALE, sy / SCALE), (sy % SCALE) * SCALE + sx % SCALE, scratch[prm(1u) + i * 2u]);
+}
+
 @compute @workgroup_size(64)
 fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = prm(0u) + gid.x + gid.y * 64u * 1024u;
@@ -1768,6 +1823,7 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
     snapshot_run = prm(8u);
     snapshot_inv = 1.0 / f32(snapshot_stride);
     let mips = prm(9u);
+    alias_serial = prm(11u);
     // Every set-up of a batch has the same frame and depth buffer: the batch key (gpu.cpp, cache.key) is FRAME's base, width and format and
     // ZBUF's base and format, the only inputs of a set-up's frame and depth format words (30 to 39, fmt_words). So the pixel's frame and depth
     // places are worked out once here, from the batch's first set-up, instead of on every change of set-up.
@@ -1794,5 +1850,14 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
             s.mip = data[s.mip_at];
         }
         shade_at(p, s, x, y, k, px, py);
+    }
+    if (alias_written) {  // a shared batch (depth_at): the pixel's depth goes to the batch's list, zmerge writes it
+        let cx = sx - prm(12u);
+        let cy = sy - prm(13u);
+        if (cx < prm(14u) && cy < prm(15u)) {
+            let at = prm(10u) + (cy * prm(14u) + cx) * 2u;
+            scratch[at] = alias_z;
+            scratch[at + 1u] = alias_serial;
+        }
     }
 }

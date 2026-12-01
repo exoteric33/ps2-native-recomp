@@ -53,8 +53,8 @@ namespace ps2::gs::gpu {
 
 namespace {
 
-enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kPipelines };
-const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode"};
+enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kResolve, kSnapshot, kDecode, kZMerge, kPipelines };
+const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode", "zmerge"};
 
 constexpr std::uint32_t kParamStride = 256;
 constexpr std::uint32_t kClutSlots = 2048;
@@ -2701,16 +2701,19 @@ void plan_decodes(std::uint32_t prims) {
 std::uint32_t mip_top_of(const std::uint32_t *mip);
 Range mip_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top);
 
-std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32_t &hi, std::uint32_t &stride, std::uint32_t &run) {
+// `shared_depth`: the batch's frame and depth buffer share memory (flush_batch); the copy then also covers the words both can reach, which the
+// draw program reads the depth test's first value from (depth_at in gs.wgsl).
+std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32_t &hi, std::uint32_t &stride, std::uint32_t &run, const Range &shared_depth) {
     Batch &b = g_batch;
     lo = hi = stride = run = 0;
-    if (g_batch_reads.empty()) return 0;
+    const bool alias = shared_depth.lo < shared_depth.hi;
+    if (g_batch_reads.empty() && !alias) return 0;
     const Range fb = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
     const Range z = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
     const auto written = [&](const Range &t) { return t.overlaps(fb.lo, fb.hi) || (b.zwrite && t.overlaps(z.lo, z.hi)); };
     bool any = false;
     for (const Range &t : g_batch_reads) any = any || written(t);
-    if (!any) return 0;
+    if (!any && !alias) return 0;
     std::uint32_t pw, ph;
     page_size(b.fpsm, pw, ph);
     const int per_row = static_cast<int>(std::max<std::uint32_t>(1, b.fbw * 64 / pw));
@@ -2763,6 +2766,10 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         px1 = std::max(px1, x1);
         py1 = std::max(py1, y1);
     }
+    if (alias) {  // one range: the rectangle and the rows below are cut to the frame's pages
+        shared.add(shared_depth.lo, shared_depth.hi);
+        rect = false;
+    }
     if (shared.lo >= shared.hi) return 0;
     if (rect && px1 >= 0) {
         const std::uint64_t base = static_cast<std::uint64_t>(b.fbp) * 256 + (static_cast<std::uint64_t>(px0) + static_cast<std::uint64_t>(py0) * per_row) * 8192;
@@ -2785,7 +2792,7 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
     // instead of the one range gives the textures the same values (a word they read outside it is one the batch never writes, the same in memory
     // as in the copy), whatever layout they read it in. Taken when it is less than half the words: a texture that reads a small sprite's frame
     // in another format or from another base (God of War's ship: 64 such copies a frame of up to 192k words for boxes of a few pages).
-    if (!reads_z && fx1 < per_row) {
+    if (!reads_z && !alias && fx1 < per_row) {
         const std::uint64_t row_words = static_cast<std::uint64_t>(fx1 - fx0 + 1) * 2048u;
         const auto row_at = [&](int y) { return static_cast<std::uint64_t>(b.fbp) * 64 + (static_cast<std::uint64_t>(fx0) + static_cast<std::uint64_t>(y) * per_row) * 2048u; };
         int y0 = fy0, y1 = fy1;
@@ -2958,9 +2965,33 @@ void flush_batch() {
         if (tiles::logging()) tiles::note_lists(g_arena.data() + tile_offset, lists);
     }
     const std::uint32_t list_offset = tile_offset + lists.table;
+    // Frame and depth buffer in the same memory (God of War's ship draws its depth over a picture in another layout at the same base): the
+    // draw program keeps each pixel's depth to itself and zmerge writes the depths after the colours (depth_at in gs.wgsl), so the word that is
+    // one pixel's colour and another's depth no longer depends on which thread comes last. Its list of depths follows the copy in `scratch`.
+    Range shared_depth;
+    if (b.zte) {
+        const Range fbr = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), zr = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
+        if (fbr.overlaps(zr.lo, zr.hi)) shared_depth = {std::max(fbr.lo, zr.lo), std::min(fbr.hi, zr.hi)};
+    }
     std::uint32_t snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run;
-    const std::uint32_t snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run);
-    const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset});
+    const std::uint32_t snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, shared_depth);
+    std::uint32_t alias_serial = 0, alias_list = 0, alias_x = 0, alias_y = 0, alias_w = 0, alias_h = 0;
+    if (shared_depth.lo < shared_depth.hi) {
+        static std::uint32_t serial = 0;
+        const auto at = [](int v) { return static_cast<std::uint32_t>(std::clamp(v, 0, 2047)) * g_scale; };  // the box in samples
+        alias_x = at(b.minx);
+        alias_y = at(b.miny);
+        alias_w = at(b.maxx) + g_scale - alias_x;
+        alias_h = at(b.maxy) + g_scale - alias_y;
+        alias_list = (snapshot + 1) & ~1u;
+        const std::uint64_t scratch_words = static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words;
+        if (alias_w && alias_h && alias_list + 2ull * alias_w * alias_h <= scratch_words) {  // else (a box of millions of samples) as before
+            if (++serial == 0) serial = 1;
+            alias_serial = serial;
+        }
+    }
+    const std::uint32_t param = push_params({tile_offset, prim_offset, setup_offset, lists.tiles, list_offset, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, mip_offset,
+                                             alias_list, alias_serial, alias_x, alias_y, alias_w, alias_h});
     note_raster(prims, lists.tiles, lists.total, snapshot);
     if (stat::g_on) {
         stat::batch(prims, kWhyName[g_why]);
@@ -2974,12 +3005,14 @@ void flush_batch() {
     }
     if (g_bench.capturing && hw::enabled()) hw::capture_batch(static_cast<std::uint32_t>(g_bench.subs.size()), static_cast<std::uint32_t>(g_commands.size()), b.prims.data(), prims, b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords));
     const std::uint32_t groups = raster_groups(lists);
+    if (alias_serial && b.zwrite) dispatch_linear(kZMerge, alias_w * alias_h, push_params({setup_offset, alias_list, 0, alias_x, alias_y, alias_w, alias_w * alias_h}));  // clears the list
     g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split});
     g_shape_params.push_back(param);
     if (job) {  // the helper has the records; the slots wait for its numbers
         job->param = param;
         job->command = static_cast<std::uint32_t>(g_commands.size() - 1);
     }
+    if (alias_serial && b.zwrite) dispatch_linear(kZMerge, alias_w * alias_h, push_params({setup_offset, alias_list, alias_serial, alias_x, alias_y, alias_w, alias_w * alias_h}));
     mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy));
     if (b.zwrite) mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
     if (g_dec_on) {  // the decode cache: this batch's decodes saw memory as it was, its draws are writers

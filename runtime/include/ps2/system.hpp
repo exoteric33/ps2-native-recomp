@@ -114,6 +114,7 @@ void raise_intc(unsigned cause);
 void request_reschedule();
 void request_iop_sync();
 void sync_iop();
+void sync_iop_for_read();  // the same, unless the IOP is only a few cycles behind: before an uncached read of main memory
 
 bool load_elf(const std::string &path, std::uint32_t &entry);
 bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry);

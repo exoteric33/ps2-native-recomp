@@ -818,6 +818,14 @@ void sync_iop() {
     sif::pump();
 }
 
+// Before the EE reads main memory through an uncached mirror (memory.cpp, load_fast). Bringing the IOP up to date costs a call
+// into its interpreter, and a film player reads through the mirrors thousands of times a frame, so nothing is done while the
+// IOP is at most kReadLag EE cycles (32 of its own) behind: no two writes of its code can be told apart at that distance.
+void sync_iop_for_read() {
+    constexpr std::uint64_t kReadLag = 256;
+    if (now() > g_iop_synced + kReadLag) sync_iop();
+}
+
 void request_iop_sync() {
     if (g_cpu.budget > 64) set_budget(g_cpu, 64);
 }

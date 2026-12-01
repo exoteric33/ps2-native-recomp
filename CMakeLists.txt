@@ -549,6 +549,14 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2sifdmatest PRIVATE synchronization)
     endif()
+    # a read through an uncached mirror of main memory sees what the IOP wrote by then, two SIF transfers in their order (no game needed):
+    # ninja ps2uncachedreadtest
+    add_executable(ps2uncachedreadtest EXCLUDE_FROM_ALL tests/uncached_read_iop.cpp)
+    target_include_directories(ps2uncachedreadtest PRIVATE runtime/src)
+    target_link_libraries(ps2uncachedreadtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2uncachedreadtest PRIVATE synchronization)
+    endif()
     # the SIF log names the server of an EE call and the run's summary counts the calls per server (public report 71, no game needed): ninja ps2sifcalllogtest
     add_executable(ps2sifcalllogtest EXCLUDE_FROM_ALL tests/sif_call_log.cpp)
     target_include_directories(ps2sifcalllogtest PRIVATE runtime/src)

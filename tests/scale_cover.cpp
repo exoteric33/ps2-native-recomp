@@ -2,7 +2,7 @@
 // rectangle without gaps or overlaps (a mesh of triangle pairs, a row of sprites), against 1x. Every shape adds the same colour to
 // what is there (additive blend), so a sample's red says how many shapes covered it: inside a mesh that tiles the area it must be
 // exactly one at every scale. A sample covered twice is a bright line, one covered never a dark one; both are seams the console
-// does not draw. tests/scale_cover.py builds it against the newest native runtime and runs it with PS2_SCALE=1 and 4.
+// does not draw. tests/scale_cover.py builds it against the newest native runtime and runs it with PS2_SCALE=1, 2, 3 and 4.
 //
 // Prints one line per case: the samples inside the mesh (one pixel kept off its outer edge) covered 0, 1 and 2+ times.
 #include "gs/gs.hpp"

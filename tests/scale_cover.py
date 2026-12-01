@@ -1,12 +1,12 @@
 """Seams of the scaled picture (runtime/src/gs/gpu/gs.wgsl), no game needed.
 
 Builds tests/scale_cover.cpp against the newest native runtime in build/ (made by any port.sh build) and runs it with PS2_SCALE=1 and
-each scale given (default 2 and 4). Every case draws shapes that tile an area exactly, each adding the same colour; inside that area
+each scale given (default 2, 3 and 4). Every case draws shapes that tile an area exactly, each adding the same colour; inside that area
 every sample must be covered exactly once. Prints "scale cover: 0 failed" when it is so at every scale. (At 3 the samples sit at thirds
-of a pixel, which floats do not hold exactly, so an edge two shapes share can miss or double a sample on it whatever the shapes are:
-a separate, older limit, shown by the "whole pixels" cases.)
+of a pixel, so samples land exactly on the shared diagonals of the "whole pixels" cases: they pass only when both triangles work the
+edge out with the same bits, edge_at in gs.wgsl.)
 
-    python tests/scale_cover.py [--runtime build/runtime-native-.../libps2runtime.a] [--scale 2 --scale 4]
+    python tests/scale_cover.py [--runtime build/runtime-native-.../libps2runtime.a] [--scale 2 --scale 3 --scale 4]
 """
 import argparse
 import glob
@@ -58,7 +58,7 @@ def main():
     exe = os.path.join(ROOT, 'build', 'scale-cover-test' + ('.exe' if os.name == 'nt' else ''))
     build(runtime, os.path.join(ROOT, 'tests', 'scale_cover.cpp'), exe)
     failed = 0
-    for scale in [1] + (o.scale or [2, 4]):
+    for scale in [1] + (o.scale or [2, 3, 4]):
         code, out, err = run(exe, scale)
         if code or not out:
             print('scale %d: the run failed (exit %d)\n%s' % (scale, code, err[-2000:]))

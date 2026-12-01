@@ -658,6 +658,9 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
         state::Reader r(data, size);
         machine_state(r);
         program_after_load();
+        // The state's memory may come from a build with other patches (a cave's data words, a table): put the patches that hold
+        // every frame back now, before the first frame runs, not at its end.
+        apply_patches(false);
         g_resumed = true;
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
         return true;

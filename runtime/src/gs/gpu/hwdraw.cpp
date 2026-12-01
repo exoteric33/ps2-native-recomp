@@ -9,7 +9,7 @@
 // How to turn it on. Set the environment variable PS2_GPU_HW=1 before starting ps2run (nothing else; with it unset no code of this path runs, no shader of it is
 // compiled and the device does not ask for its extra feature). The start-up log then shows a "[hw-live]" line, and the program ends with a summary of what the card
 // drew and what stayed on the painter ("painter keeps: ..."). On Windows the path picks Vulkan (the card path was faster there than on Direct3D 12 in the one test made);
-// PS2_GPU_BACKEND still wins. It needs the internal scale 1 (no PS2_SCALE); at another scale the painter draws everything. The browser build compiles this file as empty stubs.
+// PS2_GPU_BACKEND still wins. Supports internal scales 1 to 4 (PS2_SCALE). The browser build compiles this file as empty stubs.
 //
 // What works. Plain shapes: textured (palettes included) or not, alpha test, depth test and write (24-bit and the two 16-bit depth formats), the common blend forms, textures that are pictures the game drew itself
 // (sampled directly from the card's picture). Not on the card, drawn by the painter: lines and points, a blend factor taken from the destination alpha, colour
@@ -508,6 +508,17 @@ struct Vtx {
 };
 static_assert(sizeof(Vtx) == 32);
 
+// Per-vertex native-pixel bounds for SCALE > 1 edge clamping (slot 1, only allocated/bound when SCALE > 1).
+// x: ax (14b) | bx_last (14b) | mode (2b: 0 none, 1 2D-rect triangle, 2 sprite).
+// y: ay (14b) | by_last (14b) | snap_x | snap_y | rt_copy | sharp_sprite.
+// Bounds are biased by 8192; x bit 30 carries the per-shape upscaled-source flag.
+struct VBounds {
+    std::uint32_t x = 0, y = 0;
+};
+static_assert(sizeof(VBounds) == 8);
+constexpr std::uint32_t kUpscaledSource = 0x100u;  // shape word 1, as in gpu.cpp
+constexpr std::uint32_t kBoundsUpscaled = 1u << 30;
+
 // How one setup (one state of the chip's registers) is drawn by the card.
 enum Factor { kZero, kOne, kSrcA, kInvSrcA, kConst, kInvConst };
 constexpr std::uint32_t kShaderBlend = 3;  // uses the spare value in the two-bit premul field of the pipeline key
@@ -752,6 +763,7 @@ struct Op {
 
 struct Plan {
     std::vector<Vtx> vertices;
+    std::vector<VBounds> vbounds;
     std::vector<std::uint32_t> setups;  // kHwSetup words each
     std::vector<std::array<std::uint32_t, 64>> params;
     std::vector<Target> targets;
@@ -803,17 +815,31 @@ Stamp stamp_of(const std::uint32_t *r) {
     return t;
 }
 
+// Internal resolution scale (PS2_SCALE, 1..4), 2D sharpening (PS2_SHARP_2D, 0..2), and 2D edge clamp (PS2_SCALE_EDGES).
+std::uint32_t g_live_scale = 1;
+std::uint32_t g_sharp_2d = 1;
+bool g_edge_clamp = true;
+
+void read_scale_switches(std::uint32_t scale) {
+    g_live_scale = scale;
+    g_sharp_2d = 1;
+    if (const char *sharp = std::getenv("PS2_SHARP_2D"))
+        g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
+    g_edge_clamp = os::env("PS2_SCALE_EDGES") != "0";
+}
+
 bool stamp_scalar(const Stamp &t, std::uint32_t zt, std::uint32_t serial, int ox = 0, int oy = 0, std::size_t stride = 2048u) {
     if (t.minx > t.maxx || t.miny > t.maxy || t.maxx >= 2048 || t.maxy >= 2048) return true;
     const float x0 = t.x0, y0 = t.y0, x1 = t.x1, y1 = t.y1, x2 = t.x2, y2 = t.y2, inv = t.inv, z0 = t.z0, dz1 = t.dz1, dz2 = t.dz2;
     const std::uint32_t incl = t.incl;
     const int kind = static_cast<int>(t.kind);
     const bool sloped = kind == 0 && (dz1 != 0.0f || dz2 != 0.0f);
+    const bool scaled = g_live_scale > 1u;
     for (int y = t.miny; y <= t.maxy; ++y) {
         const std::size_t row = static_cast<std::size_t>(y - oy) * stride;
         for (int x = t.minx; x <= t.maxx; ++x) {
             float zp = z0;
-            if (kind == 0) {
+            if (kind == 0 && !scaled) {
                 const float px = static_cast<float>(x), py = static_cast<float>(y);
                 const float w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv;
                 const float w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv;
@@ -824,7 +850,9 @@ bool stamp_scalar(const Stamp &t, std::uint32_t zt, std::uint32_t serial, int ox
             const std::size_t at = row + static_cast<std::size_t>(x - ox);
             std::uint32_t &st = g_stampw[at];
             if ((st >> 1) == serial) {
-                if (!g_indep_depth) return false;
+                // At scale, a shared native pixel may contain covered samples at different depths.
+                // Cut on bounding-box overlap so the split draws still see the previous shape's depth.
+                if (scaled || !g_indep_depth) return false;
                 ++g_ov_pixels;
                 if (zp == g_stampz[at]) ++g_tie_pixels;
                 else if (zp < g_stampz[at]) ++g_behind_pixels;
@@ -1108,7 +1136,7 @@ void check_run(CheckJob &j) {
         if (g_run_serial > (1u << 29)) std::fill(g_stampw.begin(), g_stampw.end(), 0u), g_run_serial = 0;  // the packed serial has 31 bits
         std::uint32_t serial = ++g_run_serial;
 #if defined(__AVX2__)
-        const bool wide = g_indep_depth && !g_stamp_scalar;
+        const bool wide = g_indep_depth && !g_stamp_scalar && g_live_scale <= 1u;
 #else
         const bool wide = false;
 #endif
@@ -1328,6 +1356,97 @@ void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t col
     v.col = colour;
     v.si_fog = (si & 0xFFFFFFu) | (static_cast<std::uint32_t>(fog) << 24);
     out.push_back(v);
+}
+
+inline VBounds pack_bounds(int ax, int bx_last, int ay, int by_last, std::uint32_t mode) {
+    const auto cl = [](int v) -> std::uint32_t { return static_cast<std::uint32_t>(std::clamp(v + 8192, 0, 16383)); };
+    return {cl(ax) | (cl(bx_last) << 14) | ((mode & 3u) << 28), cl(ay) | (cl(by_last) << 14)};
+}
+
+// Match gs.wgsl's upright 2D-rect triangle detection (flat && upright && level && textured && !upscaled_source).
+inline bool rect_tri(const std::uint32_t *r, const std::uint32_t *s) {
+    if (!(s[0] & 2u) || f(r[25]) != 0.0f || f(r[26]) != 0.0f) return false;
+    const float x0 = f(r[4]), y0 = f(r[5]), x1 = f(r[6]), y1 = f(r[7]), x2 = f(r[8]), y2 = f(r[9]);
+    const bool flat = y0 == y1 || y1 == y2 || y2 == y0;
+    const bool upright = x0 == x1 || x1 == x2 || x2 == x0;
+    return flat && upright;
+}
+
+inline VBounds rect_tri_bounds(const std::uint32_t *r, const std::uint32_t *s) {
+    if ((r[1] & kUpscaledSource) || !rect_tri(r, s)) return {};
+    const float x0 = f(r[4]), y0 = f(r[5]), x1 = f(r[6]), y1 = f(r[7]), x2 = f(r[8]), y2 = f(r[9]);
+    const float rx0 = std::min({x0, x1, x2}), rx1 = std::max({x0, x1, x2});
+    const float ry0 = std::min({y0, y1, y2}), ry1 = std::max({y0, y1, y2});
+    const int ax = static_cast<int>(std::ceil(rx0)), bx = static_cast<int>(std::ceil(rx1));
+    const int ay = static_cast<int>(std::ceil(ry0)), by = static_cast<int>(std::ceil(ry1));
+    if (ax >= bx || ay >= by) return {};
+    return pack_bounds(ax, std::max(ax, bx - 1), ay, std::max(ay, by - 1), 1u);
+}
+
+// For SCALE > 1, compute a sprite's covered native-pixel quad [ax, bx) x [ay, by), its corner UVs, per-sprite
+// sampling flags and edge-clamp bounds, matching gs.wgsl's shade_at() sprite rules.
+// Returns false if the sprite covers zero native pixels.
+struct SpriteScaled {
+    float x0, y0, x1, y1;
+    float s0, t0, s1, t1;
+    VBounds bounds;
+};
+bool sprite_scaled(const std::uint32_t *r, const std::uint32_t *s, std::uint32_t sc, bool direct_read, SpriteScaled &out) {
+    const float rx0 = f(r[4]), ry0 = f(r[5]), dx = f(r[6]), dy = f(r[7]), rx1 = rx0 + dx, ry1 = ry0 + dy;
+    const float ax = std::ceil(std::min(rx0, rx1)), bx = std::ceil(std::max(rx0, rx1));
+    const float ay = std::ceil(std::min(ry0, ry1)), by = std::ceil(std::max(ry0, ry1));
+    if (ax >= bx || ay >= by) return false;
+    const float rs0 = f(r[15]), rt0 = f(r[16]), rs1 = f(r[18]), rt1 = f(r[19]), q = f(r[20]);
+    const bool tme = (s[0] & 2u) != 0u;
+    const bool fst = (s[0] & 16u) != 0u;
+    const bool bil = (s[0] & 16384u) != 0u;
+    const std::uint32_t tpsm = s[14];
+    const bool direct = tpsm == 0x00u || tpsm == 0x01u || tpsm == 0x02u || tpsm == 0x0Au || tpsm >= 0x30u;
+    const bool upscaled = direct_read && (r[1] & kUpscaledSource) != 0u;
+    float du = rs1 - rs0, dv = rt1 - rt0;
+    if (fst) {
+        du /= 16.0f, dv /= 16.0f;
+    } else {
+        const float qv = q == 0.0f ? 1.0f : q;
+        du = du / qv * static_cast<float>(1u << (s[15] & 0xFFu));
+        dv = dv / qv * static_cast<float>(1u << (s[15] >> 8));
+    }
+    const bool point = tme && (!bil || (direct && !upscaled));
+    const bool snap_x = (point && std::fabs(du) >= std::fabs(dx) * 0.999f) || (!upscaled && (bx - ax) <= 1.0f);
+    const bool snap_y = (point && std::fabs(dv) >= std::fabs(dy) * 0.999f) || (!upscaled && (by - ay) <= 1.0f);
+    const bool near_x = std::fabs(std::fabs(du) - std::fabs(dx)) <= std::fabs(dx) * 0.05f;
+    const bool near_y = std::fabs(std::fabs(dv) - std::fabs(dy)) <= std::fabs(dy) * 0.05f;
+    const bool exact = std::fabs(du) >= std::fabs(dx) * 0.999f && std::fabs(dv) >= std::fabs(dy) * 0.999f;
+    const bool rt_cp = tme && direct_read && direct && near_x && near_y && !exact;
+    const bool sharp_sp = tme && !upscaled && std::fabs(std::fabs(du) - std::fabs(dx)) <= std::fabs(dx) * 0.02f && std::fabs(std::fabs(dv) - std::fabs(dy)) <= std::fabs(dy) * 0.02f;
+    const float centre = 0.5f / static_cast<float>(sc) - 0.5f;
+    const float ox = snap_x ? 0.0f : centre;
+    const float oy = snap_y ? 0.0f : centre;
+    out.x0 = ax, out.y0 = ay, out.x1 = bx, out.y1 = by;
+    out.s0 = dx != 0.0f ? rs0 + (rs1 - rs0) * ((ax + ox - rx0) / dx) : rs0;
+    out.s1 = dx != 0.0f ? rs0 + (rs1 - rs0) * ((bx + ox - rx0) / dx) : rs0;
+    out.t0 = dy != 0.0f ? rt0 + (rt1 - rt0) * ((ay + oy - ry0) / dy) : rt0;
+    out.t1 = dy != 0.0f ? rt0 + (rt1 - rt0) * ((by + oy - ry0) / dy) : rt0;
+    const int iax = static_cast<int>(ax), ibx = static_cast<int>(bx);
+    const int iay = static_cast<int>(ay), iby = static_cast<int>(by);
+    out.bounds = (!upscaled && (!snap_x || !snap_y)) ? pack_bounds(iax, std::max(iax, ibx - 1), iay, std::max(iay, iby - 1), 2u) : VBounds{};
+    out.bounds.y |= (snap_x ? (1u << 28) : 0u) | (snap_y ? (1u << 29) : 0u) | (rt_cp ? (1u << 30) : 0u) | (sharp_sp ? (1u << 31) : 0u);
+    if (upscaled) out.bounds.x |= kBoundsUpscaled;
+    return true;
+}
+
+const char *scaled_shape_reason(const std::uint32_t *r, const std::uint32_t *s, std::uint32_t sc, bool direct_read) {
+    if ((r[1] & 3u) == 0) {
+        if (rect_tri(r, s)) {
+            for (int i = 4; i < 10; ++i)
+                if (f(r[i]) != std::floor(f(r[i]))) return "scaled 2D triangle with fractional edges";
+        }
+    } else if ((s[0] & (2u | 16384u)) == (2u | 16384u)) {
+        SpriteScaled sp;
+        // The painter's near-1:1 filter has a native-texel-wide tent over the finer samples.
+        if (sprite_scaled(r, s, sc, direct_read, sp) && (sp.bounds.y & (1u << 30))) return "scaled near-1:1 sprite with wide bilinear filter";
+    }
+    return nullptr;
 }
 
 std::uint32_t target_for(const Batch &b) {
@@ -1788,8 +1907,10 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
             ++P.shapes;
             P.pixels += px;
             const std::uint32_t kind = r[1] & 3u;
-            if (!l.ok || kind > 1) {
-                Tally &t = P.left_out[!l.ok ? l.why : "line or point"];
+            const char *why = !l.ok ? l.why : kind > 1 ? "line or point" : nullptr;
+            if (!why && !l.skip && ctx.scale > 1u) why = scaled_shape_reason(r, s, ctx.scale, g_direct);
+            if (why) {
+                Tally &t = P.left_out[why];
                 ++t.shapes;
                 t.pixels += px;
                 continue;
@@ -1813,14 +1934,33 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
             const std::size_t before = P.vertices.size();
             const double zmax = std::min(s[23], 0xFFFFFFu);
             if (kind == 0) {
+                VBounds vb;
+                if (ctx.scale > 1u) {
+                    vb = rect_tri_bounds(r, s);
+                    if (r[1] & kUpscaledSource) vb.x |= kBoundsUpscaled;
+                }
                 for (int k = 0; k < 3; ++k) {
                     const double dz = k == 0 ? 0.0 : f(r[24 + k]);
                     corner(P.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si, zmax);
+                    if (ctx.scale > 1u) P.vbounds.push_back(vb);
                 }
             } else {
-                const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
-                const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
+                float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
+                float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]);
+                const float q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
                 const double z = r[24];
+                VBounds vb{};
+                if (ctx.scale > 1u) {
+                    SpriteScaled sp;
+                    if (sprite_scaled(r, s, ctx.scale, g_direct, sp)) {
+                        x0 = sp.x0, y0 = sp.y0, x1 = sp.x1, y1 = sp.y1;
+                        s0 = sp.s0, t0 = sp.t0, s1 = sp.s1, t1 = sp.t1;
+                        vb = sp.bounds;
+                    } else {
+                        x1 = x0, y1 = y0;
+                    }
+                    for (int k = 0; k < 6; ++k) P.vbounds.push_back(vb);
+                }
                 corner(P.vertices, x0, y0, z, r[13], s0, t0, q, fog, si, zmax);
                 corner(P.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, zmax);
                 corner(P.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, zmax);
@@ -1850,7 +1990,12 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
                     u.u0 = std::min(u.u0, uu), u.u1 = std::max(u.u1, uu), u.v0 = std::min(u.v0, vv), u.v1 = std::max(u.v1, vv);
                 };
                 if (kind == 0) {
-                    for (int k = 0; k < 3; ++k) acc(f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]));
+                    if (ctx.scale > 1u && g_edge_clamp && (P.vbounds[before].x >> 28u) == 1u) u.bad = true;
+                    else for (int k = 0; k < 3; ++k) acc(f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]));
+                } else if (ctx.scale > 1u) {
+                    const Vtx &a = P.vertices[before], &z = P.vertices[before + 4];
+                    acc(a.s, a.t, a.q);
+                    acc(z.s, z.t, z.q);
                 } else {
                     acc(f(r[15]), f(r[16]), f(r[20]));
                     acc(f(r[18]), f(r[19]), f(r[20]));
@@ -2086,6 +2231,7 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
                                 if (a < 0 || b >= size) a = 0, b = size - 1;  // wraps: the whole texture
                             } else {
                                 const int mn = mode == 2 ? static_cast<int>(region & 0xFFFFu) : 0, mx = mode == 2 ? static_cast<int>(region >> 16) : size - 1;
+                                if (mn > mx) return false;
                                 a = std::clamp(a, mn, mx), b = std::clamp(b, mn, mx);  // clamping is monotone
                             }
                             return true;
@@ -2095,7 +2241,7 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
                         used.add(ax, ay, bx, by);
                     }
                     if (used.empty()) used_ok = false;
-                    if (used_ok && g_overshoot) {  // overshoot tolerance: a texture that reaches up to 3 texels past the picture it samples reads the picture's edge there (the chip reads the memory beyond, which holds another buffer)
+                    if (used_ok && g_overshoot && ctx.scale == 1u) {  // at scale, write back so outlying reads see their VRAM subpixels
                         for (const Target &U : P.targets) {
                             if (&U == &T || !U.is_dirty || !U.resident || U.valid.x1 != U.w - 1 || U.valid.y1 != U.h - 1 || U.fbp != w[12] || U.fbw != w[13] || !format_ok(U.fpsm, w[14])) continue;
                             if (used.x0 >= U.valid.x0 && used.y0 >= U.valid.y0 && used.x1 <= U.valid.x1 + 3 && used.y1 <= U.valid.y1 + 3) used.x1 = std::min(used.x1, U.valid.x1), used.y1 = std::min(used.y1, U.valid.y1), ++P.overshoot_decs;
@@ -2257,7 +2403,7 @@ namespace {
 
 struct Gpu {
     Context *ctx = nullptr;
-    WGPUBuffer vertices = nullptr, setups = nullptr, params = nullptr, decoded = nullptr;
+    WGPUBuffer vertices = nullptr, vbounds = nullptr, setups = nullptr, params = nullptr, decoded = nullptr;
     WGPUBindGroup group = nullptr;  // gpu.cpp's group 0 with the trial's own params, setups and decoded buffers
     WGPUBindGroupLayout render_layout = nullptr, load_layout = nullptr, store_layout = nullptr;
     WGPUPipelineLayout render_pl = nullptr;
@@ -2275,6 +2421,13 @@ WGPUBuffer make_buffer(Context &c, std::uint64_t size, WGPUBufferUsage usage) {
     d.size = std::max<std::uint64_t>(size, 16);
     d.usage = usage;
     return memlog::new_buffer(c.device, &d);
+}
+
+std::uint32_t max_texture_dim(Context &c) {
+    WGPULimits lim = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(c.device, &lim) == WGPUStatus_Success && lim.maxTextureDimension2D >= 2048u)
+        return lim.maxTextureDimension2D;
+    return 8192u;
 }
 
 WGPUBlendFactor factor_of(std::uint32_t f) {
@@ -2320,11 +2473,19 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
         attrs[i].offset = offsets[i];
         attrs[i].shaderLocation = static_cast<std::uint32_t>(i);
     }
-    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-    vbl.stepMode = WGPUVertexStepMode_Vertex;
-    vbl.arrayStride = sizeof(Vtx);
-    vbl.attributeCount = 5;
-    vbl.attributes = attrs;
+    WGPUVertexBufferLayout vbls[2] = {WGPU_VERTEX_BUFFER_LAYOUT_INIT, WGPU_VERTEX_BUFFER_LAYOUT_INIT};
+    vbls[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbls[0].arrayStride = sizeof(Vtx);
+    vbls[0].attributeCount = 5;
+    vbls[0].attributes = attrs;
+    WGPUVertexAttribute battr = WGPU_VERTEX_ATTRIBUTE_INIT;
+    battr.format = WGPUVertexFormat_Uint32x2;
+    battr.offset = 0;
+    battr.shaderLocation = 5;
+    vbls[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbls[1].arrayStride = sizeof(VBounds);
+    vbls[1].attributeCount = 1;
+    vbls[1].attributes = &battr;
     WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
     bs.color.operation = l.op == 0 ? WGPUBlendOperation_Add : l.op == 1 ? WGPUBlendOperation_Subtract : WGPUBlendOperation_ReverseSubtract;
     bs.color.srcFactor = factor_of(l.src);
@@ -2349,7 +2510,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     ds.format = WGPUTextureFormat_Depth32Float;
     ds.depthWriteEnabled = (depth_only ? true : alpha_only ? false : (l.zwrite && !l.two_pass)) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
-    WGPUConstantEntry k[8];
+    WGPUConstantEntry k[11];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
     k[0].key = sv("DEPTH_ONLY");
     k[0].value = depth_only ? 1.0 : 0.0;
@@ -2372,23 +2533,33 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     k[5].value = l.fix ? 1.0 : 0.0;
     k[6].key = sv("BINV");
     k[6].value = (l.src == kInvSrcA || l.src == kInvConst) ? 1.0 : 0.0;
-    WGPUConstantEntry rk = WGPU_CONSTANT_ENTRY_INIT;
-    rk.key = sv("RND");
-    rk.value = static_cast<double>(shifted && l.op == 2 ? -g_round : g_round);  // reverse subtract must raise Cs to lower the result
-    k[7] = rk;
+    k[7].key = sv("RND");
+    k[7].value = static_cast<double>(shifted && l.op == 2 ? -g_round : g_round);  // reverse subtract must raise Cs to lower the result
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
+    k[8].key = sv("SCALE");
+    k[8].value = static_cast<double>(sc);
+    k[9].key = sv("SHARP");
+    k[9].value = static_cast<double>(g_sharp_2d);
+    k[10].key = sv("EDGE_CLAMP");
+    k[10].value = g_edge_clamp ? 1.0 : 0.0;
+    WGPUConstantEntry vk = WGPU_CONSTANT_ENTRY_INIT;
+    vk.key = sv("SCALE");
+    vk.value = static_cast<double>(sc);
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;
-    fs.entryPoint = sv(dual ? "fs_dual" : "fs");
-    fs.constantCount = 8;
+    fs.entryPoint = sv(sc > 1u ? (dual ? "fs_dual_scaled" : "fs_scaled") : (dual ? "fs_dual" : "fs"));
+    fs.constantCount = sc > 1u ? std::size(k) : 8;
     fs.constants = k;
     fs.targetCount = 1;
     fs.targets = &ct;
     WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     d.layout = g_gpu.render_pl;
     d.vertex.module = g_gpu.render_module;
-    d.vertex.entryPoint = sv("vs");
-    d.vertex.bufferCount = 1;
-    d.vertex.buffers = &vbl;
+    d.vertex.entryPoint = sv(sc > 1u ? "vs_scaled" : "vs");
+    d.vertex.constantCount = sc > 1u ? 1 : 0;
+    d.vertex.constants = sc > 1u ? &vk : nullptr;
+    d.vertex.bufferCount = sc > 1u ? 2 : 1;
+    d.vertex.buffers = vbls;
     d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     d.primitive.cullMode = WGPUCullMode_None;
     d.primitive.frontFace = WGPUFrontFace_CCW;
@@ -2574,9 +2745,20 @@ bool build_layouts(Context &c) {
 bool build_gpu(Context &c) {
     Plan &P = g_plan;
     Gpu &G = g_gpu;
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
+    if (sc > 1u) {
+        const int max_native_dim = static_cast<int>(max_texture_dim(c) / sc);
+        for (const Target &t : P.targets) {
+            if (t.w > max_native_dim || t.h > max_native_dim) {
+                std::fprintf(stderr, "[hw] a scaled replay target exceeds the device texture limit\n");
+                return false;
+            }
+        }
+    }
     G.ctx = &c;
     // buffers (the test program builds many frames in one run, so what a build made before is released or reused)
     if (G.vertices) memlog::del_buffer(G.vertices);
+    if (G.vbounds) memlog::del_buffer(G.vbounds);
     if (G.setups) memlog::del_buffer(G.setups);
     if (G.params) memlog::del_buffer(G.params);
     if (G.group) memlog::del_group(G.group);
@@ -2584,6 +2766,12 @@ bool build_gpu(Context &c) {
     G.groups.clear();
     G.vertices = make_buffer(c, P.vertices.size() * sizeof(Vtx), WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst);
     if (!P.vertices.empty()) wgpuQueueWriteBuffer(c.queue, G.vertices, 0, P.vertices.data(), P.vertices.size() * sizeof(Vtx));
+    if (c.scale > 1u) {
+        G.vbounds = make_buffer(c, P.vbounds.size() * sizeof(VBounds), WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst);
+        if (!P.vbounds.empty()) wgpuQueueWriteBuffer(c.queue, G.vbounds, 0, P.vbounds.data(), P.vbounds.size() * sizeof(VBounds));
+    } else {
+        G.vbounds = nullptr;
+    }
     G.setups = make_buffer(c, P.setups.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     wgpuQueueWriteBuffer(c.queue, G.setups, 0, P.setups.data(), P.setups.size() * 4);
     G.params = make_buffer(c, P.params.size() * 256, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
@@ -2609,7 +2797,7 @@ bool build_gpu(Context &c) {
     for (Target &t : P.targets) {
         WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
         td.dimension = WGPUTextureDimension_2D;
-        td.size = {static_cast<std::uint32_t>(t.w), static_cast<std::uint32_t>(t.h), 1};
+        td.size = {static_cast<std::uint32_t>(t.w) * sc, static_cast<std::uint32_t>(t.h) * sc, 1};
         td.mipLevelCount = 1;
         td.sampleCount = 1;
         td.format = WGPUTextureFormat_RGBA8Unorm;
@@ -2738,10 +2926,12 @@ WGPUCommandBuffer encode(std::vector<Sub> &subs, bool restore, unsigned skip, bo
             open();
             const Target &t = P.targets[op.target];
             const std::uint32_t offset = op.param * 256u;
+            const auto &pr = P.params[op.param];
+            const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
             wgpuComputePassEncoderSetPipeline(cp, op.kind == kLoad ? g_gpu.load : op.kind == kStore ? g_gpu.store : g_gpu.store_z);
             wgpuComputePassEncoderSetBindGroup(cp, 0, g_gpu.group, 1, &offset);
             wgpuComputePassEncoderSetBindGroup(cp, 1, op.kind == kLoad ? t.load_group : op.kind == kStore ? t.store_group : t.store_z_group, 0, nullptr);
-            wgpuComputePassEncoderDispatchWorkgroups(cp, op.x, op.y, 1);
+            wgpuComputePassEncoderDispatchWorkgroups(cp, (pr[3] * sc + 7u) / 8u, (pr[4] * sc + 7u) / 8u, 1);
             break;
         }
         case kDecode: {
@@ -2775,18 +2965,20 @@ WGPUCommandBuffer encode(std::vector<Sub> &subs, bool restore, unsigned skip, bo
             close();
             const Target &t = P.targets[op.target];
             const auto &pr = P.params[op.param];
+            const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
             WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
             from.texture = t.color;
-            from.origin = {pr[0], pr[1], 0};
+            from.origin = {pr[0] * sc, pr[1] * sc, 0};
             to.texture = t.shadow;
-            to.origin = {pr[0], pr[1], 0};
-            const WGPUExtent3D size = {pr[2], pr[3], 1};
+            to.origin = from.origin;
+            const WGPUExtent3D size = {pr[2] * sc, pr[3] * sc, 1};
             wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &size);
             break;
         }
         case kDraw: {
             if (skip & kSkipDraw) break;
             close();
+            const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
             Target &t = P.targets[op.target];
             WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
             color.view = t.color_view;
@@ -2803,10 +2995,11 @@ WGPUCommandBuffer encode(std::vector<Sub> &subs, bool restore, unsigned skip, bo
             rd.depthStencilAttachment = &depth;
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_gpu.vertices, 0, WGPU_WHOLE_SIZE);
+            if (sc > 1u) wgpuRenderPassEncoderSetVertexBuffer(rp, 1, g_gpu.vbounds, 0, WGPU_WHOLE_SIZE);
             for (std::uint32_t ri = op.run_first; ri < op.run_first + op.run_count; ++ri) {
                 const Run &r = P.runs[ri];
                 wgpuRenderPassEncoderSetBindGroup(rp, 0, g_gpu.groups.at((static_cast<std::uint64_t>(op.target) << 32) | r.src), 0, nullptr);
-                wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
+                wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0] * sc, r.scissor[1] * sc, r.scissor[2] * sc, r.scissor[3] * sc);
                 if (r.look.blend && (r.look.src == kConst || r.look.src == kInvConst || r.look.dst == kConst || r.look.dst == kInvConst)) {
                     const WGPUColor bc = {r.look.constant, r.look.constant, r.look.constant, r.look.constant};
                     wgpuRenderPassEncoderSetBlendConstant(rp, &bc);
@@ -2862,7 +3055,7 @@ bool match() {
     return on;
 }
 
-bool left_out(const std::uint32_t *prim, const std::uint32_t *setup) {
+bool left_out(const std::uint32_t *prim, const std::uint32_t *setup, std::uint32_t scale) {
     if ((prim[1] & 3u) > 1) return true;
     bool decodable = true;
     if (setup[0] & 2u) {
@@ -2870,7 +3063,12 @@ bool left_out(const std::uint32_t *prim, const std::uint32_t *setup) {
         const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
         decodable = inside(mu, setup[18], tw) && inside(mv, setup[19], th);
     }
-    if (!classify(setup, decodable).ok) return true;
+    const Look l = classify(setup, decodable);
+    if (!l.ok) return true;
+    if (scale > 1u && !l.skip) {
+        static const bool direct = os::env("PS2_GPU_HW_DIRECT") == "1";
+        if (scaled_shape_reason(prim, setup, scale, direct)) return true;
+    }
     // PS2_GPU_HW_ONLY=<class numbers of PS2_GPU_HW_CLASS, comma separated> keeps only those classes of shape (with MATCH both pictures lack the rest):
     // this is how a wrong picture is bisected, one class at a time. 0 one draw, 1 two draws for depth, 2 two draws for alpha.
     static const std::string only = os::env("PS2_GPU_HW_ONLY");
@@ -2976,10 +3174,7 @@ void run(Context &ctx, std::vector<Sub> &subs, unsigned reps, void (*wait)(), vo
     g_direct = os::env("PS2_GPU_HW_DIRECT") == "1";
     g_probe = static_cast<unsigned>(std::atoi(os::env("PS2_GPU_HW_PROBE").c_str()));
     if (const std::string r = os::env("PS2_GPU_HW_ROUND"); !r.empty()) g_round = static_cast<float>(std::atof(r.c_str()));
-    if (g_direct && ctx.scale != 1) {
-        std::fprintf(stderr, "[hw] PS2_GPU_HW_DIRECT needs the internal scale 1: using the decode step\n");
-        g_direct = false;
-    }
+    read_scale_switches(ctx.scale);
     g_linear = os::env("PS2_GPU_HW_LINEAR") != "0" && g_direct;  // the linear targets need the draw shader to read textures itself
     g_eager = os::env("PS2_GPU_HW_EAGER") == "1";
     g_indep = os::env("PS2_GPU_HW_INDEP") != "0";
@@ -3293,6 +3488,7 @@ struct Live {
     std::vector<std::unique_ptr<Gen>> retired;
     std::vector<std::unique_ptr<DepthGen>> retired_depths;
     std::vector<Vtx> vertices;
+    std::vector<VBounds> vbounds;
     std::vector<std::uint32_t> setups;                   // kHwSetup words per record: the batches' setups, then the copies the sync shaders read
     std::vector<std::array<std::uint32_t, 64>> params;   // 256 bytes each, a dynamic offset
     std::vector<std::uint8_t> run_counts;                // flat per-shape vertex counts (3 or 6) for LV.runs
@@ -3302,12 +3498,13 @@ struct Live {
     std::uint32_t at = 0;                                // compute commands queued so far in this submit (set by gpu.cpp before every call)
     std::uint64_t serial = 1, use = 0, render_gen = 1;
     std::uint32_t seq = 0;
-    WGPUBuffer vbuf = nullptr, sbuf = nullptr, pbuf = nullptr, dummy_buf = nullptr;
-    std::uint64_t vcap = 0, scap = 0, pcap = 0;
+    WGPUBuffer vbuf = nullptr, bbuf = nullptr, sbuf = nullptr, pbuf = nullptr, dummy_buf = nullptr;
+    std::uint64_t vcap = 0, bcap = 0, scap = 0, pcap = 0;
     WGPUBindGroup group = nullptr;
     WGPUTexture dummy_tex = nullptr;
     WGPUTextureView dummy_view = nullptr;
     WGPURenderPipeline load_z = nullptr, load_z_color = nullptr;
+    std::uint32_t max_tex_dim = 8192;
     std::uint64_t bytes = 0, cap_bytes = 768ull << 20;
     std::map<std::uint64_t, std::pair<int, std::uint64_t>> heights;  // (fbp, fbw, fpsm) -> the tallest picture seen and when ("height memory")
     Stats st;
@@ -3358,13 +3555,15 @@ Rect clipped_wh(int w, int h, const Rect &r) {
 Rect clipped(const Gen &g, const Rect &r) { return clipped_wh(g.w, g.h, r); }
 
 void sync_op(LOp::Kind kind, Tgt &t, const Rect &d) {
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
     LOp &o = push_op(kind, t.g.get());
     o.param = add_p({sync_rec(t) * kHwSetup, static_cast<std::uint32_t>(d.x0), static_cast<std::uint32_t>(d.y0), static_cast<std::uint32_t>(d.x1 - d.x0 + 1), static_cast<std::uint32_t>(d.y1 - d.y0 + 1)});
-    o.x = static_cast<std::uint32_t>((d.x1 - d.x0 + 8) / 8);
-    o.y = static_cast<std::uint32_t>((d.y1 - d.y0 + 8) / 8);
+    o.x = static_cast<std::uint32_t>((static_cast<std::uint32_t>(d.x1 - d.x0 + 1) * sc + 7u) / 8u);
+    o.y = static_cast<std::uint32_t>((static_cast<std::uint32_t>(d.y1 - d.y0 + 1) * sc + 7u) / 8u);
 }
 
 void sync_op_z(LOp::Kind kind, DepthTgt &dt, Gen *color_g, const Rect &d) {
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
     LOp &o = push_op(kind, color_g, dt.g.get());
     const std::uint32_t si = sync_rec_z(dt);
     if (kind == LOp::LoadZ) {
@@ -3372,8 +3571,8 @@ void sync_op_z(LOp::Kind kind, DepthTgt &dt, Gen *color_g, const Rect &d) {
         o.rect[0] = static_cast<std::uint32_t>(d.x0), o.rect[1] = static_cast<std::uint32_t>(d.y0), o.rect[2] = static_cast<std::uint32_t>(d.x1 - d.x0 + 1), o.rect[3] = static_cast<std::uint32_t>(d.y1 - d.y0 + 1);
     } else {
         o.param = add_p({si * kHwSetup, static_cast<std::uint32_t>(d.x0), static_cast<std::uint32_t>(d.y0), static_cast<std::uint32_t>(d.x1 - d.x0 + 1), static_cast<std::uint32_t>(d.y1 - d.y0 + 1)});
-        o.x = static_cast<std::uint32_t>((d.x1 - d.x0 + 8) / 8);
-        o.y = static_cast<std::uint32_t>((d.y1 - d.y0 + 8) / 8);
+        o.x = static_cast<std::uint32_t>((static_cast<std::uint32_t>(d.x1 - d.x0 + 1) * sc + 7u) / 8u);
+        o.y = static_cast<std::uint32_t>((static_cast<std::uint32_t>(d.y1 - d.y0 + 1) * sc + 7u) / 8u);
     }
 }
 
@@ -3439,11 +3638,12 @@ void forget_depth(DepthTgt &d) {
 std::unique_ptr<DepthGen> make_depth_gen(int w, int h) {
     Context &c = *g_gpu.ctx;
     Gpu &G = g_gpu;
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
     auto g = std::make_unique<DepthGen>();
     g->w = w, g->h = h;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+    td.size = {static_cast<std::uint32_t>(w) * sc, static_cast<std::uint32_t>(h) * sc, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_Depth32Float;
@@ -3458,7 +3658,7 @@ std::unique_ptr<DepthGen> make_depth_gen(int w, int h) {
     d.entries = &te;
     d.layout = G.store_z_layout;
     g->store_z_group = memlog::new_group(c.device, &d);
-    LV.bytes += static_cast<std::uint64_t>(w) * h * 4;
+    LV.bytes += static_cast<std::uint64_t>(w) * h * sc * sc * 4;
     return g;
 }
 
@@ -3470,12 +3670,13 @@ DepthGen *ensure_fallback_depth(Gen &g) {
 std::unique_ptr<Gen> make_gen(int w, int h) {
     Context &c = *g_gpu.ctx;
     Gpu &G = g_gpu;
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, c.scale);
     auto g = std::make_unique<Gen>();
     static std::uint64_t ids = 0;
     g->w = w, g->h = h, g->id = ++ids;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+    td.size = {static_cast<std::uint32_t>(w) * sc, static_cast<std::uint32_t>(h) * sc, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_RGBA8Unorm;
@@ -3495,22 +3696,23 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     g->load_group = memlog::new_group(c.device, &d);
     d.layout = G.store_layout;
     g->store_group = memlog::new_group(c.device, &d);
-    LV.bytes += static_cast<std::uint64_t>(w) * h * 4;
+    LV.bytes += static_cast<std::uint64_t>(w) * h * sc * sc * 4;
     return g;
 }
 
 void make_shadow(Gen &g) {
     if (g.shadow) return;
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, g_gpu.ctx->scale);
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(g.w), static_cast<std::uint32_t>(g.h), 1};
+    td.size = {static_cast<std::uint32_t>(g.w) * sc, static_cast<std::uint32_t>(g.h) * sc, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_RGBA8Unorm;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     g.shadow = memlog::new_texture(g_gpu.ctx->device, &td);
     g.shadow_view = wgpuTextureCreateView(g.shadow, nullptr);
-    LV.bytes += static_cast<std::uint64_t>(g.w) * g.h * 4;
+    LV.bytes += static_cast<std::uint64_t>(g.w) * g.h * sc * sc * 4;
 }
 
 // Cached bind groups that sample picture `id` are dropped (the picture is going away; a cached group would keep its texture alive).
@@ -3523,15 +3725,18 @@ void purge_src(std::uint64_t id) {
 
 void retire(Tgt &t) {
     if (!t.g) return;
-    if (t.g->shadow) LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 4;
-    if (t.g->fallback_depth) LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 4;
-    LV.bytes -= static_cast<std::uint64_t>(t.g->w) * t.g->h * 4;
+    const std::uint64_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
+    const std::uint64_t one = static_cast<std::uint64_t>(t.g->w) * t.g->h * sc * sc * 4;
+    if (t.g->shadow) LV.bytes -= one;
+    if (t.g->fallback_depth) LV.bytes -= one;
+    LV.bytes -= one;
     LV.retired.push_back(std::move(t.g));
 }
 
 void retire_depth(DepthTgt &d) {
     if (!d.g) return;
-    LV.bytes -= static_cast<std::uint64_t>(d.g->w) * d.g->h * 4;
+    const std::uint64_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
+    LV.bytes -= static_cast<std::uint64_t>(d.g->w) * d.g->h * sc * sc * 4;
     LV.retired_depths.push_back(std::move(d.g));
 }
 
@@ -3540,10 +3745,13 @@ std::uint32_t page_rows(std::uint32_t psm) { return (psm == 2 || psm == 0x0A) ? 
 
 void ensure_gen(Tgt &t, int need_h, std::uint64_t frame) {
     const int w = static_cast<int>(t.fbw * 64);
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
+    const int max_h = std::min<int>(2048, static_cast<int>(LV.max_tex_dim / sc));
     const std::uint64_t key = (static_cast<std::uint64_t>(t.fbp) << 16) | (static_cast<std::uint64_t>(t.fbw) << 8) | t.fpsm;
     const int rows = static_cast<int>(page_rows(t.fpsm));
-    int h = std::min(2048, (need_h + rows - 1) / rows * rows);
+    int h = (need_h + rows - 1) / rows * rows;
     if (const auto it = LV.heights.find(key); it != LV.heights.end() && frame < it->second.second + 600) h = std::max(h, it->second.first);
+    h = std::min(max_h, h);
     if (t.g && t.g->h >= need_h && t.g->w == w) return;
     if (t.g) {  // growth: what the old picture holds newer goes to memory, the new picture is loaded from there
         ++LV.st.growths;
@@ -3879,6 +4087,11 @@ struct UsedTex {
     bool bad = false, any = false;
 };
 
+int tex_end(std::uint32_t lg, std::uint32_t region) {
+    const int last = static_cast<int>((1u << lg) - 1u);
+    return LV.ctx.scale > 1u ? std::max(last, static_cast<int>(region >> 16)) : last;
+}
+
 bool used_rect(const std::uint32_t *s, const UsedTex &u, Rect &out) {
     if (u.bad || !u.any || u.u0 > u.u1) return false;
     const auto axis = [](double lo, double hi, std::uint32_t lg, std::uint32_t mode, std::uint32_t region, int &a, int &b) {
@@ -3890,6 +4103,7 @@ bool used_rect(const std::uint32_t *s, const UsedTex &u, Rect &out) {
             if (a < 0 || b >= size) a = 0, b = size - 1;  // wraps: the whole texture
         } else {
             const int mn = mode == 2 ? static_cast<int>(region & 0xFFFFu) : 0, mx = mode == 2 ? static_cast<int>(region >> 16) : size - 1;
+            if (mn > mx) return false;
             a = std::clamp(a, mn, mx), b = std::clamp(b, mn, mx);  // clamping is monotone
         }
         return true;
@@ -3933,6 +4147,11 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
     }
     const bool self = S == &T;
     if (!(g_feedback & (self ? 2 : 1))) return nullptr;
+    const std::uint32_t sc = LV.ctx.scale;
+    if (sc > 1u && self && !S->g->shadow &&
+        LV.bytes + static_cast<std::uint64_t>(S->g->w) * S->g->h * sc * sc * 4 > LV.cap_bytes) {
+        return nullptr;  // sample VRAM instead of allocating another full-sized picture for this copy
+    }
     static std::vector<UsedTex> used;
     used.assign(nset, UsedTex());
     for (std::uint32_t i = 0; i < b.prim_count; ++i) {  // the texture coordinates of every shape (the interpolated s/q lies between the corners' when q > 0)
@@ -3952,10 +4171,20 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
             u.u0 = std::min(u.u0, uu), u.u1 = std::max(u.u1, uu), u.v0 = std::min(u.v0, vv), u.v1 = std::max(u.v1, vv);
         };
         if ((r[1] & 3u) == 0) {
+            if (sc > 1u && g_edge_clamp && !(r[1] & kUpscaledSource) && rect_tri(r, s)) {
+                u.bad = true;  // edge clamping can evaluate UV/Q outside the triangle's own half of the rectangle
+                continue;
+            }
             for (int k = 0; k < 3; ++k) acc(f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]));
         } else {
-            acc(f(r[15]), f(r[16]), f(r[20]));
-            acc(f(r[18]), f(r[19]), f(r[20]));
+            SpriteScaled sp;
+            if (sc > 1u && sprite_scaled(r, s, sc, true, sp)) {
+                acc(sp.s0, sp.t0, f(r[20]));
+                acc(sp.s1, sp.t1, f(r[20]));
+            } else {
+                acc(f(r[15]), f(r[16]), f(r[20]));
+                acc(f(r[18]), f(r[19]), f(r[20]));
+            }
         }
     }
     const Gen &SG = *S->g;
@@ -3998,7 +4227,7 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
             any = true;
         } else {  // another texture, read from memory: it must not need the picture in memory
             Pg fp;
-            pages_of(s[12], s[13], s[14], 0, 0, static_cast<int>(1u << (s[15] & 0xFFu)) - 1, static_cast<int>(1u << (s[15] >> 8)) - 1, fp);
+            pages_of(s[12], s[13], s[14], 0, 0, tex_end(s[15] & 0xFFu, s[18]), tex_end(s[15] >> 8, s[19]), fp);
             if ((fp & S->dpages).any()) return refuse("another texture of the batch reads the picture's memory");
         }
     }
@@ -4012,6 +4241,19 @@ Tgt *pick_source(const LiveBatch &b, Tgt &T, std::vector<std::uint8_t> &fed, Rec
 
 bool batch(const LiveBatch &b) {
     const std::uint32_t nset = b.setup_count;
+    const std::uint32_t sc = LV.ctx.scale;
+    const std::uint32_t W = b.fbw * 64;
+    if (sc > 1u) {
+        const char *why = nullptr;
+        if (W * sc > LV.max_tex_dim || (static_cast<std::uint32_t>(b.maxy) + 1u) * sc > LV.max_tex_dim)
+            why = "scaled target exceeds device texture limit";
+        else if (b.maxx >= static_cast<int>(W))
+            why = "scaled draw exceeds target stride";
+        if (why) {
+            LV.st.refused[why] += nset;
+            return false;
+        }
+    }
     static std::vector<Look> looks, alts;
     static std::vector<AlphaRange> rngs;
     static std::vector<AlphaFast> afs;
@@ -4050,6 +4292,13 @@ bool batch(const LiveBatch &b) {
         const Look &l = looks[r[0]];
         if (!l.ok) return false;
         if (l.skip) continue;
+        if (sc > 1u) {
+            const std::uint32_t *s = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+            if (const char *why = scaled_shape_reason(r, s, sc, true)) {
+                LV.st.refused[why] += nset;
+                return false;
+            }
+        }
         any_draw = true;
         if (l.zwrite) zw = true;
         if (l.zwrite || l.ztest != 0) need_z = true;
@@ -4067,6 +4316,15 @@ bool batch(const LiveBatch &b) {
         }
         if (dirty) {
             ++g_small_dirty;
+            return false;
+        }
+    }
+    if (sc > 1u && any_draw) {
+        const auto aliases = [&](std::uint32_t psm) {
+            return (static_cast<std::uint32_t>(b.maxy) / page_rows(psm & 0xFu)) * b.fbw + static_cast<std::uint32_t>(b.maxx) / 64u >= 512u;
+        };
+        if (aliases(b.fpsm) || (need_z && aliases(b.zpsm))) {
+            LV.st.refused["scaled target aliases its VRAM pages"] += nset;
             return false;
         }
     }
@@ -4088,8 +4346,7 @@ bool batch(const LiveBatch &b) {
         k.second += b.prim_count;
     }
     if (!any_draw) return true;
-    const std::uint32_t W = b.fbw * 64;
-    if (!W || W > 4096) return false;
+    if (!W || W > (sc == 1u ? 4096u : LV.max_tex_dim / sc)) return false;
     Rect B;
     B.add(std::max(b.minx, 0), std::max(b.miny, 0), std::min(b.maxx, static_cast<int>(W) - 1), std::min(b.maxy, 2047));
     if (B.empty()) return true;
@@ -4127,15 +4384,15 @@ bool batch(const LiveBatch &b) {
     if (!g_feedback || g_eager) {
         for (std::uint32_t i = 0; i < b.read_count; ++i) write_back(pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]), LV.st.by_read);
     } else {
-        // Exactly what the card's shader reads from memory goes back first: the base level of each texture that is not sampled from a picture, the 2^tw x 2^th texels it wraps
-        // into (no mipmaps, palettes come from the palette buffer). A texture that holds only the top byte of 32-bit words (8-bit or 4-bit "high" indices) does not need a
+        // The base level of each texture that is sampled from memory goes back first (no mipmaps, palettes come from the palette buffer).
+        // A texture that holds only the top byte of 32-bit words (8-bit or 4-bit "high" indices) does not need a
         // 24-bit colour or depth picture written back: that write-back keeps the top byte of every word as memory has it (24-bit drawing never touches it).
         Pg plain, upper;
         for (std::uint32_t i = 0; i < nset; ++i) {
             const std::uint32_t *s = b.setups + static_cast<std::size_t>(i) * kSetupWords;
             if (!(s[0] & 2u) || fed[i]) continue;
             const bool top = s[14] == 0x1B || s[14] == 0x24 || s[14] == 0x2C;
-            pages_of(s[12], s[13], s[14], 0, 0, static_cast<int>(1u << (s[15] & 0xFFu)) - 1, static_cast<int>(1u << (s[15] >> 8)) - 1, top ? upper : plain);
+            pages_of(s[12], s[13], s[14], 0, 0, tex_end(s[15] & 0xFFu, s[18]), tex_end(s[15] >> 8, s[19]), top ? upper : plain);
         }
         write_back_if(plain | upper, LV.st.by_read, [&](const Tgt *U, const DepthTgt *UD, int kind) {
             if (kind == 0 && U == S) return true;  // sampled directly
@@ -4181,7 +4438,7 @@ bool batch(const LiveBatch &b) {
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
         w[24] = 0xFFFFFFFFu;
         w[40] = looks[i].alpha_out ? 1u : 0u;
-        w[41] = fed[i] ? 3u : 0u;  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory
+        w[41] = fed[i] ? 3u : 0u;  // sample src_tex, or memory past its edge
     }
     const std::uint32_t run_first = static_cast<std::uint32_t>(LV.runs.size());
     Run cur;
@@ -4219,9 +4476,14 @@ bool batch(const LiveBatch &b) {
         const std::size_t need = vbase + static_cast<std::size_t>(b.prim_count) * 6;
         if (need > LV.vertices.capacity()) LV.vertices.reserve(std::max(need, LV.vertices.capacity() * 2));
         LV.vertices.resize(need);
+        if (sc > 1u) {
+            if (need > LV.vbounds.capacity()) LV.vbounds.reserve(std::max(need, LV.vbounds.capacity() * 2));
+            LV.vbounds.resize(need);
+        }
     }
     Vtx *const vstart = LV.vertices.data();
     Vtx *vp = vstart + vbase;
+    VBounds *bp = sc > 1u ? LV.vbounds.data() + vbase : nullptr;
     struct Box {  // the scissor of a setup, cut to the picture
         std::uint32_t v[4];
         bool ok;
@@ -4300,9 +4562,28 @@ bool batch(const LiveBatch &b) {
             vp[1] = {f(r[6]), f(r[7]), static_cast<float>(std::clamp(z0 + f(r[25]), 0.0, zmax) * (1.0 / 16777216.0)), f(r[18]), f(r[19]), f(r[20]), r[13], si | ((fog3 & 0xFF00u) << 16)};
             vp[2] = {f(r[8]), f(r[9]), static_cast<float>(std::clamp(z0 + f(r[26]), 0.0, zmax) * (1.0 / 16777216.0)), f(r[21]), f(r[22]), f(r[23]), r[14], si | ((fog3 & 0xFF0000u) << 8)};
             vp += 3;
+            if (bp) {
+                VBounds vb = rect_tri_bounds(r, b.setups + static_cast<std::size_t>(r[0]) * kSetupWords);
+                if (r[1] & kUpscaledSource) vb.x |= kBoundsUpscaled;
+                bp[0] = bp[1] = bp[2] = vb;
+                bp += 3;
+            }
         } else {
-            const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
-            const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]);
+            float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
+            float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]);
+            const float q = f(r[20]);
+            VBounds vb{};
+            if (sc > 1u) {
+                SpriteScaled sp;
+                const std::uint32_t *sw = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+                if (sprite_scaled(r, sw, sc, true, sp)) {
+                    x0 = sp.x0, y0 = sp.y0, x1 = sp.x1, y1 = sp.y1;
+                    s0 = sp.s0, t0 = sp.t0, s1 = sp.s1, t1 = sp.t1;
+                    vb = sp.bounds;
+                } else {
+                    x1 = x0, y1 = y0;
+                }
+            }
             const float vz = static_cast<float>(std::clamp(static_cast<double>(r[24]), 0.0, zmax) * (1.0 / 16777216.0));
             const std::uint32_t col = r[13], sf = si | ((r[11] & 0xFF00u) << 16);
             vp[0] = {x0, y0, vz, s0, t0, q, col, sf};
@@ -4312,6 +4593,10 @@ bool batch(const LiveBatch &b) {
             vp[4] = {x1, y1, vz, s1, t1, q, col, sf};
             vp[5] = {x0, y1, vz, s0, t1, q, col, sf};
             vp += 6;
+            if (bp) {
+                bp[0] = bp[1] = bp[2] = bp[3] = bp[4] = bp[5] = vb;
+                bp += 6;
+            }
         }
         cur.vertices += n;
         ++cur.shapes;
@@ -4320,7 +4605,9 @@ bool batch(const LiveBatch &b) {
         run_last_i = i;
         if (!taken) feed_check(cur, cur_stamps, r, b.prim_count - i);
     }
-    LV.vertices.resize(static_cast<std::size_t>(vp - vstart));
+    const std::size_t vcount = static_cast<std::size_t>(vp - vstart);
+    LV.vertices.resize(vcount);
+    if (sc > 1u) LV.vbounds.resize(vcount);
     close();
     const std::uint32_t run_count = static_cast<std::uint32_t>(LV.runs.size()) - run_first;
     if (run_count) {
@@ -4367,7 +4654,12 @@ void live_position(std::uint32_t commands) { live::LV.at = commands; }
 int live_route(const std::uint32_t *s) {
     using namespace live;
     if (!LV.on) return 0;
-    if (!s[2] || s[2] * 64 > 4096) return 0;
+    if (!s[2] || (LV.ctx.scale == 1u && s[2] * 64 > 4096u)) return 0;
+    if (LV.ctx.scale > 1u && s[2] * 64 * LV.ctx.scale > LV.max_tex_dim) {
+        g_route_waits = false;
+        ++LV.st.refused["scaled target exceeds device texture limit"];
+        return 0;
+    }
     if (!g_pending.empty()) drain_pipelines();  // pipelines the worker finished
     const LookEntry &e = entry_of(s);
     const Look &l = e.look;
@@ -4528,8 +4820,9 @@ bool live_display(const LiveDisplay &d, const std::uint32_t *params, std::uint32
     for (std::uint32_t i = 0; i < count && i < 64; ++i) r[i] = params[i];
     LV.params.push_back(r);
     o.param = static_cast<std::uint32_t>(LV.params.size() - 1);
-    o.x = (d.width + 7) / 8;
-    o.y = (d.height + 7) / 8;
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
+    o.x = (d.width * sc + 7u) / 8u;
+    o.y = (d.height * sc + 7u) / 8u;
     best->used = ++LV.use;
     return true;
 }
@@ -4546,6 +4839,7 @@ void live_state_loaded() {
     LV.ops.clear();
     LV.cursor = 0;
     LV.vertices.clear();
+    LV.vbounds.clear();
     LV.setups.clear();
     LV.params.clear();
     LV.run_counts.clear();
@@ -4878,6 +5172,7 @@ void live_prepare() {
     };
     bool changed = !LV.group;
     changed |= grow(LV.vbuf, LV.vcap, LV.vertices.size() * sizeof(Vtx), static_cast<WGPUBufferUsage>(WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst));
+    if (LV.ctx.scale > 1u) grow(LV.bbuf, LV.bcap, LV.vbounds.size() * sizeof(VBounds), static_cast<WGPUBufferUsage>(WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst));
     changed |= grow(LV.sbuf, LV.scap, LV.setups.size() * 4, static_cast<WGPUBufferUsage>(WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst));
     changed |= grow(LV.pbuf, LV.pcap, LV.params.size() * 256, static_cast<WGPUBufferUsage>(WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst));
     if (changed) {
@@ -4910,7 +5205,9 @@ void live_prepare() {
                      static_cast<unsigned long long>(hash(LV.vertices.data(), vb)), static_cast<unsigned long long>(sb), static_cast<unsigned long long>(hash(LV.setups.data(), sb)),
                      static_cast<unsigned long long>(pb), static_cast<unsigned long long>(hash(LV.params.data(), pb)));
     }
-    if (g_memlog) memlog::S.upload_bytes += vb + sb + pb, memlog::S.sub_upload += vb + sb + pb;
+    const std::uint64_t bb = LV.ctx.scale > 1u ? LV.vbounds.size() * sizeof(VBounds) : 0;
+    if (g_memlog) memlog::S.upload_bytes += vb + bb + sb + pb, memlog::S.sub_upload += vb + bb + sb + pb;
+    if (bb) wgpuQueueWriteBuffer(c.queue, LV.bbuf, 0, LV.vbounds.data(), bb);
     if (!stage_write(vb, sb, pb)) {  // the old way (PS2_GPU_HW_STAGE=0, or a staging buffer could not be had): one queue write per kind
         if (vb) wgpuQueueWriteBuffer(c.queue, LV.vbuf, 0, LV.vertices.data(), vb);
         if (sb) wgpuQueueWriteBuffer(c.queue, LV.sbuf, 0, LV.setups.data(), sb);
@@ -5024,6 +5321,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         if (g_stage_p) wgpuCommandEncoderCopyBufferToBuffer(enc, from, g_stage_poff, LV.pbuf, 0, g_stage_p);
         g_stage_copy = false;
     }
+    const std::uint32_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
     const auto encode_draws = [&](WGPURenderPassEncoder rp, const LOp &first_op, WGPURenderPipeline init_pipe, const std::uint32_t *init_sc) {
         Gen &g = *first_op.g;
         const LOp *cur_op = &first_op;
@@ -5046,7 +5344,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
                 }
                 LV.st.runs += r.cuts.size();
                 if (std::memcmp(cur_sc, r.scissor, sizeof cur_sc) != 0) {
-                    wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
+                    wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0] * sc, r.scissor[1] * sc, r.scissor[2] * sc, r.scissor[3] * sc);
                     std::memcpy(cur_sc, r.scissor, sizeof cur_sc);
                 }
                 if (r.look.blend && (r.look.src == kConst || r.look.src == kInvConst || r.look.dst == kConst || r.look.dst == kInvConst) && cur_bc != r.look.constant) {
@@ -5134,9 +5432,10 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
                 rd.depthStencilAttachment = &depth;
                 WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
                 wgpuRenderPassEncoderSetVertexBuffer(rp, 0, LV.vbuf, 0, WGPU_WHOLE_SIZE);
+                if (sc > 1u) wgpuRenderPassEncoderSetVertexBuffer(rp, 1, LV.bbuf, 0, WGPU_WHOLE_SIZE);
                 wgpuRenderPassEncoderSetBindGroup(rp, 0, draw_op.src ? src_group_of(g, *draw_op.src) : render_group_of(g), 0, nullptr);
                 wgpuRenderPassEncoderSetPipeline(rp, LV.load_z_color);
-                wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0], op.rect[1], op.rect[2], op.rect[3]);
+                wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0] * sc, op.rect[1] * sc, op.rect[2] * sc, op.rect[3] * sc);
                 wgpuRenderPassEncoderDraw(rp, 3, 1, 0, op.param);
                 encode_draws(rp, draw_op, LV.load_z_color, op.rect);
                 wgpuRenderPassEncoderEnd(rp);
@@ -5152,7 +5451,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetPipeline(rp, LV.load_z);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, render_group_of(*op.g), 0, nullptr);
-            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0], op.rect[1], op.rect[2], op.rect[3]);
+            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0] * sc, op.rect[1] * sc, op.rect[2] * sc, op.rect[3] * sc);
             wgpuRenderPassEncoderDraw(rp, 3, 1, 0, op.param);
             wgpuRenderPassEncoderEnd(rp);
             wgpuRenderPassEncoderRelease(rp);
@@ -5162,10 +5461,10 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             close();
             WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
             from.texture = op.g->color;
-            from.origin = {op.rect[0], op.rect[1], 0};
+            from.origin = {op.rect[0] * sc, op.rect[1] * sc, 0};
             to.texture = op.g->shadow;
             to.origin = from.origin;
-            const WGPUExtent3D size = {op.rect[2], op.rect[3], 1};
+            const WGPUExtent3D size = {op.rect[2] * sc, op.rect[3] * sc, 1};
             wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &size);
             break;
         }
@@ -5186,6 +5485,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             rd.depthStencilAttachment = &depth;
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetVertexBuffer(rp, 0, LV.vbuf, 0, WGPU_WHOLE_SIZE);
+            if (sc > 1u) wgpuRenderPassEncoderSetVertexBuffer(rp, 1, LV.bbuf, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, op.src ? src_group_of(g, *op.src) : render_group_of(g), 0, nullptr);
             encode_draws(rp, op, nullptr, nullptr);
             wgpuRenderPassEncoderEnd(rp);
@@ -5266,6 +5566,7 @@ void live_submitted() {
     LV.ops.clear();
     LV.cursor = 0;
     LV.vertices.clear();
+    LV.vbounds.clear();
     LV.setups.clear();
     LV.params.clear();
     LV.run_counts.clear();
@@ -5389,12 +5690,14 @@ void memlog_report(void *instance, void *queue, std::uint64_t frame) {
 
 bool live_init(Context &ctx) {
     using namespace live;
-    if (ctx.scale != 1) {
-        std::fprintf(stderr, "[hw-live] needs the internal scale 1: the painter draws everything\n");
+    if (ctx.scale < 1 || ctx.scale > 4) {
+        std::fprintf(stderr, "[hw-live] unsupported internal scale %u: the painter draws everything\n", ctx.scale);
         return false;
     }
     LV.ctx = ctx;
     g_gpu.ctx = &LV.ctx;
+    read_scale_switches(ctx.scale);
+    if (ctx.scale > 1u) LV.max_tex_dim = max_texture_dim(ctx);
     g_dual = want_dual(ctx.device);
     pal::on = g_pal_refine = os::env("PS2_GPU_HW_PAL") != "0";
     pal::lazy = os::env("PS2_GPU_HW_PAL_LAZY") != "0";
@@ -5436,9 +5739,14 @@ bool live_init(Context &ctx) {
         ds.format = WGPUTextureFormat_Depth32Float;
         ds.depthWriteEnabled = WGPUOptionalBool_True;
         ds.depthCompare = WGPUCompareFunction_Always;
+        WGPUConstantEntry lzk = WGPU_CONSTANT_ENTRY_INIT;
+        lzk.key = sv("SCALE");
+        lzk.value = static_cast<double>(ctx.scale);
         WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
         fs.module = g_gpu.render_module;
         fs.entryPoint = sv("fs_load_z");
+        fs.constantCount = ctx.scale > 1u ? 1 : 0;
+        fs.constants = ctx.scale > 1u ? &lzk : nullptr;
         fs.targetCount = 0;
         WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
         d.layout = g_gpu.render_pl;
@@ -5504,7 +5812,7 @@ bool g_memlog = false;
 void read_switches() {}
 bool enabled() { return false; }
 bool match() { return false; }
-bool left_out(const std::uint32_t *, const std::uint32_t *) { return false; }
+bool left_out(const std::uint32_t *, const std::uint32_t *, std::uint32_t) { return false; }
 bool class_enabled() { return false; }
 int class_count() { return 0; }
 const char *class_name(int) { return ""; }

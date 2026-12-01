@@ -16,6 +16,15 @@ struct VIn {
     @location(4) si_fog: u32,
 }
 
+struct VInScaled {
+    @location(0) pos: vec2<f32>,
+    @location(1) z: f32,
+    @location(2) st: vec3<f32>,
+    @location(3) col: u32,
+    @location(4) si_fog: u32,
+    @location(5) bounds: vec2<u32>,
+}
+
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) col: vec4<f32>,
@@ -24,14 +33,26 @@ struct VOut {
     @location(3) @interpolate(flat) si: u32,
 }
 
+struct VOutScaled {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) col: vec4<f32>,
+    @location(1) st: vec3<f32>,
+    @location(2) fog: f32,
+    @location(3) @interpolate(flat) si: u32,
+    @location(4) @interpolate(flat) bounds: vec2<u32>,
+}
+
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
 @group(0) @binding(1) var<storage, read> decoded: array<u32>;
 @group(0) @binding(2) var<uniform> view: vec4<f32>;  // target width and height in pixels
-@group(0) @binding(3) var<storage, read> vram: array<u32>;  // graphics memory (the render passes never write it; scale 1 only)
+@group(0) @binding(3) var<storage, read> vram: array<u32>;  // graphics memory (the render passes never write it; word * SCALE * SCALE + k)
 @group(0) @binding(4) var<storage, read> tables: array<u32>;  // the swizzle tables of gs.wgsl
 @group(0) @binding(5) var<storage, read> clut: array<u32>;  // the palettes, 512 entries per slot
 @group(0) @binding(6) var src_tex: texture_2d<f32>;  // the picture another target holds, when a shape's texture IS that picture (setup word 41 bit 0)
 
+override SCALE: u32 = 1u;  // internal resolution scale (PS2_SCALE, 1..4)
+override SHARP: u32 = 0u;  // PS2_SHARP_2D: narrow bilinear blend on 1:1 2D sprites
+override EDGE_CLAMP: bool = true;  // PS2_SCALE_EDGES: clamp 2D-rect triangle UVs to covered native pixels when upscaled
 override ALPHA_ONLY: bool = false;  // the draw that writes only the alpha channel (raw alpha), for shapes that blend with their alpha as the factor
 override PROBE: u32 = 0u;  // PS2_GPU_HW_PROBE (measuring aid, wrong picture): 1 = nearest sampling only
 override DIRECT: bool = false;  // textures are read from graphics memory here instead of from `decoded`
@@ -61,6 +82,19 @@ fn vs(v: VIn) -> VOut {
     o.st = v.st;
     o.fog = f32(v.si_fog >> 24u);
     o.si = v.si_fog & 0xFFFFFFu;
+    return o;
+}
+
+@vertex
+fn vs_scaled(v: VInScaled) -> VOutScaled {
+    var o: VOutScaled;
+    let half_sub = 0.5 / f32(SCALE);
+    o.pos = vec4<f32>((v.pos.x + half_sub) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + half_sub) / view.y * 2.0, v.z, 1.0);
+    o.col = unpack(v.col);
+    o.st = v.st;
+    o.fog = f32(v.si_fog >> 24u);
+    o.si = v.si_fog & 0xFFFFFFu;
+    o.bounds = v.bounds;
     return o;
 }
 
@@ -148,14 +182,28 @@ fn axis_y(t: Tex, y: u32) -> Axis {
     return Axis((y & ((1u << phs) - 1u)) << pws, t.tf.base + (y >> phs) * t.tf.per_row * 8192u);
 }
 
-// the raw texel (palette index, 16-bit colour or 32-bit colour) at one position, no branches, so the four taps of a bilinear sample can be in flight together
-fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
+// the raw texel (palette index, 16-bit colour or 32-bit colour) at one position and subpixel k, no branches
+fn raw_axes_k(t: Tex, ax: Axis, ay: Axis, k: u32) -> u32 {
     let f = t.tf;
     let n = tables[f.table + ay.lo + ax.lo];
     let nbit = (f.bits >> 10u) & 1u;
     let a = ax.page + ay.page + (n >> nbit);
     let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
-    return (vram[(a & 0x3FFFFFu) >> 2u] >> shift) & f.mask;
+    let word = (a & 0x3FFFFFu) >> 2u;
+    return (vram[word * SCALE * SCALE + k] >> shift) & f.mask;
+}
+
+fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
+    return raw_axes_k(t, ax, ay, 0u);
+}
+
+fn wrap_sub(h: i32, size: i32, m: u32, mn: u32, mx: u32) -> vec2<u32> {
+    let n = i32(SCALE);
+    let rem = h % n;
+    let t = h / n - select(0, 1, rem < 0);
+    let r = u32(rem + select(0, n, rem < 0));
+    let wt = u32(wrap_coord(t, size, m, mn, mx));
+    return vec2<u32>(wt, r);
 }
 
 // A texel of a picture the card holds (hw.cpp: same base address, same width, a format whose texel can be rebuilt from the four channels). The channels are
@@ -187,6 +235,20 @@ fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
         return texel_axes(t, axis_x(t, x), axis_y(t, y));
     }
     return unpack(convert(t, target_raw(t, i32(x), i32(y))));
+}
+
+fn target_texel_sub(t: Tex, wx: vec2<u32>, wy: vec2<u32>, edge_mem: bool) -> vec4<f32> {
+    let sx = wx.x * SCALE + wx.y;
+    let sy = wy.x * SCALE + wy.y;
+    let d = textureDimensions(src_tex);
+    if (edge_mem && (wx.x >= d.x / SCALE || wy.x >= d.y / SCALE)) {
+        return unpack(convert(t, raw_axes_k(t, axis_x(t, wx.x), axis_y(t, wy.x), wy.y * SCALE + wx.y)));
+    }
+    return unpack(convert(t, target_raw(t, i32(sx), i32(sy))));
+}
+
+fn vram_texel_sub(t: Tex, wx: vec2<u32>, wy: vec2<u32>) -> vec4<f32> {
+    return unpack(convert(t, raw_axes_k(t, axis_x(t, wx.x), axis_y(t, wy.x), wy.y * SCALE + wx.y)));
 }
 
 fn texel_axes(t: Tex, ax: Axis, ay: Axis) -> vec4<f32> {
@@ -271,7 +333,23 @@ struct Shaded {
     awrite: f32,
 }
 
-fn shade(in: VOut) -> Shaded {
+fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
+    var st_dx = vec3<f32>(0.0);
+    var st_dy = vec3<f32>(0.0);
+    var col_dx = vec4<f32>(0.0);
+    var col_dy = vec4<f32>(0.0);
+    var fog_dx = 0.0;
+    var fog_dy = 0.0;
+    if (SCALE > 1u) {
+        st_dx = dpdx(in.st);
+        st_dy = dpdy(in.st);
+        if (EDGE_CLAMP) {
+            col_dx = dpdx(in.col);
+            col_dy = dpdy(in.col);
+            fog_dx = dpdx(in.fog);
+            fog_dy = dpdy(in.fog);
+        }
+    }
     if (DEPTH_ONLY && PROBE == 3u) {  // measuring aid (wrong picture): the depth draw does nothing, so what is left is the cost of the triangles themselves
         var none: Shaded;
         return none;
@@ -279,25 +357,75 @@ fn shade(in: VOut) -> Shaded {
     let b = in.si * STRIDE;
     let flags = setups[b];
     let modes = setups[b + 7u];
-    var r = i32(in.col.x + 0.001);
-    var g = i32(in.col.y + 0.001);
-    var bl = i32(in.col.z + 0.001);
-    var a = i32(in.col.w + 0.001);
+    var col = in.col;
+    var fog = in.fog;
+    var st = in.st;
+    var sub_x = 0u;
+    var sub_y = 0u;
+    var sub_k = 0u;
+    let sp_flags = bounds.y >> 28u;
+    if (SCALE > 1u && (flags & F_TME) != 0u && PROBE != 4u) {
+        let px_i = u32(in.pos.x);
+        let py_i = u32(in.pos.y);
+        let nat_x = i32(px_i / SCALE);
+        let nat_y = i32(py_i / SCALE);
+        sub_x = px_i % SCALE;
+        sub_y = py_i % SCALE;
+        sub_k = sub_y * SCALE + sub_x;
+        let mode = (bounds.x >> 28u) & 3u;
+        var dx_sub = select(0.0, -f32(sub_x), (sp_flags & 1u) != 0u);
+        var dy_sub = select(0.0, -f32(sub_y), (sp_flags & 2u) != 0u);
+        if (mode == 1u && EDGE_CLAMP) {
+            let bx_last = i32((bounds.x >> 14u) & 0x3FFFu) - 8192;
+            let by_last = i32((bounds.y >> 14u) & 0x3FFFu) - 8192;
+            dx_sub = select(0.0, -f32(sub_x), nat_x >= bx_last);
+            dy_sub = select(0.0, -f32(sub_y), nat_y >= by_last);
+            if (dx_sub != 0.0 || dy_sub != 0.0) {
+                col = col + dx_sub * col_dx + dy_sub * col_dy;
+                fog = fog + dx_sub * fog_dx + dy_sub * fog_dy;
+            }
+        } else if (mode == 2u) {
+            let ax = i32(bounds.x & 0x3FFFu) - 8192;
+            let bx_last = i32((bounds.x >> 14u) & 0x3FFFu) - 8192;
+            let ay = i32(bounds.y & 0x3FFFu) - 8192;
+            let by_last = i32((bounds.y >> 14u) & 0x3FFFu) - 8192;
+            let csub = 0.5 - 0.5 * f32(SCALE);
+            if ((sp_flags & 1u) == 0u) {
+                let sx_c = f32(sub_x) + csub;
+                if ((nat_x <= ax && sx_c < 0.0) || (nat_x >= bx_last && sx_c > 0.0)) {
+                    dx_sub = -sx_c;
+                }
+            }
+            if ((sp_flags & 2u) == 0u) {
+                let sy_c = f32(sub_y) + csub;
+                if ((nat_y <= ay && sy_c < 0.0) || (nat_y >= by_last && sy_c > 0.0)) {
+                    dy_sub = -sy_c;
+                }
+            }
+        }
+        if (dx_sub != 0.0 || dy_sub != 0.0) {
+            st = st + dx_sub * st_dx + dy_sub * st_dy;
+        }
+    }
+    var r = i32(col.x + 0.001);
+    var g = i32(col.y + 0.001);
+    var bl = i32(col.z + 0.001);
+    var a = i32(col.w + 0.001);
     if ((flags & F_TME) != 0u && PROBE != 4u) {  // PROBE 4 (wrong picture): no texture at all, the cost of the rest
         let tw = setups[b + 15u] & 0xFFu;
         let th = setups[b + 15u] >> 8u;
         var u: f32;
         var vv: f32;
         if ((flags & F_FST) != 0u) {
-            u = in.st.x / 16.0;
-            vv = in.st.y / 16.0;
+            u = st.x / 16.0;
+            vv = st.y / 16.0;
         } else {
-            var q = in.st.z;
+            var q = st.z;
             if (q == 0.0) {
                 q = 1.0;
             }
-            u = in.st.x / q * f32(1u << tw);
-            vv = in.st.y / q * f32(1u << th);
+            u = st.x / q * f32(1u << tw);
+            vv = st.y / q * f32(1u << th);
         }
         let dec = setups[b + 24u];
         let mu = (modes >> 24u) & 3u;
@@ -314,17 +442,63 @@ fn shade(in: VOut) -> Shaded {
         }
         let from_target = DIRECT && (setups[b + 41u] & 1u) != 0u;
         let edge_mem = (setups[b + 41u] & 2u) != 0u;
+        let rt_copy = SCALE > 1u && (sp_flags & 4u) != 0u;
+        let upscaled_src = SCALE > 1u && DIRECT && (bounds.x & (1u << 30u)) != 0u;
+        let sharp_2d = SHARP != 0u && SCALE > 1u && !upscaled_src && (sp_flags & 8u) != 0u;
         var t: vec4<f32>;
         if ((flags & F_BILINEAR) == 0u || PROBE == 1u) {
-            let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
-            let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
-            if (from_target) {
-                t = target_texel(tex, x, y, edge_mem);
-            } else if (DIRECT) {
-                t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
+            if (rt_copy) {
+                let wx = wrap_sub(i32(floor(u * f32(SCALE))), sw, mu, minu, maxu);
+                let wy = wrap_sub(i32(floor(vv * f32(SCALE))), sh, mv, minv, maxv);
+                if (from_target) {
+                    t = target_texel_sub(tex, wx, wy, edge_mem);
+                } else {
+                    t = vram_texel_sub(tex, wx, wy);
+                }
             } else {
-                t = unpack(decoded[dec + (y << tw) + x]);
+                let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
+                let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
+                if (from_target) {
+                    if (SCALE > 1u) {
+                        t = target_texel_sub(tex, vec2<u32>(x, sub_x), vec2<u32>(y, sub_y), edge_mem);
+                    } else {
+                        t = target_texel(tex, x, y, edge_mem);
+                    }
+                } else if (DIRECT) {
+                    t = unpack(convert(tex, raw_axes_k(tex, axis_x(tex, x), axis_y(tex, y), sub_k)));
+                } else {
+                    t = unpack(decoded[dec + (y << tw) + x]);
+                }
             }
+        } else if (upscaled_src) {
+            let uu = u * f32(SCALE) - 0.5;
+            let vf = vv * f32(SCALE) - 0.5;
+            let x0 = i32(floor(uu));
+            let y0 = i32(floor(vf));
+            let wxa = wrap_sub(x0, sw, mu, minu, maxu);
+            let wxb = wrap_sub(x0 + 1, sw, mu, minu, maxu);
+            let wya = wrap_sub(y0, sh, mv, minv, maxv);
+            let wyb = wrap_sub(y0 + 1, sh, mv, minv, maxv);
+            let fx = uu - f32(x0);
+            let fy = vf - f32(y0);
+            var t00: vec4<f32>;
+            var t10: vec4<f32>;
+            var t01: vec4<f32>;
+            var t11: vec4<f32>;
+            if (from_target) {
+                t00 = target_texel_sub(tex, wxa, wya, edge_mem);
+                t10 = target_texel_sub(tex, wxb, wya, edge_mem);
+                t01 = target_texel_sub(tex, wxa, wyb, edge_mem);
+                t11 = target_texel_sub(tex, wxb, wyb, edge_mem);
+            } else {
+                t00 = vram_texel_sub(tex, wxa, wya);
+                t10 = vram_texel_sub(tex, wxb, wya);
+                t01 = vram_texel_sub(tex, wxa, wyb);
+                t11 = vram_texel_sub(tex, wxb, wyb);
+            }
+            let top = mix(t00, t10, fx);
+            let bottom = mix(t01, t11, fx);
+            t = floor(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
         } else {
             let uu = u - 0.5;
             let vf = vv - 0.5;
@@ -334,23 +508,34 @@ fn shade(in: VOut) -> Shaded {
             let xb = u32(wrap_coord(x0 + 1, sw, mu, minu, maxu));
             let ya = u32(wrap_coord(y0, sh, mv, minv, maxv));
             let yb = u32(wrap_coord(y0 + 1, sh, mv, minv, maxv));
-            let fx = uu - f32(x0);
-            let fy = vf - f32(y0);
+            var fx = uu - f32(x0);
+            var fy = vf - f32(y0);
+            if (sharp_2d) {
+                fx = clamp((fx - 0.5) * f32(SCALE) * 0.5 * f32(SHARP) + 0.5, 0.0, 1.0);
+                fy = clamp((fy - 0.5) * f32(SCALE) * 0.5 * f32(SHARP) + 0.5, 0.0, 1.0);
+            }
             var t00: vec4<f32>;
             var t10: vec4<f32>;
             var t01: vec4<f32>;
             var t11: vec4<f32>;
             if (from_target) {
-                t00 = target_texel(tex, xa, ya, edge_mem);
-                t10 = target_texel(tex, xb, ya, edge_mem);
-                t01 = target_texel(tex, xa, yb, edge_mem);
-                t11 = target_texel(tex, xb, yb, edge_mem);
+                if (SCALE > 1u) {
+                    t00 = target_texel_sub(tex, vec2<u32>(xa, sub_x), vec2<u32>(ya, sub_y), edge_mem);
+                    t10 = target_texel_sub(tex, vec2<u32>(xb, sub_x), vec2<u32>(ya, sub_y), edge_mem);
+                    t01 = target_texel_sub(tex, vec2<u32>(xa, sub_x), vec2<u32>(yb, sub_y), edge_mem);
+                    t11 = target_texel_sub(tex, vec2<u32>(xb, sub_x), vec2<u32>(yb, sub_y), edge_mem);
+                } else {
+                    t00 = target_texel(tex, xa, ya, edge_mem);
+                    t10 = target_texel(tex, xb, ya, edge_mem);
+                    t01 = target_texel(tex, xa, yb, edge_mem);
+                    t11 = target_texel(tex, xb, yb, edge_mem);
+                }
             } else if (DIRECT) {
                 let axa = axis_x(tex, xa);
                 let axb = axis_x(tex, xb);
                 let aya = axis_y(tex, ya);
                 let ayb = axis_y(tex, yb);
-                let c = convert4(tex, vec4<u32>(raw_axes(tex, axa, aya), raw_axes(tex, axb, aya), raw_axes(tex, axa, ayb), raw_axes(tex, axb, ayb)));
+                let c = convert4(tex, vec4<u32>(raw_axes_k(tex, axa, aya, sub_k), raw_axes_k(tex, axb, aya, sub_k), raw_axes_k(tex, axa, ayb, sub_k), raw_axes_k(tex, axb, ayb, sub_k)));
                 t00 = unpack(c.x);
                 t10 = unpack(c.y);
                 t01 = unpack(c.z);
@@ -406,7 +591,7 @@ fn shade(in: VOut) -> Shaded {
         }
     }
     if ((flags & F_FGE) != 0u) {
-        let f = i32(in.fog + 0.001);
+        let f = i32(fog + 0.001);
         let fc = setups[b + 21u];
         r = (f * r + (255 - f) * i32(fc & 0xFFu)) >> 8u;
         g = (f * g + (255 - f) * i32((fc >> 8u) & 0xFFu)) >> 8u;
@@ -498,15 +683,24 @@ fn shade(in: VOut) -> Shaded {
     return s;
 }
 
-@fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
+fn frag_color(in: VOut, bounds: vec2<u32>) -> vec4<f32> {
     // the output alpha: the card's blend factor when the draw blends with the shape's alpha (the chip counts 0x80 as 1.0), else the alpha itself
-    let s = shade(in);
+    let s = shade(in, bounds);
     var out_a = s.alpha;
     if ((setups[in.si * STRIDE + 40u] & 1u) != 0u && !ALPHA_ONLY) {
         out_a = s.factor;
     }
     return vec4<f32>(s.rgb, out_a);
+}
+
+@fragment
+fn fs(in: VOut) -> @location(0) vec4<f32> {
+    return frag_color(in, vec2<u32>(0u));
+}
+
+@fragment
+fn fs_scaled(in: VOut, @location(4) @interpolate(flat) bounds: vec2<u32>) -> @location(0) vec4<f32> {
+    return frag_color(in, bounds);
 }
 
 //DUAL_BEGIN
@@ -518,13 +712,22 @@ struct DualOut {
     @location(0) @blend_src(1) f: vec4<f32>,
 }
 
-@fragment
-fn fs_dual(in: VOut) -> DualOut {
-    let s = shade(in);
+fn frag_dual(in: VOut, bounds: vec2<u32>) -> DualOut {
+    let s = shade(in, bounds);
     var o: DualOut;
     o.c = vec4<f32>(s.rgb, s.alpha);
     o.f = vec4<f32>(s.factor, s.factor, s.factor, s.awrite);
     return o;
+}
+
+@fragment
+fn fs_dual(in: VOut) -> DualOut {
+    return frag_dual(in, vec2<u32>(0u));
+}
+
+@fragment
+fn fs_dual_scaled(in: VOut, @location(4) @interpolate(flat) bounds: vec2<u32>) -> DualOut {
+    return frag_dual(in, bounds);
 }
 //DUAL_END
 
@@ -549,7 +752,10 @@ fn load_z_val(in: FullOut) -> f32 {
     let b = in.si * STRIDE;
     var t: Tex;
     t.tf = Fmt(setups[b + 35u], setups[b + 36u], setups[b + 37u], setups[b + 38u], setups[b + 39u]);
-    let raw = raw_axes(t, axis_x(t, u32(in.pos.x)), axis_y(t, u32(in.pos.y)));
+    let sx = u32(in.pos.x);
+    let sy = u32(in.pos.y);
+    let k = (sy % SCALE) * SCALE + (sx % SCALE);
+    let raw = raw_axes_k(t, axis_x(t, sx / SCALE), axis_y(t, sy / SCALE), k);
     return f32(raw & 0xFFFFFFu) / 16777216.0;
 }
 

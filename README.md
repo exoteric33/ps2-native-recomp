@@ -25,6 +25,8 @@ console a little differently, so many still stop at a black screen, crash, or pl
 When a game doesn't work, please send me a report (see [*Playtesters wanted*](#playtesters-wanted)): every report shows
 me what to fix next, and one fix often helps several games at once.
 
+Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp/issues/178) lists tasks anyone can pick up, speed work included.
+
 ## What it does
 
 - **Turns your disc into a PC game:** in the app, choose the disc image, press *Build*, then *Play*. You get a program of

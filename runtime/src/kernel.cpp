@@ -660,6 +660,8 @@ void reset() {
 
 std::uint32_t g_boot_argc = 0, g_boot_argv = 0;
 
+std::uint32_t boot_argv() { return g_boot_argv; }
+
 void start_main_thread(std::uint32_t entry, std::uint32_t gp, std::uint32_t argc, std::uint32_t argv) {
     g_boot_argc = argc;
     g_boot_argv = argv;
@@ -1118,7 +1120,31 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     switch (n) {
     case 0x02: hw::gs_set_crt(arg(c, 0), arg(c, 1), arg(c, 2)); ret(c, 0); break;
     case 0x04: halt("Exit"); break;
-    case 0x06: case 0x07: halt("program asked to run another executable"); break;
+    case 0x06: case 0x07: {
+        // LoadExecPS2(filename, argc, argv) and ExecPS2(entry, gp, argc, argv): the program ends and another starts.
+        // The strings are copied first: LoadExecPS2 clears user memory, and the new program's start-up clears its own.
+        const bool load = n == 0x06;
+        const std::uint32_t argc = std::min<std::uint32_t>(arg(c, load ? 1 : 2), 16u), argv = arg(c, load ? 2 : 3);
+        const auto text = [](std::uint32_t at) {
+            std::string s;
+            for (std::uint32_t k = 0; at && k < 256; ++k) {
+                const char ch = static_cast<char>(ld8(at + k));
+                if (!ch) break;
+                s += ch;
+            }
+            return s;
+        };
+        std::vector<std::string> args;
+        for (std::uint32_t i = 0; argv && i < argc; ++i) args.push_back(text(ld32(argv + 4 * i)));
+        if (load) {
+            std::string why;
+            const std::string path = text(arg(c, 0));
+            if (!exec_file(c, path, args, why)) halt("program asked to run another executable: " + why);
+        } else {
+            exec_entry(c, arg(c, 0), arg(c, 1), args);
+        }
+        break;
+    }
     case 0x10: add_handler(c, g_intc_handlers, false); break;
     case 0x11: remove_handler(c, g_intc_handlers, false); break;
     case 0x12: add_handler(c, g_dmac_handlers, true); break;

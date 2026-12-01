@@ -8,6 +8,7 @@
 #include "ps2/os.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -106,6 +107,24 @@ std::vector<Snr2Module> read_overlays(const std::string &dir) {
     return overlays;
 }
 
+// Programs the game starts with LoadExecPS2: the ELF files port.sh extracted from the disc into programs/ (and the
+// runner saved there while a person played), anywhere below `dir`. Each is named prog_ and its file name with every character that is not
+// a letter or digit made '_', the name the runner gives it (runtime/src/system.cpp, program_module_name). The same name twice is one program.
+std::vector<std::pair<std::string, std::filesystem::path>> read_programs(const std::string &dir) {
+    std::vector<std::pair<std::string, std::filesystem::path>> found;
+    std::error_code error;
+    for (auto it = std::filesystem::recursive_directory_iterator(ps2::os::path(dir), error); !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
+        if (!it->is_regular_file()) continue;
+        std::string name = ps2::os::utf8(it->path().filename());
+        for (char &ch : name) ch = std::isalnum(static_cast<unsigned char>(ch)) ? static_cast<char>(std::toupper(static_cast<unsigned char>(ch))) : '_';
+        name = "prog_" + name;
+        if (std::any_of(found.begin(), found.end(), [&](const auto &f) { return f.first == name; })) continue;
+        found.emplace_back(name, it->path());
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
 // One switched instruction per line: ADDRESS WORD COND_ADDRESS VALUE, all hex; '#' starts a comment.
 std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
     std::ifstream in(ps2::os::path(path));
@@ -122,7 +141,7 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
 }
 
 int usage() {
-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--out dir] [--stats]\n");
+    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--programs dir] [--probes file] [--toggles file] [--out dir] [--stats]\n");
     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
@@ -200,7 +219,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir;
+    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir, programs_dir;
     bool stats = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -211,6 +230,7 @@ int main(int argc, char **argv) {
         else if (arg == "--toggles" && i + 1 < argc) toggles_path = argv[++i];
         else if (arg == "--modules" && i + 1 < argc) modules_dir = argv[++i];
         else if (arg == "--overlays" && i + 1 < argc) overlays_dir = argv[++i];
+        else if (arg == "--programs" && i + 1 < argc) programs_dir = argv[++i];
         else return usage();
     }
 
@@ -330,6 +350,45 @@ int main(int argc, char **argv) {
             std::printf("%zu distinct code window images of %zu captured, code %zu instructions (%zu KiB), %zu entry points called from the program\n",
                         std::count_if(overlays.begin(), overlays.end(), [&](const Snr2Module &o) { return representatives.count(o.name) != 0; }),
                         overlays.size(), overlay_code, overlay_code * 4 / 1024, called_entries);
+        }
+
+        // Programs the game starts (LoadExecPS2): each is translated whole, from its entry point, its symbols, what entries.txt knows of it
+        // under its name and the search of all its words, as a module at the fixed base it loads to. The runner switches the boot program's
+        // units off when it starts one, and the module serves while its check words (the first words of its functions) are in memory.
+        if (!programs_dir.empty() && std::filesystem::is_directory(ps2::os::path(programs_dir))) {
+            std::size_t program_code = 0, count = 0;
+            for (const auto &[name, path] : read_programs(programs_dir)) {
+                Image loaded;
+                try {
+                    loaded = Image::load(ps2::os::utf8(path));
+                } catch (const std::exception &error) {
+                    std::printf("program %s: not used (%s)\n", ps2::os::utf8(path.filename()).c_str(), error.what());
+                    continue;
+                }
+                std::uint32_t base = UINT32_MAX;
+                for (const Segment &segment : loaded.segments())
+                    if (segment.executable) base = std::min(base, segment.address & ~3u);
+                if (base == UINT32_MAX) continue;
+                images.push_back(std::move(loaded));
+                std::vector<std::uint32_t> seeds;
+                if (const auto it = entries.modules.find(name); it != entries.modules.end())
+                    for (const std::uint32_t entry : it->second) seeds.push_back(base + entry);
+                programs.push_back(analyse(images.back(), seeds, {}));
+                const Program &p = programs.back();
+                Snr2Module o;
+                o.base = p.base;
+                o.size = p.end - p.base;
+                o.name = name;
+                o.bytes.resize(o.size);
+                for (std::uint32_t at = 0; at + 4 <= o.size; at += 4)
+                    if (const auto word = images.back().word(p.base + at)) std::memcpy(o.bytes.data() + at, &*word, 4);
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> checks = entry_head_checks(o, p).hard;
+                program_code += code_size(p);
+                ++count;
+                translations.push_back({&images.back(), &programs.back(), nullptr, "m_" + name + "_", false, name, o.size, std::move(checks), true, p.base});
+                std::printf("program %s at 0x%08X: %zu functions, %zu check words\n", name.c_str(), p.base, p.functions.size(), translations.back().checks.size());
+            }
+            if (count) std::printf("%zu programs the game starts, code %zu instructions (%zu KiB)\n", count, program_code, program_code * 4 / 1024);
         }
 
         if (!out.empty()) {

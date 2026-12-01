@@ -195,6 +195,17 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
     for (const UnitInfo &u : g_units) g_index[(u.base - g_origin) / g_unit_size] = &u;
 }
 
+// The units serve the boot program's code without looking at memory. A program the game starts with LoadExecPS2 or ExecPS2 usually sits
+// at the same addresses, and the boot program's code would run in its place: kernel.cpp switches them off then, and on again when the
+// boot program itself runs again. Off, no pc has a unit, and modules, live translation or the interpreter serve it.
+void set_program_units(bool on) {
+    static std::vector<const UnitInfo *> parked;
+    if (!on && !g_index.empty()) parked.swap(g_index), g_index.clear();
+    else if (on && g_index.empty() && !parked.empty()) g_index.swap(parked);
+}
+
+bool program_units_on() { return !g_index.empty() || g_units.empty(); }
+
 void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_modules.assign(modules, modules + count);
     g_ranks.assign(count, 0);

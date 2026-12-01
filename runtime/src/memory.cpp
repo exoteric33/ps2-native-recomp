@@ -314,6 +314,11 @@ inline T load_fast(std::uint32_t a) {
     const std::uint32_t p = physical(a);
     if (const std::uint8_t *host = ram_mirror(p)) {
         ++hw::g_slow_seq;
+        // A read through an uncached mirror is how a game looks at memory the IOP writes: what a SIF transfer delivers is read
+        // there, past the cache. The IOP runs behind the EE and catches up a slice at a time, so until now everything it wrote in
+        // a slice landed together and late; a loop that polls two transfers one after the other could find the second one done
+        // and the first one not. So the IOP is brought up to date before such a read (sync_iop_for_read: not when it is close).
+        if ((a >> 29) == 1) sync_iop_for_read();
         return load<T>(host);
     }
     if constexpr (sizeof(T) >= 4) {

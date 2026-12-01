@@ -68,6 +68,8 @@ struct State {
     std::unordered_set<std::uint64_t> seen;
     std::unordered_map<std::uint64_t, std::uint32_t> calls;  // interpreted calls of programs waiting to be built
     std::size_t chunk = 24;      // programs in one library at most: the busiest go first, so a scene gets fast soon
+    std::size_t first_chunk = 2;  // the first library of a run is small: it is linked before a short run ends, and the next run loads it
+    bool first_taken = false;
     bool with_targets = false;
     bool stopping = false;
     bool worker = false;
@@ -221,7 +223,8 @@ void worker() {
                 const auto ca = g->calls.find(a.key), cb = g->calls.find(b.key);
                 return (ca == g->calls.end() ? 0u : ca->second) > (cb == g->calls.end() ? 0u : cb->second);
             });
-            const std::size_t take = std::min(g->pending.size(), g->chunk);
+            const std::size_t take = std::min(g->pending.size(), g->first_taken ? g->chunk : std::min(g->chunk, g->first_chunk));
+            g->first_taken = true;
             batch.assign(std::make_move_iterator(g->pending.begin()), std::make_move_iterator(g->pending.begin() + static_cast<std::ptrdiff_t>(take)));
             g->pending.erase(g->pending.begin(), g->pending.begin() + static_cast<std::ptrdiff_t>(take));
             for (const Pending &p : batch) g->calls.erase(p.key);
@@ -272,6 +275,7 @@ void start(const std::string &cache) {
     else g->jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency() / 4, 1, 3);
     if (const std::string v = ps2::os::env("PS2_VU_LIVE_DELAY_MS"); !v.empty()) g->delay_ms = std::atoi(v.c_str());
     if (const std::string v = ps2::os::env("PS2_VU_LIVE_CHUNK"); !v.empty()) g->chunk = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 4096);
+    if (const std::string v = ps2::os::env("PS2_VU_LIVE_FIRST_CHUNK"); !v.empty()) g->first_chunk = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 4096);
     g->with_targets = ps2::os::env("PS2_VU_LIVE_TARGETS") == "1";
     lb::use_environment();  // PS2_VU_LIVE_PRIORITY and PS2_VU_LIVE_STARVE_S, see docs/vu-live.md
 

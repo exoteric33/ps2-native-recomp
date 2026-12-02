@@ -107,6 +107,11 @@ struct Event {
 
 std::uint64_t g_base = 0;
 std::int64_t g_given = 0;
+// The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 100 to 400; 100 = the console). The budget counts
+// guest cycles; now() moves on by (cycles given - budget left) * 100 / speed, so at 200 the EE does twice the work per
+// vblank (a game that drops frames because its frame takes longer than the console allows, e.g. a 60 fps patch, keeps up).
+// Everything else (vblank, timers, DMA, IOP, sound) keeps the console's timing. 100 is the console exactly.
+std::int64_t g_ee_speed = 100;
 std::vector<Event> g_events;
 std::atomic<bool> g_halted{false};  // set by the window thread when it is closed, read by the emulation thread (and the vector unit loops)
 std::string g_halt_reason;
@@ -470,7 +475,7 @@ void load_context(Cpu &c, const ThreadContext &t) {
     c.fcr31 = t.fcr31;
 }
 
-std::uint64_t now() { return g_base + static_cast<std::uint64_t>(g_given - g_cpu.budget); }
+std::uint64_t now() { return g_base + static_cast<std::uint64_t>((g_given - g_cpu.budget) * 100 / g_ee_speed); }
 
 std::uint64_t rtc_seconds() {
     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
@@ -481,8 +486,8 @@ std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 62
 
 void set_budget(Cpu &c, std::int64_t cycles) {
     g_base = now();
-    g_given = cycles;
-    c.budget = static_cast<std::int32_t>(cycles);
+    g_given = cycles * g_ee_speed / 100;
+    c.budget = static_cast<std::int32_t>(g_given);
 }
 
 void schedule(int event, std::uint64_t at, std::function<void()> action) {
@@ -821,6 +826,19 @@ void request_iop_sync() {
 
 // The picture pace (ps2/pace.hpp): PS2_PACE (a window run sets it from the game's keys.ini, PS2_PACE_FROM names the
 // file) wins over the built-in list of serials. A replay takes it from the recording instead (quick_keys.inc).
+static void setup_ee_speed() {
+    const std::string setting = os::env("PS2_EE_SPEED");
+    if (setting.empty()) return;
+    char *end = nullptr;
+    const long v = std::strtol(setting.c_str(), &end, 10);
+    if (!end || *end || v < 100 || v > 400) {
+        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 100 to 400: ignored\n", setting.c_str());
+        return;
+    }
+    g_ee_speed = v;
+    std::fprintf(stderr, "[ee] speed %ld %% of the console's clock (PS2_EE_SPEED)\n", v);
+}
+
 static void setup_pace() {
     const std::string serial = pace::serial_of(g_options.program_path);
     if (const std::string setting = os::env("PS2_PACE"); !setting.empty()) {
@@ -1060,6 +1078,7 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     store<std::uint32_t>(g_ram + argv + 4 * guest_args.size(), 0);
     kernel::start_main_thread(entry, 0, static_cast<std::uint32_t>(guest_args.size()), argv);
     setup_pace();
+    setup_ee_speed();
     apply_patches(true);
     schedule(hw::kEventVblank, frame_cycles(), vblank);
 }

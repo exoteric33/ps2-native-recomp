@@ -285,8 +285,12 @@ else
 fi
 
 echo "== [5/6] vector unit programs"
-if compgen -G "$game/vu1/*.bin" > /dev/null || compgen -G "$game/vu0/*.bin" > /dev/null; then
-  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" | tail -1
+# VU1 programs the boot ELF carries in its overlay table, compiled before the game first runs them (scripts/vu1_elf.py, #183).
+"${py[@]}" -I "$here/vu1_elf.py" "$elf" "$game/vu1-elf"
+vu1_elf=()
+! compgen -G "$game/vu1-elf/*.bin" > /dev/null || vu1_elf=(--vu1-dir "$game/vu1-elf")
+if compgen -G "$game/vu1/*.bin" > /dev/null || compgen -G "$game/vu0/*.bin" > /dev/null || [ ${#vu1_elf[@]} -gt 0 ]; then
+  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" "${vu1_elf[@]}" | tail -1
 else
   # vurecomp replaces the old files itself; with nothing recorded it never runs, so programs of an earlier run would stay in the build.
   rm -f "$generated"/vu1_*.cpp

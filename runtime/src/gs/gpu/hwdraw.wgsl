@@ -34,7 +34,7 @@ struct VOut {
 }
 
 struct VOutScaled {
-    @builtin(position) pos: vec4<f32>,
+    @invariant @builtin(position) pos: vec4<f32>,  // identical edges in the colour, alpha and depth pipelines
     @location(0) col: vec4<f32>,
     @location(1) st: vec3<f32>,
     @location(2) fog: f32,
@@ -698,9 +698,24 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     return frag_color(in, vec2<u32>(0u));
 }
 
+fn clip_sprite(pos: vec2<f32>, bounds: vec2<u32>) {
+    if ((bounds.x & (2u << 28u)) == 0u) {
+        return;
+    }
+    // A sprite owns whole native pixels even when the rasterizer does not resolve edge ties like the chip.
+    let x = i32(u32(pos.x) / SCALE) + 8192;
+    let y = i32(u32(pos.y) / SCALE) + 8192;
+    if (x < i32(bounds.x & 0x3FFFu) || x > i32((bounds.x >> 14u) & 0x3FFFu) ||
+        y < i32(bounds.y & 0x3FFFu) || y > i32((bounds.y >> 14u) & 0x3FFFu)) {
+        discard;
+    }
+}
+
 @fragment
 fn fs_scaled(in: VOut, @location(4) @interpolate(flat) bounds: vec2<u32>) -> @location(0) vec4<f32> {
-    return frag_color(in, bounds);
+    let c = frag_color(in, bounds);
+    clip_sprite(in.pos.xy, bounds);
+    return c;
 }
 
 //DUAL_BEGIN
@@ -727,7 +742,9 @@ fn fs_dual(in: VOut) -> DualOut {
 
 @fragment
 fn fs_dual_scaled(in: VOut, @location(4) @interpolate(flat) bounds: vec2<u32>) -> DualOut {
-    return frag_dual(in, bounds);
+    let o = frag_dual(in, bounds);
+    clip_sprite(in.pos.xy, bounds);
+    return o;
 }
 //DUAL_END
 

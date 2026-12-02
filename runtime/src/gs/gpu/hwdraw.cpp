@@ -39,6 +39,7 @@
 // PS2_GPU_HW_BLEND_SHADER=0 (disable shader blends), PS2_GPU_HW_BLEND_DST=0 (disable the added destination blends), PS2_GPU_HW_DUAL=0 (no dual-source
 // blending), PS2_GPU_HW_ASYNC=0 (build a pipeline on first use and wait for it, instead of in the background), PS2_GPU_HW_PAL=0 (no palette
 // record), PS2_GPU_HW_PAL_LAZY=0 (eager alpha scans and the old palette bookkeeping), PS2_GPU_HW_LIVE=0 (no live drawing; only the replay benchmark),
+// PS2_GPU_HW_SCALED_CHECK=margin (use wider edge margins and depth ranges for the scaled check),
 // PS2_GPU_STAT=1 (hwstat.cpp: counts what the game draws, no drawing change). The replay benchmark is
 // PS2_GPU_BENCH=<vblank>,<reps> together with PS2_GPU_HW=1 (replays one captured frame on the painter and on the card path and prints the times).
 //
@@ -52,6 +53,7 @@
 #include "ps2/os.hpp"
 #include "../gs.hpp"
 #include "hwcache.hpp"
+#include "hwdraw_check.hpp"
 
 #include <webgpu/wgpu.h>
 
@@ -508,8 +510,8 @@ struct Vtx {
 };
 static_assert(sizeof(Vtx) == 32);
 
-// Per-vertex native-pixel bounds for SCALE > 1 edge clamping (slot 1, only allocated/bound when SCALE > 1).
-// x: ax (14b) | bx_last (14b) | mode (2b: 0 none, 1 2D-rect triangle, 2 sprite).
+// Per-vertex native-pixel bounds for SCALE > 1 (slot 1), used for UV clamping and sprite coverage.
+// x: ax (14b) | bx_last (14b) | mode (2b: 0 none, 1 2D-rect triangle, 2 sprite with UV clamp, 3 sprite without UV clamp).
 // y: ay (14b) | by_last (14b) | snap_x | snap_y | rt_copy | sharp_sprite.
 // Bounds are biased by 8192; x bit 30 carries the per-shape upscaled-source flag.
 struct VBounds {
@@ -815,6 +817,28 @@ Stamp stamp_of(const std::uint32_t *r) {
     return t;
 }
 
+using scaled_check::sprite_box;
+
+// A job uses one stamp format throughout, picked by the scale and the check mode.
+union CheckStamp {
+    Stamp native;
+    scaled_check::MarginShape margin;
+    scaled_check::FineShape fine;
+};
+
+static_assert(sizeof(CheckStamp) == sizeof(Stamp));
+bool g_scaled_margin = false;
+
+CheckStamp scaled_check_stamp(const std::uint32_t *r, const std::uint32_t *s, int sc, int w, int h) {
+    if (g_scaled_margin) return {.margin = scaled_check::margin_stamp_of(r, s, sc, w, h)};
+    return {.fine = scaled_check::fine_stamp_of(r, s, sc, w, h)};
+}
+
+void scaled_run_cuts(const std::vector<CheckStamp> &shapes, std::uint32_t ztest, std::vector<std::uint32_t> &cuts) {
+    if (g_scaled_margin) scaled_check::margin_cuts(shapes.size(), [&](std::size_t k) -> const auto & { return shapes[k].margin; }, ztest, g_indep_depth, cuts);
+    else scaled_check::fine_cuts(shapes.size(), [&](std::size_t k) -> const auto & { return shapes[k].fine; }, ztest, g_indep_depth, cuts);
+}
+
 // Internal resolution scale (PS2_SCALE, 1..4), 2D sharpening (PS2_SHARP_2D, 0..2), and 2D edge clamp (PS2_SCALE_EDGES).
 std::uint32_t g_live_scale = 1;
 std::uint32_t g_sharp_2d = 1;
@@ -822,6 +846,7 @@ bool g_edge_clamp = true;
 
 void read_scale_switches(std::uint32_t scale) {
     g_live_scale = scale;
+    g_scaled_margin = scale > 1u && os::env("PS2_GPU_HW_SCALED_CHECK") == "margin";
     g_sharp_2d = 1;
     if (const char *sharp = std::getenv("PS2_SHARP_2D"))
         g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
@@ -834,12 +859,11 @@ bool stamp_scalar(const Stamp &t, std::uint32_t zt, std::uint32_t serial, int ox
     const std::uint32_t incl = t.incl;
     const int kind = static_cast<int>(t.kind);
     const bool sloped = kind == 0 && (dz1 != 0.0f || dz2 != 0.0f);
-    const bool scaled = g_live_scale > 1u;
     for (int y = t.miny; y <= t.maxy; ++y) {
         const std::size_t row = static_cast<std::size_t>(y - oy) * stride;
         for (int x = t.minx; x <= t.maxx; ++x) {
             float zp = z0;
-            if (kind == 0 && !scaled) {
+            if (kind == 0) {
                 const float px = static_cast<float>(x), py = static_cast<float>(y);
                 const float w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv;
                 const float w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv;
@@ -850,9 +874,7 @@ bool stamp_scalar(const Stamp &t, std::uint32_t zt, std::uint32_t serial, int ox
             const std::size_t at = row + static_cast<std::size_t>(x - ox);
             std::uint32_t &st = g_stampw[at];
             if ((st >> 1) == serial) {
-                // At scale, a shared native pixel may contain covered samples at different depths.
-                // Cut on bounding-box overlap so the split draws still see the previous shape's depth.
-                if (scaled || !g_indep_depth) return false;
+                if (!g_indep_depth) return false;
                 ++g_ov_pixels;
                 if (zp == g_stampz[at]) ++g_tie_pixels;
                 else if (zp < g_stampz[at]) ++g_behind_pixels;
@@ -1112,7 +1134,7 @@ std::uint64_t g_heavy_batches = 0, g_heavy_shapes = 0, g_checked_runs = 0, g_che
 // It runs when the run closes, on the window thread, or on a helper (PS2_HW_CHECK_THREADS, default 2 with a window or PS2_THREADS=1, 0 with PS2_ONE_THREAD=1); the draw is encoded at the end of
 // the frame, which waits for it (collect). The answer is the same wherever it runs.
 struct CheckJob {
-    std::vector<Stamp> shapes;  // filled by the window thread before the job is pushed to the pool
+    std::vector<CheckStamp> shapes;  // filled by the window thread before the job is pushed to the pool
     std::uint32_t limit = 0, ztest = 0;
     std::atomic<bool> claimed{false};
     std::atomic<bool> done{false};
@@ -1121,9 +1143,14 @@ struct CheckJob {
 
 void check_run(CheckJob &j) {
     const std::uint32_t n = static_cast<std::uint32_t>(j.shapes.size());
+    if (g_live_scale > 1u) {
+        scaled_run_cuts(j.shapes, j.ztest, j.cuts);
+        j.done.store(true, std::memory_order_release);
+        return;
+    }
     int cminx = 2048, cminy = 2048, cmaxx = -1, cmaxy = -1;
     for (std::uint32_t k = 0; k < n; ++k) {
-        const Stamp &t = j.shapes[k];
+        const Stamp &t = j.shapes[k].native;
         if (t.minx > t.maxx || t.miny > t.maxy || t.maxx >= 2048 || t.maxy >= 2048) continue;
         cminx = std::min(cminx, t.minx), cminy = std::min(cminy, t.miny);
         cmaxx = std::max(cmaxx, t.maxx), cmaxy = std::max(cmaxy, t.maxy);
@@ -1136,13 +1163,11 @@ void check_run(CheckJob &j) {
         if (g_run_serial > (1u << 29)) std::fill(g_stampw.begin(), g_stampw.end(), 0u), g_run_serial = 0;  // the packed serial has 31 bits
         std::uint32_t serial = ++g_run_serial;
 #if defined(__AVX2__)
-        const bool wide = g_indep_depth && !g_stamp_scalar && g_live_scale <= 1u;
-#else
-        const bool wide = false;
+        const bool wide = g_indep_depth && !g_stamp_scalar;
 #endif
         int sx0 = 2048, sy0 = 2048, sx1 = -1, sy1 = -1;
         for (std::uint32_t k = 0; k < n; ++k) {
-            const Stamp &t = j.shapes[k];
+            const Stamp &t = j.shapes[k].native;
             if (t.minx > t.maxx || t.miny > t.maxy || t.maxx >= 2048 || t.maxy >= 2048) continue;
             const bool disjoint = t.maxx < sx0 || t.minx > sx1 || t.maxy < sy0 || t.miny > sy1;
             const auto stamp = [&](std::uint32_t sr, bool is_fresh) {
@@ -1214,7 +1239,7 @@ std::uint32_t g_check_chunk = 1024;
 bool g_merge_passes = true;  // PS2_GPU_HW_MERGE=0: one render pass per card batch
 
 // The check of the open run starts (at its first shape that cannot be proven independent) with the shapes seen so far; the others are added with add_check as they come.
-void start_chunk(Run &run, std::vector<Stamp> &buffered, std::uint32_t room, std::uint32_t first) {
+void start_chunk(Run &run, std::vector<CheckStamp> &buffered, std::uint32_t room, std::uint32_t first) {
     std::shared_ptr<CheckJob> j;
     if (!g_free_jobs.empty()) {
         j = std::move(g_free_jobs.back());
@@ -1242,16 +1267,18 @@ void close_chunk(Run &run) {
     run.done_jobs.push_back(std::move(run.job));
     run.job.reset();
 }
-void start_check(Run &run, std::vector<Stamp> &buffered, std::uint32_t room) { start_chunk(run, buffered, room, run.shapes - static_cast<std::uint32_t>(buffered.size())); }
+void start_check(Run &run, std::vector<CheckStamp> &buffered, std::uint32_t room) { start_chunk(run, buffered, room, run.shapes - static_cast<std::uint32_t>(buffered.size())); }
 // `room`: the shapes the batch still has after this one (the next chunk is not larger)
-void add_check(Run &run, const Stamp &t, std::uint32_t room) {
-    if (run.job->shapes.size() == run.job->limit) {  // the chunk is full: it goes to a helper and this shape starts the next one
+void add_check(Run &run, std::vector<CheckStamp> &buffered, const CheckStamp &t, std::uint32_t room) {
+    if (run.job && run.job->shapes.size() == run.job->limit) {
         close_chunk(run);
-        std::vector<Stamp> one(1, t);
-        start_chunk(run, one, room, run.shapes - 1);
-        return;
+        buffered.push_back(t);
+        start_chunk(run, buffered, room, run.shapes - 1);
+    } else if (run.job) run.job->shapes.push_back(t);
+    else {
+        buffered.push_back(t);
+        if (!(run.flat && run.look.ztest <= 1)) start_check(run, buffered, room);  // not flat any more: the check starts and runs beside the walk
     }
-    run.job->shapes.push_back(t);
 }
 void end_check(Run &run) { close_chunk(run); }
 
@@ -1296,7 +1323,7 @@ struct PreStream {
     PreRun cur;
     bool open = false;
     std::uint32_t told = 0, ordinal = 0;  // shapes told for the batch, and of those the ones the chip draws
-    std::vector<Stamp> buf;
+    std::vector<CheckStamp> buf;
 } PRE;
 
 void pre_close() {
@@ -1314,19 +1341,24 @@ int pre_look_id(const Look &l) {
     return static_cast<int>(g_pre_looks.size() - 1);
 }
 
+std::uint32_t page_rows(std::uint32_t psm) { return (psm == 2 || psm == 0x0A) ? 64 : 32; }
+
 // The check's part of one shape of a run, the same for the shapes of draw() and the shapes batch() walks itself. `room` = the size the next chunk may have.
-inline void feed_check(Run &run, std::vector<Stamp> &buffered, const std::uint32_t *r, std::uint32_t room) {
+inline void feed_check(Run &run, std::vector<CheckStamp> &buffered, const std::uint32_t *r, const std::uint32_t *s, std::uint32_t max_tex_dim, std::uint32_t room) {
     const Look &l = run.look;
     if (!(split_draws(l) && g_indep)) return;
     const float z = static_cast<float>(r[24]);  // the exact check is made when the run closes, and not at all for a flat run
     if (run.shapes == 1) run.flat_z = z;
     if (z != run.flat_z || ((r[1] & 3u) == 0 && (f(r[25]) != 0.0f || f(r[26]) != 0.0f))) run.flat = false;
     if (l.ztest != 0) {  // the test "always" never depends on an earlier shape
-        if (run.job) add_check(run, stamp_of(r), room);
-        else {
-            buffered.push_back(stamp_of(r));
-            if (!(run.flat && l.ztest <= 1)) start_check(run, buffered, room);  // not flat any more: the check starts and runs beside the walk
+        if (g_live_scale <= 1u) {
+            add_check(run, buffered, CheckStamp{.native = stamp_of(r)}, room);
+            return;
         }
+        // Lower bound on the height passed to vs_scaled, even before the batch has picked its render target.
+        const std::uint32_t rows = page_rows(s[3]), sc = g_live_scale;
+        const std::uint32_t w = s[2] * 64, h = std::min({(r[3] / 65536u + rows) & ~(rows - 1u), max_tex_dim / sc, 2048u});
+        add_check(run, buffered, scaled_check_stamp(r, s, static_cast<int>(sc), static_cast<int>(w), static_cast<int>(h)), room);
     }
 }
 
@@ -1392,9 +1424,8 @@ struct SpriteScaled {
     VBounds bounds;
 };
 bool sprite_scaled(const std::uint32_t *r, const std::uint32_t *s, std::uint32_t sc, bool direct_read, SpriteScaled &out) {
-    const float rx0 = f(r[4]), ry0 = f(r[5]), dx = f(r[6]), dy = f(r[7]), rx1 = rx0 + dx, ry1 = ry0 + dy;
-    const float ax = std::ceil(std::min(rx0, rx1)), bx = std::ceil(std::max(rx0, rx1));
-    const float ay = std::ceil(std::min(ry0, ry1)), by = std::ceil(std::max(ry0, ry1));
+    const float rx0 = f(r[4]), ry0 = f(r[5]), dx = f(r[6]), dy = f(r[7]);
+    const auto [ax, ay, bx, by] = sprite_box(r);
     if (ax >= bx || ay >= by) return false;
     const float rs0 = f(r[15]), rt0 = f(r[16]), rs1 = f(r[18]), rt1 = f(r[19]), q = f(r[20]);
     const bool tme = (s[0] & 2u) != 0u;
@@ -1429,7 +1460,7 @@ bool sprite_scaled(const std::uint32_t *r, const std::uint32_t *s, std::uint32_t
     out.t1 = dy != 0.0f ? rt0 + (rt1 - rt0) * ((by + oy - ry0) / dy) : rt0;
     const int iax = static_cast<int>(ax), ibx = static_cast<int>(bx);
     const int iay = static_cast<int>(ay), iby = static_cast<int>(by);
-    out.bounds = (!upscaled && (!snap_x || !snap_y)) ? pack_bounds(iax, std::max(iax, ibx - 1), iay, std::max(iay, iby - 1), 2u) : VBounds{};
+    out.bounds = pack_bounds(iax, ibx - 1, iay, iby - 1, !upscaled && (!snap_x || !snap_y) ? 2u : 3u);
     out.bounds.y |= (snap_x ? (1u << 28) : 0u) | (snap_y ? (1u << 29) : 0u) | (rt_cp ? (1u << 30) : 0u) | (sharp_sp ? (1u << 31) : 0u);
     if (upscaled) out.bounds.x |= kBoundsUpscaled;
     return true;
@@ -1842,11 +1873,16 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
         // shapes
         const Target &tg = P.targets[batch_target[bi]];
         Run cur;
+        std::vector<CheckStamp> scaled_stamps;
         bool open = false;
         const auto close = [&] {
             if (open) {
                 if (split_draws(cur.look) && g_indep) {  // exact only when the run is independent; otherwise it is drawn shape by shape (the painter's job in the finished design)
-                    if (cur.flat && cur.look.ztest <= 1) cur.cuts.clear();  // flat depth with GEQUAL or ALWAYS: independent as it is
+                    if (ctx.scale > 1u) {
+                        scaled_run_cuts(scaled_stamps, cur.look.ztest, cur.cuts);
+                        scaled_stamps.clear();
+                        cur.overlap = !cur.cuts.empty();
+                    } else if (cur.flat && cur.look.ztest <= 1) cur.cuts.clear();  // flat depth with GEQUAL or ALWAYS: independent as it is
                     cur.exact_order = g_indep_exact && cur.overlap && !cur.cuts.empty();
                     if (!g_indep_exact) P.segments += cur.cuts.size() + 1;
                     ++P.two_runs;
@@ -1974,8 +2010,12 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
             cur.counts.push_back(static_cast<std::uint8_t>(n));
             cur.setups_of.push_back(r[0]);
             if (split_draws(l) && g_indep) {
-                if (!cur.serial) cur.serial = ++g_run_serial;
-                note_shape(cur, r, static_cast<int>(kind));
+                if (ctx.scale > 1u) {
+                    if (l.ztest != 0) scaled_stamps.push_back(scaled_check_stamp(r, s, static_cast<int>(ctx.scale), tg.w, tg.h));
+                } else {
+                    if (!cur.serial) cur.serial = ++g_run_serial;
+                    note_shape(cur, r, static_cast<int>(kind));
+                }
             }
             if (s[0] & 2u) {  // the texel range of the texture coordinates (the interpolated ratio s/q lies between the vertices' when q > 0)
                 BatchPlan::Used &u = bp[bi].used[r[0]];
@@ -3741,8 +3781,6 @@ void retire_depth(DepthTgt &d) {
 }
 
 // The rows the picture of a target needs: this batch's, rounded up to a page, or the tallest seen for this address in the last 600 frames.
-std::uint32_t page_rows(std::uint32_t psm) { return (psm == 2 || psm == 0x0A) ? 64 : 32; }
-
 void ensure_gen(Tgt &t, int need_h, std::uint64_t frame) {
     const int w = static_cast<int>(t.fbw * 64);
     const std::uint32_t sc = std::max<std::uint32_t>(1u, LV.ctx.scale);
@@ -4443,7 +4481,7 @@ bool batch(const LiveBatch &b) {
     const std::uint32_t run_first = static_cast<std::uint32_t>(LV.runs.size());
     Run cur;
     bool open = false;
-    std::vector<Stamp> cur_stamps;  // the shapes of the open run that need the independence check, in order
+    std::vector<CheckStamp> cur_stamps;  // the shapes of the open run that need the independence check, in order
     PreRun *taken = nullptr;  // the pre-run (started by draw()) the open run took its check from
     std::uint32_t drawn = 0, run_first_i = 0, run_last_i = 0;  // shapes the chip draws so far, and the batch indexes of the first and last shape of the open run
     const auto close = [&] {
@@ -4456,7 +4494,8 @@ bool batch(const LiveBatch &b) {
                     const std::uint32_t *rk = b.prims + static_cast<std::size_t>(k) * kPrimWords;
                     if (looks[rk[0]].skip) continue;
                     ++cur.shapes;
-                    feed_check(cur, cur_stamps, rk, run_last_i - k + 1);
+                    const std::uint32_t *sk = b.setups + static_cast<std::size_t>(rk[0]) * kSetupWords;
+                    feed_check(cur, cur_stamps, rk, sk, LV.max_tex_dim, run_last_i - k + 1);
                 }
                 cur.shapes = total;
             }
@@ -4603,7 +4642,10 @@ bool batch(const LiveBatch &b) {
         if (cur_need_counts) LV.run_counts.push_back(static_cast<std::uint8_t>(n));
         ++drawn;
         run_last_i = i;
-        if (!taken) feed_check(cur, cur_stamps, r, b.prim_count - i);
+        if (!taken) {
+            const std::uint32_t *sw = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+            feed_check(cur, cur_stamps, r, sw, LV.max_tex_dim, b.prim_count - i);
+        }
     }
     const std::size_t vcount = static_cast<std::size_t>(vp - vstart);
     LV.vertices.resize(vcount);
@@ -4726,7 +4768,7 @@ void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, 
     ++PRE.ordinal;
     ++PRE.cur.count;
     ++PRE.cur.run.shapes;
-    feed_check(PRE.cur.run, PRE.buf, rec, g_check_chunk);
+    feed_check(PRE.cur.run, PRE.buf, rec, setup, LV.max_tex_dim, g_check_chunk);
 }
 
 bool live_batch(const LiveBatch &b) {

@@ -12,9 +12,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -33,6 +35,14 @@ std::uint32_t entry();
 void interpret(int unit, std::uint32_t pc);
 // AOT VU0 checks for a host stop at the same interval as the reference loop.
 bool stopped();
+// The flag stopped() reads (ps2::halted(), set when the window is closed). Compiled VU1 programs read it every 256 rounds of their
+// loops as a plain load (vurecomp_gen.cpp, #177).
+extern const std::atomic<bool> *g_stop;
+// The way out of a compiled VU1 program after 1000000 rounds of its loops, or when the runner stops; the first says so with the
+// interpreter's line (vu_micro.cpp).
+inline void give_up(int unit, std::uint32_t address, std::uint32_t rounds) {
+    if (rounds >= 1000000u) std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", unit, address);
+}
 // A compiled VU0 program that calls subroutines (vurecomp_gen.cpp, vu0_calls): the key of the program that starts at `entry` in the VU0
 // code memory as it is now, and the way out when a call goes somewhere the program does not know (the registers and data memory are
 // already back as they were at the start; the whole program runs in the interpreter).
@@ -50,13 +60,14 @@ struct Program {
 void register_programs(const Program *programs, std::uint32_t count);
 
 // The functions of the runner that generated code calls. A library made while the game runs (runtime/src/vu_live.cpp) is not
-// linked to the runner: it gets these five in a table when it is loaded.
+// linked to the runner: it gets these five in a table when it is loaded, and the stop switch (g_stop).
 struct LiveHost {
     void (*interpret)(int unit, std::uint32_t pc);
     void (*kick)(int unit, std::uint32_t address);
     std::uint32_t (*top)();
     std::uint32_t (*itop)();
     std::uint32_t (*entry)();
+    const std::atomic<bool> *stop;
 };
 
 inline std::uint32_t lower_major(std::uint32_t lo) { return lo >> 25; }

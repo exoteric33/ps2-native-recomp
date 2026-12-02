@@ -515,6 +515,9 @@ void halt(const std::string &reason) {
 }
 
 bool halted() { return g_halted; }
+namespace vu {
+const std::atomic<bool> *g_stop = &g_halted;  // compiled VU1 loops read the flag itself (vu_ops.hpp)
+}
 const std::string &halt_reason() { return g_halt_reason; }
 
 bool request_state_operation(bool loading, const char *path, void (*complete)(bool, bool)) {

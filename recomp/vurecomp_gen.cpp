@@ -625,6 +625,7 @@ std::string local_vi(std::string o) {
     if (!sync.empty()) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
         replace_all(o, "r.tpc = ", sync + "r.tpc = ");
+        replace_all(o, "vu::give_up(", sync + "vu::give_up(");
     }
     return o;
 }
@@ -1053,7 +1054,25 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // games every call starts so).
     std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
                     (moved ? std::format("    const std::uint32_t sh = (vu::entry() - {}u) & {}u;\n    (void)sh;\n", p.entry & kMask, kMask) : std::string());
-    if (p.unit == 0) o += "    std::uint32_t steps = 0;\n";
+    // A VU1 program that never reaches its E bit (bad data, a wrong loop count) gives up after a limit as the interpreter does
+    // (vu_micro.cpp), instead of running on the vector-unit thread for ever (#177). The pairs stand in the function in address order
+    // and every other way from one to the next goes forward, so a loop needs a taken branch to its own pair or an earlier one: only
+    // those count (`back`), and a program without one pays nothing. Each round is at least two pairs (the branch and its delay
+    // slot), so 1000000 rounds are more instructions than the interpreter's 1000000 steps: a program that ends in the interpreter
+    // ends here as before. The count is looked at every 256 rounds, where the runner's stop switch also lets a closed window end
+    // the run. It is read as the flag itself (vu::g_stop, the one vu::stopped() reads): a call there, after which the loop goes on,
+    // would make the compiler keep every vector register the loop holds safe across it. Both go to one way out per program
+    // (give_up), which writes the registers back like every other way out and flushes the lanes of the site that came (`site`).
+    const auto back = [&](std::uint32_t pc) {
+        const std::uint32_t prev = (pc - 8u) & kMask;
+        return p.unit == 1 && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch && (lowers[prev].target & kMask) <= pc;
+    };
+    bool any_back = false;
+    for (std::uint32_t pc : pcs) any_back = any_back || back(pc);
+    if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
+    // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
+    std::vector<std::string> give_up_flush;
+    if (any_back && lazy) o += "    unsigned site = 0;\n    (void)site;\n";
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
@@ -1167,7 +1186,18 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const std::string tpc = pl.branch ? std::format("pend ? {} : {}", addr(pl.target & kMask), after) : pl.jump ? "pendj ? jpc : " + after : after;
                 o += std::format("    if (ending) {{ {}r.tpc = {}; return; }}\n", leave(pc), tpc);
             }
-            if (pl.branch) o += std::format("    if (pend) {{ pend = false; {}{}goto {}; }}\n", meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+            if (pl.branch) {
+                std::string count;
+                if (back(pc)) {
+                    std::string to = "goto give_up;";
+                    if (const std::string f = leave(pc); !f.empty()) {
+                        to = std::format("site = {}u; goto give_up;", give_up_flush.size());
+                        give_up_flush.push_back(f);
+                    }
+                    count = std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
+                }
+                o += std::format("    if (pend) {{ pend = false; {}{}{}goto {}; }}\n", count, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+            }
             if (pl.jump && dyn) {
                 // a call or a return (vu0_calls above): the targets this function knows, else the whole program in the interpreter
                 o += "    if (pendj) {\n        pendj = false;\n        switch (jpc) {\n";
@@ -1185,6 +1215,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         else if (const std::string e = meet(pc, next) + edge(next); !e.empty()) o += "    " + e + "\n";
     }
     if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
+    if (any_back) {
+        o += "give_up:\n";
+        if (!give_up_flush.empty()) {
+            o += "    switch (site) {\n";
+            for (std::size_t i = 0; i < give_up_flush.size(); ++i) o += std::format("    case {}u: {}break;\n", i, give_up_flush[i]);
+            o += "    default: break;\n    }\n";
+        }
+        o += std::format("    vu::give_up(1, {}, steps);\n    return;\n", addr(p.entry & kMask));
+    }
     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
     // A FlagPipeV program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is called
     // through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
@@ -1194,10 +1233,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         // outside the program) leaves the MAC and status in the registers
         replace_all(o, "vu::interpret(", "fl.finish(r); vu::interpret(");
         replace_all(o, "r.tpc = ", "fl.finish(r); r.tpc = ");
+        replace_all(o, "vu::give_up(", "fl.finish(r); vu::give_up(");
     }
     if (any_q) {
         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+        replace_all(o, "vu::give_up(", "fl.flush_q(r); vu::give_up(");
     }
     if (p.unit == 0) {
         replace_all(o, "qword(mem,", "qword<255u>(mem,");
@@ -1249,7 +1290,8 @@ namespace ps2::vurecomp {
 // 19: VU0 programs that poll the EE in a branch to themselves are built to park there and go on at the CTC2 (#152).
 // 20: the float arithmetic of VU0 programs on four lanes at once (vu::v4), lane by lane with fp:: when a lane is marked.
 // 21: VU0 flag sites nothing reads keep only their sticky status bits; live ones work the flags out from the vector.
-const char *const kGeneratorVersion = "vurecomp 21";
+// 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
+const char *const kGeneratorVersion = "vurecomp 22";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
@@ -1392,6 +1434,7 @@ ps2::vu::LiveHost g_host;
 }}
 
 namespace ps2::vu {{
+const std::atomic<bool> *g_stop = nullptr;  // host->stop, set below
 void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
 void kick(int unit, std::uint32_t address) {{ g_host.kick(unit, address); }}
 std::uint32_t top() {{ return g_host.top(); }}
@@ -1403,6 +1446,7 @@ PS2_LIVE_EXPORT std::uint64_t ps2_vu_live_stamp() {{ return 0x{:016X}ull; }}
 
 PS2_LIVE_EXPORT const ps2::vu::Program *ps2_vu_live_init(const ps2::vu::LiveHost *host, std::uint32_t *count) {{
     g_host = *host;
+    ps2::vu::g_stop = host->stop;
     *count = {}u;
     return gen::kVuPrograms;
 }}

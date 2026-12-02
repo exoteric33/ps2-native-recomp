@@ -127,3 +127,39 @@ jobs:
           path: games/_autotests/
           if-no-files-found: ignore
           retention-days: 3
+
+  web:
+    # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop
+    # compiling unnoticed again. No game, no tests: building ps2runtime is the check.
+    name: web-ps2runtime
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Cache the Emscripten SDK
+        uses: actions/cache@v4
+        with:
+          path: tools/emsdk
+          key: emsdk-${{ runner.os }}-${{ hashFiles('scripts/setup.sh') }}
+
+      - name: Emscripten SDK (the version scripts/setup.sh pins)
+        run: |
+          version=$(sed -n 's/^EMSDK_VERSION="\(.*\)"$/\1/p' scripts/setup.sh)
+          echo "emsdk $version"
+          [ -d tools/emsdk/.git ] || git clone https://github.com/emscripten-core/emsdk.git tools/emsdk
+          tools/emsdk/emsdk install "$version"
+          tools/emsdk/emsdk activate "$version"
+
+      - name: Runtime (Emscripten)
+        run: |
+          source tools/emsdk/emsdk_env.sh
+          emcc --version | head -n 1
+          emcmake cmake -S . -B build/web-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          ninja -C build/web-ci ps2runtime

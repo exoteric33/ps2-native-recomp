@@ -824,8 +824,6 @@ void request_iop_sync() {
     if (g_cpu.budget > 64) set_budget(g_cpu, 64);
 }
 
-// The picture pace (ps2/pace.hpp): PS2_PACE (a window run sets it from the game's keys.ini, PS2_PACE_FROM names the
-// file) wins over the built-in list of serials. A replay takes it from the recording instead (quick_keys.inc).
 static void setup_ee_speed() {
     const std::string setting = os::env("PS2_EE_SPEED");
     if (setting.empty()) return;
@@ -839,6 +837,8 @@ static void setup_ee_speed() {
     std::fprintf(stderr, "[ee] speed %ld %% of the console's clock (PS2_EE_SPEED)\n", v);
 }
 
+// The picture pace (ps2/pace.hpp): PS2_PACE (a window run sets it from the game's keys.ini, PS2_PACE_FROM names the
+// file) wins over the built-in list of serials. A replay takes it from the recording instead (quick_keys.inc).
 static void setup_pace() {
     const std::string serial = pace::serial_of(g_options.program_path);
     if (const std::string setting = os::env("PS2_PACE"); !setting.empty()) {

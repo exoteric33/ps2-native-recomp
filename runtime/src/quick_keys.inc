@@ -901,8 +901,11 @@ void report(bool emergency) {
             inputs_card = with_suffix(g_rec.path, ".ps2");  // the recording's own card copy, if it has one (header line "card file")
         }
     }
-    const std::string log = g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n");
-    const std::string info = report_info(emergency, dir, has_state, has_card, has_picture, state.size());
+    // The home folder shows as "~" in the text files of the report (ps2/hide_home.hpp): a report is posted in public,
+    // and the paths in it would name the player. The log copy has it already; the paths of info.txt and the recording's header do not.
+    const std::string log = os::hide_home(g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n"));
+    const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, state.size()));
+    if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));  // only the report's copy: the recording itself keeps the real paths
     worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card]() {
         std::string why;
         bool ok = write_whole(dir / "info.txt", info.data(), info.size(), why);

@@ -1,6 +1,7 @@
 // The parts of ps2/os.hpp that need the system's own headers, kept out of the header so that every file that includes it does
 // not get windows.h too.
 #include "ps2/os.hpp"
+#include "ps2/hide_home.hpp"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -106,6 +107,34 @@ void FileLock::release() {
     ::close(static_cast<int>(handle_));
 #endif
     handle_ = -1;
+}
+
+const HomeNames &home_names() {
+    static const HomeNames names = [] {
+        HomeNames h;
+        if (env("PS2_LOG_FULL_PATHS") == "1") return h;  // for local debugging: the logs keep the real paths
+#ifdef _WIN32
+        h.windows = true;
+        const std::string home = env("USERPROFILE");
+        if (!add_home(h, home, true)) return h;
+        // the same folder in its 8.3 short form (C:\Users\JOHNSM~1), which some tools print
+        wchar_t short_name[520];
+        const std::wstring wide = path(home).wstring();
+        const DWORD got = GetShortPathNameW(wide.c_str(), short_name, 520);
+        if (got > 0 && got < 520) add_home(h, utf8(std::filesystem::path(short_name)), true);
+        // and as Git Bash writes it (/c/Users/<name>), for what port.sh and the shell scripts print
+        if (home.size() > 2 && home[1] == ':') {
+            std::string bash = "/";
+            bash += static_cast<char>(home[0] >= 'A' && home[0] <= 'Z' ? home[0] - 'A' + 'a' : home[0]);
+            bash += home.substr(2);
+            add_home(h, bash, true);
+        }
+#else
+        add_home(h, env("HOME"), false);
+#endif
+        return h;
+    }();
+    return names;
 }
 
 }

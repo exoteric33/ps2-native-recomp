@@ -24,10 +24,45 @@ $GamesDir = Join-Path $Root 'games'
 $AppTitle = 'PS2 Native Recomp'
 $ToolsDownloadMb = 312   # portable.ps1 (284 MB) + wgpu-native (15 MB) + SDL2 (14 MB), see docs\portable.md
 
+# The player's home folder shows as "~" in the app's logs (app.log, build.log, pack.log and the build log on screen): players post
+# them in public, and C:\Users\<name>\... names them. The rules are those of the runner (runtime\include\ps2\hide_home.hpp):
+# the folder, its 8.3 short form and its Git Bash form (/c/Users/<name>), without case, \ and / alike, and only
+# where the folder stands on its own (C:\Users\al is not C:\Users\alice, D:\x\C:\Users\al is not inside it). A home folder shorter
+# than 3 characters is never replaced. PS2_LOG_FULL_PATHS=1 keeps the real paths, for local debugging.
+function New-HomePattern {
+    if ($env:PS2_LOG_FULL_PATHS -eq '1') { return $null }
+    $homes = New-Object 'Collections.Generic.List[string]'
+    $profileDir = [string]$env:USERPROFILE
+    $add = {
+        param([string]$h)
+        $h = $h.TrimEnd('\', '/')
+        if ($h.Length -lt 3 -or $h -match '^[A-Za-z]:$' -or $h -notmatch '[\\/]') { return }
+        if (-not $homes.Contains($h)) { $homes.Add($h) }
+    }
+    & $add $profileDir
+    if ($homes.Count -eq 0) { return $null }
+    try { & $add ((New-Object -ComObject Scripting.FileSystemObject).GetFolder($profileDir).ShortPath) } catch { }
+    if ($profileDir -match '^([A-Za-z]):(.*)$') { & $add ('/' + $Matches[1].ToLowerInvariant() + $Matches[2]) }
+    $parts = @($homes | Sort-Object Length -Descending | ForEach-Object {
+        (($_ -split '[\\/]') | ForEach-Object { [Text.RegularExpressions.Regex]::Escape($_) }) -join '[\\/]'
+    })
+    $name = '[\w.~$\\/-]'    # what may not stand right before the folder (a part of a name or a slash)
+    $after = '[^\w.~$\\/-]'  # what ends the name after it, besides a slash, the end, and a full stop followed by one of these
+    $pattern = '(?<!' + $name + ')(?:' + ($parts -join '|') + ')(?=[\\/]|\z|' + $after + '|\.(?:\z|' + $after + '))'
+    return New-Object Text.RegularExpressions.Regex($pattern, [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+}
+$HomePattern = $null
+try { $HomePattern = New-HomePattern } catch { }
+
+function Hide-Home([string]$text) {
+    if ($null -eq $HomePattern -or [string]::IsNullOrEmpty($text)) { return $text }
+    return $HomePattern.Replace($text, '~')
+}
+
 function Write-AppLog([string]$text) {
     try {
         New-Item -ItemType Directory -Force -Path $GamesDir | Out-Null
-        Add-Content -LiteralPath (Join-Path $GamesDir 'app.log') -Value ('{0:s} {1}' -f (Get-Date), $text) -Encoding UTF8
+        Add-Content -LiteralPath (Join-Path $GamesDir 'app.log') -Value ('{0:s} {1}' -f (Get-Date), (Hide-Home $text)) -Encoding UTF8
     } catch { }
 }
 
@@ -2042,7 +2077,7 @@ function Add-LogLine($b, [string]$line) { $b.Pending.Add($line) }
 
 function Flush-Log($b) {
     if ($b.Pending.Count -eq 0) { return }
-    $text = ($b.Pending -join "`r`n") + "`r`n"
+    $text = Hide-Home (($b.Pending -join "`r`n") + "`r`n")   # whole lines only, so a home folder is never cut in two
     $b.Pending.Clear()
     try { [IO.File]::AppendAllText($b.LogFile, $text, (New-Object Text.UTF8Encoding($false))) } catch { }
     if ($U.log.TextLength -gt 200000) { $U.log.Text = $U.log.Text.Substring($U.log.TextLength - 100000) }   # the file keeps everything

@@ -2,6 +2,7 @@
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
+#include "ps2/hide_home.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "ps2/ee_live.hpp"
@@ -228,6 +229,7 @@ public:
 #endif
         read_fd_ = fds[0];
         write_fd_ = fds[1];
+        homes_ = &ps2::os::home_names();  // read now, before a crash handler may need it (it must not allocate)
         active_ = true;
         thread_ = std::thread([this] { pump(); });
         if (!file_) std::fprintf(stderr, "[log] no log file could be made in %s or in the temporary folder: this log is not written to disk\n", ps2::os::utf8(folder).c_str());
@@ -238,10 +240,13 @@ public:
 
     // Like flush(), and when the copy thread has not got to the line in time (it is slow or stuck, for example while a virus scanner
     // holds the file), `last` is appended to the log file from here, so a crash line is in the file even then. Used by the crash handlers.
-    void flush_or_write(int wait_ms, const char *last, std::size_t size) {
+    // `last` is changed: the home folder in it becomes "~", as in the rest of the log.
+    void flush_or_write(int wait_ms, char *last, std::size_t size) {
         if (!active_) return;
         if (flush(wait_ms)) return;
         if (path_.empty() || !size) return;
+        char before = 0;
+        size = ps2::os::hide_home(last, size, *homes_, true, before).out;
 #ifdef _WIN32
         const HANDLE h = CreateFileW(ps2::os::path(path_).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
@@ -336,17 +341,37 @@ private:
 #else
             const ssize_t n = read(read_fd_, buffer, sizeof buffer);
 #endif
-            if (n <= 0) return;
+            if (n <= 0) {
+                take({}, true);
+                return;
+            }
             std::string_view chunk(buffer, static_cast<std::size_t>(n));
             for (;;) {
                 const std::size_t at = chunk.find(kMarker);
                 const std::string_view part = at == std::string_view::npos ? chunk : chunk.substr(0, at);
-                if (!part.empty()) record(part);
+                if (!part.empty()) take(part, false);
                 if (at == std::string_view::npos) break;
                 chunk.remove_prefix(at + sizeof kMarker - 1);
+                take({}, true);  // everything written before the flush is out, also an end held back by take()
                 ++seen_;
             }
         }
+    }
+
+    // The player's home folder becomes "~" in everything the copy passes on, writes to the file and keeps in memory (the F9 report
+    // takes its log from there): a log is posted in public, and C:\Users\<name>\... names the player (ps2/hide_home.hpp).
+    // The pipe may cut a home folder in two, so an end of a piece that may still become one is held back until
+    // the next piece decides it, or until a flush or the end of the pipe (`final`). A plain search, no regex: this runs for every piece.
+    void take(std::string_view part, bool final) {
+        if (held_.empty() && (!homes_ || homes_->count == 0)) {
+            if (!part.empty()) record(part);
+            return;
+        }
+        held_.append(part);
+        if (held_.empty()) return;
+        const ps2::os::Hidden r = ps2::os::hide_home(held_.data(), held_.size(), *homes_, final, prev_);
+        if (r.out) record(std::string_view(held_.data(), r.out));
+        held_.erase(0, r.used);
     }
 
     void record(std::string_view part) {
@@ -375,6 +400,9 @@ private:
     int read_fd_ = -1, write_fd_ = -1, saved_ = -1, err_fd_ = 2;
     std::FILE *file_ = nullptr;
     std::string path_;
+    const ps2::os::HomeNames *homes_ = nullptr;
+    std::string held_;  // the end of the last piece, held back by take()
+    char prev_ = 0;     // the last character take() looked at
     std::thread thread_;
     std::mutex m_;
     std::atomic<std::uint64_t> sent_{0}, seen_{0};

@@ -19,6 +19,7 @@
 #include "load_stats.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
+#include "ps2/hide_home.hpp"
 #include "ps2/os.hpp"
 #include "ps2/pace.hpp"
 #include "ps2/state.hpp"

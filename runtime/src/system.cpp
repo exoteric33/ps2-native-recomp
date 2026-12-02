@@ -154,7 +154,17 @@ void refill(Cpu &c) {
     set_budget(c, slice);
 }
 
-std::uint64_t frame_cycles() { return kEeClock / (g_options.pal ? 50u : 60u); }
+// The EE cycles from the start of field `field` (the count of V-blanks before it) to the next V-blank. PAL is 50 fields a second;
+// every other mode (NTSC, the progressive and HD ones) is 60000/1001, 59.94, as on the console: a field is kEeClock * 1001 / 60000 =
+// 4,920,115.2 cycles, and the fifth left over is carried, so every fifth field is a cycle longer and five fields are exactly
+// 24,600,576 cycles. At 60 the pictures ran 0.1 % ahead of the sound the SPU2 makes at 48000 Hz of IOP time, and a film whose
+// pictures a game counts in fields drifted against its own sound stream by about a millisecond a second.
+std::uint64_t frame_cycles(std::uint64_t field) {
+    if (g_options.pal) return kEeClock / 50u;
+    constexpr std::uint64_t num = kEeClock * 1001u, den = 60000u;
+    const std::uint64_t phase = field % 5u;  // num * 5 / den is whole, so the pattern repeats every five fields
+    return (phase + 1u) * num / den - phase * num / den;
+}
 
 void dump_frame() {
     std::vector<std::uint32_t> rgba;
@@ -434,7 +444,7 @@ void vblank() {
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
     if (quick::vblank_tick()) g_state_request = true;  // F5, F8 or F9 was pressed: served at the same safe point
-    schedule(hw::kEventVblank, now() + frame_cycles(), vblank);
+    schedule(hw::kEventVblank, now() + frame_cycles(g_frames), vblank);
 }
 
 void idle(Cpu &c) {
@@ -483,7 +493,8 @@ std::uint64_t rtc_seconds() {
     return static_cast<std::uint64_t>(std::time(nullptr));
 }
 
-std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 625u : 525u); }
+// A line: 625 lines in two PAL fields, 525 in two NTSC ones (15,734 lines a second, the field rate above times 262.5)
+std::uint64_t hblank_cycles() { return g_options.pal ? kEeClock * 2u / (50u * 625u) : kEeClock * 1001u * 2u / (60000u * 525u); }
 
 void set_budget(Cpu &c, std::int64_t cycles) {
     g_base = now();
@@ -1095,7 +1106,7 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     setup_pace();
     setup_ee_speed();
     apply_patches(true);
-    schedule(hw::kEventVblank, frame_cycles(), vblank);
+    schedule(hw::kEventVblank, frame_cycles(g_frames), vblank);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

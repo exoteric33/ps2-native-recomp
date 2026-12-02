@@ -3306,7 +3306,11 @@ void run(Job &j) {
         cb.callback = query_mapped;
         wgpuBufferMapAsync(g_query_read, WGPUMapMode_Read, 0, 16, cb);
     }
+#ifdef __EMSCRIPTEN__
+    wgpuInstanceProcessEvents(g_instance);
+#else
     wgpuDevicePoll(g_device, false, nullptr);
+#endif
     if (j.view) {
         wgpuSurfacePresent(g_surface);
         wgpuTextureViewRelease(j.view);

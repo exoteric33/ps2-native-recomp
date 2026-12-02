@@ -817,7 +817,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     };
     t += "Problem report of ps2run (pressed F9 in the game window)\n\n";
     add("written:", stamp() + " (local time)");
-    const double fps_target = g_options.pal ? 50.0 : 60.0;
+    const double fps_target = g_options.pal ? 50.0 : 60000.0 / 1001.0;
     add("frame:", std::to_string(g_frames) + " (about " + minutes_text(static_cast<double>(g_frames) / fps_target) + " of game time)");
     add("time since start:", minutes_text(std::chrono::duration<double>(Clock::now() - g_started).count()));
     char speed[200];

@@ -31,7 +31,7 @@ constexpr std::uint32_t kCount = 0x00, kMode = 0x10, kComp = 0x20;
 constexpr std::uint32_t kCue = 0x80u, kZret = 0x40u, kCmpe = 0x100u, kOvfe = 0x200u, kEquf = 0x400u, kOvff = 0x800u;
 constexpr std::uint32_t kGate = 0x4u, kGats = 0x8u;
 constexpr unsigned kTimer0Bit = 1u << 9;
-constexpr std::uint64_t kFrame = 294912000u / 60u;  // one NTSC frame in EE cycles (system.cpp frame_cycles)
+constexpr std::uint64_t kFrame = 294912000u / 60u;  // about one NTSC frame in EE cycles (system.cpp frame_cycles: 59.94 a second)
 
 std::uint32_t reg(std::uint32_t r) { return hw::read32(kT0 + r); }
 void set(std::uint32_t r, std::uint32_t v) { hw::write32(kT0 + r, v); }

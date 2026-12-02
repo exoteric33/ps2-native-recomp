@@ -35,9 +35,18 @@ int main(int argc, char **argv) {
         argv = utf8_argv.data();
     }
 #endif
-    if ((argc != 3 && argc != 5) || (argc == 5 && std::string(argv[3]) != "--vu0-dir") ||
-        (argc == 3 && std::string(argv[1]) == "-")) {
-        std::fprintf(stderr, "usage: vurecomp <recorded VU1 dir | -> <out dir> [--vu0-dir <recorded VU0 dir>]\n");
+    // --vu1-dir: more VU1 programs, in the same form as recordings (port.sh: the candidates scripts/vu1_elf.py takes from the boot ELF)
+    std::string vu0_dir;
+    std::vector<std::string> vu1_dirs;
+    bool usage = argc < 3 || argc % 2 == 0;
+    for (int i = 3; i + 1 < argc && !usage; i += 2) {
+        const std::string option = argv[i];
+        if (option == "--vu0-dir" && vu0_dir.empty()) vu0_dir = argv[i + 1];
+        else if (option == "--vu1-dir") vu1_dirs.emplace_back(argv[i + 1]);
+        else usage = true;
+    }
+    if (usage || (std::string(argv[1]) == "-" && vu0_dir.empty() && vu1_dirs.empty())) {
+        std::fprintf(stderr, "usage: vurecomp <recorded VU1 dir | -> <out dir> [--vu0-dir <recorded VU0 dir>] [--vu1-dir <more VU1 programs>]...\n");
         return 1;
     }
     const fs::path out_dir = ps2::os::path(argv[2]);
@@ -86,7 +95,9 @@ int main(int argc, char **argv) {
         return true;
     };
     if (std::string(argv[1]) != "-" && !load(ps2::os::path(argv[1]), 1)) return 1;
-    if (argc == 5 && !load(ps2::os::path(argv[4]), 0)) return 1;
+    for (const std::string &dir : vu1_dirs)
+        if (!load(ps2::os::path(dir), 1)) return 1;
+    if (!vu0_dir.empty() && !load(ps2::os::path(vu0_dir), 0)) return 1;
     const ps2::vurecomp::Result result = ps2::vurecomp::generate_files(std::move(inputs), out_dir, 0);
     std::printf("%zu VU programs, %zu of them jump targets%s\n", result.programs, result.jump_targets, result.skipped ? ", the rest left to the interpreter" : "");
     return 0;

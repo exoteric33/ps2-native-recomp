@@ -218,6 +218,9 @@ std::uint32_t g_why_runs[kWhys] = {}, g_why_prims[kWhys] = {};
 // static initializer has run, so a switch read here at load time never saw the file (a tester's window run printed no batch line).
 bool g_batch_log = false;
 unsigned long long g_batch_log_frame = 0;  // >1: print every "drawn-under" end of that frame
+// PS2_BATCH_LOG: the first shape of the frame that ended a batch for each of these reasons, and the batch it met (what it is and where it reads,
+// draws and writes depth), so a log from a game we cannot run says which rule to look at.
+char g_cut_note[kWhys][320] = {};
 // PS2_GPU_WGPU_TIME=<frames>: the drawing thread's time inside each kind of wgpu call (wall clock, so the waits show as waits), and the
 // calls, per frame, printed every <frames> vblanks (default 300). Off: one predictable branch per call site.
 namespace wt {
@@ -548,15 +551,19 @@ std::vector<Range> g_batch_reads;
 // Gear Solid 3 expands 8-bit indices in place into 32-bit pixels, 7,168 sprites of 16 pixels per frame) touches the same pages as the sprites before it
 // and almost never the same words. The set is built when the first such sprite asks (from every shape of the batch, which must all be small sprites)
 // and then grows with each sprite that joins; state 2 means a shape the set cannot hold is in the batch, and then the old tests decide alone.
+// The depth words the sprites write are a set of their own (`zwritten`): a sprite that writes depth while it reads a texture lying in the depth
+// buffer's pages (an effect drawn in small sprites with the depth test on and its mask off, so every sprite also writes depth) touches the same
+// pages as the sprites before it, but only a word one of them wrote is a real overlap.
 struct Exact {
-    std::vector<std::uint64_t> written;
-    std::vector<std::uint32_t> dirty;  // the parts of `written` that are not zero, so a reset does not clear 128 KB
+    std::vector<std::uint64_t> written, zwritten;
+    std::vector<std::uint32_t> dirty, zdirty;  // the parts of `written` / `zwritten` that are not zero, so a reset does not clear 128 KB
     int state = 0;                     // 0 not built, 1 holds every shape of the batch, 2 cannot
     Range reads;                       // state 1: the range of bytes that the reads of the region-repeat sprites of the batch span (what their snapshot has to cover)
     bool reads_ok = true;              // false when one of those sprites cannot be listed: the snapshot then takes the whole texture
     Range pending;                     // the reads of the sprite exact_clear just allowed, until exact_follow has seen it appended
     bool pending_valid = false;
     std::uint32_t tests = 0, merged = 0, hazards = 0, refused = 0;  // PS2_BATCH_LOG: sprites asked, joined, kept out by a real overlap, kept out because no exact set could be made
+    std::uint32_t zhazards = 0;                                      // PS2_BATCH_LOG: of the real overlaps, those with a depth word the batch writes and no colour word
     std::uint64_t ns[2] = {};                                         // PS2_BATCH_LOG: processor time spent asking (exact_clear) and following (exact_follow)
 } g_exact;
 
@@ -578,9 +585,20 @@ ExactTimer::~ExactTimer() {
     }
 }
 
+void note_cut(Why why, const std::uint32_t *setup, std::uint32_t prim, int minx, int miny, int maxx, int maxy, std::size_t shapes, std::uint32_t bfbp, std::uint32_t bfpsm,
+              std::uint32_t bzbp, std::uint32_t bzpsm, bool bzwrite, int bx0, int by0, int bx1, int by1) {
+    if (!g_batch_log || g_cut_note[why][0]) return;
+    std::snprintf(g_cut_note[why], sizeof g_cut_note[why],
+                  "shape %u box %d,%d-%d,%d tex bp %u bw %u psm 0x%02X wrap %u/%u clamp 0x%08X/0x%08X | frame bp %u psm 0x%02X depth bp %u psm 0x%02X test %u mask %u | batch of %zu: frame bp %u psm 0x%02X depth bp %u psm 0x%02X writes depth %d box %d,%d-%d,%d",
+                  prim, minx, miny, maxx, maxy, setup[12], setup[13], setup[14], (setup[7] >> 24) & 3u, (setup[7] >> 26) & 3u, setup[18], setup[19], setup[1], setup[3], setup[5],
+                  setup[6], (setup[0] & 512u) ? 1u : 0u, (setup[0] & 32u) ? 1u : 0u, shapes, bfbp, bfpsm, bzbp, bzpsm, bzwrite ? 1 : 0, bx0, by0, bx1, by1);
+}
+
 void exact_reset() {
     for (const std::uint32_t i : g_exact.dirty) g_exact.written[i] = 0;
     g_exact.dirty.clear();
+    for (const std::uint32_t i : g_exact.zdirty) g_exact.zwritten[i] = 0;
+    g_exact.zdirty.clear();
     g_exact.state = 0;
     g_exact.reads = Range{};
     g_exact.reads_ok = true;
@@ -725,20 +743,29 @@ bool sprite_read_range(const std::uint32_t *rec, const std::uint32_t *setup, int
     return true;
 }
 
-// Adds the words a sprite of the batch writes in the frame (every pixel of its box). False when the shape is no sprite, is larger than kExactPixels, or the frame is not a
-// colour format. The depth buffer is not listed: a read that comes near it cuts the batch by pages (draw).
+// Adds the words a sprite of the batch writes in the frame (every pixel of its box), and when it writes depth (test on, mask off) the depth words of every
+// pixel of its box to `zwritten` (word_at with the depth format words: the addresses the draw program writes depth at; a pixel whose tests fail writes
+// nothing, so the set may hold more words, never fewer). False when the shape is no sprite, is larger than kExactPixels, or the frame is not a colour format.
 bool exact_add(const std::uint32_t *rec, const std::uint32_t *setup) {
     const std::uint32_t fpsm = setup[3];
     if ((rec[1] & kKindMask) != 1 || (fpsm != PSMCT32 && fpsm != PSMCT24 && fpsm != PSMCT16 && fpsm != PSMCT16S)) return false;
     const std::uint32_t x0 = rec[2] & 0xFFFFu, y0 = rec[2] >> 16, x1 = rec[3] & 0xFFFFu, y1 = rec[3] >> 16;
     if (x1 < x0 || y1 < y0 || static_cast<std::uint64_t>(x1 - x0 + 1) * (y1 - y0 + 1) > kExactPixels) return false;
     Exact &e = g_exact;
+    const bool zwrite = (setup[0] & 512u) && !(setup[0] & 32u);
+    if (zwrite && e.zwritten.empty()) e.zwritten.assign(kMemorySize / 4 / 64, 0);
     for (std::uint32_t y = y0; y <= y1; ++y)
         for (std::uint32_t x = x0; x <= x1; ++x) {
             const std::uint32_t word = word_at(setup + 30, x, y);
             std::uint64_t &part = e.written[word >> 6];
             if (!part) e.dirty.push_back(word >> 6);
             part |= 1ull << (word & 63u);
+            if (zwrite) {
+                const std::uint32_t zword = word_at(setup + 35, x, y);
+                std::uint64_t &zpart = e.zwritten[zword >> 6];
+                if (!zpart) e.zdirty.push_back(zword >> 6);
+                zpart |= 1ull << (zword & 63u);
+            }
         }
     return true;
 }
@@ -772,10 +799,10 @@ void exact_follow(const std::uint32_t *rec, const std::uint32_t *setup) {
     else exact_reads(rec, setup, known);
 }
 
-// True when the sprite about to join the batch (`rec` with its box, before it is appended) reads no word that a shape of the batch writes in the frame, so that every read of
-// the batch copy is also what the shapes in drawing order would have read; `reads` is the range of bytes its reads span. False means a word is shared, or "cannot say": the old
-// tests decide. (The depth buffer is judged by pages by the caller.)
-bool exact_clear(const std::uint32_t *rec, const std::uint32_t *setup, int minx, int miny, int maxx, int maxy, Range &reads) {
+// True when the sprite about to join the batch (`rec` with its box, before it is appended) reads no word that a shape of the batch writes in the frame, nor with `depth` a
+// depth word one writes, so that every read of the batch copy is also what the shapes in drawing order would have read; `reads` is the range of bytes its reads span. False
+// means a word is shared, or "cannot say": the old tests decide. (`depth` false: the caller knows the depth the batch writes cannot change what the sprite reads.)
+bool exact_clear(const std::uint32_t *rec, const std::uint32_t *setup, int minx, int miny, int maxx, int maxy, Range &reads, bool depth) {
     Exact &e = g_exact;
     const ExactTimer timer(0);
     ++e.tests;
@@ -796,18 +823,21 @@ bool exact_clear(const std::uint32_t *rec, const std::uint32_t *setup, int minx,
             else exact_reads(r, rs, false);
         }
     }
-    bool shared = false;
+    bool shared = false, zshared = false;
     std::uint32_t first = ~0u, last = 0;
+    const bool zcheck = depth && !e.zwritten.empty();
     if (e.state != 1 || !sprite_reads(rec, setup, minx, miny, maxx, maxy, [&](std::uint32_t word) {
             shared = shared || (e.written[word >> 6] >> (word & 63u)) & 1u;
+            zshared = zshared || (zcheck && ((e.zwritten[word >> 6] >> (word & 63u)) & 1u));
             first = std::min(first, word);
             last = std::max(last, word);
         })) {
         ++e.refused;
         return false;
     }
-    if (shared) {
+    if (shared || zshared) {
         ++e.hazards;
+        if (!shared) ++e.zhazards;
         return false;
     }
     reads = Range{};
@@ -4486,7 +4516,8 @@ bool drawn_under(const Batch &b, const int rect[4]) {
     return false;
 }
 
-// PS2_EXACT_SELFTEST=1 (any program will do, no disc: docs/mgs3.md, "Checking the word sets"): runs sprite_taps and exact_clear on random sprites in 32-bit colour against a
+// PS2_EXACT_SELFTEST=1 (any program will do, no disc): runs sprite_taps and exact_clear on random sprites in 32-bit colour (half the
+// rounds also writing a 32-bit depth buffer that lies over the texture's pages, its words from ps2::gs::address_z32) against a
 // look at every pixel, the way the draw program samples (the float arithmetic of shade_at with and without a fused multiply-add, every sub-sample of the pixel, every tap of
 // the bilinear filter, the wrap modes) and the addresses of ps2::gs::address32, which this code does not share. A sprite that the word sets let join although a pixel reads a word
 // an earlier sprite of the batch wrote, or a tap outside the range sprite_taps gives, is a failure; a sprite kept out without a shared word is only counted.
@@ -4530,8 +4561,15 @@ void exact_selftest() {
         bounds(wmt, th, minv, maxv);
         setup[18] = minu | (maxu << 16);
         setup[19] = minv | (maxv << 16);
+        const bool depth = rnd(2) != 0;
+        if (depth) {
+            setup[0] |= 512u;  // depth test on, mask off: every sprite writes depth
+            setup[5] = 32u * rnd(8);
+            setup[6] = PSMZ32;
+        }
         fmt_words(setup[14], setup[12], setup[13], setup + 25);
         fmt_words(setup[3], setup[1], setup[2], setup + 30);
+        fmt_words(setup[6], setup[5], setup[2], setup + 35);
         Batch &b = g_batch;
         b.setups.assign(setup, setup + kSetupWords);
         std::vector<std::uint32_t> written;
@@ -4611,7 +4649,7 @@ void exact_selftest() {
             ++sprites;
             if (!b.prims.empty()) {
                 Range span;
-                if (exact_clear(rec, setup, minx, miny, maxx, maxy, span)) {
+                if (exact_clear(rec, setup, minx, miny, maxx, maxy, span, depth)) {
                     ++joined;
                     if (hazard) {
                         ++failures;
@@ -4631,7 +4669,10 @@ void exact_selftest() {
             b.prims.append(rec, kPrimWords);
             exact_follow(rec, setup);
             for (int y = miny; y <= maxy; ++y)
-                for (int x = minx; x <= maxx; ++x) written.push_back(address32(setup[1], setup[2], static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)) / 4);
+                for (int x = minx; x <= maxx; ++x) {
+                    written.push_back(address32(setup[1], setup[2], static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)) / 4);
+                    if (depth) written.push_back(address_z32(setup[5], setup[2], static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)) / 4);
+                }
         }
     }
     reset_batch();
@@ -5257,9 +5298,13 @@ void draw(const State &st, const Vertex *v, int count) {
             const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
+            const auto note = [&](Why why) {
+                if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
+            };
             if (written(tex) && cache.mip_top) {
                 // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
                 g_why = kWhyTexel;
+                note(kWhyTexel);
                 emit_all();
             } else if (written(tex)) {
                 // The tests below are page and box tests. A sprite that reads the memory of the frame in another layout (indices of 8 bits read as the pixels of 32 bits, a
@@ -5267,11 +5312,13 @@ void draw(const State &st, const Vertex *v, int count) {
                 const bool exact_ok = prim == 6 && !shares_frame(setup, b);
                 const auto exact_join = [&]() {
                     Range reads;
-                    return exact_clear(rec, setup, minx, miny, maxx, maxy, reads) && !(b.zwrite && !z_untouched && reads.overlaps(b.z_range.lo, b.z_range.hi));
+                    // the depth words the batch writes are in the word sets too (exact_add): a sprite whose reads only share pages with them joins
+                    return exact_clear(rec, setup, minx, miny, maxx, maxy, reads, b.zwrite && !z_untouched);
                 };
                 if (!texel_rect(setup, v, count, prim, fst, rect)) {
                     if (!exact_ok || !exact_join()) {
                         g_why = kWhyTexel;
+                        note(kWhyTexel);
                         emit_all();
                     }
                 } else {
@@ -5285,7 +5332,7 @@ void draw(const State &st, const Vertex *v, int count) {
                     int taps[4] = {-1, -1, -1, -1};
                     if (frame && same && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps) && !drawn_under(b, taps)) frame = false;
                     const bool zhit = b.zwrite && !z_untouched && used.overlaps(b.z_range.lo, b.z_range.hi);
-                    if ((frame || zhit) && !(frame && !zhit && exact_ok && exact_join())) {
+                    if ((frame || zhit) && !(exact_ok && exact_join())) {
                         if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {
                             int hit = -1;
                             const std::size_t n = b.prims.size() / kPrimWords;
@@ -5298,6 +5345,7 @@ void draw(const State &st, const Vertex *v, int count) {
                                          setup[12], setup[14], setup[1], setup[3], same, cached, small, hit, hl & 0xFFFFu, hl >> 16, hh & 0xFFFFu, hh >> 16, b.zwrite);
                         }
                         g_why = frame ? (same ? kWhyUnder : kWhyOverlap) : kWhyZ;
+                        note(g_why);
                         emit_all();
                     }
                 }
@@ -5534,11 +5582,14 @@ void flush() {
             std::fprintf(stderr, "[batch] frame %llu: %u runs, %u shapes, ended by:", static_cast<unsigned long long>(frame_count()), runs, prims);
             for (int w = 0; w < kWhys; ++w)
                 if (g_why_runs[w]) std::fprintf(stderr, " %s %u (%u shapes)", kWhyName[w], g_why_runs[w], g_why_prims[w]);
-            std::fprintf(stderr, "; word test: %u asked, %u joined, %u real overlaps, %u not possible, processor time %.3f ms (asking %.3f, following %.3f)", g_exact.tests, g_exact.merged, g_exact.hazards, g_exact.refused, static_cast<double>(g_exact.ns[0] + g_exact.ns[1]) / 1e6, static_cast<double>(g_exact.ns[0]) / 1e6, static_cast<double>(g_exact.ns[1]) / 1e6);
+            std::fprintf(stderr, "; word test: %u asked, %u joined, %u real overlaps (%u in depth only), %u not possible, processor time %.3f ms (asking %.3f, following %.3f)", g_exact.tests, g_exact.merged, g_exact.hazards, g_exact.zhazards, g_exact.refused, static_cast<double>(g_exact.ns[0] + g_exact.ns[1]) / 1e6, static_cast<double>(g_exact.ns[0]) / 1e6, static_cast<double>(g_exact.ns[1]) / 1e6);
             std::fprintf(stderr, "\n");
+            for (int w = 0; w < kWhys; ++w)
+                if (g_cut_note[w][0]) std::fprintf(stderr, "[batch]   first %s end: %s\n", kWhyName[w], g_cut_note[w]);
         }
         for (int w = 0; w < kWhys; ++w) g_why_runs[w] = g_why_prims[w] = 0;
-        g_exact.tests = g_exact.merged = g_exact.hazards = g_exact.refused = 0;
+        for (int w = 0; w < kWhys; ++w) g_cut_note[w][0] = 0;
+        g_exact.tests = g_exact.merged = g_exact.hazards = g_exact.refused = g_exact.zhazards = 0;
         g_exact.ns[0] = g_exact.ns[1] = 0;
     }
     if (!g_bench.configured || g_bench.done) return;

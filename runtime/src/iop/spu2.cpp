@@ -19,6 +19,15 @@
 #include <string>
 #include <vector>
 
+#ifdef __SWITCH__
+#include <pthread.h>
+extern "C" std::uint32_t svcGetInfo(std::uint64_t *out, std::uint32_t id0, std::uint32_t handle, std::uint64_t id1);
+extern "C" std::uint32_t svcSetThreadCoreMask(std::uint32_t handle, std::int32_t core_id, std::uint32_t affinity_mask);
+extern "C" std::uint32_t svcSetThreadPriority(std::uint32_t handle, std::uint32_t prio);
+extern "C" std::uint32_t svcWaitForAddress(void *address, std::uint32_t arb_type, std::int64_t value, std::int64_t timeout);
+extern "C" std::uint32_t svcSignalToAddress(void *address, std::uint32_t signal_type, std::int32_t value, std::int32_t count);
+#endif
+
 namespace ps2::iop {
 // libs.cpp: a guest address that reaches past the end of memory is said there (rate-limited).
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome);
@@ -31,7 +40,7 @@ namespace {
 constexpr std::uint32_t kRamWords = 1u << 20;
 constexpr std::uint32_t kRamMask = kRamWords - 1;
 constexpr std::uint64_t kCyclesPerSample = 768;
-constexpr unsigned kBatch = 32;
+constexpr unsigned kBatch = 128;
 constexpr unsigned kInputFrames = 512;
 constexpr std::uint32_t kInputBase[2] = {0x2000u, 0x2400u};
 constexpr unsigned kSpuLine = 9;
@@ -231,6 +240,15 @@ private:
 // queue in between and it is the same chip output, written here.
 WavFile g_chip_wav, g_out_wav;
 
+#ifdef __SWITCH__
+std::atomic<std::uint32_t> g_spu_state{0};  // 0 = idle, 1 = mixing on worker
+bool g_spu_irq_pending = false;
+bool g_spu_out_ready = false;
+bool g_in_spu_worker = false;
+std::uint64_t g_spu_work_tick = 0;
+std::int16_t g_spu_out[kBatch * 2];
+#endif
+
 void check_irq(std::uint32_t address, std::uint32_t words) {
     for (Core &k : g_cores) {
         if (!(k.attr & 0x40u) || k.irq) continue;
@@ -239,7 +257,12 @@ void check_irq(std::uint32_t address, std::uint32_t words) {
         static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
         if (trace) std::fprintf(stderr, "[spu2] core %d irq at 0x%05X (access 0x%05X+%u) time %llu\n", static_cast<int>(&k - g_cores), k.irqa, address, words,
                                 static_cast<unsigned long long>(kernel::now()));
+#ifdef __SWITCH__
+        if (g_in_spu_worker) g_spu_irq_pending = true;
+        else hw::raise_interrupt(kSpuLine);
+#else
         hw::raise_interrupt(kSpuLine);
+#endif
     }
 }
 
@@ -550,11 +573,11 @@ void run_reverb(Core &k, std::uint64_t step_base, const std::int32_t (*in)[2], s
 // Each core streams every sample into fixed rings in SPU RAM, per core c at c*0x800: input L/R (core 1's input is core 0's
 // output), voice 1, voice 3; at 0x1000+c*0x800: dry L/R, wet L/R. Those writes trip IRQA, and some games (Burnout 3:
 // IRQA 0x400) use that as their audio clock. One range check per ring per batch keeps it cheap.
-void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
-    const auto pos = static_cast<std::uint32_t>(g_next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
+void write_rings(int core, const std::int16_t (*rings)[kBatch], std::uint64_t tick_at) {
+    const auto pos = static_cast<std::uint32_t>(tick_at / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
     for (std::uint32_t r = 0; r < 8; ++r) {
         const std::uint32_t at = (r < 4 ? 0u : 0x1000u) + core * 0x800u + (r & 3u) * kRingWords + pos;
-        for (unsigned n = 0; n < kBatch; ++n) g_ram[at + n] = static_cast<std::uint16_t>(rings[r][n]);
+        std::memcpy(g_ram.data() + at, rings[r], kBatch * 2);
         check_irq(at, kBatch);
     }
 }
@@ -609,19 +632,23 @@ void note_batch(const std::int32_t (&peak_pre)[2], std::int32_t peak_out) {
     bump(g_totals.batches);
 }
 
-void tick() {
+void tick_mix(std::uint64_t tick_at) {
     const cost::Timer time_it(cost::kSpuTick);
-    std::int16_t out[kBatch * 2];
-    std::int32_t sum[2][kBatch][2] = {}, wet[2][kBatch][2] = {}, echo[2][kBatch][2] = {};
-    std::int16_t rings[2][8][kBatch] = {};
+    static std::int16_t out[kBatch * 2];
+    static std::int32_t sum[2][kBatch][2], wet[2][kBatch][2], echo[2][kBatch][2];
+    static std::int16_t rings[2][8][kBatch];
+    std::memset(sum, 0, sizeof sum);
+    std::memset(wet, 0, sizeof wet);
+    std::memset(echo, 0, sizeof echo);
+    std::memset(rings, 0, sizeof rings);
     static std::int32_t last_echo[2][2] = {};
     static const bool count = std::getenv("PS2_SPU2_COUNT") != nullptr;
     static std::uint64_t ticks = 0, active = 0, phases[5] = {};
     for (int c = 0; c < 2; ++c) {
         const Routing route = routing(g_cores[c]);
-        std::int16_t noise[kBatch];
-        run_noise(g_cores[c], noise);
         const std::uint32_t non = g_cores[c].regs[0x184 >> 1] | static_cast<std::uint32_t>(g_cores[c].regs[0x186 >> 1] & 0xFFu) << 16;
+        std::int16_t noise[kBatch];
+        if (non) run_noise(g_cores[c], noise);
         for (int i = 0; i < 24; ++i) {
             Voice &v = g_cores[c].voices[i];
             if (!v.key_on && v.phase == kOff) continue;
@@ -640,7 +667,7 @@ void tick() {
         for (unsigned n = 0; n < kBatch; ++n)
             render_input(c, route, sum[c][n], wet[c][n], c ? unused[0] : rings[0][0][n], c ? unused[1] : rings[0][1][n]);
         if (route.reverb) {
-            run_reverb(g_cores[c], g_next_tick / (2 * kCyclesPerSample), wet[c], echo[c], last_echo[c]);
+            run_reverb(g_cores[c], tick_at / (2 * kCyclesPerSample), wet[c], echo[c], last_echo[c]);
             for (unsigned n = 0; n < kBatch; ++n) {
                 rings[c][6][n] = clamp16(wet[c][n][0]);
                 rings[c][7][n] = clamp16(wet[c][n][1]);
@@ -667,20 +694,108 @@ void tick() {
         peak_out = std::max({peak_out, std::abs(static_cast<std::int32_t>(out[n * 2])), std::abs(static_cast<std::int32_t>(out[n * 2 + 1]))});
     }
     note_batch(peak_pre, peak_out);
-    write_rings(0, rings[0]);
-    write_rings(1, rings[1]);
+    write_rings(0, rings[0], tick_at);
+    write_rings(1, rings[1], tick_at);
     if (count && ++ticks % 15000 == 0)
         std::fprintf(stderr, "[spu2] %.1f voices per batch (attack %.1f decay %.1f sustain %.1f release %.1f)\n", static_cast<double>(active) / ticks,
                      static_cast<double>(phases[1]) / ticks, static_cast<double>(phases[2]) / ticks, static_cast<double>(phases[3]) / ticks, static_cast<double>(phases[4]) / ticks);
-    if (!g_first_tick) g_first_tick = kernel::now();
-    g_last_tick = kernel::now();
     g_chip_wav.write(out, kBatch);
     g_out_wav.write(out, kBatch);
+#ifdef __SWITCH__
+    if (g_in_spu_worker) {
+        std::memcpy(g_spu_out, out, sizeof out);
+        g_spu_out_ready = true;
+    } else if (g_sink) {
+        g_sink(out, kBatch);
+    }
+#else
     if (g_sink) g_sink(out, kBatch);
+#endif
+}
+
+#ifdef __SWITCH__
+struct SpuWorkerCfg {
+    int core;
+    std::uint64_t mask;
+};
+
+void *spu_worker_main(void *arg) {
+    const auto cfg = *static_cast<const SpuWorkerCfg *>(arg);
+    if (svcSetThreadCoreMask(0xFFFF8000u, cfg.core, 1u << cfg.core) != 0)
+        std::fprintf(stderr, "[spu2] cannot move worker to core %d\n", cfg.core);
+    else {
+        if (cfg.core == 3) svcSetThreadPriority(0xFFFF8000u, 43);
+        std::fprintf(stderr, "[spu2] audio worker on core %d (mask 0x%llx)\n", cfg.core, static_cast<unsigned long long>(cfg.mask));
+    }
+    for (;;) {
+        while (g_spu_state.load(std::memory_order_acquire) == 0)
+            svcWaitForAddress(&g_spu_state, 2 /* WaitIfEqual */, 0, -1);
+        g_in_spu_worker = true;
+        tick_mix(g_spu_work_tick);
+        g_in_spu_worker = false;
+        g_spu_state.store(0, std::memory_order_release);
+        svcSignalToAddress(&g_spu_state, 0 /* Signal */, 0, -1);
+    }
+    return nullptr;
+}
+
+bool spu_worker_ready() {
+    static const bool started = [] {
+        static SpuWorkerCfg cfg;
+        svcGetInfo(&cfg.mask, 0 /* InfoType_CoreMask */, 0xFFFF8001u /* CUR_PROCESS_HANDLE */, 0);
+        cfg.core = (cfg.mask & (1ull << 3)) ? 3 : 0;  // Core 3 when NPDM grants 0xf (isolated from Window/Core 0 and EE/Core 1); else Core 0
+        if (const char *v = std::getenv("PS2_SPU_CORE")) {
+            cfg.core = std::atoi(v);
+            if (cfg.core < 0) return false;
+        }
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256u << 10);
+        pthread_t th;
+        const bool ok = pthread_create(&th, &attr, spu_worker_main, &cfg) == 0;
+        pthread_attr_destroy(&attr);
+        if (ok) pthread_detach(th);
+        return ok;
+    }();
+    return started;
+}
+
+inline void spu_sync() {
+    if (g_spu_state.load(std::memory_order_acquire) != 0) {
+        while (g_spu_state.load(std::memory_order_acquire) != 0)
+            svcWaitForAddress(&g_spu_state, 2 /* WaitIfEqual */, 1, -1);
+    }
+    if (g_spu_irq_pending) {
+        g_spu_irq_pending = false;
+        hw::raise_interrupt(kSpuLine);
+    }
+    if (g_spu_out_ready) {
+        g_spu_out_ready = false;
+        if (g_sink) g_sink(g_spu_out, kBatch);
+    }
+}
+#else
+inline void spu_sync() {}
+#endif
+
+void tick() {
+    spu_sync();
+    if (!g_first_tick) g_first_tick = kernel::now();
+    g_last_tick = kernel::now();
     feed_input(0);
     feed_input(1);
+    const std::uint64_t now_tick = g_next_tick;
     g_next_tick += kBatch * kCyclesPerSample;
     kernel::schedule(g_next_tick, kernel::Job{kernel::kJobSpuTick});
+#ifdef __SWITCH__
+    if (spu_worker_ready()) {
+        g_spu_work_tick = now_tick;
+        g_spu_state.store(1, std::memory_order_release);
+        svcSignalToAddress(&g_spu_state, 0 /* Signal */, 0, -1);
+        return;
+    }
+#endif
+    tick_mix(now_tick);
 }
 
 void keep_ticking() {
@@ -926,6 +1041,7 @@ void write_global(std::uint32_t off, std::uint32_t value) {
 }
 
 void reset() {
+    spu_sync();
     kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &) { tick(); });
     std::fill(g_ram.begin(), g_ram.end(), 0);
     for (Core &k : g_cores) k = Core{};
@@ -947,6 +1063,7 @@ void restart_ticks() { g_tick_pending = false; }
 std::uint16_t *ram() { return g_ram.data(); }
 
 std::uint32_t read(std::uint32_t a, unsigned size) {
+    spu_sync();
     keep_ticking();
     const std::uint32_t off = a & 0x7FEu;
     std::uint32_t value = 0;
@@ -959,6 +1076,7 @@ std::uint32_t read(std::uint32_t a, unsigned size) {
 }
 
 void write(std::uint32_t a, std::uint32_t v, unsigned size) {
+    spu_sync();
     keep_ticking();
     if (size == 4) {
         write(a, v & 0xFFFFu, 2);
@@ -997,6 +1115,7 @@ void align_input(Core &k) {
 }
 
 void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int channel) {
+    spu_sync();
     keep_ticking();
     Core &k = g_cores[core];
     if (to_spu && (k.admas & (1u << core))) {
@@ -1030,6 +1149,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
 // input buffer are dropped, as the stopped channel would not have sent them. Without this the old blocks stay in the queue, play ahead of
 // the blocks of the next transfer and keep the stream one block off for as long as the game streams.
 void dma_stop(int core) {
+    spu_sync();
     Core &k = g_cores[core];
     static const bool trace_adma = std::getenv("PS2_TRACE_ADMA") != nullptr;
     if (trace_adma && !k.transfers.empty())
@@ -1074,6 +1194,7 @@ void dump_audio(const char *) {
 namespace ps2::iop::spu2 {
 
 void state(ps2::state::Stream &s) {
+    spu_sync();
     s.tag("spu2");
     s.vec(g_ram);
     for (Core &k : g_cores) {

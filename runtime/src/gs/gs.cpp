@@ -819,14 +819,16 @@ static const char *const g_gsseq = std::getenv("PS2_TRACE_GSSEQ");
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
     ++g_writes[reg & 127u];
-    constexpr std::uint64_t kVertexRegs = (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
-    if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
+    auto set_setup = [](std::uint64_t &dst, std::uint64_t v) {
+        if (dst != v) { dst = v; ++g_setup_generation; }
+    };
     if (g_gsseq) [[unlikely]] {
         static std::uint64_t n = 0, start = std::strtoull(g_gsseq, nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(value));
     }
     switch (reg) {
     case 0x00:
+        if (s.prim != value) ++g_setup_generation;
         s.prim = value;
         s.count = 0;
         break;
@@ -838,51 +840,53 @@ void write(std::uint32_t reg, std::uint64_t value) {
     case 0x05: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32), static_cast<std::uint8_t>(s.fog >> 56), true); break;
     case 0x06: case 0x07:
-        s.ctx[reg - 6].tex0 = value;
+        set_setup(s.ctx[reg - 6].tex0, value);
         load_clut(value);
         break;
-    case 0x08: case 0x09: s.ctx[reg - 8].clamp = value; break;
+    case 0x08: case 0x09: set_setup(s.ctx[reg - 8].clamp, value); break;
     case 0x0A: s.fog = value; break;
     case 0x0C: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32) & 0xFFFFFFu, static_cast<std::uint8_t>(value >> 56), false); break;
     case 0x0D: vertex(static_cast<std::uint32_t>(value) & 0xFFFFu, static_cast<std::uint32_t>(value >> 16) & 0xFFFFu,
                       static_cast<std::uint32_t>(value >> 32), static_cast<std::uint8_t>(s.fog >> 56), false); break;
-    case 0x14: case 0x15: s.ctx[reg - 0x14].tex1 = value; break;
+    case 0x14: case 0x15: set_setup(s.ctx[reg - 0x14].tex1, value); break;
     case 0x16: case 0x17: {
         Context &c = s.ctx[reg - 0x16];
         const std::uint64_t mask = 0xFFFFFFE0'03F00000ull;
-        c.tex0 = (c.tex0 & ~mask) | (value & mask);
+        set_setup(c.tex0, (c.tex0 & ~mask) | (value & mask));
         load_clut(c.tex0);
         break;
     }
-    case 0x18: case 0x19: s.ctx[reg - 0x18].xyoffset = value; break;
-    case 0x1A: s.prmodecont = value; break;
-    case 0x1B: s.prmode = value; break;
-    case 0x1C: s.texclut = value; break;
-    case 0x22: s.scanmsk = value; break;
-    case 0x34: case 0x35: s.ctx[reg - 0x34].miptbp1 = value; break;
-    case 0x36: case 0x37: s.ctx[reg - 0x36].miptbp2 = value; break;
-    case 0x3B: s.texa = value; break;
-    case 0x3D: s.fogcol = value; break;
+    case 0x18: case 0x19: set_setup(s.ctx[reg - 0x18].xyoffset, value); break;
+    case 0x1A: set_setup(s.prmodecont, value); break;
+    case 0x1B: set_setup(s.prmode, value); break;
+    case 0x1C: set_setup(s.texclut, value); break;
+    case 0x22: set_setup(s.scanmsk, value); break;
+    case 0x34: case 0x35: set_setup(s.ctx[reg - 0x34].miptbp1, value); break;
+    case 0x36: case 0x37: set_setup(s.ctx[reg - 0x36].miptbp2, value); break;
+    case 0x3B: set_setup(s.texa, value); break;
+    case 0x3D: set_setup(s.fogcol, value); break;
     case 0x3F:
+        ++g_setup_generation;
 #ifdef PS2_GPU
         if (gpu_on()) gpu::texflush();
 #endif
         break;
-    case 0x40: case 0x41: s.ctx[reg - 0x40].scissor = value; break;
-    case 0x42: case 0x43: s.ctx[reg - 0x42].alpha = value; break;
-    case 0x44: s.dimx = value; break;
-    case 0x45: s.dthe = value; break;
-    case 0x46: s.colclamp = value; break;
-    case 0x47: case 0x48: s.ctx[reg - 0x47].test = value; break;
-    case 0x49: s.pabe = value; break;
-    case 0x4A: case 0x4B: s.ctx[reg - 0x4A].fba = value; break;
-    case 0x4C: case 0x4D: s.ctx[reg - 0x4C].frame = value; break;
-    case 0x4E: case 0x4F: s.ctx[reg - 0x4E].zbuf = value; break;
-    case 0x50: s.bitbltbuf = value; break;
-    case 0x51: s.trxpos = value; break;
-    case 0x52: s.trxreg = value; break;
+    case 0x40: case 0x41: set_setup(s.ctx[reg - 0x40].scissor, value); break;
+    case 0x42: case 0x43: set_setup(s.ctx[reg - 0x42].alpha, value); break;
+    case 0x44: set_setup(s.dimx, value); break;
+    case 0x45: set_setup(s.dthe, value); break;
+    case 0x46: set_setup(s.colclamp, value); break;
+    case 0x47: case 0x48: set_setup(s.ctx[reg - 0x47].test, value); break;
+    case 0x49: set_setup(s.pabe, value); break;
+    case 0x4A: case 0x4B: set_setup(s.ctx[reg - 0x4A].fba, value); break;
+    case 0x4C: case 0x4D: set_setup(s.ctx[reg - 0x4C].frame, value); break;
+    case 0x4E: case 0x4F: set_setup(s.ctx[reg - 0x4E].zbuf, value); break;
+    case 0x50: s.bitbltbuf = value; ++g_setup_generation; break;
+    case 0x51: s.trxpos = value; ++g_setup_generation; break;
+    case 0x52: s.trxreg = value; ++g_setup_generation; break;
     case 0x53:
+        ++g_setup_generation;
         if (trace_display()) {
             std::fprintf(stderr, "[gs] trx dir %llu buf 0x%016llX pos 0x%016llX reg 0x%016llX\n", static_cast<unsigned long long>(value & 3u),
                          static_cast<unsigned long long>(s.bitbltbuf), static_cast<unsigned long long>(s.trxpos), static_cast<unsigned long long>(s.trxreg));
@@ -1010,6 +1014,86 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
 // write_packed for each one, but one call for the run instead of one per qword. On the God of War ship (about 53,000 small triangles a
 // frame, nine qwords each) the calls, the trace check and the reloads around them took about 0.3 ms of the drawing thread a frame.
 void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64_t regs, std::uint32_t nreg, std::uint32_t reg) {
+#ifdef PS2_GPU
+    if (!g_gsseq && !trace::g_any && !cpu_raster() && gpu_on() && reg == 0u && nreg == 3u && count >= 9u &&
+        ((regs & 0xFFFull) == 0x512ull || (regs & 0xFFFull) == 0x412ull)) {
+        State &s = g_state;
+        const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
+        if (prim >= 3u && prim <= 5u) {
+            const bool is_xyzf2 = ((regs & 0xFFFull) == 0x412ull);
+            const std::uint32_t nverts = count / 3u;
+            const std::uint8_t fog_default = static_cast<std::uint8_t>(s.fog >> 56);
+            const std::uint32_t u_cur = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
+            const std::uint32_t v_cur = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
+            static thread_local std::vector<Vertex> tris;
+            const std::size_t max_verts = static_cast<std::size_t>(nverts) * 3u;
+            if (tris.size() < max_verts) tris.resize(max_verts);
+            Vertex *out = tris.data();
+            std::uint64_t last_st = s.st, last_rgbaq = s.rgbaq;
+            float last_q = s.q;
+            std::uint32_t draws = 0, adcs = 0;
+            for (std::uint32_t k = 0; k < nverts; ++k) {
+                const std::uint8_t *p = data + static_cast<std::size_t>(k) * 48u;
+                std::uint32_t st_w[4], col_w[4], xyz_w[4];
+                std::memcpy(st_w, p, 16);
+                std::memcpy(col_w, p + 16, 16);
+                std::memcpy(xyz_w, p + 32, 16);
+                if (s.count >= 3) s.count = 2;
+                Vertex &v = s.queue[s.count++];
+                std::memcpy(&v.s, &st_w[0], 4);
+                std::memcpy(&v.t, &st_w[1], 4);
+                std::memcpy(&v.q, &st_w[2], 4);
+                v.r = static_cast<std::uint8_t>(col_w[0]);
+                v.g = static_cast<std::uint8_t>(col_w[1]);
+                v.b = static_cast<std::uint8_t>(col_w[2]);
+                v.a = static_cast<std::uint8_t>(col_w[3]);
+                v.x = xyz_w[0] & 0xFFFFu;
+                v.y = xyz_w[1] & 0xFFFFu;
+                v.z = is_xyzf2 ? ((xyz_w[2] >> 4) & 0xFFFFFFu) : xyz_w[2];
+                v.f = is_xyzf2 ? static_cast<std::uint8_t>((xyz_w[3] >> 4) & 0xFFu) : fog_default;
+                v.u = u_cur;
+                v.v = v_cur;
+                const bool adc = (xyz_w[3] >> 15) & 1u;
+                if (adc) ++adcs; else ++draws;
+                if (s.count >= 3) {
+                    if (!adc) {
+                        out[0] = s.queue[0];
+                        out[1] = s.queue[1];
+                        out[2] = s.queue[2];
+                        out += 3;
+                        ++g_primitives;
+                    }
+                    if (prim == 4u) { s.queue[0] = s.queue[1]; s.queue[1] = s.queue[2]; s.count = 2; }
+                    else if (prim == 5u) { s.queue[1] = s.queue[2]; s.count = 2; }
+                    else s.count = 0;
+                }
+                if (k + 1u == nverts) {
+                    last_st = static_cast<std::uint64_t>(st_w[0]) | (static_cast<std::uint64_t>(st_w[1]) << 32);
+                    last_q = v.q;
+                    last_rgbaq = static_cast<std::uint64_t>(v.r) | (static_cast<std::uint64_t>(v.g) << 8) |
+                                 (static_cast<std::uint64_t>(v.b) << 16) | (static_cast<std::uint64_t>(v.a) << 24) |
+                                 (static_cast<std::uint64_t>(st_w[2]) << 32);
+                }
+            }
+            s.st = last_st;
+            s.q = last_q;
+            s.rgbaq = last_rgbaq;
+            g_writes[is_xyzf2 ? 0x04 : 0x05] += draws;
+            g_writes[is_xyzf2 ? 0x0C : 0x0D] += adcs;
+            const int ntris = static_cast<int>((out - tris.data()) / 3);
+            if (ntris > 0) gpu::draw_tris(s, tris.data(), ntris);
+            const std::uint32_t done = nverts * 3u;
+            for (std::uint32_t k = done; k < count; ++k) {
+                Reg128 q;
+                std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);
+                const std::uint32_t r = static_cast<std::uint32_t>(regs >> (reg * 4)) & 0xFu;
+                packed_one(r, q);
+                if (++reg >= nreg) reg = 0;
+            }
+            return;
+        }
+    }
+#endif
     for (std::uint32_t k = 0; k < count; ++k) {
         Reg128 q;
         std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);

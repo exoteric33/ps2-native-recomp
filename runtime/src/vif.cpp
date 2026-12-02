@@ -1,5 +1,6 @@
 #include "ps2/part.hpp"
 #include "vif.hpp"
+#include "ps2/memory.hpp"
 
 #include "dmac.hpp"
 #include "gs/gif.hpp"
@@ -33,6 +34,8 @@ struct Unit {
     std::uint32_t row[4] = {}, col[4] = {};
     bool dbf = false, stalled = false, vu_pending = false;
     std::vector<std::uint32_t> pending;
+    std::size_t pending_head = 0;
+    std::size_t pending_size() const { return pending.size() - pending_head; }
 };
 
 constexpr std::uint32_t kStatMrk = 0x40u, kStatVis = 0x400u, kStatInt = 0x800u;
@@ -58,6 +61,13 @@ std::uint64_t g_commands[2][128];
 std::uint8_t g_dry_run[16384];
 
 bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu; }
+// true on the parsing thread of a split vector-unit side (only parsing code asks)
+bool piping(int unit) { return g_pipe && unit == 1 && on_vu_thread(); }
+std::uint32_t g_capture_slot = 0;                   // parsing thread: which of the two MSCNT addresses is the newest
+std::uint32_t g_captured[2] = {};                   // executing thread: TPC as it was where an MSCNT stood in the stream
+struct LaneWrite {
+    std::uint32_t index, mask, value[4];
+};
 bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
 Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
 
@@ -188,6 +198,10 @@ void flush_vu(int unit) {
     if (!u.vu_pending) return;
     u.vu_pending = false;
     if (shadow(1)) return;
+    if (piping(1)) {
+        gs::queue::exec().post(gs::queue::kExecRun, u.vu_addr, u.top | (u.itop << 16), nullptr, 0);
+        return;
+    }
     vu::set_tops(u.top, u.itop);
     const vu::SplitTimer timed{vu::g_vurun_ns};
     vu::run(1, u.vu_addr);
@@ -209,6 +223,10 @@ void run_vu(int unit, std::uint32_t address, const Ctx &c) {
             return;
         }
         if (c.dry) return;
+        if (piping(1)) {
+            gs::queue::exec().post(gs::queue::kExecRun, address, u.top | (u.itop << 16), nullptr, 0);
+            return;
+        }
         vu::set_tops(u.top, u.itop);
     } else {
         u.itop = u.itops;  // VU0 reads it from here (vif::itop); VU1's TOP and ITOP are not VU0's to change
@@ -572,10 +590,17 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
     std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
     const std::uint32_t wrap = vu_qwords(unit);
     if (!masked && !(wl > cl) && !(vn == 3 && vl == 3)) {
-        kFastUnpack[u.mode][vl][vn][usn ? 1 : 0](mem, wrap - 1, addr, wl, cl - wl, reinterpret_cast<const std::uint8_t *>(data), num, u.row);
+        if (piping(unit)) {
+            static std::uint8_t packed[1024 * 16];  // the elements one after another (num is at most 256)
+            kFastUnpack[u.mode][vl][vn][usn ? 1 : 0](packed, 1023, 0, 1, 0, reinterpret_cast<const std::uint8_t *>(data), num, u.row);
+            gs::queue::exec().post(gs::queue::kExecUnpack, addr | (num << 16), wl | ((cl - wl) << 16), packed, num * 16);
+        } else {
+            kFastUnpack[u.mode][vl][vn][usn ? 1 : 0](mem, wrap - 1, addr, wl, cl - wl, reinterpret_cast<const std::uint8_t *>(data), num, u.row);
+        }
         u.num = 0;
         return;
     }
+    std::uint32_t lane_count = 0;
     for (std::uint32_t n = 0; n < num; ++n) {
         const bool fill = wl > cl && cycle >= cl;
         std::uint32_t value[4] = {0, 0, 0, 0};
@@ -593,6 +618,15 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
             }
         }
         std::uint8_t *q = mem + (addr % wrap) * 16;
+        static LaneWrite lanes[1024];
+        const bool piped = piping(unit);
+        if (piped) {
+            if (n == 0) lane_count = 0;
+            LaneWrite &w = lanes[lane_count++];
+            w.index = addr % wrap;
+            w.mask = 0;
+            q = reinterpret_cast<std::uint8_t *>(w.value);
+        }
         const std::uint32_t mrow = std::min<std::uint32_t>(cycle, 3u);
         for (std::uint32_t j = 0; j < 4; ++j) {
             std::uint32_t m = masked ? (u.mask >> ((mrow * 4 + j) * 2)) & 3u : 0u;
@@ -606,7 +640,9 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
             else if (u.mode == 3) { out = value[j]; u.row[j] = out; }
             else out = value[j];
             std::memcpy(q + j * 4, &out, 4);
+            if (piped) lanes[lane_count - 1].mask |= 1u << j;
         }
+        if (piped && n + 1 == num) gs::queue::exec().post(gs::queue::kExecUnpackLanes, lane_count, 0, lanes, lane_count * sizeof(LaneWrite));
         ++addr;
         ++cycle;
         if (cl >= wl) {
@@ -657,16 +693,32 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     case 0x03: u.base = imm & 0x3FFu; break;
     case 0x04: u.itops = imm & 0x3FFu; break;
     case 0x05: u.mode = imm & 3u; break;
-    case 0x06: gif::set_path3_masked((imm >> 15) & 1u); break;
+    case 0x06:
+        if (piping(unit)) gs::queue::exec().post(gs::queue::kExecPath3Mask, (imm >> 15) & 1u, 0, nullptr, 0);
+        else gif::set_path3_masked((imm >> 15) & 1u);
+        break;
     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
     case 0x10: case 0x11: case 0x13: break;
     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
-    case 0x17: run_vu(unit, c.dry ? 0u : vu::tpc(unit), c); break;
+    case 0x17:
+        if (piping(unit)) {  // where the last program stopped is known to the other thread only, once it gets this far
+            g_capture_slot ^= 1u;
+            gs::queue::exec().post(gs::queue::kExecCapture, g_capture_slot, 0, nullptr, 0);
+            run_vu(unit, 0x80000000u | g_capture_slot, c);
+        } else {
+            run_vu(unit, c.dry ? 0u : vu::tpc(unit), c);
+        }
+        break;
     case 0x20: u.mask = data[0]; break;
     case 0x30: std::memcpy(u.row, data, 16); break;
     case 0x31: std::memcpy(u.col, data, 16); break;
     case 0x4A: {
         if (c.dry) break;
+        if (piping(unit)) {
+            const std::uint32_t pairs = num ? num : 256u;
+            gs::queue::exec().post(gs::queue::kExecMpg, imm, pairs, data, pairs * 8);
+            break;
+        }
         std::uint8_t *code = unit ? g_vu1_code : g_vu0_code;
         const std::uint32_t size = unit ? 16384u : 4096u;
         const std::uint32_t count = num ? num : 256u;
@@ -682,6 +734,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     }
     case 0x50: case 0x51:
         if (c.dry) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
+        else if (piping(unit)) gs::queue::exec().post(gs::queue::kExecDirect, imm ? imm : 0x10000u, 0, data, (imm ? imm : 0x10000u) * 16);
         else gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
         break;
     default:
@@ -717,10 +770,72 @@ std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::ui
     const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
     const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
     Unit &u = c.u;
-    History &h = g_hist[side ? 2 : unit];
     std::size_t pos = 0;
+    if (c.dry) {
+        while (pos < count && !u.stalled) {
+            const std::uint32_t cmd = words[pos];
+            if (!cmd) {
+                ++pos;
+                continue;
+            }
+            const std::size_t start = pos + 1;
+            const std::uint32_t op = (cmd >> 24) & 0x7Fu;
+            if ((op & 0x60u) == 0x60u) {
+                const std::uint32_t need = data_words(cmd, u);
+                if (start + need > count) {
+                    decode(unit, cmd);
+                    break;
+                }
+                u.code = cmd;
+                if ((cmd & 0x80000000u) && !(u.err & 1u)) {
+                    u.stat |= kStatInt | kStatVis;
+                    u.stalled = true;
+                    hw::intc_raise(5u);
+                }
+                pos = start + need;
+                continue;
+            }
+            if (op == 0x10 || op == 0x11 || op == 0x13) {
+                u.code = cmd;
+                if ((cmd & 0x80000000u) && !(u.err & 1u)) {
+                    u.stat |= kStatInt | kStatVis;
+                    u.stalled = true;
+                    hw::intc_raise(5u);
+                }
+                pos = start;
+                continue;
+            }
+            if (op == 0x14 || op == 0x15 || op == 0x17) {
+                u.code = cmd;
+                u.top = u.tops;
+                u.itop = u.itops;
+                u.dbf = !u.dbf;
+                u.tops = u.base + (u.dbf ? u.ofst : 0);
+                if ((cmd & 0x80000000u) && !(u.err & 1u)) {
+                    u.stat |= kStatInt | kStatVis;
+                    u.stalled = true;
+                    hw::intc_raise(5u);
+                }
+                pos = start;
+                continue;
+            }
+            const std::uint32_t need = data_words(cmd, u);
+            if (start + need > count) {
+                decode(unit, cmd);
+                break;
+            }
+            execute(unit, cmd, words + start, c);
+            pos = start + need;
+        }
+        return pos;
+    }
+    History &h = g_hist[side ? 2 : unit];
     while (pos < count && !u.stalled) {
         const std::uint32_t cmd = words[pos];
+        if (!cmd) {
+            ++pos;
+            continue;
+        }
         const std::size_t start = pos + 1;
         const std::uint32_t need = data_words(cmd, u);
         if (start + need > count) {
@@ -736,8 +851,16 @@ std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::ui
 
 void process(int unit) {
     Unit &u = state(unit);
-    const std::size_t pos = run(unit, u.pending.data(), u.pending.size(), g_hist[hist_index(unit)].received - u.pending.size());
-    u.pending.erase(u.pending.begin(), u.pending.begin() + static_cast<std::ptrdiff_t>(pos));
+    const std::size_t n = u.pending_size();
+    const std::size_t pos = run(unit, u.pending.data() + u.pending_head, n, g_hist[hist_index(unit)].received - n);
+    u.pending_head += pos;
+    if (u.pending_head >= u.pending.size()) {
+        u.pending.clear();
+        u.pending_head = 0;
+    } else if (u.pending_head >= 4096) {
+        u.pending.erase(u.pending.begin(), u.pending.begin() + static_cast<std::ptrdiff_t>(u.pending_head));
+        u.pending_head = 0;
+    }
 }
 
 }
@@ -789,12 +912,18 @@ void describe_vu1() {
 // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
     part::Scope mark(part::kVif);
-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
-    Unit &u = state(unit);
-    g_hist[hist_index(unit)].received += count;
-    if (u.pending.empty() && !u.stalled) {
-        const std::size_t pos = run(unit, words, count, g_hist[hist_index(unit)].received - count);
-        if (pos < count) u.pending.assign(words + pos, words + count);
+    const bool vu_thread = on_vu_thread();
+    const bool is_shadow = unit == 1 && gs::queue::vu_active() && !vu_thread;
+    if (is_shadow) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
+    const int hi = unit == 1 && vu_thread ? 2 : unit;
+    Unit &u = hi == 2 ? g_vu_side : g_units[unit];
+    if (!is_shadow) g_hist[hi].received += count;
+    if (u.pending_size() == 0 && !u.stalled) {
+        const std::size_t pos = run(unit, words, count, is_shadow ? 0 : g_hist[hi].received - count);
+        if (pos < count) {
+            u.pending.assign(words + pos, words + count);
+            u.pending_head = 0;
+        }
         return;
     }
     const std::size_t old = u.pending.size();
@@ -810,7 +939,7 @@ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
 // The DMA keeps sending into a stalled unit until the unit's FIFO is full.
 bool stalled(int unit) {
     const Unit &u = state(unit);
-    return u.stalled && u.pending.size() > kFifoWords[unit];
+    return u.stalled && u.pending_size() > kFifoWords[unit];
 }
 
 std::uint32_t read(int unit, std::uint32_t reg) {
@@ -818,7 +947,7 @@ std::uint32_t read(int unit, std::uint32_t reg) {
     switch (reg) {
     case 0x00: {
         // VPS: 2 while a command waits behind a stall, 1 while a command waits for its data.
-        const std::uint32_t vps = u.pending.empty() ? 0u : u.stalled ? 2u : 1u;
+        const std::uint32_t vps = u.pending_size() == 0 ? 0u : u.stalled ? 2u : 1u;
         std::uint32_t stat = u.stat | vps | (u.dbf ? 0x80u : 0u);
         // With FDR set the FIFO runs from the GS, and a download keeps it as full as the
         // game drains it: sceGsExecStoreImage polls FQC before each qword it reads.
@@ -890,7 +1019,60 @@ void write(int unit, std::uint32_t reg, std::uint32_t value) {
     }
 }
 
-void flush(int unit) { flush_vu(unit); }
+void flush(int unit) {
+    if (piping(unit)) return;  // asked by the GIF on the executing thread: the parsing thread has flushed already (pipe_idle)
+    flush_vu(unit);
+}
+
+void pipe_idle() { flush_vu(1); }
+
+void pipe_exec(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1, const std::uint8_t *data, std::uint32_t bytes) {
+    switch (type) {
+    case gs::queue::kExecUnpack: {
+        std::uint32_t at = arg0 & 0xFFFFu, cycle = 0;
+        const std::uint32_t num = arg0 >> 16, wl = arg1 & 0xFFFFu, skip = arg1 >> 16;
+        for (std::uint32_t n = 0; n < num; ++n) {
+            std::memcpy(g_vu1_mem + (at & 1023u) * 16, data + n * 16, 16);
+            ++at;
+            if (skip && ++cycle >= wl) {
+                at += skip;
+                cycle = 0;
+            }
+        }
+        break;
+    }
+    case gs::queue::kExecUnpackLanes:
+        for (std::uint32_t n = 0; n < arg0; ++n) {
+            LaneWrite w;
+            std::memcpy(&w, data + n * sizeof w, sizeof w);
+            for (std::uint32_t j = 0; j < 4; ++j)
+                if (w.mask & (1u << j)) std::memcpy(g_vu1_mem + (w.index & 1023u) * 16 + j * 4, &w.value[j], 4);
+        }
+        break;
+    case gs::queue::kExecCapture: g_captured[arg0 & 1u] = vu::tpc(1); break;
+    case gs::queue::kExecRun: {
+        vu::set_tops(arg1 & 0xFFFFu, arg1 >> 16);
+        const vu::SplitTimer timed{vu::g_vurun_ns};
+        vu::run(1, arg0 & 0x80000000u ? g_captured[arg0 & 1u] : arg0);
+        break;
+    }
+    case gs::queue::kExecPath3Mask: gif::set_path3_masked(arg0 != 0); break;
+    case gs::queue::kExecMpg: {
+        bool changed = false;
+        for (std::uint32_t i = 0; i < arg1; ++i) {
+            std::uint8_t *at = g_vu1_code + ((arg0 * 8u + i * 8u) & 16383u);
+            if (std::memcmp(at, data + i * 8, 8) == 0) continue;
+            std::memcpy(at, data + i * 8, 8);
+            changed = true;
+        }
+        if (changed) vu::code_changed(1);
+        break;
+    }
+    case gs::queue::kExecDirect: gif::transfer(2, data, arg0); break;
+    default: break;
+    }
+    (void)bytes;
+}
 
 }
 

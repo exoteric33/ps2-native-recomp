@@ -34,6 +34,8 @@ std::uint32_t g_trace_vu1_pc = 0;  // entry of the vector program run last (show
 // The vector program that runs now: its entry, its key and whether it is a compiled one. For the report of a packet that does not end;
 // defined below, where the table of entries is.
 static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &compiled);
+// PS2_VU_TIME: also printed with the run's other counts, since a run with threads ends without the exit handlers
+static void report_program_times();
 
 namespace {
 
@@ -1044,6 +1046,7 @@ std::string describe_packet(std::uint32_t address) {
 std::uint64_t runaway_kicks() { return g_runaway_total; }
 
 void runaway_summary() {
+    report_program_times();
     if (!g_runaway_total) return;
     RunawayRow sorted[kRunawayRows];
     std::copy(g_runaway_rows, g_runaway_rows + g_runaway_used, sorted);
@@ -1202,6 +1205,10 @@ void time_report() {
                      static_cast<unsigned long long>(sorted[i].second.ticks / std::max<std::uint64_t>(1, sorted[i].second.calls)));
 }
 
+static void report_program_times() {
+    if (!time_rows().empty()) time_report();
+}
+
 void time_note(std::uint64_t key, std::uint64_t ticks) {
     static const bool registered = (std::atexit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
     (void)registered;
@@ -1276,8 +1283,7 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
-            static const bool split = std::getenv("PS2_VU_SPLIT") != nullptr;
-            if (split) {
+            if (g_vu_split) [[unlikely]] {
                 const auto t0 = std::chrono::steady_clock::now();
                 fn(g_vu1, g_vu1_mem);
                 g_vu1_run_ns += static_cast<std::uint64_t>((std::chrono::steady_clock::now() - t0).count());
@@ -1454,8 +1460,23 @@ void run_fast(int n, std::uint32_t address) {
     }
 }
 
+ProgramFn vu0_compiled_fn(std::uint32_t address) {
+    const Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
+    return (e.generation == g_generation[0]) ? e.function : nullptr;
+}
+
 void run(int n, std::uint32_t address) {
     if (n == 0) {
+        static const bool slow = std::getenv("PS2_VU0_STATS") != nullptr ||
+                                 std::getenv("PS2_VU0_VERIFY") != nullptr ||
+                                 std::getenv("PS2_VU0_INTERPRET") != nullptr;
+        if (!slow) [[likely]] {
+            const Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
+            if (e.generation == g_generation[0] && e.function) [[likely]] {
+                e.function(g_cpu.vu0, g_vu0_mem);
+                return;
+            }
+        }
         static const bool report = [] {
             if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) std::atexit([] {
                 std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",

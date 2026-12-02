@@ -27,6 +27,7 @@ extern "C" bool wgpuSurfaceHasSwapchain(WGPUSurface surface);
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -73,7 +74,7 @@ enum Pipeline { kUpload, kCopyRead, kCopyWrite, kLoadClut, kDisplay, kRaster, kR
 const char *const kEntryPoints[kPipelines] = {"upload", "copy_read", "copy_write", "load_clut", "display", "raster", "resolve", "snapshot", "decode"};
 
 constexpr std::uint32_t kParamStride = 256;
-constexpr std::uint32_t kClutSlots = 2048;
+constexpr std::uint32_t kClutSlots = 16384;
 constexpr std::uint32_t kClutEntries = 512;
 constexpr std::uint32_t kPrimWords = 28;
 static_assert(kPrimWords == tiles::kPrimWords, "the tile lists (tiles.cpp) read the shape records");
@@ -152,6 +153,7 @@ struct Command {
     std::uint32_t param;
     std::uint32_t hw = 0;  // the hardware path (g_hw): 1 fill the colour image, 2 write it back, 3 a render pass (param: g_hw_passes index)
     bool mip = false;  // kRaster only: the batch carries a mipmap table, so it needs the draw program built with HAS_MIP (g_raster_mip)
+    std::uint32_t slot = 0;  // hw 1, 2 and 4: which image pair
 };
 
 // The program a draw command runs. A batch with a mipmap table runs the HAS_MIP program, and waits here, once, until it is built.
@@ -173,10 +175,16 @@ WGPUComputePipeline pipeline_of(const Command &c) {
 // colour and a depth image of kHwSize pixels square, filled from video memory before it and written back after it, in its box.
 bool g_hw = false;
 constexpr std::uint32_t kHwSize = 2048;
-WGPUTexture g_hw_color = nullptr, g_hw_depth = nullptr;
-WGPUTextureView g_hw_color_view = nullptr, g_hw_depth_view = nullptr;
+// One colour and depth image per buffer set the game is switching between: PS2_GS_HW_SLOTS=<1..4>, 1 by default.
+constexpr int kHwSlots = 4;
+int g_hw_slots = 1;
+struct HwSurface {
+    WGPUTexture color = nullptr, depth = nullptr;
+    WGPUTextureView color_view = nullptr, depth_view = nullptr;
+    WGPUBindGroup group1 = nullptr, group2 = nullptr;  // the load program writes the colour image; the write-back programs read both
+} g_hw_surface[kHwSlots];
 WGPUBindGroupLayout g_hw_layout0 = nullptr, g_hw_layout1 = nullptr, g_hw_layout2 = nullptr, g_hw_layout_none = nullptr, g_hw_layout_draw = nullptr;
-WGPUBindGroup g_hw_group0 = nullptr, g_hw_group1 = nullptr, g_hw_group2 = nullptr, g_hw_group_none = nullptr;
+WGPUBindGroup g_hw_group0 = nullptr, g_hw_group_none = nullptr;
 WGPUBindGroup g_hw_group_draw = nullptr;  // the render passes' buffers: video memory read-only (binding 5) instead of binding 0
 WGPUPipelineLayout g_hw_load_layout = nullptr, g_hw_back_layout = nullptr, g_hw_render_layout = nullptr;
 WGPUComputePipeline g_hw_load = nullptr, g_hw_back = nullptr, g_hw_back_depth = nullptr;
@@ -196,6 +204,7 @@ struct HwPass {
     int x0, y0, x1, y1;      // the batch's box: the scissor of its shapes
     int lx0, ly0, lx1, ly1;  // the box the depth image is loaded in
     std::vector<HwRun> runs;
+    std::uint32_t slot = 0;
 };
 std::vector<HwPass> g_hw_passes;
 
@@ -208,7 +217,14 @@ struct HwImages {
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0, fbmsk = 0;
     int rx0 = 0, ry0 = 0, rx1 = -1, ry1 = -1;  // valid
     int dx0 = 0, dy0 = 0, dx1 = -1, dy1 = -1;  // drawn, not written back
-} g_hw_images;
+    bool zloaded = false;                      // the depth image holds the box (always, unless PS2_GS_HW_LAZY_Z)
+    std::uint64_t used = 0;                    // when it was last drawn into: the oldest pair is taken for a new buffer set
+    bool masked = false;                       // a batch since the load drew with a write mask: the image has bits memory never gets
+};
+// No two valid pairs hold the same memory (hw_emit sees to it), so each can be written back on its own, in any order.
+HwImages g_hw_slot[kHwSlots];
+std::uint64_t g_hw_tick = 0;
+int g_hw_current = 0;  // the pair the last batch drew into
 
 struct CommandInfo {
     std::size_t index;
@@ -402,7 +418,13 @@ struct Arena {
     std::uint32_t *data() { return words.get(); }
     std::uint32_t &operator[](std::size_t i) { return words[i]; }
 } g_arena;
-std::uint32_t g_clut_slot = 0, g_clut_loads = 0, g_texflushes = 0;
+std::uint32_t g_clut_slot = 0, g_clut_alloc = 0, g_clut_loads = 0, g_texflushes = 0;
+
+struct PendingClut {
+    std::uint64_t tex0, texclut;
+    std::uint32_t start, count;
+};
+std::vector<PendingClut> g_pending_cluts;
 std::uint32_t g_setup_serials = 0;  // numbers the rebuilds of g_setup_cache
 
 struct Image {
@@ -420,6 +442,47 @@ struct Range {
         hi = std::max(hi, b);
     }
 };
+
+// Bit-planes of a 32-bit GS VRAM word touched by a pixel format:
+// bit 0 = low 24 bits (PSMCT24 / PSMZ24), bit 1 = high 8 bits (PSMT8H / PSMT4HL / PSMT4HH), 3 = all 32 bits.
+inline std::uint8_t psm_planes(std::uint32_t psm) {
+    if (psm == PSMCT24 || psm == PSMZ24) return 1u;
+    if (psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH) return 2u;
+    return 3u;
+}
+
+struct ClutBand {
+    std::uint64_t key = 0;
+    Range range;
+};
+ClutBand g_clut_state[32];
+std::unordered_map<std::uint64_t, std::uint32_t> g_clut_reuse;
+
+inline std::uint64_t clut_state_hash() {
+    std::uint64_t h = 14695981039346656037ull;
+    for (int i = 0; i < 32; ++i) {
+        h ^= g_clut_state[i].key;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline void clut_invalidate_range(const Range &r, std::uint8_t planes = 3u) {
+    bool any = false;
+    for (int i = 0; i < 32; ++i) {
+        if (g_clut_state[i].key && g_clut_state[i].range.overlaps(r.lo, r.hi)) {
+            g_clut_state[i].key = 0;
+            any = true;
+        }
+    }
+    (void)planes;
+    if (any) g_clut_reuse.clear();
+}
+
+inline void clut_reset_reuse() {
+    g_clut_reuse.clear();
+    g_clut_alloc = g_clut_slot;
+}
 
 using tiles::Words;
 
@@ -566,6 +629,7 @@ struct SetupCache {
 
 struct PreOp {
     bool clut = false;
+    std::uint8_t planes = 3u;
     std::uint32_t rec[12] = {};
     Range range;
     std::uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0, image = 0;
@@ -581,6 +645,7 @@ bool uploads_overlap(const PreOp &a, const PreOp &b) {
 // Uploads and CLUT loads run before the pending primitive batch unless they touch memory it reads or writes.
 std::vector<PreOp> g_pre;
 std::vector<Range> g_batch_reads;
+std::vector<std::uint8_t> g_batch_read_planes;
 
 // The words of graphics memory that the sprites of the open batch write, one bit per 32-bit word. The page and box tests that cut a batch
 // before a shape that reads what the batch draws are all that most shapes need, but a sprite that reads memory in another layout than the frame (Metal
@@ -2163,6 +2228,7 @@ void reset_batch() {
     b.any_mip = false;
     b.setup_serial = 0;
     g_batch_reads.clear();
+    g_batch_read_planes.clear();
     b.key = ~0ull;
     b.minx = b.miny = 1 << 30;
     b.maxx = b.maxy = -1;
@@ -2198,8 +2264,7 @@ void finish_tiles(bool all) {
 // The tile helper may build the lists (tiles.hpp); see flush_batch.
 bool tiles_to_helper() { return tiles::threaded() && !g_live && !g_bench.capturing && !g_profile_out && !hw::enabled(); }
 
-Range hw_drawn_range() {
-    const HwImages &h = g_hw_images;
+Range hw_drawn_range(const HwImages &h) {
     Range r = region(h.fbp, h.fbw, h.fpsm, h.dx0, h.dy0, h.dx1, h.dy1);
     if (h.zdirty) {
         const Range z = region(h.zbp, h.fbw, h.zpsm, h.dx0, h.dy0, h.dx1, h.dy1);
@@ -2208,19 +2273,25 @@ Range hw_drawn_range() {
     return r;
 }
 
-Range hw_valid_range() {
-    const HwImages &h = g_hw_images;
+Range hw_valid_range(const HwImages &h) {
     Range r = region(h.fbp, h.fbw, h.fpsm, h.rx0, h.ry0, h.rx1, h.ry1);
     const Range z = region(h.zbp, h.fbw, h.zpsm, h.rx0, h.ry0, h.rx1, h.ry1);
     r.add(z.lo, z.hi);
     return r;
 }
 
+// PS2_GS_HW_STATS=1: why the images are written back and loaded, every 4000 batches
+struct HwWhy {
+    std::uint64_t batches, switched, grown, first, back_colour, back_depth, by_touch;
+} g_hw_why{};
+
 // Video memory takes what was drawn into the images and not written back yet
-void hw_write_back() {
-    HwImages &h = g_hw_images;
+void hw_write_back(int slot) {
+    HwImages &h = g_hw_slot[slot];
     if (!g_hw || !h.valid || (!h.dirty && !h.zdirty)) return;
-    hw_forget(hw_drawn_range());
+    const Range drawn = hw_drawn_range(h);
+    hw_forget(drawn);
+    clut_invalidate_range(drawn);
     // Two programs: the colour one (which reads the colour image as a texture) and, when the depth buffer changed too, the one that
     // reads the depth image - that read is not expressible in GLSL, so the deko3d build has no module for it and skips it.
     const std::uint32_t box[2] = {static_cast<std::uint32_t>(h.dx0) | (static_cast<std::uint32_t>(h.dy0) << 16),
@@ -2229,13 +2300,18 @@ void hw_write_back() {
     const std::uint32_t param = push_params({h.fbp, h.fbw, h.fpsm, h.zbp, h.zpsm, box[0], box[1], z_max(h.zpsm), h.fbmsk, 0u});
     Command back{kRaster, across, down, param};
     back.hw = 2;
+    back.slot = static_cast<std::uint32_t>(slot);
     g_commands.push_back(back);
+    const bool back_depth_made = h.zdirty;
     if (h.zdirty) {
         const std::uint32_t depth_param = push_params({h.fbp, h.fbw, h.fpsm, h.zbp, h.zpsm, box[0], box[1], z_max(h.zpsm), h.fbmsk, 1u});
         Command depth_back{kRaster, across, down, depth_param};
         depth_back.hw = 4;  // the depth writeback's own program
+        depth_back.slot = static_cast<std::uint32_t>(slot);
         g_commands.push_back(depth_back);
     }
+    ++g_hw_why.back_colour;
+    g_hw_why.back_depth += back_depth_made;
     h.dirty = h.zdirty = false;
     h.dx0 = h.dy0 = 0;
     h.dx1 = h.dy1 = -1;
@@ -2243,17 +2319,47 @@ void hw_write_back() {
 
 // Something is about to read (and, with write, change) video memory in r: write back first when the images drew there, forget them when
 // it changes there
-void hw_touch(const Range &r, bool write) {
-    HwImages &h = g_hw_images;
+void hw_touch(const Range &r, bool write, std::uint8_t planes = 3u) {
     if (write) hw_forget(r);
-    if (!g_hw || !h.valid) return;
-    if ((h.dirty || h.zdirty) && hw_drawn_range().overlaps(r.lo, r.hi)) hw_write_back();
-    if (write && hw_valid_range().overlaps(r.lo, r.hi)) h.valid = false;
+    if (!g_hw) return;
+    for (int i = 0; i < g_hw_slots; ++i) {
+        HwImages &h = g_hw_slot[i];
+        if (!h.valid) continue;
+        static const bool any_write = std::getenv("PS2_GS_HW_SLOTS_ANYWRITE") != nullptr;
+        if (any_write && write && i != g_hw_current) {  // bisecting: any upload drops every pair but the one being drawn
+            hw_write_back(i);
+            h.valid = false;
+            continue;
+        }
+        const std::uint8_t cp = psm_planes(h.fpsm);
+        const std::uint8_t zp = psm_planes(h.zpsm);
+        const bool c_drawn = h.dirty && (cp & planes) && region(h.fbp, h.fbw, h.fpsm, h.dx0, h.dy0, h.dx1, h.dy1).overlaps(r.lo, r.hi);
+        const bool z_drawn = h.zdirty && (zp & planes) && region(h.zbp, h.fbw, h.zpsm, h.dx0, h.dy0, h.dx1, h.dy1).overlaps(r.lo, r.hi);
+        if (c_drawn || z_drawn) {
+            ++g_hw_why.by_touch;
+            hw_write_back(i);
+        }
+        if (write) {
+            const bool c_valid = (cp & planes) && region(h.fbp, h.fbw, h.fpsm, h.rx0, h.ry0, h.rx1, h.ry1).overlaps(r.lo, r.hi);
+            const bool z_valid = h.zloaded && (zp & planes) && region(h.zbp, h.fbw, h.zpsm, h.rx0, h.ry0, h.rx1, h.ry1).overlaps(r.lo, r.hi);
+            if (c_valid || z_valid) {
+                if (g_hw_slots > 1) hw_write_back(i);  // what it drew elsewhere in the box must not go with it
+                h.valid = false;
+            }
+        }
+    }
 }
 
 void hw_sync_all() {
-    hw_write_back();
-    g_hw_images.valid = false;
+    for (int i = 0; i < g_hw_slots; ++i) {
+        hw_write_back(i);
+        g_hw_slot[i].valid = false;
+    }
+}
+
+// Video memory is only read from here on (the display): bring it up to date, the images stay good.
+void hw_sync_for_reading() {
+    for (int i = 0; i < g_hw_slots; ++i) hw_write_back(i);
 }
 
 // The batch on the hardware path: make the images hold its buffers in its box, draw its shapes in runs of the same depth and blend mode.
@@ -2261,18 +2367,81 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     const int x0 = std::clamp(b.minx, 0, static_cast<int>(kHwSize) - 1), y0 = std::clamp(b.miny, 0, static_cast<int>(kHwSize) - 1);
     const int x1 = std::clamp(b.maxx, 0, static_cast<int>(kHwSize) - 1), y1 = std::clamp(b.maxy, 0, static_cast<int>(kHwSize) - 1);
     if (x0 > x1 || y0 > y1 || !prims) return;
-    HwImages &h = g_hw_images;
     // textures of this batch drawn into the images: to video memory first, the fragment shader reads them there
-    for (const Range &t : g_batch_reads) hw_touch(t, false);
+    for (std::size_t i = 0; i < g_batch_reads.size(); ++i) hw_touch(g_batch_reads[i], false, g_batch_read_planes[i]);
     hw_plan_decodes(b, setup_offset, prims);
-    const bool same = h.valid && h.fbp == b.fbp && h.fbw == b.fbw && h.fpsm == b.fpsm && h.zbp == b.zbp && h.zpsm == b.zpsm;
-    if (!same) hw_sync_all();
-    const bool inside = h.valid && x0 >= h.rx0 && y0 >= h.ry0 && x1 <= h.rx1 && y1 <= h.ry1;
+    // the pair that holds these buffers, or else an empty one, or else the one drawn into longest ago
+    int slot = -1;
+    for (int i = 0; i < g_hw_slots && slot < 0; ++i) {
+        const HwImages &t = g_hw_slot[i];
+        if (t.valid && t.fbp == b.fbp && t.fbw == b.fbw && t.fpsm == b.fpsm && t.zbp == b.zbp && t.zpsm == b.zpsm) slot = i;
+    }
+    const bool same = slot >= 0;
+    static const int bisect = std::getenv("PS2_GS_HW_SLOTS_FLUSH") ? std::atoi(std::getenv("PS2_GS_HW_SLOTS_FLUSH")) : 0;
+    if (!same && bisect)  // bisecting, at each change of buffers: 1 write all back, 2 and drop all, 3 drop all but frame 0, 4 drop only frame 0
+        for (int i = 0; i < g_hw_slots; ++i) {
+            hw_write_back(i);
+            if (bisect == 2 || (bisect == 3 && g_hw_slot[i].fbp != 0) || (bisect == 4 && g_hw_slot[i].fbp == 0)) g_hw_slot[i].valid = false;
+        }
+    if (!same) {
+        slot = 0;
+        for (int i = 1; i < g_hw_slots; ++i)
+            if (g_hw_slot[slot].valid && (!g_hw_slot[i].valid || g_hw_slot[i].used < g_hw_slot[slot].used)) slot = i;
+        hw_write_back(slot);
+        g_hw_slot[slot].valid = false;
+    }
+    // Leaving a pair: it is kept only when video memory can hold all of its picture. With a write mask, or a frame of fewer than 32
+    // bits, the image has bits that never reach memory, and the console's picture is the one in memory: write back and load again.
+    if (g_hw_slots > 1 && g_hw_current != slot) {
+        HwImages &left = g_hw_slot[g_hw_current];
+        if (left.valid && (left.masked || left.fpsm != 0u)) {
+            hw_write_back(g_hw_current);
+            left.valid = false;
+        }
+    }
+    g_hw_current = slot;
+    HwImages &h = g_hw_slot[slot];
+    h.used = ++g_hw_tick;
+    // PS2_GS_HW_LAZY_Z=1: depth is loaded only for batches that read or write it. Post-processing passes do neither (Tekken 5 even
+    // points the depth buffer at the picture itself for them), and a full-screen depth load costs about a millisecond on the Switch.
+    static const bool lazy_z = std::getenv("PS2_GS_HW_LAZY_Z") != nullptr;
+    bool need_z = !lazy_z;
+    for (std::uint32_t i = 0; i < prims && !need_z; ++i) {
+        const std::uint32_t *v = b.setups.data() + static_cast<std::size_t>(b.prims[static_cast<std::size_t>(i) * kPrimWords]) * kSetupWords;
+        need_z = (v[0] & 512u) && (((v[7] >> 8) & 3u) >= 2u || !(v[0] & 32u));  // a test that compares, or a write
+    }
+    const bool inside = h.valid && x0 >= h.rx0 && y0 >= h.ry0 && x1 <= h.rx1 && y1 <= h.ry1 && (!need_z || h.zloaded);
     const std::uint32_t fbmsk = b.setups.size() > 4 ? b.setups[4] : 0u;
     std::uint32_t load = 0;
+    static const bool stats = std::getenv("PS2_GS_HW_STATS") != nullptr;
+    if (stats && ++g_hw_why.batches % 4000 == 0)
+        std::fprintf(stderr, "[gshw] batches %llu: loads for other buffers %llu, for a bigger box %llu, after a change of memory %llu; write-backs %llu (with depth %llu), %llu of them because memory was read or written\n",
+                     static_cast<unsigned long long>(g_hw_why.batches), static_cast<unsigned long long>(g_hw_why.switched), static_cast<unsigned long long>(g_hw_why.grown),
+                     static_cast<unsigned long long>(g_hw_why.first), static_cast<unsigned long long>(g_hw_why.back_colour), static_cast<unsigned long long>(g_hw_why.back_depth),
+                     static_cast<unsigned long long>(g_hw_why.by_touch));
     if (!inside) {
+        ++(h.valid ? g_hw_why.grown : same ? g_hw_why.first : g_hw_why.switched);
+        if (stats) {  // which buffers, and whether any shape of this batch tests or writes depth
+            bool depth = false;
+            for (std::uint32_t i = 0; i < prims && !depth; ++i) {
+                const std::uint32_t *v = b.setups.data() + static_cast<std::size_t>(b.prims[static_cast<std::size_t>(i) * kPrimWords]) * kSetupWords;
+                depth = (v[0] & 512u) && (((v[7] >> 8) & 3u) >= 2u || !(v[0] & 32u));
+            }
+            static std::map<std::array<std::uint32_t, 6>, std::uint64_t> seen;
+            ++seen[{b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, depth ? 1u : 0u}];
+            static std::uint64_t loads = 0;
+            if (++loads % 4000 == 0)
+                for (const auto &[k, n] : seen)
+                    if (n > loads / 50) {
+                        char line[160];
+                        std::snprintf(line, sizeof line, "[gshw] of %llu loads %llu: colour at %u width %u format %u, depth at %u format %u, depth %s", static_cast<unsigned long long>(loads),
+                                      static_cast<unsigned long long>(n), k[0], k[1], k[2], k[3], k[4], k[5] ? "used" : "not used");
+                        std::fputs(line, stderr);
+                        std::fputc(10, stderr);
+                    }
+        }
         // the images take the box again from video memory (with what they drew written back first), colour and depth
-        hw_write_back();
+        hw_write_back(slot);
         int lx0 = x0, ly0 = y0, lx1 = x1, ly1 = y1;
         if (h.valid) {
             lx0 = std::min(lx0, h.rx0);
@@ -2280,12 +2449,41 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
             lx1 = std::max(lx1, h.rx1);
             ly1 = std::max(ly1, h.ry1);
         }
+        // PS2_GS_HW_SCISSOR_LOAD=1: take the whole of the batch's scissor rectangles at once. No shape can draw outside them, and a box
+        // that grows batch by batch costs a write-back and a load of colour and depth each time.
+        static const bool whole = std::getenv("PS2_GS_HW_SCISSOR_LOAD") != nullptr;
+        if (whole) {
+            for (std::uint32_t i = 0; i < prims; ++i) {
+                const std::uint32_t *sc = b.setups.data() + static_cast<std::size_t>(b.prims[static_cast<std::size_t>(i) * kPrimWords]) * kSetupWords;
+                const int last = static_cast<int>(kHwSize) - 1;
+                lx0 = std::min(lx0, std::min(static_cast<int>(sc[10] & 0x7FFu), last));
+                ly0 = std::min(ly0, std::min(static_cast<int>(sc[11] & 0x7FFu), last));
+                lx1 = std::max(lx1, std::min(static_cast<int>((sc[10] >> 16) & 0x7FFu), last));
+                ly1 = std::max(ly1, std::min(static_cast<int>((sc[11] >> 16) & 0x7FFu), last));
+            }
+        }
+        for (int i = 0; i < g_hw_slots; ++i) {
+            HwImages &t = g_hw_slot[i];
+            if (i == slot || !t.valid) continue;
+            const Range mine[2] = {region(b.fbp, b.fbw, b.fpsm, lx0, ly0, lx1, ly1), region(b.zbp, b.fbw, b.zpsm, lx0, ly0, lx1, ly1)};
+            const Range theirs[2] = {region(t.fbp, t.fbw, t.fpsm, t.rx0, t.ry0, t.rx1, t.ry1), region(t.zbp, t.fbw, t.zpsm, t.rx0, t.ry0, t.rx1, t.ry1)};
+            bool shared = false;
+            for (int m = 0; m < (need_z ? 2 : 1); ++m)
+                for (int n = 0; n < (t.zloaded ? 2 : 1); ++n) shared = shared || theirs[n].overlaps(mine[m].lo, mine[m].hi);
+            if (shared) {
+                hw_write_back(i);
+                t.valid = false;
+            }
+        }
         load = push_params({b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, static_cast<std::uint32_t>(lx0) | (static_cast<std::uint32_t>(ly0) << 16),
                             static_cast<std::uint32_t>(lx1) | (static_cast<std::uint32_t>(ly1) << 16), z_max(b.zpsm), fbmsk, 0u});
         Command fill{kRaster, static_cast<std::uint32_t>(lx1 - lx0 + 8) / 8, static_cast<std::uint32_t>(ly1 - ly0 + 8) / 8, load};
         fill.hw = 1;
+        fill.slot = static_cast<std::uint32_t>(slot);
         g_commands.push_back(fill);
         h.valid = true;
+        h.zloaded = need_z;
+        h.masked = false;
         h.fbp = b.fbp;
         h.fbw = b.fbw;
         h.fpsm = b.fpsm;
@@ -2296,7 +2494,7 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         h.rx1 = lx1;
         h.ry1 = ly1;
     }
-    HwPass pass{load, push_params({prim_offset, setup_offset, kHwSize, kHwSize}), !inside, x0, y0, x1, y1, h.rx0, h.ry0, h.rx1, h.ry1, {}};
+    HwPass pass{load, push_params({prim_offset, setup_offset, kHwSize, kHwSize}), !inside && need_z, x0, y0, x1, y1, h.rx0, h.ry0, h.rx1, h.ry1, {}};
     for (std::uint32_t i = 0; i < prims; ++i) {
         const std::uint32_t *rec = b.prims.data() + static_cast<std::size_t>(i) * kPrimWords;
         const std::uint32_t *s = b.setups.data() + static_cast<std::size_t>(rec[0]) * kSetupWords;
@@ -2310,6 +2508,7 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     }
     Command draw{kRaster, 0, 0, static_cast<std::uint32_t>(g_hw_passes.size())};
     draw.hw = 3;
+    pass.slot = static_cast<std::uint32_t>(slot);
     g_hw_passes.push_back(std::move(pass));
     g_commands.push_back(draw);
     if (!h.dirty && !h.zdirty) {
@@ -2326,6 +2525,7 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     h.dirty = true;
     h.zdirty = h.zdirty || b.zwrite;
     h.fbmsk = fbmsk;
+    h.masked = h.masked || fbmsk != 0u;
 }
 
 void flush_batch() {
@@ -2514,20 +2714,20 @@ private:
     batch_ranges_now();
 }
 
-bool batch_conflict(const Range &r, bool clut) {
+bool batch_conflict(const Range &r, bool clut, std::uint8_t planes = 3u) {
     Batch &b = g_batch;
     if (b.prims.empty()) return false;
     batch_ranges();
-    if (b.fb_range.overlaps(r.lo, r.hi)) return true;
-    if (b.zte && b.z_range.overlaps(r.lo, r.hi)) return true;
+    if ((psm_planes(b.fpsm) & planes) && b.fb_range.overlaps(r.lo, r.hi)) return true;
+    if (b.zte && (psm_planes(b.zpsm) & planes) && b.z_range.overlaps(r.lo, r.hi)) return true;
     if (!clut)
-        for (const Range &t : g_batch_reads)
-            if (t.overlaps(r.lo, r.hi)) return true;
+        for (std::size_t i = 0; i < g_batch_reads.size(); ++i)
+            if ((g_batch_read_planes[i] & planes) && g_batch_reads[i].overlaps(r.lo, r.hi)) return true;
     return false;
 }
 
 void emit_pre() {
-    for (const PreOp &op : g_pre) hw_touch(op.range, !op.clut);
+    for (const PreOp &op : g_pre) hw_touch(op.range, !op.clut, op.planes);
     // Uploads and CLUT loads usually alternate (a texture, its palette, the next texture...), and every switch between the two kinds is
     // one more dispatch with a barrier behind it: about 60 microseconds each on the Switch. When no CLUT load reads memory that a later
     // upload of the queue writes, every upload can go first and every CLUT load after them, in their own order: the same memory is read
@@ -2623,7 +2823,7 @@ void emit_all() {
 
 void queue_pre(const PreOp &op) {
     g_why = op.clut ? kWhyClut : kWhyUpload;
-    if (batch_conflict(op.range, op.clut)) emit_all();
+    if (batch_conflict(op.range, op.clut, op.planes)) emit_all();
     g_why = kWhyFlush;
     g_pre.push_back(op);
 }
@@ -2667,6 +2867,8 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     const std::uint32_t first = im.done / im.rrw, last = (im.done + pixels - 1) / im.rrw;
     op.range = region(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay + first), static_cast<int>(im.dsax + im.rrw - 1),
                       static_cast<int>(im.dsay + last));
+    op.planes = psm_planes(im.dpsm);
+    clut_invalidate_range(op.range, op.planes);
     op.x0 = im.dsax;
     op.x1 = im.dsax + im.rrw - 1;
     op.y0 = im.dsay + first;
@@ -2719,10 +2921,12 @@ void flush_image() {
     finish_image_if_done();
 }
 
-void flush_all() {
+// `reads_only`: what follows leaves video memory as it is (the display), so with several image pairs they stay good across it.
+void flush_all(bool reads_only = false) {
     flush_image();
     emit_all();
-    hw_sync_all();  // what follows (the display, a download, a copy, a save state) reads or changes video memory
+    if (reads_only && g_hw_slots > 1) hw_sync_for_reading();
+    else hw_sync_all();  // what follows (the display, a download, a copy, a save state) reads or changes video memory
     g_hw_decoded.clear();
 }
 
@@ -3014,6 +3218,7 @@ void profile_submit() {
     g_decoded_used = 0;
     g_hw_decoded.clear();
     g_clut_loads = 0;
+    clut_reset_reuse();
 }
 
 void bench_capture() {
@@ -3043,7 +3248,7 @@ void hw_merge_passes() {
             held.push_back(c);
             continue;
         }
-        if (last >= 0 && c.hw == 3 && !g_hw_passes[c.param].load_depth) {
+        if (last >= 0 && c.hw == 3 && !g_hw_passes[c.param].load_depth && g_hw_passes[c.param].slot == g_hw_passes[out[static_cast<std::size_t>(last)].param].slot) {
             out.insert(out.begin() + last, held.begin(), held.end());
             last += static_cast<std::ptrdiff_t>(held.size());
             held.clear();
@@ -3167,8 +3372,8 @@ void submit(WGPUTextureView present_view = nullptr) {
             if (c.hw == 1 || c.hw == 2 || c.hw == 4) {
                 wgpuComputePassEncoderSetPipeline(pass, c.hw == 1 ? g_hw_load : c.hw == 2 ? g_hw_back : g_hw_back_depth);
                 wgpuComputePassEncoderSetBindGroup(pass, 0, g_hw_group0, 1, &offset);
-                wgpuComputePassEncoderSetBindGroup(pass, 1, c.hw == 1 ? g_hw_group1 : g_hw_group_none, 0, nullptr);
-                if (c.hw != 1) wgpuComputePassEncoderSetBindGroup(pass, 2, g_hw_group2, 0, nullptr);
+                wgpuComputePassEncoderSetBindGroup(pass, 1, c.hw == 1 ? g_hw_surface[c.slot].group1 : g_hw_group_none, 0, nullptr);
+                if (c.hw != 1) wgpuComputePassEncoderSetBindGroup(pass, 2, g_hw_surface[c.slot].group2, 0, nullptr);
                 wgpuComputePassEncoderDispatchWorkgroups(pass, c.x, c.y, 1);
                 continue;
             }
@@ -3177,11 +3382,11 @@ void submit(WGPUTextureView present_view = nullptr) {
             wgpuComputePassEncoderRelease(pass);
             const HwPass &hp = g_hw_passes[c.param];
             WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-            color.view = g_hw_color_view;
+            color.view = g_hw_surface[hp.slot].color_view;
             color.loadOp = WGPULoadOp_Load;
             color.storeOp = WGPUStoreOp_Store;
             WGPURenderPassDepthStencilAttachment depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-            depth.view = g_hw_depth_view;
+            depth.view = g_hw_surface[hp.slot].depth_view;
             depth.depthLoadOp = WGPULoadOp_Load;
             depth.depthStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
@@ -3380,6 +3585,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     g_decoded_used = 0;
     g_hw_decoded.clear();
     g_clut_loads = 0;
+    clut_reset_reuse();
     if (g_emit.on) {  // how much of the drawing thread's time the driver calls themselves take (command recording, submit, queue writes)
         g_emit.submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_from).count();
         ++g_emit.submits;
@@ -4007,9 +4213,16 @@ bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uin
     const int tw = 1 << (setup[15] & 0xFFu), th = 1 << (setup[15] >> 8);
     float u0, v0, u1, v1;
     if (!texel_extent(setup, v, count, prim, fst, u0, v0, u1, v1)) return false;
-    const auto axis = [](std::uint32_t mode, float lo, float hi, int size, std::uint32_t clamp, int &a, int &b) {
-        a = static_cast<int>(std::floor(lo)) - 1;
-        b = static_cast<int>(std::ceil(hi)) + 1;
+    const bool linear = (setup[0] & 16384u) != 0u;
+    const bool sprite_fst = (prim == 6u && fst);
+    const auto axis = [linear, sprite_fst](std::uint32_t mode, float lo, float hi, int size, std::uint32_t clamp, int &a, int &b) {
+        if (sprite_fst) {
+            a = static_cast<int>(std::floor(lo));
+            b = std::max(a, static_cast<int>(std::ceil(hi)) - 1);
+        } else {
+            a = static_cast<int>(std::floor(lo)) - (linear ? 1 : 0);
+            b = static_cast<int>(std::ceil(hi)) + (linear ? 1 : 0);
+        }
         switch (mode) {
         case 0:
             if (a < 0 || b >= size) {
@@ -4626,11 +4839,15 @@ bool hw_init() {
         td.sampleCount = 1;
         return wgpuDeviceCreateTexture(g_device, &td);
     };
-    g_hw_color = texture(WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding);
-    g_hw_depth = texture(WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
-    if (!g_hw_color || !g_hw_depth) return false;
-    g_hw_color_view = wgpuTextureCreateView(g_hw_color, nullptr);
-    g_hw_depth_view = wgpuTextureCreateView(g_hw_depth, nullptr);
+    if (const char *n = std::getenv("PS2_GS_HW_SLOTS")) g_hw_slots = std::clamp(std::atoi(n), 1, kHwSlots);
+    for (int i = 0; i < g_hw_slots; ++i) {
+        HwSurface &f = g_hw_surface[i];
+        f.color = texture(WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding);
+        f.depth = texture(WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+        if (!f.color || !f.depth) return false;
+        f.color_view = wgpuTextureCreateView(f.color, nullptr);
+        f.depth_view = wgpuTextureCreateView(f.depth, nullptr);
+    }
 
     const WGPUShaderStage all = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
     WGPUBindGroupLayoutEntry le[5] = {};
@@ -4691,20 +4908,23 @@ bool hw_init() {
     WGPUBindGroupEntry ge = WGPU_BIND_GROUP_ENTRY_INIT;
     WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     ge.binding = 0;
-    ge.textureView = g_hw_color_view;
-    gd.layout = g_hw_layout1;
-    gd.entryCount = 1;
-    gd.entries = &ge;
-    g_hw_group1 = wgpuDeviceCreateBindGroup(g_device, &gd);
-    WGPUBindGroupEntry ge2[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
-    ge2[0].binding = 0;
-    ge2[0].textureView = g_hw_color_view;
-    ge2[1].binding = 1;
-    ge2[1].textureView = g_hw_depth_view;
-    gd.layout = g_hw_layout2;
-    gd.entryCount = 2;
-    gd.entries = ge2;
-    g_hw_group2 = wgpuDeviceCreateBindGroup(g_device, &gd);
+    for (int i = 0; i < g_hw_slots; ++i) {
+        HwSurface &f = g_hw_surface[i];
+        ge.textureView = f.color_view;
+        gd.layout = g_hw_layout1;
+        gd.entryCount = 1;
+        gd.entries = &ge;
+        f.group1 = wgpuDeviceCreateBindGroup(g_device, &gd);
+        WGPUBindGroupEntry ge2[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        ge2[0].binding = 0;
+        ge2[0].textureView = f.color_view;
+        ge2[1].binding = 1;
+        ge2[1].textureView = f.depth_view;
+        gd.layout = g_hw_layout2;
+        gd.entryCount = 2;
+        gd.entries = ge2;
+        f.group2 = wgpuDeviceCreateBindGroup(g_device, &gd);
+    }
     gd.layout = g_hw_layout_none;
     gd.entryCount = 0;
     gd.entries = nullptr;
@@ -4820,12 +5040,18 @@ WGPURenderPipeline hw_pipeline(std::uint32_t key) {
     return p;
 }
 
+void flush_pending_cluts();
+
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
     if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
     const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
     const Context &c = st.ctx[(attr >> 9) & 1u];
+    if (!g_pending_cluts.empty() && ((attr >> 4) & 1u)) {
+        const std::uint32_t tpsm = static_cast<std::uint32_t>(c.tex0 >> 20) & 0x3Fu;
+        if (tpsm == PSMT8 || tpsm == PSMT4 || tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH) flush_pending_cluts();
+    }
     SetupCache &cache = g_setup_cache;
     if (cache.generation != g_setup_generation || cache.attr != attr || cache.clut != g_clut_slot
         || (cache.waits && hw::live_ready_changed(cache.ready_seen))
@@ -5050,10 +5276,28 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
     if (flags & 2u) {
-        if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
+        const std::uint8_t tplanes = psm_planes(setup[14]);
+        Range rtex = tex;
+        if (!cache.mip_top && prim == 6u && fst) {
+            int rect[4];
+            if (texel_rect(setup, v, count, prim, fst, rect))
+                rtex = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
+        }
+        if (g_batch_reads.empty() || g_batch_reads.back().lo != rtex.lo || g_batch_reads.back().hi != rtex.hi) {
             bool known = false;
-            for (const Range &t : g_batch_reads) known = known || (t.lo <= tex.lo && tex.hi <= t.hi);
-            if (!known) g_batch_reads.push_back(tex);
+            for (std::size_t i = 0; i < g_batch_reads.size(); ++i) {
+                if (g_batch_reads[i].lo <= rtex.lo && rtex.hi <= g_batch_reads[i].hi) {
+                    g_batch_read_planes[i] |= tplanes;
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                g_batch_reads.push_back(rtex);
+                g_batch_read_planes.push_back(tplanes);
+            }
+        } else {
+            g_batch_read_planes.back() |= tplanes;
         }
     }
     // Upscaled, a bilinear texture the GS drew itself (a copy of the picture for an effect) holds SCALE x SCALE samples per texel: the
@@ -5088,6 +5332,196 @@ void draw(const State &st, const Vertex *v, int count) {
     if (b.prims.size() >= kPrimWords * 65536) {
         g_why = kWhySize;
         emit_all();
+    }
+}
+
+void draw_tris(const State &st, const Vertex *tris, int tri_count) {
+    if (tri_count <= 0) return;
+    if (stat::g_on || g_batch_log_frame > 1 || g_scale > 1 || g_exact.pending_valid || g_exact.state == 1) [[unlikely]] {
+        for (int i = 0; i < tri_count; ++i) draw(st, tris + i * 3, 3);
+        return;
+    }
+    if (g_image.active && !g_image.pending.empty()) flush_image();
+    std::uint64_t attr = st.prim;
+    if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
+    const Context &c = st.ctx[(attr >> 9) & 1u];
+    if (!g_pending_cluts.empty() && ((attr >> 4) & 1u)) {
+        const std::uint32_t tpsm = static_cast<std::uint32_t>(c.tex0 >> 20) & 0x3Fu;
+        if (tpsm == PSMT8 || tpsm == PSMT4 || tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH) flush_pending_cluts();
+    }
+    SetupCache &cache = g_setup_cache;
+    if (cache.generation != g_setup_generation || cache.attr != attr || cache.clut != g_clut_slot
+        || (cache.waits && hw::live_ready_changed(cache.ready_seen))) {
+        cache.generation = g_setup_generation;
+        cache.attr = attr;
+        cache.clut = g_clut_slot;
+        cache.serial = ++g_setup_serials;
+        const std::uint32_t *w = cache.setup;
+        cache.flags = make_setup(st, attr, cache.setup);
+        cache.route = g_live ? hw::live_route(cache.setup) : 0;
+        cache.look = g_live ? hw::live_look() : -1;
+        cache.waits = g_live && cache.route == 0 && hw::live_waits();
+        cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
+                    (static_cast<std::uint64_t>(w[5]) << 26) | (static_cast<std::uint64_t>(w[6]) << 40);
+        cache.mip_top = make_mip(st, attr, cache.mip);
+        if (cache.flags & 2u) {
+            const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+            const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
+            cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
+            if (cache.mip_top) {
+                const Range levels = mip_range(w, cache.mip, cache.mip_top);
+                cache.tex.add(levels.lo, levels.hi);
+            }
+        }
+    }
+    const std::uint32_t *setup = cache.setup;
+    const std::uint32_t flags = cache.flags;
+    const bool fst = flags & 16u, iip = flags & 1u;
+    const bool zte = flags & 512u;
+    const bool zwrite = zte && !(flags & 32u);
+    const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+    const float samples = static_cast<float>(g_scale);
+    const Range &tex = cache.tex;
+
+    Batch &b = g_batch;
+    if (b.prims.size() + static_cast<std::size_t>(tri_count) * kPrimWords >= kPrimWords * 65536) [[unlikely]] {
+        for (int i = 0; i < tri_count; ++i) draw(st, tris + i * 3, 3);
+        return;
+    }
+    if (flags & 2u) {
+        const std::uint32_t tpsm = setup[14];
+        const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
+        if (!b.prims.empty() && b.key == cache.key) {
+            batch_ranges();
+            const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
+            const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
+            if ((!fb_untouched && tex.overlaps(b.fb_range.lo, b.fb_range.hi)) ||
+                (b.zwrite && !z_untouched && tex.overlaps(b.z_range.lo, b.z_range.hi))) {
+                for (int i = 0; i < tri_count; ++i) draw(st, tris + i * 3, 3);
+                return;
+            }
+        }
+        const int scax0 = static_cast<int>(setup[10] & 0xFFFFu), scax1 = static_cast<int>(setup[10] >> 16);
+        const int scay0 = static_cast<int>(setup[11] & 0xFFFFu), scay1 = static_cast<int>(setup[11] >> 16);
+        const bool fb_untouched = upper_byte && setup[3] == PSMCT24;
+        const bool z_untouched = upper_byte && setup[6] == PSMZ24;
+        const Range fb_full = region(setup[1], setup[2], setup[3], scax0, scay0, scax1, scay1);
+        if (!fb_untouched && tex.overlaps(fb_full.lo, fb_full.hi)) {
+            for (int i = 0; i < tri_count; ++i) draw(st, tris + i * 3, 3);
+            return;
+        }
+        if (zwrite && !z_untouched) {
+            const Range z_full = region(setup[5], setup[2], setup[6], scax0, scay0, scax1, scay1);
+            if (tex.overlaps(z_full.lo, z_full.hi)) {
+                for (int i = 0; i < tri_count; ++i) draw(st, tris + i * 3, 3);
+                return;
+            }
+        }
+    }
+
+    bool batch_ready = false;
+    bool first_was_fresh = false;
+    std::size_t first_word = 0;
+    std::uint32_t emitted = 0;
+    std::uint32_t setup_index = 0;
+    const int sroute_base = g_live ? cache.route : 0;
+
+    for (int i = 0; i < tri_count; ++i) {
+        std::uint32_t rec[kPrimWords] = {};
+        int box[4];
+        if (!prim_setup::triangle(rec, box, tris + i * 3, ofx, ofy, samples, setup[10], setup[11], fst, iip)) continue;
+        const int minx = std::max(box[0], 0), miny = std::max(box[1], 0);
+        const int maxx = std::min(box[2], 2047), maxy = std::min(box[3], 2047);
+        if (minx > maxx || miny > maxy) continue;
+
+        if (!batch_ready) {
+            batch_ready = true;
+            if (b.key != ~0ull && b.key != cache.key) {
+                g_why = kWhyKey;
+                emit_all();
+            }
+            int sroute = sroute_base;
+            if (g_live) {
+                if (sroute == 2) sroute = b.prims.empty() ? 0 : b.route;
+                if (!b.prims.empty() && sroute != b.route) {
+                    g_why = kWhyRoute;
+                    emit_all();
+                }
+            }
+            first_was_fresh = b.prims.empty();
+            first_word = b.prims.size();
+            if (first_was_fresh) {
+                b.texflushes = g_texflushes;
+                b.key = cache.key;
+                b.fbp = setup[1];
+                b.fbw = setup[2];
+                b.fpsm = setup[3];
+                b.zbp = setup[5];
+                b.zpsm = setup[6];
+                b.zte = false;
+                b.zwrite = false;
+                b.route = sroute;
+                b.rx1 = -2;
+            }
+            b.zte = b.zte || zte;
+            b.zwrite = b.zwrite || zwrite;
+            const std::size_t setups = b.setups.size() / kSetupWords;
+            if (setups && b.setup_serial == cache.serial) {
+                setup_index = static_cast<std::uint32_t>(setups - 1);
+            } else if (setups && std::memcmp(b.setups.data() + (setups - 1) * kSetupWords, setup, kSetupWords * 4) == 0 &&
+                       std::memcmp(b.mips.data() + (setups - 1) * kMipWords, cache.mip, kMipWords * 4) == 0) {
+                setup_index = static_cast<std::uint32_t>(setups - 1);
+                b.setup_serial = cache.serial;
+            } else {
+                setup_index = static_cast<std::uint32_t>(setups);
+                b.setups.insert(b.setups.end(), setup, setup + kSetupWords);
+                b.mips.insert(b.mips.end(), cache.mip, cache.mip + kMipWords);
+                if (cache.mip[0]) {
+                    b.any_mip = true;
+                    ++(cache.mip_top ? g_mip_setups : g_filter_setups);
+                }
+                b.setup_serial = cache.serial;
+            }
+            if (flags & 2u) {
+                const std::uint8_t tplanes = psm_planes(setup[14]);
+                if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
+                    bool known = false;
+                    for (std::size_t j = 0; j < g_batch_reads.size(); ++j) {
+                        if (g_batch_reads[j].lo <= tex.lo && tex.hi <= g_batch_reads[j].hi) {
+                            g_batch_read_planes[j] |= tplanes;
+                            known = true;
+                            break;
+                        }
+                    }
+                    if (!known) {
+                        g_batch_reads.push_back(tex);
+                        g_batch_read_planes.push_back(tplanes);
+                    }
+                } else {
+                    g_batch_read_planes.back() |= tplanes;
+                }
+            }
+        }
+        rec[0] = setup_index;
+        rec[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
+        rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
+        b.prims.append(rec, kPrimWords);
+        ++emitted;
+        if (!g_hw && b.route == 0) {
+            if (const std::size_t words = b.prims.size(); words % (kPrimWords * tiles::kStreamStep) == 0) {
+                const std::uint32_t shapes = static_cast<std::uint32_t>(words / kPrimWords);
+                if (g_stream) tiles::feed(g_stream, b.prims.data(), shapes);
+                else if (tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
+            }
+        }
+        b.minx = std::min(b.minx, minx);
+        b.miny = std::min(b.miny, miny);
+        b.maxx = std::max(b.maxx, maxx);
+        b.maxy = std::max(b.maxy, maxy);
+    }
+    if (emitted) {
+        if (cache.mip[0]) (cache.mip_top ? g_mip_shapes : g_filter_shapes) += emitted;
+        if (g_live && b.route == 1) hw::live_shapes(cache.look, setup, b.prims.data() + first_word, emitted, first_was_fresh);
     }
 }
 
@@ -5145,9 +5579,11 @@ void local_copy(const State &s) {
                               (static_cast<int>(pos >> 48) & 0x7FF) + static_cast<int>(h) - 1, hwcache::kCopy);
     if (stat::g_on) stat::local_copy(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
                                      static_cast<int>(pos >> 32) & 0x7FF, static_cast<int>(pos >> 48) & 0x7FF, w, h);
-    mark_rendered(pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
+    const Range to_copy = pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
                         static_cast<int>(pos >> 32) & 0x7FF, static_cast<int>(pos >> 48) & 0x7FF, (static_cast<int>(pos >> 32) & 0x7FF) + static_cast<int>(w) - 1,
-                        (static_cast<int>(pos >> 48) & 0x7FF) + static_cast<int>(h) - 1));
+                        (static_cast<int>(pos >> 48) & 0x7FF) + static_cast<int>(h) - 1);
+    mark_rendered(to_copy);
+    clut_invalidate_range(to_copy);
     if (g_dec_on)
         stamp_pages(pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
                           static_cast<int>(pos >> 32) & 0x7FF, static_cast<int>(pos >> 48) & 0x7FF, (static_cast<int>(pos >> 32) & 0x7FF) + static_cast<int>(w) - 1,
@@ -5162,36 +5598,100 @@ void local_copy(const State &s) {
     dispatch_linear(kCopyWrite, w * h * g_scale * g_scale, write);
 }
 
-void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
+void load_clut_now(std::uint64_t tex0, std::uint64_t texclut) {
     flush_image();
+    const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
+    const std::uint32_t cpsm = (static_cast<std::uint32_t>(tex0 >> 51) & 0xFu) == 0 ? PSMCT32 : static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    const std::uint32_t tc = static_cast<std::uint32_t>(texclut);
+    const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu, csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
+    const std::uint32_t csa = static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu;
+    const std::uint32_t cbw = tc & 0x3Fu, cou = (tc >> 6) & 0x3Fu, cov = (tc >> 12) & 0x3FFu;
+    const bool eight = (psm == PSMT8 || psm == PSMT8H);
+    const std::uint32_t start = csm ? (csa * 16u) & 511u : eight ? 0u : (csa & 15u) * 16u;
+    const std::uint32_t count = eight ? 256u : 16u;
+    const Range crange = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
+                             : region(cbp, 1, cpsm, 0, 0, 15, 15);
+    const std::uint8_t cplanes = psm_planes(cpsm);
+    const std::uint64_t band_key =
+        (static_cast<std::uint64_t>(cbp) |
+         (static_cast<std::uint64_t>(cpsm) << 14) |
+         (static_cast<std::uint64_t>(csm) << 20) |
+         (static_cast<std::uint64_t>(eight ? 1u : 0u) << 21) |
+         (static_cast<std::uint64_t>(csm ? cbw : 0u) << 22) |
+         (static_cast<std::uint64_t>(csm ? cou : 0u) << 28) |
+         (static_cast<std::uint64_t>(csm ? cov : 0u) << 34) |
+         (1ull << 63));
+    const std::uint32_t nbands = count >> 4;
+    const std::uint32_t b0 = start >> 4;
+    if (!g_live && !hwcache::g_on) {
+        bool same_cur = true;
+        for (std::uint32_t k = 0; k < nbands; ++k) {
+            if (g_clut_state[(b0 + k) & 31u].key != (band_key ^ (static_cast<std::uint64_t>(k) << 56))) {
+                same_cur = false;
+                break;
+            }
+        }
+        if (same_cur && !batch_conflict(crange, true, cplanes)) return;
+        for (std::uint32_t k = 0; k < nbands; ++k) {
+            const std::uint32_t bi = (b0 + k) & 31u;
+            g_clut_state[bi].key = band_key ^ (static_cast<std::uint64_t>(k) << 56);
+            g_clut_state[bi].range = crange;
+        }
+        const std::uint64_t sh = clut_state_hash();
+        const auto it = g_clut_reuse.find(sh);
+        if (it != g_clut_reuse.end() && !batch_conflict(crange, true, cplanes)) {
+            g_clut_slot = it->second;
+            return;
+        }
+    }
     if (g_clut_loads + 2 >= kClutSlots) {
         emit_all();
         submit();
     }
-    const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
-    const std::uint32_t cpsm = (static_cast<std::uint32_t>(tex0 >> 51) & 0xFu) == 0 ? PSMCT32 : static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
-    const std::uint32_t next = (g_clut_slot + 1) % kClutSlots;
-    const std::uint32_t tc = static_cast<std::uint32_t>(texclut);
-    const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu, csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
-    const std::uint32_t cbw = tc & 0x3Fu, cou = (tc >> 6) & 0x3Fu, cov = (tc >> 12) & 0x3FFu;
+    const std::uint32_t next = (g_clut_alloc + 1) % kClutSlots;
     if (stat::g_on) stat::clut_load();
     PreOp op;
     op.clut = true;
-    const std::uint32_t rec[10] = {g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, (psm == PSMT8 || psm == PSMT8H) ? 1u : 0u, cbw, cou, cov};
+    const std::uint32_t rec[10] = {g_clut_slot, next, cbp, cpsm, csm, csa, eight ? 1u : 0u, cbw, cou, cov};
     std::memcpy(op.rec, rec, sizeof rec);
-    {  // word 10: the slot entries the load writes, for load_clut in gs.wgsl (clut_entry): the first, and how many from there (wrapping at 512)
-        const bool eight = rec[6] != 0;
-        const std::uint32_t csa = rec[5], start = csm ? (csa * 16u) & 511u : eight ? 0u : (csa & 15u) * 16u;
-        op.rec[10] = start | (eight ? 256u : 16u) << 16;
-    }
-    op.range = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
-                   : region(cbp, 1, cpsm, 0, 0, 15, 15);
+    op.rec[10] = start | (count << 16);
+    op.range = crange;
+    op.planes = cplanes;
     queue_pre(op);
     if (g_dec_on) id_clut(op.rec);
-    if (g_live) hw::pal_clut(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, psm == PSMT8 || psm == PSMT8H);  // after queue_pre (a pending batch that overwrites the palette was flushed by it)
-    if (hwcache::g_on) hwcache::clut_load(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, (psm == PSMT8 || psm == PSMT8H) ? 1u : 0u, cbw, cou, cov);
+    if (g_live) hw::pal_clut(g_clut_slot, next, cbp, cpsm, csm, csa, eight);  // after queue_pre (a pending batch that overwrites the palette was flushed by it)
+    if (hwcache::g_on) hwcache::clut_load(g_clut_slot, next, cbp, cpsm, csm, csa, eight ? 1u : 0u, cbw, cou, cov);
+    g_clut_alloc = next;
     g_clut_slot = next;
     ++g_clut_loads;
+    if (!g_live && !hwcache::g_on) g_clut_reuse[clut_state_hash()] = next;
+}
+
+void flush_pending_cluts() {
+    if (g_pending_cluts.empty()) return;
+    std::vector<PendingClut> todo;
+    todo.swap(g_pending_cluts);
+    for (const PendingClut &p : todo) load_clut_now(p.tex0, p.texclut);
+}
+
+void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
+    static const bool lazy = std::getenv("PS2_LAZY_CLUT") != nullptr;
+    if (!lazy) {
+        load_clut_now(tex0, texclut);
+        return;
+    }
+    const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
+    const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
+    const std::uint32_t csa = static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu;
+    const bool eight = psm == PSMT8 || psm == PSMT8H;
+    const std::uint32_t start = csm ? (csa * 16u) & 511u : eight ? 0u : (csa & 15u) * 16u;
+    const std::uint32_t count = eight ? 256u : 16u;
+    if (start + count <= 512u) {
+        g_pending_cluts.erase(std::remove_if(g_pending_cluts.begin(), g_pending_cluts.end(), [&](const PendingClut &e) {
+            return e.start + e.count <= 512u && start <= e.start && e.start + e.count <= start + count;
+        }), g_pending_cluts.end());
+    }
+    g_pending_cluts.push_back({tex0, texclut, start, count});
 }
 
 void texflush() { ++g_texflushes; }
@@ -5207,7 +5707,7 @@ static bool submit_once() {
 
 void flush() {
     if (g_mode == Mode::off) return;
-    flush_all();
+    flush_all(g_hw_slots > 1);
     if (!submit_once()) submit();
     wt::frame();
     if (stat::g_on) stat::frame_end();
@@ -5706,7 +6206,7 @@ bool present(const DisplaySource &src) {
     static PresentLog log;
     const double flush0 = log.flush, acquire0 = log.acquire, submit0 = log.submit, present0 = log.present;
     if (log.on) log.mark = PresentLog::Clock::now();
-    flush_all();
+    flush_all(true);
     if (log.on) log.lap(log.flush);
     const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
     static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;

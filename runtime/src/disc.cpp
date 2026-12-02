@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <string_view>
 
@@ -110,6 +111,59 @@ void self_check();
 
 }
 
+// An image split to fit a FAT32 card: <path>.000, <path>.001, ... in order, read as one file.
+bool open_parts(const std::string &path) {
+    struct Part {
+        std::shared_ptr<std::FILE> file;
+        std::uint64_t start, size;
+    };
+    std::vector<Part> parts;
+    std::uint64_t total = 0;
+    for (int n = 0; n < 1000; ++n) {
+        char suffix[8];
+        std::snprintf(suffix, sizeof suffix, ".%03d", n);
+        std::FILE *f = os::open(path + suffix, "rb");
+        if (!f) break;
+        std::shared_ptr<std::FILE> file(f, [](std::FILE *p) { std::fclose(p); });
+#if defined(_WIN32)
+        const long long end = _fseeki64(f, 0, SEEK_END) == 0 ? _ftelli64(f) : -1;
+#else
+        const long long end = fseeko(f, 0, SEEK_END) == 0 ? static_cast<long long>(ftello(f)) : -1;
+#endif
+        if (end <= 0) {
+            std::fprintf(stderr, "[disc] %s%s: cannot find the size of this part\n", path.c_str(), suffix);
+            return false;
+        }
+        std::fprintf(stderr, "[disc] part %s%s: %lld bytes\n", path.c_str(), suffix, end);
+        parts.push_back({std::move(file), total, static_cast<std::uint64_t>(end)});
+        total += static_cast<std::uint64_t>(end);
+    }
+    if (parts.empty()) return false;
+    std::fprintf(stderr, "[disc] split image: %zu parts, %llu bytes\n", parts.size(), static_cast<unsigned long long>(total));
+    std::FILE *previous = g_file;
+    g_file = nullptr;
+    const bool opened = open(path, total, [parts](std::uint64_t offset, void *out, std::size_t bytes) -> std::size_t {
+        std::size_t done = 0;
+        for (const Part &part : parts) {
+            if (done == bytes) break;
+            const std::uint64_t at = offset + done;
+            if (at < part.start || at >= part.start + part.size) continue;
+            const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(bytes - done, part.start + part.size - at));
+#if defined(_WIN32)
+            if (_fseeki64(part.file.get(), static_cast<long long>(at - part.start), SEEK_SET) != 0) break;
+#else
+            if (fseeko(part.file.get(), static_cast<off_t>(at - part.start), SEEK_SET) != 0) break;
+#endif
+            const std::size_t got = std::fread(static_cast<char *>(out) + done, 1, want, part.file.get());
+            done += got;
+            if (got != want) break;
+        }
+        return done;
+    });
+    if (previous) std::fclose(previous);
+    return opened;
+}
+
 bool open(const std::string &path) {
     if ((path == kBundleSentinel && open_bundle(path)) || open_folder(path) || open_bundle(path)) {
         if (g_file) {
@@ -119,7 +173,7 @@ bool open(const std::string &path) {
         return true;
     }
     std::FILE *file = os::open(path, "rb");
-    if (!file) return false;
+    if (!file) return open_parts(path);
 #if defined(_WIN32)
     const long long end = _fseeki64(file, 0, SEEK_END) == 0 ? _ftelli64(file) : -1;
 #else

@@ -3913,6 +3913,64 @@ void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, 
     feed_check(PRE.cur.run, PRE.buf, rec, g_check_chunk);
 }
 
+void live_shapes(int look, const std::uint32_t *setup, const std::uint32_t *recs, std::uint32_t count, bool fresh) {
+    using namespace live;
+    if (!PRE.on || count == 0u) return;
+    if (fresh) {
+        PRE.done.clear();
+        PRE.cur = PreRun();
+        PRE.open = false;
+        PRE.buf.clear();
+        PRE.told = PRE.ordinal = 0;
+    }
+    PRE.told += count;
+    if (look < 0) return;
+    const PreSet &ps = g_pre_sets[static_cast<std::size_t>(look)];
+    const std::uint32_t sc0 = setup[10], sc1 = setup[11];
+    if (ps.alt < 0) {
+        const int lid = ps.orig;
+        const Look &l = g_pre_looks[static_cast<std::size_t>(lid)];
+        if (l.skip) return;
+        if (!PRE.open || PRE.cur.look != lid || PRE.cur.sc[0] != sc0 || PRE.cur.sc[1] != sc1) {
+            pre_close();
+            PRE.cur = PreRun();
+            PRE.cur.first = PRE.ordinal, PRE.cur.look = lid, PRE.cur.sc[0] = sc0, PRE.cur.sc[1] = sc1;
+            PRE.cur.run.look = l;
+            PRE.open = true;
+            PRE.buf.clear();
+        }
+        PRE.ordinal += count;
+        PRE.cur.count += count;
+        if (!(split_draws(l) && g_indep)) {
+            PRE.cur.run.shapes += count;
+            return;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            ++PRE.cur.run.shapes;
+            feed_check(PRE.cur.run, PRE.buf, recs + static_cast<std::size_t>(i) * 28u, g_check_chunk);
+        }
+        return;
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t *rec = recs + static_cast<std::size_t>(i) * 28u;
+        const int lid = shape_passes(setup, rec, ps.rng) ? ps.alt : ps.orig;
+        const Look &l = g_pre_looks[static_cast<std::size_t>(lid)];
+        if (l.skip) continue;
+        if (!PRE.open || PRE.cur.look != lid || PRE.cur.sc[0] != sc0 || PRE.cur.sc[1] != sc1) {
+            pre_close();
+            PRE.cur = PreRun();
+            PRE.cur.first = PRE.ordinal, PRE.cur.look = lid, PRE.cur.sc[0] = sc0, PRE.cur.sc[1] = sc1;
+            PRE.cur.run.look = l;
+            PRE.open = true;
+            PRE.buf.clear();
+        }
+        ++PRE.ordinal;
+        ++PRE.cur.count;
+        ++PRE.cur.run.shapes;
+        feed_check(PRE.cur.run, PRE.buf, rec, g_check_chunk);
+    }
+}
+
 bool live_batch(const LiveBatch &b) {
     if (!live::LV.on) return false;
     Tm tm(0);
@@ -4807,6 +4865,7 @@ int live_look() { return -1; }
 bool live_waits() { return false; }
 bool live_ready_changed(std::uint64_t &) { return false; }
 void live_shape(int, const std::uint32_t *, const std::uint32_t *, bool) {}
+void live_shapes(int, const std::uint32_t *, const std::uint32_t *, std::uint32_t, bool) {}
 bool live_batch(const LiveBatch &) { return false; }
 void live_painter(const LiveBatch &) {}
 void live_reader(std::uint64_t, std::uint64_t) {}

@@ -89,6 +89,7 @@ bool live_waits();                             // the last live_route answered 0
 bool live_ready_changed(std::uint64_t &seen);  // a pipeline finished since `seen` (updated)
 int live_look();                               // the id of the look of the setup live_route answered last (-1: none)
 void live_shape(int look, const std::uint32_t *setup, const std::uint32_t *rec, bool fresh);  // draw() added this shape (rec: gpu.cpp's 28 words) to a card batch; fresh: it is the first shape of the batch
+void live_shapes(int look, const std::uint32_t *setup, const std::uint32_t *recs, std::uint32_t count, bool fresh);
 bool live_batch(const LiveBatch &b);           // the batch is drawn by the card (false: nothing was done, the painter takes it)
 void live_painter(const LiveBatch &b);         // the painter draws this batch: write back what it reads, mark what it writes
 void live_reader(std::uint64_t lo, std::uint64_t hi);  // someone reads graphics memory [lo, hi) at this point of the command stream

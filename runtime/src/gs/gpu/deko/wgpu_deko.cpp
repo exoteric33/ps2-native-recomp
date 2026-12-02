@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -126,18 +127,53 @@ struct WGPUDeviceImpl {
     std::vector<std::pair<std::string, DkShader>> loaded;
     // Command memory the GPU may still be reading: freed when it has finished with it.
     std::vector<std::shared_ptr<ps2::gs::gpu::deko::Memory>> retired;
-    // Command memory, reused: one slot per command buffer that is being recorded, handed out again once the GPU has finished the
-    // frame they were submitted in (the queue waits for the previous frame before recording another).
+    // Queue writes wait here for the next submit, which copies them into their buffers ahead of its own commands: after the work
+    // already submitted, as WebGPU orders them, and with nobody waiting. The bytes sit in one of two staging blocks; one fills while
+    // the GPU may still read the other, and a block comes round again only after the submission that read it has finished.
+    struct PendingWrite {
+        std::shared_ptr<ps2::gs::gpu::deko::Memory> from, to;
+        std::uint32_t from_offset, to_offset, bytes;
+    };
+    static constexpr std::uint32_t kStagingBytes = 32u << 20;  // a busy fight writes up to 19 MB a frame
+    std::shared_ptr<ps2::gs::gpu::deko::Memory> staging[2];
+    unsigned staging_at = 0;
+    std::uint32_t staging_used = 0;
+    std::vector<PendingWrite> writes;
+    // PS2_DEKO_TIME=1: the GPU writes its clock at the start and end of every pass and of the frame's list. One half of the reports
+    // fills while the submission that wrote the other is read, once it has finished.
+    static constexpr std::uint32_t kReports = 4096, kFrameReports = 3;  // per half; the first three: list start, copies done, list end
+    struct TimedPass {
+        std::string name;
+        std::uint32_t begin, end;
+    };
+    struct GpuTime {
+        std::shared_ptr<ps2::gs::gpu::deko::Memory> reports;
+        std::vector<TimedPass> passes[2];
+        std::uint32_t used[2] = {kFrameReports, kFrameReports};
+        bool sent[2] = {false, false};
+        unsigned at = 0;
+        std::map<std::string, std::pair<double, std::uint32_t>> sums;  // milliseconds and passes since the last print
+        double list_ms = 0.0, copy_ms = 0.0;
+        std::uint32_t frames = 0, dropped = 0;
+        std::uint64_t last_start = 0;  // the GPU clock where the last list began: the gaps must add up to the time that passed
+        double apart_ms = 0.0;
+    } timing;
+    bool time_report(DkCmdBuf cmd, std::uint32_t slot);
+    std::uint32_t time_mark(DkCmdBuf cmd);  // a report in the next free slot, or ~0 when timing is off or the half is full
+    void time_collect();
+    // Command memory, reused: one slot per command buffer that is being recorded. A slot whose list went to the queue comes free
+    // only once that submission has finished, which the next submit's begin() has waited for; one frame records while one runs.
     struct CommandSlot {
         std::shared_ptr<ps2::gs::gpu::deko::Memory> memory;
         dk::CmdBuf commands;
-        bool busy = false;
+        enum : std::uint8_t { kFree, kRecording, kInFlight } state = kFree;
     };
-    static constexpr std::uint32_t kCommandSlots = 32;
+    static constexpr std::uint32_t kCommandSlots = 64;  // two frames' worth
     CommandSlot slots[kCommandSlots];
     std::uint32_t slots_used = 0;
     CommandSlot *take_slot();
-    void free_slots();
+    void free_finished_slots();  // the submission before this one is done
+    void send_slots();           // what was recorded has gone to the queue
     // Image and sampler descriptors: deko3d binds images by handle, and a handle is an index into these two tables.
     std::shared_ptr<ps2::gs::gpu::deko::Memory> descriptors;
     std::uint32_t image_count = 0, sampler_count = 0;
@@ -251,12 +287,16 @@ struct WGPUCommandEncoderImpl {
 struct WGPUComputePassEncoderImpl {
     WGPUCommandEncoderImpl *encoder = nullptr;
     WGPUComputePipelineImpl *pipeline = nullptr;
+    std::uint32_t begin_report = ~0u;
+    std::string timed_name;
 };
 
 struct WGPURenderPassEncoderImpl {
     WGPUCommandEncoderImpl *encoder = nullptr;
     WGPURenderPipelineImpl *pipeline = nullptr;
     std::uint32_t width = 0, height = 0;
+    std::uint32_t begin_report = ~0u;
+    std::string timed_name;
 };
 
 struct WGPUSurfaceImpl {
@@ -301,17 +341,82 @@ void WGPUDeviceImpl::error(std::string message) { WGPUDeviceImpl_error(this, mes
 
 WGPUDeviceImpl::CommandSlot *WGPUDeviceImpl::take_slot() {
     for (CommandSlot &slot : slots)
-        if (!slot.busy) {
-            slot.busy = true;
+        if (slot.state == CommandSlot::kFree) {
+            slot.state = CommandSlot::kRecording;
             ++slots_used;
             return &slot;
         }
     return nullptr;  // every slot is still recording or in flight: the caller cannot record another list
 }
 
-void WGPUDeviceImpl::free_slots() {
-    for (CommandSlot &slot : slots) slot.busy = false;
-    slots_used = 0;
+bool WGPUDeviceImpl::time_report(DkCmdBuf cmd, std::uint32_t slot) {
+    static const bool on = std::getenv("PS2_DEKO_TIME") && std::getenv("PS2_DEKO_TIME")[0] == '1';
+    if (!on) return false;
+    if (!timing.reports) timing.reports = gpu.allocate(2 * kReports * 16, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+    if (!timing.reports) return false;
+    dkCmdBufReportCounter(cmd, DkCounter_Timestamp, timing.reports->gpu + (timing.at * kReports + slot) * 16);
+    return true;
+}
+
+std::uint32_t WGPUDeviceImpl::time_mark(DkCmdBuf cmd) {
+    std::uint32_t &used = timing.used[timing.at];
+    if (used >= kReports) {
+        ++timing.dropped;
+        return ~0u;
+    }
+    return time_report(cmd, used) ? used++ : ~0u;
+}
+
+// The other half: written by the submission before this one, which begin() has waited for.
+void WGPUDeviceImpl::time_collect() {
+    const unsigned half = timing.at ^ 1u;
+    if (timing.reports && timing.sent[half]) {
+        const std::uint8_t *base = timing.reports->cpu + half * kReports * 16;
+        const auto ms = [base](std::uint32_t from, std::uint32_t to) {
+            std::uint64_t a = 0, b = 0;
+            std::memcpy(&a, base + from * 16 + 8, 8);  // a report is 16 bytes, the clock in the second half
+            std::memcpy(&b, base + to * 16 + 8, 8);
+            return b > a ? static_cast<double>(b - a) * 625.0 / 384.0 / 1e6 : 0.0;  // the GPU clock's ticks to nanoseconds
+        };
+        std::uint64_t start = 0;
+        std::memcpy(&start, base + 8, 8);
+        if (timing.last_start && start > timing.last_start) timing.apart_ms += static_cast<double>(start - timing.last_start) * 625.0 / 384.0 / 1e6;
+        timing.last_start = start;
+        timing.copy_ms += ms(0, 1);
+        timing.list_ms += ms(0, 2);
+        for (const TimedPass &pass : timing.passes[half]) {
+            auto &sum = timing.sums[pass.name];
+            sum.first += ms(pass.begin, pass.end);
+            ++sum.second;
+        }
+        if (++timing.frames == 120) {
+            std::fprintf(stderr, "[gputime] per submission over 120: whole list %.2f ms, of it queue-write copies %.2f ms, lists start %.2f ms apart, passes not timed %u\n",
+                         timing.list_ms / 120, timing.copy_ms / 120, timing.apart_ms / 120, timing.dropped);
+            std::vector<std::pair<std::string, std::pair<double, std::uint32_t>>> order(timing.sums.begin(), timing.sums.end());
+            std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.second.first > b.second.first; });
+            for (std::size_t i = 0; i < order.size() && i < 12; ++i)
+                std::fprintf(stderr, "[gputime]   %-40s %7.2f ms, %6.1f passes\n", order[i].first.c_str(), order[i].second.first / 120, order[i].second.second / 120.0);
+            timing.sums.clear();
+            timing.list_ms = timing.copy_ms = timing.apart_ms = 0.0;
+            timing.frames = timing.dropped = 0;
+        }
+    }
+    timing.passes[half].clear();
+    timing.used[half] = kFrameReports;
+    timing.sent[half] = false;
+}
+
+void WGPUDeviceImpl::free_finished_slots() {
+    for (CommandSlot &slot : slots)
+        if (slot.state == CommandSlot::kInFlight) {
+            slot.state = CommandSlot::kFree;
+            --slots_used;
+        }
+}
+
+void WGPUDeviceImpl::send_slots() {
+    for (CommandSlot &slot : slots)
+        if (slot.state == CommandSlot::kRecording) slot.state = CommandSlot::kInFlight;
 }
 
 extern "C" {
@@ -467,9 +572,24 @@ void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, std::uint64_t offs
         queue->device->error("queue write past the end of a buffer");
         return;
     }
-    // The CPU sees the buffer's bytes directly, so this is the write itself; the device's next command list starts with the barrier
-    // that makes it visible to the GPU (Gpu::note_cpu_write).
-    std::memcpy(buffer->memory->cpu + offset, data, size);
+    WGPUDeviceImpl *d = queue->device;
+    const std::uint32_t flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    std::shared_ptr<ps2::gs::gpu::deko::Memory> &block = d->staging[d->staging_at];
+    if (!block) block = d->gpu.allocate(WGPUDeviceImpl::kStagingBytes, flags);
+    std::shared_ptr<ps2::gs::gpu::deko::Memory> from = block;
+    std::uint32_t from_offset = d->staging_used;
+    if (from && size <= from->size - from_offset) {
+        d->staging_used = static_cast<std::uint32_t>(std::min<std::size_t>((from_offset + size + 15) & ~std::size_t{15}, from->size));
+    } else {  // more than the block holds in one frame: this write gets a block of its own, freed with the submission that reads it
+        from = d->gpu.allocate(size, flags);
+        from_offset = 0;
+    }
+    if (!from) {
+        d->error("no memory for a queue write");
+        return;
+    }
+    std::memcpy(from->cpu + from_offset, data, size);
+    d->writes.push_back({std::move(from), buffer->memory, from_offset, static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(size)});
     queue->device->gpu.note_cpu_write();
 }
 
@@ -819,7 +939,8 @@ WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice, WGPUBindGroupLay
         entry.buffer = e.buffer.type != WGPUBufferBindingType_BindingNotUsed;
         entry.uniform = e.buffer.type == WGPUBufferBindingType_Uniform;
         entry.dynamic = e.buffer.hasDynamicOffset;
-        entry.storage_texture = e.storageTexture.access != WGPUStorageTextureAccess_Undefined;
+        entry.storage_texture = e.storageTexture.access != WGPUStorageTextureAccess_BindingNotUsed &&
+                                e.storageTexture.access != WGPUStorageTextureAccess_Undefined;
         l->entries.push_back(entry);
     }
     return l;
@@ -983,12 +1104,6 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncod
     // Each encoder records into a slot of the device's command memory (made once, reused every frame): gpu.cpp keeps several encoders
     // alive and submits them in one go, so each needs its own memory, but allocating a memory block per encoder would churn hundreds of
     // kilobytes a frame.
-    // The command memory of the frame before may still be in the GPU's hands: clearing it now is what a use-after-free looks like on this
-    // hardware. Gpu::wait() waits for the fence of the last submission, so the slots are free to write again - which is also the one frame
-    // of latency a single command buffer costs. (A ring with a fence per slot would remove the wait; see docs/deko3d.md.)
-    stage("encoder: waiting for the GPU to finish the last submission");
-    d->gpu.wait();
-    stage("encoder: it has; taking command memory");
     WGPUDeviceImpl::CommandSlot *slot = d->take_slot();
     if (!slot) {
         delete e;
@@ -996,10 +1111,11 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncod
         return nullptr;
     }
     if (!slot->memory) {
-        stage("encoder: no memory in this slot yet, making 128 KiB of it");
-        slot->memory = d->gpu.allocate(128 * 1024, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        stage("encoder: no memory in this slot yet, making 1 MiB of it");
+        slot->memory = d->gpu.allocate(1024 * 1024, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
         if (!slot->memory) {
-            slot->busy = false;
+            slot->state = WGPUDeviceImpl::CommandSlot::kFree;
+            --d->slots_used;
             delete e;
             d->error("no command memory for an encoder");
             return nullptr;
@@ -1045,6 +1161,7 @@ WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, 
     if (first_of(passes_begun, 24)) stage("compute pass %u: begins", passes_begun);
     auto *p = new WGPUComputePassEncoderImpl;
     p->encoder = e;
+    p->begin_report = e->device->time_mark(e->commands);
     return p;
 }
 
@@ -1052,6 +1169,7 @@ void wgpuComputePassEncoderSetPipeline(WGPUComputePassEncoder p, WGPUComputePipe
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     p->pipeline = pipeline;
     if (!pipeline || !pipeline->ready) return;
+    if (p->begin_report != ~0u && p->timed_name.empty()) p->timed_name = "compute " + pipeline->entry_point;
     static std::uint32_t pipelines_bound = 0;
     if (first_of(pipelines_bound, 24)) stage("compute pass: pipeline %s", pipeline->entry_point.c_str());
     const DkShader *shaders[] = {&pipeline->shader};
@@ -1079,7 +1197,13 @@ void wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, std::uin
     dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
 }
 
-void wgpuComputePassEncoderEnd(WGPUComputePassEncoder) {}
+void wgpuComputePassEncoderEnd(WGPUComputePassEncoder p) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (!p || p->begin_report == ~0u) return;
+    WGPUDeviceImpl *d = p->encoder->device;
+    const std::uint32_t end = d->time_mark(p->encoder->commands);
+    if (end != ~0u) d->timing.passes[d->timing.at].push_back({p->timed_name.empty() ? "compute (none)" : p->timed_name, p->begin_report, end});
+}
 void wgpuComputePassEncoderRelease(WGPUComputePassEncoder p) { delete p; }
 
 WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WGPURenderPassDescriptor const *descriptor) {
@@ -1093,6 +1217,7 @@ WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder e, WG
     // "clear" is an explicit clear on it. That is also why the hardware path's separate depth-load pass works unchanged.
     DkCmdBuf cmd = e->commands;
     ++e->device->passes;
+    p->begin_report = e->device->time_mark(cmd);  // before the clears, which are part of the pass
     DkImageView color_view{}, depth_view{};
     const DkImageView *color = nullptr, *depth = nullptr;
     // Only through the view, which owns its image: gpu.cpp releases the screen's texture object as soon as the frame is handed over.
@@ -1134,6 +1259,7 @@ void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder p, WGPURenderPipelin
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     p->pipeline = pipeline;
     if (!pipeline || !pipeline->ready) return;
+    if (p->begin_report != ~0u && p->timed_name.empty()) p->timed_name = "draw " + pipeline->vertex_entry + " + " + pipeline->fragment_entry;
     static std::uint32_t pipelines_bound = 0;
     if (first_of(pipelines_bound, 24)) stage("render pass: pipeline %s + %s", pipeline->vertex_entry.c_str(), pipeline->fragment_entry.c_str());
     DkCmdBuf cmd = p->encoder->commands;
@@ -1250,7 +1376,13 @@ void wgpuRenderPassEncoderDraw(WGPURenderPassEncoder p, std::uint32_t vertices, 
     dkCmdBufDraw(p->encoder->commands, p->pipeline->primitive, vertices, instances, first_vertex, first_instance);
 }
 
-void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder) {}
+void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (!p || p->begin_report == ~0u) return;
+    WGPUDeviceImpl *d = p->encoder->device;
+    const std::uint32_t end = d->time_mark(p->encoder->commands);
+    if (end != ~0u) d->timing.passes[d->timing.at].push_back({p->timed_name.empty() ? "draw (clear only)" : p->timed_name, p->begin_report, end});
+}
 void wgpuRenderPassEncoderRelease(WGPURenderPassEncoder p) { delete p; }
 
 void wgpuRenderPassSetAreaHint(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
@@ -1285,6 +1417,23 @@ void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const
     // here covers every descriptor the frame made, which the one at the top of an encoder's list does not (it runs before them).
     dkCmdBufBarrier(main, DkBarrier_None, DkInvalidateFlags_Descriptors);
     d->retired.clear();
+    d->free_finished_slots();
+    d->time_collect();
+    const bool timed = d->time_report(main, 0);
+    // The queue writes made since the last submit, in the order they were made, then a barrier so that the lists below read them.
+    if (!d->writes.empty()) {
+        dkCmdBufBarrier(main, DkBarrier_Full, 0);
+        for (WGPUDeviceImpl::PendingWrite &w : d->writes) {
+            dkCmdBufCopyBuffer(main, w.from->gpu + w.from_offset, w.to->gpu + w.to_offset, w.bytes);
+            d->retired.push_back(std::move(w.from));
+            d->retired.push_back(std::move(w.to));
+        }
+        dkCmdBufBarrier(main, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        d->writes.clear();
+        d->staging_at ^= 1u;
+        d->staging_used = 0;
+    }
+    if (timed) d->time_report(main, 1);
     for (std::size_t i = 0; i < count; ++i) {
         if (!commands[i] || !commands[i]->list) {
             stage("submit %u: list %zu of %zu is empty", d->submits + 1, i + 1, count);
@@ -1295,12 +1444,16 @@ void wgpuQueueSubmit(WGPUQueue queue, std::size_t count, WGPUCommandBuffer const
         dkCmdBufCallList(main, commands[i]->list);
         d->retired.push_back(commands[i]->memory);
     }
+    if (timed) {
+        dkCmdBufBarrier(main, DkBarrier_Full, 0);  // so that the last report waits for everything before it
+        d->time_report(main, 2);
+        d->timing.sent[d->timing.at] = true;
+    }
     stage("submit %u: handing it to the queue", d->submits + 1);
     d->gpu.submit(false);
+    if (timed) d->timing.at ^= 1u;
     stage("submit %u: the queue has it", d->submits + 1);
-    // The queue waited for the frame before this one in Gpu::begin(), so every slot that was in flight is free: the next frame's encoders
-    // take them again.
-    d->free_slots();
+    d->send_slots();
     ++d->submits;
     stage("submit %u: command memory free again", d->submits);
     if (d->submits == 1) std::fprintf(stderr, "[deko] first submission: the renderer is running through deko3d\n");

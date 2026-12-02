@@ -28,6 +28,7 @@ extern Mode g_current_mode;  // set by init(); read through mode() on every shap
 inline Mode mode() { return g_current_mode; }
 bool init(Mode m);
 void draw(const State &s, const Vertex *v, int count);
+void draw_tris(const State &s, const Vertex *tris, int tri_count);
 void image_begin(const State &s);
 void image_data(const std::uint8_t *data, std::size_t bytes);
 void local_copy(const State &s);

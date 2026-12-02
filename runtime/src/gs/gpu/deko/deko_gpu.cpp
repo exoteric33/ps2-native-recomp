@@ -3,10 +3,14 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace ps2::gs::gpu::deko {
 namespace {
+
+std::vector<dk::UniqueMemBlock> g_dead_old, g_dead_new;  // let go before, and since, the last submission
 
 std::uint32_t align_up(std::uint64_t value, std::uint32_t alignment) {
     return static_cast<std::uint32_t>((value + alignment - 1) & ~std::uint64_t(alignment - 1));
@@ -18,6 +22,8 @@ void log_device_error(void *, const char *context, DkResult result, const char *
 }
 
 }
+
+void retire(dk::UniqueMemBlock &&block) { g_dead_new.push_back(static_cast<dk::UniqueMemBlock &&>(block)); }
 
 DkImageFormat image_format(Format format) {
     switch (format) {
@@ -63,6 +69,8 @@ bool Gpu::open(std::uint32_t command_bytes) {
 
 void Gpu::close() {
     if (m_queue) wait();
+    g_dead_old.clear();
+    g_dead_new.clear();
     m_commands = nullptr;
     m_command_memory = nullptr;
     m_queue = nullptr;
@@ -124,26 +132,38 @@ DkCmdBuf Gpu::begin() {
 void Gpu::submit(bool wait_for_it) {
     if (!m_queue || !m_commands) return;
     if (m_pending) wait();  // one submission in flight: the command memory is reused, and the fence is the same one
+    g_dead_old.clear();  // let go before the previous submission, which has just finished
+    g_dead_old.swap(g_dead_new);  // let go since: this submission may still use them
     dkCmdBufSignalFence(m_commands, &m_fence, true);
     dkQueueSubmitCommands(m_queue, dkCmdBufFinishList(m_commands));
     dkQueueFlush(m_queue);
     m_pending = true;
     if (dkQueueIsInErrorState(m_queue)) std::fprintf(stderr, "[deko] the queue is in an error state after submitting\n");
-    if (wait_for_it) wait();
+    // PS2_DEKO_SYNC=1: the processor waits out every submission, to tell a fault caused by reusing memory too early from others.
+    static const bool sync = std::getenv("PS2_DEKO_SYNC") && std::getenv("PS2_DEKO_SYNC")[0] == '1';
+    if (wait_for_it || sync) wait();
 }
 
 void Gpu::wait() {
     if (!m_pending) return;
     static std::uint32_t waits = 0;
-    const bool loud = waits < 4;
-    if (loud) std::fprintf(stderr, "[deko] waiting for submission #%u\n", ++waits);
+    ++waits;
+    const bool loud = waits <= 4;
+    if (loud) std::fprintf(stderr, "[deko] waiting for submission #%u\n", waits);
     const std::uint64_t before = armGetSystemTick();
     const DkResult result = dkFenceWait(&m_fence, 4000000000LL);  // four seconds
     g_wait_us += armTicksToNs(armGetSystemTick() - before) / 1000;
     ++g_wait_count;
     if (result != DkResult_Success) std::fprintf(stderr, "[deko] the GPU did not finish a submission (%d)\n", int(result));
-    if (loud) std::fprintf(stderr, "[deko] submission #%u finished, queue %s\n", waits,
-                           dkQueueIsInErrorState(m_queue) ? "IN ERROR" : "healthy");
+    const bool err = dkQueueIsInErrorState(m_queue);
+    if (loud) std::fprintf(stderr, "[deko] submission #%u finished, queue %s\n", waits, err ? "IN ERROR" : "healthy");
+    else if (err) {
+        static bool reported = false;
+        if (!reported) {
+            std::fprintf(stderr, "[deko] submission #%u ENTERED ERROR STATE\n", waits);
+            reported = true;
+        }
+    }
     m_pending = false;
 }
 

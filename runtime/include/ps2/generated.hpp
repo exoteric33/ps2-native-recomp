@@ -68,6 +68,10 @@ void vcallms(Cpu &c, std::uint32_t address);
 bool vu0_busy(Cpu &c);
 void vu0_wait(Cpu &c);
 std::uint8_t *vu0_data();
+namespace vu {
+using ProgramFn = void (*)(Vu0Regs &, std::uint8_t *);
+ProgramFn vu0_compiled_fn(std::uint32_t address);
+}
 
 inline void set32(Reg128 &r, std::uint32_t v) { r.sd[0] = static_cast<std::int32_t>(v); }
 inline void set64(Reg128 &r, std::uint64_t v) { r.d[0] = v; }

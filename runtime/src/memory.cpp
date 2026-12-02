@@ -128,7 +128,7 @@ void st128_other(std::uint32_t a, const Reg128 &v) {
     slow_st128(a, v);
 }
 
-void watch_span(std::uint32_t a, std::uint32_t n, const char *via) {
+void watch_span_slow(std::uint32_t a, std::uint32_t n, const char *via) {
     if (!g_watch_on) return;
     const std::uint32_t s = a & (kRamSize - 1), e = s + n;
     if (e <= g_watch_base || s >= g_watch_end) return;

@@ -786,6 +786,7 @@ unsigned long __stdcall GetCurrentProcessorNumber(void);
 #endif
 #ifdef __SWITCH__
 // libnx's own declaration (switch.h is left out: its Event, u32 and friends would meet the runtime's names here)
+extern "C" std::uint32_t svcGetInfo(std::uint64_t *out, std::uint32_t id0, std::uint32_t handle, std::uint64_t id1);
 extern "C" std::uint32_t svcSetThreadCoreMask(std::uint32_t handle, std::int32_t core_id, std::uint32_t affinity_mask);
 #endif
 
@@ -989,10 +990,18 @@ void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_windo
 bool present_frame() { return gs::present(); }
 void init_graphics() { gs::init(); }
 void start_render_thread() { gs::start_thread(); }
-void start_vu_thread() { gs::queue::vu().start(32u << 20); }
+void start_vu_thread() {
+    gs::queue::vu().start(32u << 20);
+    if (os::env("PS2_VU_PIPE") == "1") {
+        vif::g_pipe = true;
+        gs::queue::exec().start(16u << 20);
+    }
+}
 
 void drain_vu_thread() {
-    if (gs::queue::role() != gs::queue::Role::Emulation || !gs::queue::vu_active() || gs::queue::vu().empty()) return;
+    if (gs::queue::role() != gs::queue::Role::Emulation || !gs::queue::vu_active()) return;
+    // split: an empty first ring says nothing about the second, so only the fence, which passes through both, can tell
+    if (!vif::g_pipe && gs::queue::vu().empty()) return;
     sync_vu_thread();
 }
 
@@ -1006,9 +1015,50 @@ std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
 namespace ps2 {
 #endif
+// PS2_VU_PIPE: the first half of a split vector-unit side. It parses VIF1 (vif.cpp posts the effects to the second ring) and passes
+// every other message on in its place.
+static void run_vif_parser() {
+    gs::queue::role() = gs::queue::Role::Vu;
+#ifdef __SWITCH__
+    {
+        std::uint64_t cores = 0;
+        svcGetInfo(&cores, 0 /* InfoType_CoreMask */, 0xFFFF8001u /* CUR_PROCESS_HANDLE */, 0);
+        const std::int32_t core = (cores & 8u) ? 3 : 0;  // the fourth core when the program has it, else beside the window thread
+        if (svcSetThreadCoreMask(0xFFFF8000u, core, 1u << core) != 0) std::fprintf(stderr, "[vu pipe] cannot move the parsing thread\n");
+        else std::fprintf(stderr, "[vu pipe] parsing thread on core %d\n", static_cast<int>(core));
+    }
+#else
+    std::fprintf(stderr, "[vu pipe] on\n");
+#endif
+    gs::queue::Ring &in = gs::queue::vu(), &next = gs::queue::exec();
+    for (;;) {
+        gs::queue::Header h;
+        const std::uint8_t *payload = nullptr;
+        next.hold();
+        while (in.peek(h, payload)) {
+            const bool vif_data = h.type == gs::queue::kVif1 || h.type == gs::queue::kVif1Write;
+            if (h.type == gs::queue::kVif1) vif::transfer_words(1, reinterpret_cast<const std::uint32_t *>(payload), h.arg0);
+            else if (h.type == gs::queue::kVif1Write) vif::write(1, h.arg0, h.arg1);
+            else {
+                if (h.type == gs::queue::kVuReset) vif::reset_vu_side();
+                if (h.type == gs::queue::kPath3Idle) vif::pipe_idle();
+                next.post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes);
+            }
+            in.pop(h);
+            if (!vif_data) {
+                next.flush();
+                next.hold();
+            }
+        }
+        next.flush();
+        in.wait_for_work(50);
+    }
+}
+
 void run_vu_thread() {
     gs::queue::role() = gs::queue::Role::Vu;
-    gs::queue::Ring &in = gs::queue::vu();
+    if (vif::g_pipe) std::thread(run_vif_parser).detach();
+    gs::queue::Ring &in = vif::g_pipe ? gs::queue::exec() : gs::queue::vu();
     crash::enter_thread(crash::Thread::VectorUnit);
     thread_tune(Who::Vu);
 #ifdef __SWITCH__
@@ -1028,14 +1078,20 @@ void run_vu_thread() {
         crash::test_poll(crash::Thread::VectorUnit);
         if (batch) out.hold();
         // PS2_VU_SPLIT=1: every two seconds, where this thread's time went (VU1 programs run inside the VIF messages)
-        static const bool split = std::getenv("PS2_VU_SPLIT") != nullptr;
+        static const bool split = [] {
+            const char *v = std::getenv("PS2_VU_SPLIT");
+            const bool on = v && v[0] == '1';
+            vu::g_vu_split = on;
+            return on;
+        }();
         static std::uint64_t split_ns[3] = {};
         static auto split_since = std::chrono::steady_clock::now();
         while (in.peek(h, payload)) {
             const auto split_t0 = split ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const int split_kind = h.type == gs::queue::kVif1 || h.type == gs::queue::kVif1Write ? 0 : h.type == gs::queue::kGif ? 1 : 2;
+            const int split_kind = h.type == gs::queue::kVif1 || h.type == gs::queue::kVif1Ref || h.type == gs::queue::kVif1Write ? 0 : h.type == gs::queue::kGif ? 1 : 2;
             switch (h.type) {
             case gs::queue::kVif1: vif::transfer_words(1, reinterpret_cast<const std::uint32_t *>(payload), h.arg0); break;
+            case gs::queue::kVif1Ref: vif::transfer_words(1, reinterpret_cast<const std::uint32_t *>(g_ram + h.arg1), h.arg0); break;
             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
             case gs::queue::kGif: gif::transfer(static_cast<int>(h.arg0), payload, h.arg1); break;
             case gs::queue::kPath3Idle: gif::vif1_idle(); break;
@@ -1044,14 +1100,17 @@ void run_vu_thread() {
                 gs::queue::render().post(gs::queue::kGifReset, h.arg0, h.arg1, payload, h.bytes);
                 break;
             case gs::queue::kVuReset:
-                vif::reset_vu_side();
+                if (!vif::g_pipe) vif::reset_vu_side();  // split: the parsing thread has done its half
                 vu::reset();
                 break;
             case gs::queue::kVuFence:
                 g_vu_fence.fetch_add(1);
                 gs::queue::notify(g_vu_fence);
                 break;
-            default: gs::queue::render().post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes); break;
+            default:
+                if (h.type >= gs::queue::kExecUnpack) vif::pipe_exec(h.type, h.arg0, h.arg1, payload, h.bytes);
+                else gs::queue::render().post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes);
+                break;
             }
             in.pop(h);
             if (split) {
@@ -1066,7 +1125,7 @@ void run_vu_thread() {
                     split_since = now;
                 }
             }
-            if (batch == 1 || (h.type != gs::queue::kVif1 && h.type != gs::queue::kVif1Write && h.type != gs::queue::kGif && h.type != gs::queue::kPath3Idle)) {
+            if (batch == 1 || (h.type != gs::queue::kVif1 && h.type != gs::queue::kVif1Ref && h.type != gs::queue::kVif1Write && h.type != gs::queue::kGif && h.type != gs::queue::kPath3Idle && h.type < gs::queue::kExecUnpack)) {
                 out.flush();
                 if (batch) out.hold();
             }

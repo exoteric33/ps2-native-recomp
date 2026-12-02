@@ -1106,6 +1106,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         return o;
     }
     o = local_vi(o);
+    // Tekken 5's skinning program: a hand-written loop runs all vertices but the last ahead of the translated one (vu_ops.hpp)
+    if (sticky_split && name == "vu1_A6D41E2C5599B80E")
+        replace_all(o, "L_1FA0: { ", "L_1FA0:\n#if PS2_VU_DAZ\n    if constexpr (!kSticky) vhand_skin(r.vf[1], mem, i3, i4, i5);\n#endif\n    { ");
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
     replace_all(o, "vu::interpret(1, ", "vhop(hop, ");
     if (any_arith) {
@@ -1131,7 +1134,7 @@ namespace ps2::vurecomp {
 
 // Bump this when the generated code changes in a way the headers do not show (a change in this file): libraries made earlier
 // are then left alone and built again (vu_live.cpp).
-const char *const kGeneratorVersion = "vurecomp 15";
+const char *const kGeneratorVersion = "vurecomp 16";
 
 Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets) {
     std::vector<Program> programs;

@@ -32,7 +32,7 @@ namespace {
 
 constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
 
-Ring g_render, g_vu;
+Ring g_render, g_vu, g_exec;
 thread_local Role g_role = Role::Emulation;
 
 // PS2_QUEUE_STATS=1 prints, every 2 s per ring, how the hand-over behaves.
@@ -41,10 +41,10 @@ struct QStats {
     std::uint64_t last_print = 0;
 };
 QStats g_qs[2];
-bool qs_on() { static const bool on = std::getenv("PS2_QUEUE_STATS") != nullptr; return on; }
-// PS2_QUEUE_MAX=1: prints each new largest message per ring once it is over 4 KiB (the last line of a run is the largest), to size the
-// rings.
-bool qmax_on() { static const bool on = std::getenv("PS2_QUEUE_MAX") != nullptr; return on; }
+bool g_qs_on = false;
+bool g_qmax_on = false;
+bool qs_on() { return g_qs_on; }
+bool qmax_on() { return g_qmax_on; }
 std::atomic<std::uint32_t> g_qmax[2];
 void note_size(int ring, std::uint32_t type, std::uint32_t bytes) {
     std::uint32_t old = g_qmax[ring].load(std::memory_order_relaxed);
@@ -110,6 +110,7 @@ void notify(std::atomic<std::uint32_t> &value) {
 
 Ring &render() { return g_render; }
 Ring &vu() { return g_vu; }
+Ring &exec() { return g_exec; }
 Role &role() { return g_role; }
 
 Ring &outbox() {
@@ -123,6 +124,8 @@ bool vu_active() { return g_vu.active(); }
 void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) { outbox().post(type, arg0, arg1, data, bytes); }
 
 void Ring::start(std::size_t capacity) {
+    g_qs_on = std::getenv("PS2_QUEUE_STATS") != nullptr;
+    g_qmax_on = std::getenv("PS2_QUEUE_MAX") != nullptr;
     while (capacity & (capacity - 1)) capacity &= capacity - 1;   // a power of two (8 MiB for the drawing thread, 32 MiB for the vector-unit thread), so a position is a mask away
     buffer_ = std::make_unique<std::uint8_t[]>(capacity);
     capacity_ = capacity;

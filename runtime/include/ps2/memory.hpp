@@ -28,7 +28,11 @@ extern std::uint8_t g_spr[];
 extern bool g_watch_on;
 extern std::uint32_t g_watch_base, g_watch_end;
 void watch_hit(std::uint32_t a, std::uint32_t v, const char *via);
-void watch_span(std::uint32_t a, std::uint32_t n, const char *via);
+void watch_span_slow(std::uint32_t a, std::uint32_t n, const char *via);
+inline void watch_span(std::uint32_t a, std::uint32_t n, const char *via) {
+    if (!g_watch_on) [[likely]] return;
+    watch_span_slow(a, n, via);
+}
 void init_watch();
 
 template <typename T>
@@ -127,6 +131,50 @@ inline void st128(std::uint32_t a, const Reg128 &v) {
 // watch is on) takes st*_other in memory.cpp, which is the old path: the watch check, then scratchpad or main memory, then
 // slow_st*. The order of what happens is the same as before; only the test for the common case is shorter. It is an inline
 // variable so the generated code reaches it directly (an extern variable costs a load of its address on mingw).
+#if defined(__SWITCH__) && !defined(PS2_ENABLE_WATCH)
+inline std::uint32_t g_store_ram_end = kRamSize;
+
+void st8_other(std::uint32_t a, std::uint8_t v);
+void st16_other(std::uint32_t a, std::uint16_t v);
+void st32_other(std::uint32_t a, std::uint32_t v);
+void st64_other(std::uint32_t a, std::uint64_t v);
+void st128_other(std::uint32_t a, const Reg128 &v);
+
+inline std::uint8_t *fast_store_ram(std::uint32_t a) {
+    constexpr std::uint32_t kRamSegMask = (1u << 0) | (1u << 16) | (1u << 24);
+    const std::uint32_t seg = a >> 25;
+    if (seg < 32u && ((kRamSegMask >> seg) & 1u)) [[likely]] return PS2_RAM + (a & (kRamSize - 1u));
+    return nullptr;
+}
+
+inline void st8(std::uint32_t a, std::uint8_t v) {
+    if (auto *p = fast_store_ram(a)) [[likely]] { *p = v; return; }
+    st8_other(a, v);
+}
+
+inline void st16(std::uint32_t a, std::uint16_t v) {
+    if (auto *p = fast_store_ram(a)) [[likely]] { store(p, v); return; }
+    st16_other(a, v);
+}
+
+inline void st32(std::uint32_t a, std::uint32_t v) {
+    if (auto *p = fast_store_ram(a)) [[likely]] { store(p, v); return; }
+    if ((a >> 14) == (kScratchpadBase >> 14)) { store(PS2_SPR + (a & (kScratchpadSize - 1)), v); return; }
+    st32_other(a, v);
+}
+
+inline void st64(std::uint32_t a, std::uint64_t v) {
+    if (auto *p = fast_store_ram(a)) [[likely]] { store(p, v); return; }
+    if ((a >> 14) == (kScratchpadBase >> 14)) { store(PS2_SPR + (a & (kScratchpadSize - 1)), v); return; }
+    st64_other(a, v);
+}
+
+inline void st128(std::uint32_t a, const Reg128 &v) {
+    if (auto *p = fast_store_ram(a)) [[likely]] { std::memcpy(p, &v, 16); return; }
+    if ((a >> 14) == (kScratchpadBase >> 14)) { std::memcpy(PS2_SPR + (a & (kScratchpadSize - 1)), &v, 16); return; }
+    st128_other(a, v);
+}
+#else
 inline std::uint32_t g_store_ram_end = kRamSize;
 
 void st8_other(std::uint32_t a, std::uint8_t v);
@@ -147,18 +195,22 @@ inline void st16(std::uint32_t a, std::uint16_t v) {
 
 inline void st32(std::uint32_t a, std::uint32_t v) {
     if (a < g_store_ram_end) [[likely]] { store(PS2_RAM + a, v); return; }
+    if ((a >> 14) == (kScratchpadBase >> 14) && g_store_ram_end) { store(PS2_SPR + (a & (kScratchpadSize - 1)), v); return; }
     st32_other(a, v);
 }
 
 inline void st64(std::uint32_t a, std::uint64_t v) {
     if (a < g_store_ram_end) [[likely]] { store(PS2_RAM + a, v); return; }
+    if ((a >> 14) == (kScratchpadBase >> 14) && g_store_ram_end) { store(PS2_SPR + (a & (kScratchpadSize - 1)), v); return; }
     st64_other(a, v);
 }
 
 inline void st128(std::uint32_t a, const Reg128 &v) {
     if (a < g_store_ram_end) [[likely]] { std::memcpy(PS2_RAM + a, &v, 16); return; }
+    if ((a >> 14) == (kScratchpadBase >> 14) && g_store_ram_end) { std::memcpy(PS2_SPR + (a & (kScratchpadSize - 1)), &v, 16); return; }
     st128_other(a, v);
 }
+#endif
 #endif
 
 inline std::uint64_t mask_below(std::uint32_t bits) { return bits >= 64 ? ~0ull : (1ull << bits) - 1; }

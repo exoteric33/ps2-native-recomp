@@ -25,7 +25,13 @@ enum class Format { Rgba8Unorm, Rgba8Uint, R32Float, Depth32Float };
 DkImageFormat image_format(Format format);
 
 // A page-aligned memory block: the CPU address, the GPU address and the size, for the same bytes.
+// A block whose last owner let go: destroyed only after the GPU has finished every submission that may use it.
+void retire(dk::UniqueMemBlock &&block);
+
 struct Memory {
+    ~Memory() {
+        if (block) retire(static_cast<dk::UniqueMemBlock &&>(block));
+    }
     dk::UniqueMemBlock block;
     std::uint8_t *cpu = nullptr;
     DkGpuAddr gpu = 0;
@@ -49,7 +55,7 @@ struct Image {
 class Gpu {
 public:
     ~Gpu();
-    bool open(std::uint32_t command_bytes = 1 << 20);
+    bool open(std::uint32_t command_bytes = 4 << 20);  // the frame's list also records one copy per queue write
     void close();
 
     dk::Device device() const { return m_device; }

@@ -761,8 +761,13 @@ int switch_error(const char *text) {
 int main(int argc, char **argv) {
     // first: what can go wrong from here on is reported (crash::install), and this thread keeps stack for the report
 #ifdef __SWITCH__
-    romfsInit();
-    std::atexit([] { romfsExit(); });
+    // Started as an application of its own (the four-core package): no .nro folder and no RomFS, so everything is in one SD folder.
+    if (envIsNso()) {
+        chdir("sdmc:/switch/ps22switch/fourcore/");
+    } else {
+        romfsInit();
+        std::atexit([] { romfsExit(); });
+    }
 #endif
 #ifdef _WIN32
     ps2::host::reserve_crash_stack();
@@ -800,7 +805,7 @@ int main(int argc, char **argv) {
         if (slash != std::string::npos) chdir(self.substr(0, slash + 1).c_str());
     }
     // An emulator build carries romfs:/svclog: the log then goes to svcOutputDebugString, which the emulator writes to its own log at once.
-    if (access("romfs:/svclog", F_OK) == 0) {
+    if (access(envIsNso() ? "svclog" : "romfs:/svclog", F_OK) == 0) {
         consoleDebugInit(debugDevice_SVC);
         std::setvbuf(stderr, nullptr, _IOLBF, 0);
     } else if (std::FILE *log = std::freopen("ps2run.log", "w", stderr)) std::setvbuf(log, nullptr, _IOLBF, 0);
@@ -812,6 +817,12 @@ int main(int argc, char **argv) {
     }
     if (fileno(stderr) != 2) dup2(fileno(stderr), 2);
     switch_crash_report();  // host/switch_crash.cpp: from here on, a CPU fault names itself in the log instead of cutting it short
+    {
+        u64 cores = 0;  // 0x7 from the homebrew menu; 0xF when the program's NPDM grants the system core too
+        svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+        if (cores) svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, static_cast<u32>(cores));
+        std::fprintf(stderr, "[cores] this process may use cores 0x%llx\n", static_cast<unsigned long long>(cores));
+    }
     std::vector<std::string> switch_args;
     std::vector<char *> switch_argv;
     if (argc < 2) {

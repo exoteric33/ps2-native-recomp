@@ -1,5 +1,6 @@
 #include "ps2/part.hpp"
 #include "dmac.hpp"
+#include "gs/queue.hpp"
 
 #include "kernel.hpp"
 
@@ -45,10 +46,13 @@ bool g_mfifo_waiting = false;
 constexpr std::uint32_t kHold = 0x10000u;
 std::uint32_t g_start_pending = 0;
 
-// MFIFO: with D_CTRL.MFD set to VIF1, fromSPR fills a ring buffer in main memory (D_RBOR,
-// D_RBSR) and VIF1 runs a chain out of it, stalling while its tag address has caught up
+// MFIFO: with D_CTRL.MFD set to VIF1 or GIF, fromSPR fills a ring buffer in main memory (D_RBOR,
+// D_RBSR) and that channel runs a chain out of it, stalling while its tag address has caught up
 // with fromSPR's write address.
-bool mfifo_vif1() { return ((g_ctrl >> 2) & 3u) == 2u; }
+int mfifo_drain() {  // the draining channel, -1 with MFIFO off (Tekken Tag Tournament drains through the GIF)
+    const std::uint32_t mfd = (g_ctrl >> 2) & 3u;
+    return mfd == 2u ? 1 : mfd == 3u ? 2 : -1;
+}
 std::uint32_t ring(std::uint32_t a) { return g_rbor | (a & g_rbsr); }
 bool tag_data_in_ring(std::uint32_t chcr) {
     const std::uint32_t id = (chcr >> 28) & 7u;
@@ -137,14 +141,15 @@ void finish(int ch) {
     c.chcr &= ~0x100u;
     if (ch == 1) gif::vif1_idle();
     hw::dmac_raise(static_cast<unsigned>(ch));
-    if (ch == 8 && g_mfifo_waiting && (g_ch[1].chcr & 0x100u) && !g_ch[1].paused) {
+    const int drain = mfifo_drain();
+    if (ch == 8 && g_mfifo_waiting && drain >= 0 && (g_ch[drain].chcr & 0x100u) && !g_ch[drain].paused) {
         g_mfifo_waiting = false;
-        run_chain(1);
+        run_chain(drain);
     }
 }
 
 void spr_to_ram(Channel &c, std::uint32_t qwc) {
-    const bool wrap = mfifo_vif1();
+    const bool wrap = mfifo_drain() >= 0;
     for (std::uint32_t i = 0; i < qwc; ++i) {
         const std::uint32_t at = wrap ? ring(c.madr + i * 16) : c.madr + i * 16;
         std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 1)), 16);
@@ -154,7 +159,7 @@ void spr_to_ram(Channel &c, std::uint32_t qwc) {
 }
 
 std::uint32_t spr_advance(std::uint32_t madr, std::uint32_t qwc) {
-    return mfifo_vif1() ? ring(madr + qwc * 16) : madr + qwc * 16;
+    return mfifo_drain() >= 0 ? ring(madr + qwc * 16) : madr + qwc * 16;
 }
 
 void run_from_spr_chain() {
@@ -241,9 +246,21 @@ bool chain_ends_after_current(const Channel &c) {
     return id == 0 || id == 7 || ((c.chcr & 0x80u) && (c.chcr & 0x80000000u));
 }
 
+struct RingHold {
+    gs::queue::Ring *r;
+    explicit RingHold(int ch) : r((ch == 1 || ch == 2) && gs::queue::vu_active() ? &gs::queue::outbox() : nullptr) {
+        if (r) r->hold();
+    }
+    ~RingHold() {
+        if (r) r->flush();
+    }
+};
+
 void run_chain(int ch) {
+    const RingHold batch(ch);
     Channel &c = g_ch[ch];
-    const bool mfifo = ch == 1 && mfifo_vif1();
+    const bool mfifo = ch == mfifo_drain();
+    static const bool trace_tags = std::getenv("PS2_TRACE_DMA1") != nullptr;
     if (c.qwc) {
         const bool end = chain_ends_after_current(c);
         if (mfifo && tag_data_in_ring(c.chcr)) {
@@ -327,7 +344,6 @@ void run_chain(int ch) {
         }
         c.madr = data;
         if (ch == 2 && g_starts[2] <= 2) std::fprintf(stderr, "[dma] gif tag id %u qwc %u addr 0x%08X data 0x%08X\n", id, qwc, addr_full, data);
-        static const bool trace_tags = std::getenv("PS2_TRACE_DMA1") != nullptr;
         if (trace_tags && ch == 1) std::fprintf(stderr, "[dma] ch1 tag at 0x%08X id %u qwc %u irq %d addr 0x%08X next 0x%08X\n", tag_at, id, qwc, irq ? 1 : 0, addr_full, c.tadr);
         if (trace_tags && ch == 1 && qwc <= 12 && std::getenv("PS2_TRACE_DMA1")[0] == '2')  // PS2_TRACE_DMA1=2: the words of short packets too
             for (std::uint32_t i = 0; i < qwc; ++i) {
@@ -548,7 +564,7 @@ void write(std::uint32_t a, std::uint32_t v) {
             if (!(v & 0x100u)) {
                 c.paused = false;
                 g_start_pending &= ~(1u << ch);
-                if (ch == 1) g_mfifo_waiting = false;
+                if (ch == mfifo_drain()) g_mfifo_waiting = false;
             }
             if (!was && (v & 0x100u)) {
                 if (g_enable & kHold) g_start_pending |= 1u << ch;
@@ -584,8 +600,9 @@ void state(ps2::state::Stream &s) {
     s.pod(g_stadr);
     s.pod(g_enable);
     if (s.loading()) {
-        const Channel &v = g_ch[1];
-        g_mfifo_waiting = mfifo_vif1() && (v.chcr & 0x100u) && !v.paused && !v.qwc && ring(v.tadr) == ring(g_ch[8].madr);
+        const int drain = mfifo_drain();
+        const Channel &v = g_ch[drain < 0 ? 1 : drain];
+        g_mfifo_waiting = drain >= 0 && (v.chcr & 0x100u) && !v.paused && !v.qwc && ring(v.tadr) == ring(g_ch[8].madr);
     }
 }
 

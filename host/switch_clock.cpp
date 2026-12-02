@@ -156,4 +156,49 @@ void switch_clock_restore() {
     g_service = -1;
 }
 
+extern "C" {
+void __libnx_init_time(void);
+void __libnx_init_cwd(void);
+void __attribute__((weak)) __nx_win_init(void);
+void __attribute__((weak)) userAppInit(void);
+extern u32 __nx_applet_type;
+
+void __appInit(void) {
+    Result rc = smInitialize();
+    if (R_FAILED(rc)) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_SM));
+
+    if (!hosversionGet()) {
+        rc = setsysInitialize();
+        if (R_SUCCEEDED(rc)) {
+            SetSysFirmwareVersion fw;
+            rc = setsysGetFirmwareVersion(&fw);
+            if (R_SUCCEEDED(rc))
+                hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+            setsysExit();
+        }
+    }
+
+    rc = appletInitialize();
+    if (R_FAILED(rc)) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_AM));
+
+    if (__nx_applet_type != AppletType_None) {
+        rc = hidInitialize();
+        if (R_FAILED(rc)) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_HID));
+    }
+
+    if (R_SUCCEEDED(timeInitialize())) {
+        __libnx_init_time();
+    }
+
+    rc = fsInitialize();
+    if (R_FAILED(rc)) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
+
+    fsdevMountSdmc();
+    __libnx_init_cwd();
+
+    if (&__nx_win_init) __nx_win_init();
+    if (&userAppInit) userAppInit();
+}
+}
+
 #endif

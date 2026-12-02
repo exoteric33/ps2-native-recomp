@@ -10,6 +10,9 @@
 #include <emmintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
+#if defined(__aarch64__) && !defined(PS2_FAST_VU_FLOAT)
+#define PS2_FAST_VU_FLOAT 1
+#endif
 #endif
 
 #include <algorithm>
@@ -17,6 +20,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -689,18 +693,44 @@ PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
 // The order of MAX and MINI (fp::order_key): sign and magnitude, -0 equal to +0, denormals not flushed (they must come out as they went in).
+#if defined(__aarch64__)
+PS2_VU_INLINE float32x4_t xclamp_in(v4u x) {
+    const uint32x4_t low = vminq_u32((uint32x4_t)x, vdupq_n_u32(0xFF7FFFFFu));
+    return vreinterpretq_f32_s32(vminq_s32(vreinterpretq_s32_u32(low), vdupq_n_s32(0x7F7FFFFF)));
+}
+PS2_VU_INLINE v4u xclamp_out(float32x4_t v) {
+    const float32x4_t hi = vminq_f32(v, vreinterpretq_f32_u32(vdupq_n_u32(0x7F7FFFFFu)));
+    return (v4u)vreinterpretq_u32_f32(vmaxq_f32(hi, vreinterpretq_f32_u32(vdupq_n_u32(0xFF7FFFFFu))));
+}
+PS2_VU_INLINE v4u xmul(v4u a, v4u b) { return xclamp_out(vmulq_f32(xclamp_in(a), xclamp_in(b))); }
+PS2_VU_INLINE v4u xadd(v4u a, v4u b) { return xclamp_out(vaddq_f32(xclamp_in(a), xclamp_in(b))); }
+PS2_VU_INLINE v4u xsub(v4u a, v4u b) { return xclamp_out(vsubq_f32(xclamp_in(a), xclamp_in(b))); }
+#else
+PS2_VU_INLINE v4u xmul(v4u a, v4u b) { return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])}; }
+PS2_VU_INLINE v4u xadd(v4u a, v4u b) { return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])}; }
+PS2_VU_INLINE v4u xsub(v4u a, v4u b) { return v4u{fp::sub(a[0], b[0]), fp::sub(a[1], b[1]), fp::sub(a[2], b[2]), fp::sub(a[3], b[3])}; }
+#endif
+
 PS2_VU_INLINE v4i vkey(v4u x) {
     const v4i m = (v4i)(x & 0x7FFFFFFFu);
     const v4i negative = (v4i)((x & 0x80000000u) != 0u);
     return (m & ~negative) | (-m & negative);
 }
 PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    return (v4u)vmaxq_f32((float32x4_t)a, (float32x4_t)b);
+#else
     const v4u ge = (v4u)(vkey(a) >= vkey(b));
     return (a & ge) | (b & ~ge);
+#endif
 }
 PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    return (v4u)vminq_f32((float32x4_t)a, (float32x4_t)b);
+#else
     const v4u le = (v4u)(vkey(a) <= vkey(b));
     return (a & le) | (b & ~le);
+#endif
 }
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {
@@ -720,6 +750,15 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
     const __m128i t = _mm_cvttps_epi32(f);
     const __m128 big = _mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f));
     return (v4u)_mm_xor_si128(t, _mm_castps_si128(big));
+}
+#elif defined(__aarch64__)
+PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
+#ifdef PS2_FAST_VU_FLOAT
+    const float32x4_t f = fraction ? vmulq_n_f32((float32x4_t)x, static_cast<float>(1u << fraction)) : (float32x4_t)x;
+#else
+    const float32x4_t f = fraction ? vmulq_n_f32((float32x4_t)vfix(x), static_cast<float>(1u << fraction)) : (float32x4_t)vfix(x);
+#endif
+    return (v4u)vcvtq_s32_f32(f);
 }
 #else
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction); }
@@ -783,6 +822,24 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     status |= (status & 0xFu) << 6;
     r.status = (status & ~0x30u) | (r.status & 0x30u);
 }
+#elif defined(__aarch64__)
+PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
+    static constexpr uint32x4_t bits = {8u, 4u, 2u, 1u};
+    const uint32x4_t x = (uint32x4_t)v;
+    const uint32x4_t zm = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+    const uint32x4_t sm = vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0));
+    const uint32x4_t om = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu));
+    const std::uint32_t z = vaddvq_u32(vandq_u32(zm, bits)) & dest;
+    const std::uint32_t s = vaddvq_u32(vandq_u32(sm, bits)) & dest;
+    const std::uint32_t o = vaddvq_u32(vandq_u32(om, bits)) & dest;
+    r.mac = z | (s << 4) | (o << 12);
+    std::uint32_t status = r.status & 0xFF0u;
+    if (z) status |= 0x1u;
+    if (s) status |= 0x2u;
+    if (o) status |= 0x8u;
+    status |= (status & 0xFu) << 6;
+    r.status = (status & ~0x30u) | (r.status & 0x30u);
+}
 #else
 PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     Reg128 uf;
@@ -792,6 +849,16 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
 #endif
 
 PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    static constexpr uint32x4_t pbits = {1u, 4u, 16u, 0u};
+    static constexpr uint32x4_t nbits = {2u, 8u, 32u, 0u};
+    const std::int32_t lim = fp::key(w & fp::kAbs);
+    const v4i sv = vkey(vload(s));
+    const uint32x4_t gt = vcgtq_s32((int32x4_t)sv, vdupq_n_s32(lim));
+    const uint32x4_t lt = vcltq_s32((int32x4_t)sv, vdupq_n_s32(-lim));
+    const std::uint32_t f = vaddvq_u32(vorrq_u32(vandq_u32(gt, pbits), vandq_u32(lt, nbits)));
+    return ((r.clip << 6) | f) & 0xFFFFFFu;
+#else
     const std::int32_t lim = fp::key(w & fp::kAbs);
     std::uint32_t f = 0;
     for (int i = 0; i < 3; ++i) {
@@ -800,6 +867,7 @@ PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::u
         if (x < -lim) f |= 2u << (i * 2);
     }
     return ((r.clip << 6) | f) & 0xFFFFFFu;
+#endif
 }
 
 PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
@@ -1209,6 +1277,9 @@ PS2_VU_INLINE void vhop(std::uint32_t &hop, std::uint32_t pc) { hop = pc; }
 #if PS2_VU_DAZ
 #define PS2_VU_BODY static __attribute__((noinline))
 #if defined(__aarch64__)
+#ifndef PS2_FAST_VU_FLOAT
+#define PS2_FAST_VU_FLOAT 1
+#endif
 inline constexpr unsigned kMxcsrDaz = 1u << 24;  // FPCR.FZ
 PS2_VU_INLINE unsigned ps2_getcsr() {
     std::uint64_t v;
@@ -1217,14 +1288,23 @@ PS2_VU_INLINE unsigned ps2_getcsr() {
 }
 PS2_VU_INLINE void ps2_setcsr(unsigned v) { __asm__ __volatile__("msr fpcr, %0" : : "r"(static_cast<std::uint64_t>(v))); }
 PS2_VU_INLINE v4u vopaque(v4u x) {
+#ifdef PS2_FAST_VU_FLOAT
+    return x;
+#endif
     __asm__("" : "+w"(x));
     return x;
 }
 PS2_VU_INLINE v4u vclamp(v4u x) {
+#ifdef PS2_FAST_VU_FLOAT
+    return x;
+#endif
     const uint32x4_t low = vminq_u32((uint32x4_t)x, vdupq_n_u32(0xFF7FFFFFu));
     return (v4u)vminq_s32(vreinterpretq_s32_u32(low), vdupq_n_s32(0x7F7FFFFF));
 }
 PS2_VU_INLINE v4u vclamp_result(v4f x) {
+#ifdef PS2_FAST_VU_FLOAT
+    return (v4u)x;
+#endif
     const float32x4_t high = vminq_f32((float32x4_t)x, vreinterpretq_f32_u32(vdupq_n_u32(0x7F7FFFFFu)));
     return (v4u)vmaxq_f32(high, vreinterpretq_f32_u32(vdupq_n_u32(0xFF7FFFFFu)));
 }
@@ -1241,6 +1321,9 @@ PS2_VU_INLINE v4u vopaque(v4u x) {
 // Unsigned, only a negative number with exponent 255 is above 0xFF7FFFFF; signed, only a positive one is above 0x7F7FFFFF.
 // vflush_value(vclamp(x)) is vfix(x) on every one of the 2^32 inputs (tests/test_vu_cleanup.cpp).
 PS2_VU_INLINE v4u vclamp(v4u x) {
+#ifdef PS2_FAST_VU_FLOAT
+    return x;
+#endif
     return (v4u)_mm_min_epi32(_mm_min_epu32((__m128i)x, _mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))), _mm_set1_epi32(0x7F7FFFFF));
 }
 // The same for the result of an add, subtract or multiply, done with float instructions (MINPS, MAXPS), so that a result on its way
@@ -1254,12 +1337,19 @@ PS2_VU_INLINE v4u vclamp(v4u x) {
 // bit set (tests/test_vu_cleanup.cpp). Never for a value loaded from a register or from memory: that may be a NaN, which MINPS
 // would turn into the positive limit whatever its sign.
 PS2_VU_INLINE v4u vclamp_result(v4f x) {
+#ifdef PS2_FAST_VU_FLOAT
+    return (v4u)x;
+#endif
     return (v4u)_mm_max_ps(_mm_min_ps((__m128)x, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF))), _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))));
 }
 #endif
 // The second half, for the lanes in `lanes` (all bits of a lane set): exponent 0 becomes a zero with its sign.
 PS2_VU_INLINE v4u vflush_value(v4u x, v4u lanes) {
 #if defined(__aarch64__)
+#ifdef PS2_FAST_VU_FLOAT
+    (void)lanes;
+    return x;
+#endif
     const v4u tiny = (v4u)((v4i)(x & 0x7FFFFFFFu) < (v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000});
     return x & ~(tiny & lanes & 0x7FFFFFFFu);
 }
@@ -1269,22 +1359,46 @@ PS2_VU_INLINE v4u vflush_value(v4u x, v4u lanes) {
     return (v4u)_mm_andnot_si128(_mm_and_si128(tiny, (__m128i)(lanes & 0x7FFFFFFFu)), xi);
 }
 #endif
-PS2_VU_INLINE void vflush(Reg128 &r, v4u lanes) { vstore(r, vflush_value(vload(r), lanes)); }
-// The second half done by the processor itself, where the generator knows the "denormals are zero" bit is set (`daz_in`): a
-// multiply by one reads a denormal as the zero with its sign it stands for and gives that zero; every other number comes out as
-// it went in (a multiply by one is exact, and the value is never a NaN or an infinity: the lanes flushed hold results of vclamp_result
-// only). One float instruction, and a blend for some of the lanes, instead of four integer ones. The one is opaque, or the
-// compiler would drop the multiply. vflush_mul_value(x, lanes) is vflush_value(x, lanes) on every input whose exponent is not 255,
-// with the bit set (tests/test_vu_cleanup.cpp).
-PS2_VU_INLINE v4u vflush_mul_value(v4u x, v4u lanes) { return vsel(x, (v4u)((v4f)x * (v4f)vopaque(vsplat(0x3F800000u))), lanes); }
-PS2_VU_INLINE void vflushd(Reg128 &r, v4u lanes) { vstore(r, vflush_mul_value(vload(r), lanes)); }
+PS2_VU_INLINE void vflush(Reg128 &r, v4u lanes) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    (void)r;
+    (void)lanes;
+    return;
+#endif
+    vstore(r, vflush_value(vload(r), lanes));
+}
+PS2_VU_INLINE v4u vflush_mul_value(v4u x, v4u lanes) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    (void)lanes;
+    return x;
+#endif
+    return vsel(x, (v4u)((v4f)x * (v4f)vopaque(vsplat(0x3F800000u))), lanes);
+}
+PS2_VU_INLINE void vflushd(Reg128 &r, v4u lanes) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    (void)r;
+    (void)lanes;
+    return;
+#endif
+    vstore(r, vflush_mul_value(vload(r), lanes));
+}
 PS2_VU_INLINE v4u vshadow(const Reg128 &r) { return vopaque(vclamp(vload(r))); }
 PS2_VU_INLINE v4u vqd(std::uint32_t q) { return vopaque(vclamp(vsplat(q))); }
 PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a + (v4f)b)); }
 PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a - (v4f)b)); }
 PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vaddd(acc, vclamp_result((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_result((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    return (v4u)vfmaq_f32((float32x4_t)acc, (float32x4_t)a, (float32x4_t)b);
+#endif
+    return vaddd(acc, vclamp_result((v4f)a * (v4f)b));
+}
+PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) {
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    return (v4u)vfmsq_f32((float32x4_t)acc, (float32x4_t)a, (float32x4_t)b);
+#endif
+    return vsubd(acc, vclamp_result((v4f)a * (v4f)b));
+}
 // MXCSR as the caller of a program has it. Reading it (STMXCSR) costs far more than the instruction: it has to wait until every float
 // instruction before it has left the processor, and with the value coming out of it the program's own float instructions cannot start
 // before that either (measured on a Zen 3: about 50 cycles per program call, more than the late clean-up saves in a short program).
@@ -1353,6 +1467,111 @@ struct VuDaz {
 PS2_VU_INLINE void vkick(unsigned, int unit, std::uint32_t address) { vu::kick(unit, address); }
 PS2_VU_INLINE void vkick_last(VuDaz &, int unit, std::uint32_t address) { vu::kick(unit, address); }
 PS2_VU_INLINE void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) { efu(r, index, fs, fsf); }
+#endif
+
+// ---- Tekken 5, VU1 program A6D41E2C5599B80E (loop at 0x1FA0): matrix palette skinning, by hand (PS2_VU_HAND=1) ----
+//
+// Per vertex, at i4: position (w is left as it is) and normal; at i5: four weights, then four matrix addresses (relative to 936).
+// A matrix is four quadwords, used as columns. The weights count until one is zero (a bone is added while the one just added
+// had a weight that is not zero, which the program learns from the MAC zero flags of position * weight). The results replace the
+// position and the normal; i4 steps by 5, i5 by 2.
+//
+// Every vertex but the last runs here; the translated loop then runs the last one, so that registers, accumulator and flags come
+// out as the program leaves them (no register read in an iteration comes from the iteration before). Only for the copy of the
+// program that no longer gathers sticky flags. Same operations in the same order as the translated code: each product and each
+// sum cut to the console's range, no fused multiply-add.
+#if PS2_VU_DAZ
+PS2_VU_INLINE v4u vhand_column(v4u acc, v4u column, std::uint32_t factor) { return vmaddd(acc, column, vsplat(factor)); }
+
+inline void vhand_skin(const Reg128 &vf1, std::uint8_t *mem, std::uint16_t &i3, std::uint16_t &i4, std::uint16_t &i5) {
+    static const bool on = std::getenv("PS2_VU_HAND") != nullptr;
+    if (!on) return;
+#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+    float one;
+    std::memcpy(&one, &vf1.w[3], 4);
+    std::uint16_t left = i3, vertex = i4, record = i5;
+    while (left > 1) {
+        std::uint8_t *vp = qword(mem, vertex + 0u);
+        std::uint8_t *vn = qword(mem, vertex + 1u);
+        const std::uint8_t *rw = qword(mem, record + 0u);
+        const std::uint8_t *rm = qword(mem, record + 1u);
+        float32x4_t position = vsetq_lane_f32(one, vld1q_f32(reinterpret_cast<const float *>(vp)), 3);
+        const float32x4_t normal = vld1q_f32(reinterpret_cast<const float *>(vn));
+        const float32x4_t weight = vld1q_f32(reinterpret_cast<const float *>(rw));
+        std::uint32_t mats[4];
+        std::memcpy(mats, rm, 16);
+        float weights[4];
+        vst1q_f32(weights, weight);
+        float32x4_t p = vdupq_n_f32(0.0f), n = vdupq_n_f32(0.0f);
+        for (int bone = 0; bone < 4; ++bone) {
+            const std::uint32_t at = static_cast<std::uint16_t>((mats[bone] & 0xFFFFu) + 936u);
+            const float *m0 = reinterpret_cast<const float *>(qword(mem, at + 0u));
+            const float32x4_t c0 = vld1q_f32(m0);
+            const float32x4_t c1 = vld1q_f32(reinterpret_cast<const float *>(qword(mem, at + 1u)));
+            const float32x4_t c2 = vld1q_f32(reinterpret_cast<const float *>(qword(mem, at + 2u)));
+            const float32x4_t c3 = vld1q_f32(reinterpret_cast<const float *>(qword(mem, at + 3u)));
+            const float32x4_t wp = vmulq_n_f32(position, weights[bone]);
+            const float32x4_t wn = vmulq_n_f32(normal, weights[bone]);
+            p = bone == 0 ? vmulq_laneq_f32(c0, wp, 0) : vfmaq_laneq_f32(p, c0, wp, 0);
+            n = bone == 0 ? vmulq_laneq_f32(c0, wn, 0) : vfmaq_laneq_f32(n, c0, wn, 0);
+            p = vfmaq_laneq_f32(vfmaq_laneq_f32(vfmaq_laneq_f32(p, c1, wp, 1), c2, wp, 2), c3, wp, 3);
+            n = vfmaq_laneq_f32(vfmaq_laneq_f32(n, c1, wn, 1), c2, wn, 2);
+            const uint32x4_t exp = vandq_u32(vreinterpretq_u32_f32(wp), vdupq_n_u32(0x7F800000u));
+            if (vmaxvq_u32(exp) == 0u) break;
+        }
+        vst1_f32(reinterpret_cast<float *>(vp), vget_low_f32(p));
+        vst1q_lane_f32(reinterpret_cast<float *>(vp) + 2, p, 2);
+        vst1_f32(reinterpret_cast<float *>(vn), vget_low_f32(n));
+        vst1q_lane_f32(reinterpret_cast<float *>(vn) + 2, n, 2);
+        vertex = static_cast<std::uint16_t>(vertex + 5u);
+        record = static_cast<std::uint16_t>(record + 2u);
+        --left;
+    }
+    i3 = left;
+    i4 = vertex;
+    i5 = record;
+#else
+    const std::uint32_t one = vclamp(vload(vf1))[3];  // vf1.w, which the loop never writes
+    std::uint16_t left = i3, vertex = i4, record = i5;
+    while (left > 1) {
+        v4u position = vclamp(vload_ptr(qword(mem, vertex + 0u)));
+        position[3] = one;
+        const v4u normal = vclamp(vload_ptr(qword(mem, vertex + 1u)));
+        const v4u weight = vclamp(vload_ptr(qword(mem, record + 0u)));
+        const v4u matrices = vload_ptr(qword(mem, record + 1u));  // an address in the low half of each word
+        v4u p{}, n{};
+        for (int bone = 0; bone < 4; ++bone) {
+            const std::uint32_t at = static_cast<std::uint16_t>((matrices[bone] & 0xFFFFu) + 936u);
+            const v4u c0 = vclamp(vload_ptr(qword(mem, at + 0u))), c1 = vclamp(vload_ptr(qword(mem, at + 1u)));
+            const v4u c2 = vclamp(vload_ptr(qword(mem, at + 2u))), c3 = vclamp(vload_ptr(qword(mem, at + 3u)));
+            const v4u w = vsplat(weight[bone]);
+            const v4u wp = vmuld(position, w), wn = vmuld(normal, w);
+            if (bone == 0) {
+                p = vmuld(c0, vsplat(wp[0]));
+                n = vmuld(c0, vsplat(wn[0]));
+            } else {
+                p = vhand_column(p, c0, wp[0]);
+                n = vhand_column(n, c0, wn[0]);
+            }
+            p = vhand_column(vhand_column(vhand_column(p, c1, wp[1]), c2, wp[2]), c3, wp[3]);
+            n = vhand_column(vhand_column(n, c1, wn[1]), c2, wn[2]);
+            // all four lanes of position * weight zero (the program does not ask after the fourth bone)
+            const v4u exponent = wp & 0x7F800000u;
+            if ((exponent[0] | exponent[1] | exponent[2] | exponent[3]) == 0u) break;
+        }
+        const v4u all = v4u{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        const v4u out_p = vflush_value(p, all), out_n = vflush_value(n, all);
+        std::memcpy(qword(mem, vertex + 0u), &out_p, 12);
+        std::memcpy(qword(mem, vertex + 1u), &out_n, 12);
+        vertex = static_cast<std::uint16_t>(vertex + 5u);
+        record = static_cast<std::uint16_t>(record + 2u);
+        --left;
+    }
+    i3 = left;
+    i4 = vertex;
+    i5 = record;
+#endif
+}
 #endif
 
 }

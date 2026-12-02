@@ -4,6 +4,10 @@
 #include "fpu.hpp"
 
 #include <cstdint>
+#include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace ps2::vu {
 
@@ -18,6 +22,23 @@ inline void apply(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
 }
 
 inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
+#if defined(__aarch64__)
+    static constexpr uint32x4_t bits = {8u, 4u, 2u, 1u};
+    const uint32x4_t x = vld1q_u32(r.w);
+    const uint32x4_t zm = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+    const uint32x4_t sm = vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0));
+    const uint32x4_t om = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu));
+    const std::uint32_t z = vaddvq_u32(vandq_u32(zm, bits)) & dest;
+    const std::uint32_t s = vaddvq_u32(vandq_u32(sm, bits)) & dest;
+    const std::uint32_t o = vaddvq_u32(vandq_u32(om, bits)) & dest;
+    v.mac = z | (s << 4) | (o << 12);
+    std::uint32_t status = v.status & 0xFF0u;
+    if (z) status |= 0x1u;
+    if (s) status |= 0x2u;
+    if (o) status |= 0x8u;
+    status |= (status & 0xFu) << 6;
+    v.status = (status & ~0x30u) | (v.status & 0x30u);
+#else
     std::uint32_t mac = 0;
     for (int i = 0; i < 4; ++i) {
         if (!lane(dest, i)) continue;
@@ -34,6 +55,7 @@ inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
     if (mac & 0xF000u) status |= 0x8u;
     status |= (status & 0xFu) << 6;
     v.status = (status & ~0x30u) | (v.status & 0x30u);
+#endif
 }
 
 template <typename F>
@@ -54,6 +76,75 @@ inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
     v.acc = r;
 }
 
+#if defined(__aarch64__)
+inline float32x4_t neon_clamp_in(uint32x4_t x) {
+    const uint32x4_t low = vminq_u32(x, vdupq_n_u32(0xFF7FFFFFu));
+    return vreinterpretq_f32_s32(vminq_s32(vreinterpretq_s32_u32(low), vdupq_n_s32(0x7F7FFFFF)));
+}
+inline float32x4_t neon_clamp_out(float32x4_t x) {
+    const float32x4_t hi = vminq_f32(x, vreinterpretq_f32_u32(vdupq_n_u32(0x7F7FFFFFu)));
+    return vmaxq_f32(hi, vreinterpretq_f32_u32(vdupq_n_u32(0xFF7FFFFFu)));
+}
+inline float32x4_t neon_vf(const Reg128 &r) { return neon_clamp_in(vld1q_u32(r.w)); }
+inline float32x4_t neon_splat(std::uint32_t w) { return neon_clamp_in(vdupq_n_u32(w)); }
+inline uint32x4_t neon_dest_mask(unsigned dest) {
+    alignas(16) static constexpr std::uint32_t kMask[16][4] = {
+        {0, 0, 0, 0}, {0, 0, 0, ~0u}, {0, 0, ~0u, 0}, {0, 0, ~0u, ~0u},
+        {0, ~0u, 0, 0}, {0, ~0u, 0, ~0u}, {0, ~0u, ~0u, 0}, {0, ~0u, ~0u, ~0u},
+        {~0u, 0, 0, 0}, {~0u, 0, 0, ~0u}, {~0u, 0, ~0u, 0}, {~0u, 0, ~0u, ~0u},
+        {~0u, ~0u, 0, 0}, {~0u, ~0u, 0, ~0u}, {~0u, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, ~0u},
+    };
+    return vld1q_u32(kMask[dest & 15u]);
+}
+inline void neon_commit(Vu0Regs &v, unsigned dest, unsigned fd, float32x4_t res) {
+    const uint32x4_t r = vbslq_u32(neon_dest_mask(dest), vreinterpretq_u32_f32(neon_clamp_out(res)), vld1q_u32(v.vf[fd].w));
+    Reg128 out;
+    vst1q_u32(out.w, r);
+    macro_flags(v, out, dest);
+    if (fd) v.vf[fd] = out;
+}
+inline void neon_commit_acc(Vu0Regs &v, unsigned dest, float32x4_t res) {
+    const uint32x4_t r = vbslq_u32(neon_dest_mask(dest), vreinterpretq_u32_f32(neon_clamp_out(res)), vld1q_u32(v.acc.w));
+    Reg128 out;
+    vst1q_u32(out.w, r);
+    macro_flags(v, out, dest);
+    v.acc = out;
+}
+
+inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { neon_commit(v, dest, fd, vaddq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { neon_commit(v, dest, fd, vaddq_f32(neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { neon_commit(v, dest, fd, vsubq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { neon_commit(v, dest, fd, vsubq_f32(neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { neon_commit(v, dest, fd, vmulq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { neon_commit(v, dest, fd, vmulq_f32(neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { neon_commit(v, dest, fd, vfmaq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { neon_commit(v, dest, fd, vfmaq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { neon_commit(v, dest, fd, vfmsq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { neon_commit(v, dest, fd, vfmsq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    if (fd) vst1q_u32(v.vf[fd].w, vbslq_u32(neon_dest_mask(dest), vreinterpretq_u32_f32(vmaxq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))), vld1q_u32(v.vf[fd].w)));
+}
+inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    if (fd) vst1q_u32(v.vf[fd].w, vbslq_u32(neon_dest_mask(dest), vreinterpretq_u32_f32(vmaxq_f32(neon_vf(v.vf[fs]), neon_splat(t))), vld1q_u32(v.vf[fd].w)));
+}
+inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    if (fd) vst1q_u32(v.vf[fd].w, vbslq_u32(neon_dest_mask(dest), vreinterpretq_u32_f32(vminq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))), vld1q_u32(v.vf[fd].w)));
+}
+inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    if (fd) vst1q_u32(v.vf[fd].w, vbslq_u32(neon_dest_mask(dest), vreinterpretq_u32_f32(vminq_f32(neon_vf(v.vf[fs]), neon_splat(t))), vld1q_u32(v.vf[fd].w)));
+}
+
+inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { neon_commit_acc(v, dest, vaddq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { neon_commit_acc(v, dest, vaddq_f32(neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { neon_commit_acc(v, dest, vsubq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { neon_commit_acc(v, dest, vsubq_f32(neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { neon_commit_acc(v, dest, vmulq_f32(neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { neon_commit_acc(v, dest, vmulq_f32(neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { neon_commit_acc(v, dest, vfmaq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { neon_commit_acc(v, dest, vfmaq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_splat(t))); }
+inline void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { neon_commit_acc(v, dest, vfmsq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_vf(v.vf[ft]))); }
+inline void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { neon_commit_acc(v, dest, vfmsq_f32(neon_vf(v.acc), neon_vf(v.vf[fs]), neon_splat(t))); }
+#else
 inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
@@ -127,6 +218,7 @@ inline void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
 inline void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith_acc(v, dest, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
+#endif
 
 inline void opmula(Vu0Regs &v, unsigned fs, unsigned ft) {
     const Reg128 s = v.vf[fs], t = v.vf[ft];
@@ -175,12 +267,45 @@ inline void clip(Vu0Regs &v, unsigned fs, unsigned ft) {
 }
 
 inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+#if defined(__aarch64__)
+    if ((t & 0x7F800000u) != 0u) [[likely]] {
+        float fs, ft;
+        std::memcpy(&fs, &s, 4);
+        std::memcpy(&ft, &t, 4);
+        const float fq = fs / ft;
+        std::memcpy(&v.q, &fq, 4);
+        v.status &= ~0x30u;
+        return;
+    }
+#endif
     const fp::Result r = fp::div(s, t);
     v.q = r.value;
     v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
 }
-inline void sqrt(Vu0Regs &v, std::uint32_t t) { v.q = fp::sqrt(t); }
+inline void sqrt(Vu0Regs &v, std::uint32_t t) {
+#if defined(__aarch64__)
+    float ft;
+    const std::uint32_t at = t & 0x7FFFFFFFu;
+    std::memcpy(&ft, &at, 4);
+    const float fq = __builtin_sqrtf(ft);
+    std::memcpy(&v.q, &fq, 4);
+    return;
+#endif
+    v.q = fp::sqrt(t);
+}
 inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+#if defined(__aarch64__)
+    if ((t & 0x7F800000u) != 0u) [[likely]] {
+        float fs, ft;
+        const std::uint32_t at = t & 0x7FFFFFFFu;
+        std::memcpy(&fs, &s, 4);
+        std::memcpy(&ft, &at, 4);
+        const float fq = fs / __builtin_sqrtf(ft);
+        std::memcpy(&v.q, &fq, 4);
+        v.status &= ~0x30u;
+        return;
+    }
+#endif
     const fp::Result r = fp::rsqrt(s, t);
     v.q = r.value;
     v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
@@ -307,6 +432,42 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     return flush(r);
 }
 
+#if defined(__aarch64__)
+PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 fa = flush(a), fb = flush(b);
+    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)fa, (float32x4_t)fb);
+    bad |= (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 fa = flush(a), fb = flush(b);
+    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)fa, (float32x4_t)fb);
+    bad |= (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 fa = flush(a), fb = flush(b);
+    const u32x4 r = (u32x4)vmulq_f32((float32x4_t)fa, (float32x4_t)fb);
+    bad |= (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 fc = flush(acc), fa = flush(a), fb = flush(b);
+    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)fa, (float32x4_t)fb));
+    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)fc, (float32x4_t)p);
+    bad |= (u32x4)((fc & 0x7F800000u) == 0x7F800000u) | (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) |
+           (u32x4)((p & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 fc = flush(acc), fa = flush(a), fb = flush(b);
+    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)fa, (float32x4_t)fb));
+    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)fc, (float32x4_t)p);
+    bad |= (u32x4)((fc & 0x7F800000u) == 0x7F800000u) | (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) |
+           (u32x4)((p & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+#else
 PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b), bad); }
 PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b) ^ 0x80000000u, bad); }
 PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { return mul_flushed(flush(a), flush(b), bad); }
@@ -318,6 +479,7 @@ PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
     const u32x4 product = mul(a, b, bad);
     return add_flushed(flush(acc), product ^ 0x80000000u, bad);
 }
+#endif
 
 // fp::order_key, fp::vu_max and fp::vu_min.
 PS2_VU4 s32x4 order(u32x4 x) {

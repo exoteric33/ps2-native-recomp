@@ -84,6 +84,10 @@ Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const 
 }
 
 const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
+    // Units are written in address order, so a binary search finds the one: a big window has about a hundred, and every indirect call
+    // asks. The scan behind it covers a module that is not in order.
+    const UnitInfo *after = std::upper_bound(m.units, m.units + m.count, offset, [](std::uint32_t o, const UnitInfo &u) { return o < u.base; });
+    if (after != m.units && offset - after[-1].base < after[-1].size) return after - 1;
     for (std::uint32_t k = 0; k < m.count; ++k)
         if (offset - m.units[k].base < m.units[k].size) return &m.units[k];
     return nullptr;

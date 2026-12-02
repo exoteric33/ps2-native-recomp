@@ -28,6 +28,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // No fused multiply-add in either version, whatever the build's -ffp-contract says: the x86 builds pass -ffp-contract=off (scripts/cxx.sh),
 // but clang's default elsewhere (arm64 macOS) fuses inside one expression, which turned the scalar area into one rounding instead of two
@@ -103,6 +106,8 @@ typedef std::uint32_t U4 __attribute__((vector_size(16)));
 inline F4 ceil4(F4 a) {
 #if defined(__has_builtin) && __has_builtin(__builtin_elementwise_ceil)
     return __builtin_elementwise_ceil(a);
+#elif defined(__aarch64__)
+    return (F4)vrndpq_f32((float32x4_t)a);
 #else
     return F4{std::ceil(a[0]), std::ceil(a[1]), std::ceil(a[2]), std::ceil(a[3])};
 #endif
@@ -110,6 +115,8 @@ inline F4 ceil4(F4 a) {
 inline F4 floor4(F4 a) {
 #if defined(__has_builtin) && __has_builtin(__builtin_elementwise_floor)
     return __builtin_elementwise_floor(a);
+#elif defined(__aarch64__)
+    return (F4)vrndmq_f32((float32x4_t)a);
 #else
     return F4{std::floor(a[0]), std::floor(a[1]), std::floor(a[2]), std::floor(a[3])};
 #endif
@@ -194,8 +201,8 @@ inline void corner_attrs3(std::uint32_t *rec, const Vertex *v, bool fst, bool ii
     const F4 lo2 = vec::min4(a, b), hi2 = vec::max4(a, b);  // {x0 ? x2, y0 ? y2, x1 ? x2, y1 ? y2}
     const F4 lo = vec::min4(lo2, __builtin_shufflevector(lo2, lo2, 2, 3, 0, 1)), hi = vec::max4(hi2, __builtin_shufflevector(hi2, hi2, 2, 3, 0, 1));
     const F4 ext = __builtin_shufflevector(lo, hi, 0, 1, 4, 5);
-    const F4 scale = {samples, samples, 1.0f, 1.0f};
-    const I4 whole = __builtin_convertvector(vec::floor4(vec::ceil4(ext * scale) / scale), I4) + I4{0, 0, -1, -1};
+    const F4 rounded = (samples == 1.0f) ? vec::ceil4(ext) : vec::floor4(vec::ceil4(ext * F4{samples, samples, 1.0f, 1.0f}) / F4{samples, samples, 1.0f, 1.0f});
+    const I4 whole = __builtin_convertvector(rounded, I4) + I4{0, 0, -1, -1};
     const int scax0 = static_cast<int>(scissor_x & 0xFFFFu), scax1 = static_cast<int>(scissor_x >> 16);
     const int scay0 = static_cast<int>(scissor_y & 0xFFFFu), scay1 = static_cast<int>(scissor_y >> 16);
     const I4 low = {std::max(scax0, 0), std::max(scay0, 0), INT32_MIN, INT32_MIN}, high = {INT32_MAX, INT32_MAX, std::min(scax1, 2047), std::min(scay1, 2047)};

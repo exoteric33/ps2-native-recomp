@@ -359,9 +359,84 @@ void spin_watch(std::uint32_t value) {
     w.streak = 0;
 }
 
+// The same for a waiting loop on a timer's count: a game that waits a number of ticks reads Tn_COUNT again and again (Atlus's SDF
+// library, sdfGetRunTimeCount: Digital Devil Saga waits 100 H-blank ticks after every chunk its disc stream copies in, and the
+// first visit to an area streams many). A counter of H-blanks keeps its value for thousands of
+// cycles, and between two ticks the loop is the same fixed point as above: the same value read, the same registers, the same number
+// of cycles between the reads, nothing else read or written slowly and no system call in between (the timer read itself moves
+// g_slow_seq once). The clock then moves forward by whole turns, but never so far that a skipped read would come at or after the next
+// tick, so every read the game makes gives what it gives without the skip. The turns are counted in the slice's own cycles, which
+// stay exact where the clock's may not (an EE that runs faster than the console). PS2_NO_SPIN_SKIP=1 switches it off too.
+struct TimerSpin {
+    int timer = -1;
+    std::uint32_t value = 0, streak = 0;
+    std::uint64_t seq = 0, slice = 0, skipped = 0;
+    std::int64_t at = 0, delta = 0;
+    RegSnapshot regs;
+};
+TimerSpin g_timer_spin;
+
+void timer_spin_watch(int n, std::uint32_t value) {
+    TimerSpin &w = g_timer_spin;
+    static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;
+    if (off) return;
+    const std::int64_t at = slice_used();
+    const std::uint64_t slice = slice_number();
+    if (n != w.timer || value != w.value || g_slow_seq != w.seq + 1 || slice != w.slice || at <= w.at) {
+        w.timer = n;
+        w.value = value;
+        w.seq = g_slow_seq;
+        w.slice = slice;
+        w.at = at;
+        w.streak = 0;
+        return;
+    }
+    const std::int64_t delta = at - w.at;
+    w.seq = g_slow_seq;
+    w.at = at;
+    if (++w.streak < kSpinAfter) return;
+    if (w.streak == kSpinAfter) {
+        snapshot(w.regs);
+        w.delta = delta;
+        return;
+    }
+    if (delta != w.delta || !same_registers(w.regs)) {
+        snapshot(w.regs);
+        w.delta = delta;
+        w.streak = kSpinAfter;
+        return;
+    }
+    if (w.streak < kSpinAfter + 2) return;
+    // whole turns the slice still holds (never past the next event), a multiple of four as above
+    const std::int64_t left = g_cpu.budget;
+    std::int64_t turns = left > 1 ? (left - 1) / delta : 0;
+    turns -= turns % 4;
+    // the last skipped read must still come before the count changes
+    const Timer &t = g_timers[n];
+    if (counting(t) && turns > 0) {
+        const std::uint64_t div = timer_divider(t);
+        const std::uint64_t change = t.base + ((now() - t.base) / div + 1) * div;
+        if (now_at(at + turns * delta) >= change) {
+            std::int64_t lo = 0, hi = turns / 4;  // in fours: lo fits, hi does not
+            while (hi - lo > 1) {
+                const std::int64_t mid = (lo + hi) / 2;
+                if (now_at(at + mid * 4 * delta) < change) lo = mid;
+                else hi = mid;
+            }
+            turns = lo * 4;
+        }
+    }
+    if (turns <= 0) return;
+    const std::int64_t skip = turns * delta;
+    g_cpu.budget = static_cast<std::int32_t>(left - skip);
+    w.skipped += static_cast<std::uint64_t>(skip);
+    w.at = at + skip;
+    w.streak = 0;
+}
+
 }  // namespace
 
-std::uint64_t spin_skipped_cycles() { return g_spin.skipped; }
+std::uint64_t spin_skipped_cycles() { return g_spin.skipped + g_timer_spin.skipped; }
 
 std::uint32_t read_intc_stat() {
     const std::uint32_t value = g_intc_stat | (kernel::interruptible() ? g_intc_latched : 0u);
@@ -382,7 +457,11 @@ std::uint32_t read32(std::uint32_t a) {
     if (is_timer(a)) {
         const int n = timer_index(a);
         switch (a & 0x30u) {
-        case 0x00: return timer_read(n);
+        case 0x00: {
+            const std::uint32_t value = timer_read(n);
+            timer_spin_watch(n, value);
+            return value;
+        }
         case 0x10: return g_timers[n].mode;
         case 0x20: return g_timers[n].comp;
         default: return g_timers[n].hold;

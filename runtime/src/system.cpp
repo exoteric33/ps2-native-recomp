@@ -108,6 +108,7 @@ struct Event {
 
 std::uint64_t g_base = 0;
 std::int64_t g_given = 0;
+std::uint64_t g_slices = 0;  // slices begun (slice_number)
 // The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 100 to 400; 100 = the console). The budget counts
 // guest cycles; now() moves on by (cycles given - budget left) * 100 / speed, so at 200 the EE does twice the work per
 // vblank (a game that drops frames because its frame takes longer than the console allows, e.g. a 60 fps patch, keeps up).
@@ -487,6 +488,9 @@ void load_context(Cpu &c, const ThreadContext &t) {
 }
 
 std::uint64_t now() { return g_base + static_cast<std::uint64_t>((g_given - g_cpu.budget) * 100 / g_ee_speed); }
+std::int64_t slice_used() { return g_given - g_cpu.budget; }
+std::uint64_t slice_number() { return g_slices; }
+std::uint64_t now_at(std::int64_t used) { return g_base + static_cast<std::uint64_t>(used * 100 / g_ee_speed); }
 
 std::uint64_t rtc_seconds() {
     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
@@ -497,6 +501,7 @@ std::uint64_t rtc_seconds() {
 std::uint64_t hblank_cycles() { return g_options.pal ? kEeClock * 2u / (50u * 625u) : kEeClock * 1001u * 2u / (60000u * 525u); }
 
 void set_budget(Cpu &c, std::int64_t cycles) {
+    ++g_slices;
     g_base = now();
     g_given = cycles * g_ee_speed / 100;
     c.budget = static_cast<std::int32_t>(g_given);

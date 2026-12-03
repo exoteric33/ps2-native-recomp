@@ -101,6 +101,11 @@ void save_context(const Cpu &c, ThreadContext &t);
 void load_context(Cpu &c, const ThreadContext &t);
 
 std::uint64_t now();
+// The running slice of the EE (hw.cpp, a waiting loop on a timer's count): the cycles it has used so far, a number that changes
+// with every new slice, and the clock now() gives once the slice has used `used` cycles.
+std::int64_t slice_used();
+std::uint64_t slice_number();
+std::uint64_t now_at(std::int64_t used);
 bool frame_capture_requested(std::uint64_t frame);
 std::uint64_t rtc_seconds();  // the clock the game reads, in seconds since 1970 (UTC), see Options::rtc_epoch
 std::uint64_t hblank_cycles();

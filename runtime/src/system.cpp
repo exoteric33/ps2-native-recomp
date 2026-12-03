@@ -107,6 +107,7 @@ struct Event {
 
 std::uint64_t g_base = 0;
 std::int64_t g_given = 0;
+std::uint64_t g_slices = 0;  // slices begun (slice_number)
 std::vector<Event> g_events;
 std::atomic<bool> g_halted{false};  // set by the window thread when it is closed, read by the emulation thread (and the vector unit loops)
 std::string g_halt_reason;
@@ -471,6 +472,9 @@ void load_context(Cpu &c, const ThreadContext &t) {
 }
 
 std::uint64_t now() { return g_base + static_cast<std::uint64_t>(g_given - g_cpu.budget); }
+std::int64_t slice_used() { return g_given - g_cpu.budget; }
+std::uint64_t slice_number() { return g_slices; }
+std::uint64_t now_at(std::int64_t used) { return g_base + static_cast<std::uint64_t>(used); }
 
 std::uint64_t rtc_seconds() {
     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
@@ -480,6 +484,7 @@ std::uint64_t rtc_seconds() {
 std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 625u : 525u); }
 
 void set_budget(Cpu &c, std::int64_t cycles) {
+    ++g_slices;
     g_base = now();
     g_given = cycles;
     c.budget = static_cast<std::int32_t>(cycles);

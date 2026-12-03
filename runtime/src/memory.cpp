@@ -34,7 +34,8 @@ void init_watch() {
     if (const char *spec = std::getenv("PS2_WATCH")) {
         std::uint32_t base = 0, len = 0;
         if (std::sscanf(spec, "%x,%x", &base, &len) == 2 && len) {
-            g_watch_base = base & (kRamSize - 1);
+            // a scratchpad range (0x70000000..0x70003FFF) stays as it is: its stores carry that address
+            g_watch_base = (base >> 14) == (kScratchpadBase >> 14) ? base : base & (kRamSize - 1);
             g_watch_end = g_watch_base + len;
             g_watch_on = true;
             g_store_ram_end = 0;  // every guest store takes st*_other, which checks the watch

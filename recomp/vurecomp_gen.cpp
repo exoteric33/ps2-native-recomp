@@ -216,7 +216,8 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
             nb = ft ? std::format("vsplat(n{}[{}])", ft, bc) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
             break;
         case Q: nb = "vqd(r.q)"; break;
-        default: nb = "vfix(vsplat(r.i))"; break;
+        // opaque: a LOI just before makes I known to the compiler, which would work out vf00 + I with its own rounding (to nearest)
+        default: nb = "vopaque(vfix(vsplat(r.i)))"; break;
         }
         std::string ns = operand(fs);
         if (outer) {
@@ -871,36 +872,22 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         Lanes observed{}, kill{}, gen{};
         bool stops = false;
     };
-    // Setting the bit and putting it back are two writes of MXCSR per call, which cost far more than an instruction: the processor
-    // waits at each of them (measured on a Zen 3: a short program of 15 multiplies and adds took more than twice as long with them).
-    // So a program gets the late clean-up only where its arithmetic makes up for that: an estimate of the adds, subtracts and
-    // multiplies one call runs, each one in a loop counted as kLoopRounds. Every other program of unit 1 cleans each result at once,
-    // as before (the same code as without SSE4.1; both ways give the same bits, so the choice only changes the speed).
-    constexpr int kLoopRounds = 8, kDazWorth = 40;
-    int worth = 0;
-    if (p.unit != 0) {
+    // A unit 1 program with float arithmetic runs its body with MXCSR set to the console's rounding (toward zero) and "denormals are
+    // zero" (ps2/vu_ops.hpp, VuDaz). Setting the bits and putting them back are two writes of MXCSR per call, which cost far more than
+    // an instruction (measured on a Zen 3: a short program of 15 multiplies and adds took more than twice as long with them), but the
+    // rounding needs them in every program that adds, subtracts or multiplies, however short. Once they are paid, the late clean-up
+    // only saves, so every such program gets it. A program without float arithmetic leaves MXCSR alone. (Until 2026-12 only programs
+    // with an estimated 40 or more operations per call set MXCSR, for DAZ alone, and the rest rounded to nearest: issue #128.)
+    bool lazy = false;
+    if (p.unit != 0)
         for (std::uint32_t pc : pcs) {
             const std::uint32_t hi = word(p.code, pc + 4);
-            const bool has_lower = !(hi & 0x80000000u);
-            if (has_lower && !lowers[pc].supported) continue;
-            if (!upper(hi, true, false).arith) continue;
-            // in a loop when the pair can reach itself again
-            std::set<std::uint32_t> seen;
-            std::vector<std::uint32_t> todo{pc};
-            bool loop = false;
-            while (!todo.empty() && !loop) {
-                const std::uint32_t q = todo.back();
-                todo.pop_back();
-                for (std::int64_t s : successors(q)) {
-                    if (s < 0 || !in.count(static_cast<std::uint32_t>(s))) continue;
-                    if (static_cast<std::uint32_t>(s) == pc) loop = true;
-                    else if (seen.insert(static_cast<std::uint32_t>(s)).second) todo.push_back(static_cast<std::uint32_t>(s));
-                }
+            if (!(hi & 0x80000000u) && !lowers[pc].supported) continue;
+            if (upper(hi, true, false).arith) {
+                lazy = true;
+                break;
             }
-            worth += loop ? kLoopRounds : 1;
         }
-    }
-    const bool lazy = p.unit != 0 && worth >= kDazWorth;
     bool any_arith = false;
     std::map<std::uint32_t, Effect> effect;
     std::map<std::uint32_t, Lanes> a_in, a_out, raw_live;
@@ -1033,9 +1020,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // the function stay as they are: the code is the same, only where it stands differs. VU0 programs keep their addresses.
     const bool moved = p.unit == 1;
     const auto addr = [&](std::uint32_t a) { return moved ? std::format("(({}u + sh) & {}u)", a, kMask) : std::format("{}u", a); };
-    // Unit 1: the program is a body that every float instruction lives in, and a small function around it that sets the "denormals
-    // are zero" bit of the processor for the body (when the program has float arithmetic at all) and does a hop to the interpreter
-    // after it.
+    // Unit 1: the program is a body that every float instruction lives in, and a small function around it that sets the rounding
+    // toward zero and the "denormals are zero" bit of the processor for the body (when the program has float arithmetic at all) and
+    // does a hop to the interpreter after it.
     const std::string head = !lazy ? std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n", name)
                              : any_arith ? std::format("PS2_VU_BODY void {}_b(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop) {{\n    (void)daz;\n", name)
                                          : std::format("static inline __attribute__((always_inline)) void {}_b(Vu0Regs &r, std::uint8_t *mem, std::uint32_t &hop) {{\n", name);
@@ -1248,7 +1235,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // Keep VI state in the register file for VU0 early-stop/budget exits.
     if (p.unit == 0) return o;
     if (!lazy) {
-        // the clean-up at once (see `worth` above): every operand and every result goes through the whole vfix
+        // no float arithmetic (see `lazy` above): every operand and every result goes through the whole vfix
         for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{
                  {"vaddd(", "vaddn("}, {"vsubd(", "vsubn("}, {"vmuld(", "vmuln("}, {"vmaddd(", "vmaddn("}, {"vmsubd(", "vmsubn("}, {"vshadow(", "vshadow_eager("}, {"vqd(", "vqd_eager("}})
             replace_all(o, from, to);

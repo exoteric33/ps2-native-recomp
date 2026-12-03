@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -372,6 +373,33 @@ std::uint32_t fout(float f) {
 
 float norm(float f) { return fin(fout(f)); }
 
+// The fast interpreter's add, subtract and multiply, cut toward zero as the console cuts them, to the same bits as the compiled programs,
+// whose body runs with the rounding control of MXCSR set that way (ps2/vu_ops.hpp, "The rounding"). Worked out from the PC's own result
+// rounded to nearest, so the rounding mode of the thread does not matter. A sum: its exact error (the two-sum of Knuth) tells whether it
+// was rounded away from zero, and then it steps one unit back. A product of two floats is exact as a double; cut to float the same way.
+// An infinity (an overflow) is left to fout, which makes it the largest float, as cutting would. The operands come out of fin.
+float step_in(float r) {
+    std::uint32_t x;
+    std::memcpy(&x, &r, 4);
+    --x;
+    std::memcpy(&r, &x, 4);
+    return r;
+}
+float add_cut(float a, float b) {
+    const float s = a + b;
+    if (!std::isfinite(s) || s == 0.0f) return s;
+    const float bb = s - a;
+    const float err = (a - (s - bb)) + (b - bb);
+    return (err != 0.0f && (err < 0.0f) != (s < 0.0f)) ? step_in(s) : s;
+}
+float sub_cut(float a, float b) { return add_cut(a, -b); }
+float mul_cut(float a, float b) {
+    const double d = static_cast<double>(a) * static_cast<double>(b);
+    const float p = static_cast<float>(d);
+    if (!std::isfinite(p) || p == 0.0f) return std::isfinite(p) ? p : (d > 0 ? std::numeric_limits<float>::max() : -std::numeric_limits<float>::max());
+    return std::fabs(static_cast<double>(p)) > std::fabs(d) ? step_in(p) : p;
+}
+
 void fast_upper(Vu0Regs &r, const Decoded &d, UpperOut &o) {
     o.target = -1;
     o.has_clip = false;
@@ -396,14 +424,14 @@ void fast_upper(Vu0Regs &r, const Decoded &d, UpperOut &o) {
         for (int i = 0; i < 4; ++i) if (d.dest & (8u >> i)) o.value.w[i] = fp::from_fixed(s.sw[i], d.frac);
         return;
     case kOpmula:
-        o.value.w[0] = fout(norm(fin(s.w[1]) * fin(t.w[2])));
-        o.value.w[1] = fout(norm(fin(s.w[2]) * fin(t.w[0])));
-        o.value.w[2] = fout(norm(fin(s.w[0]) * fin(t.w[1])));
+        o.value.w[0] = fout(norm(mul_cut(fin(s.w[1]), fin(t.w[2]))));
+        o.value.w[1] = fout(norm(mul_cut(fin(s.w[2]), fin(t.w[0]))));
+        o.value.w[2] = fout(norm(mul_cut(fin(s.w[0]), fin(t.w[1]))));
         return;
     case kOpmsub:
-        o.value.w[0] = fout(fin(r.acc.w[0]) - norm(fin(s.w[1]) * fin(t.w[2])));
-        o.value.w[1] = fout(fin(r.acc.w[1]) - norm(fin(s.w[2]) * fin(t.w[0])));
-        o.value.w[2] = fout(fin(r.acc.w[2]) - norm(fin(s.w[0]) * fin(t.w[1])));
+        o.value.w[0] = fout(sub_cut(fin(r.acc.w[0]), norm(mul_cut(fin(s.w[1]), fin(t.w[2])))));
+        o.value.w[1] = fout(sub_cut(fin(r.acc.w[1]), norm(mul_cut(fin(s.w[2]), fin(t.w[0])))));
+        o.value.w[2] = fout(sub_cut(fin(r.acc.w[2]), norm(mul_cut(fin(s.w[0]), fin(t.w[1])))));
         return;
     default: break;
     }
@@ -415,11 +443,11 @@ void fast_upper(Vu0Regs &r, const Decoded &d, UpperOut &o) {
     case kI: for (int i = 0; i < 4; ++i) b[i] = r.i; break;
     }
     switch (d.kind) {
-    case kAdd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) + fin(b[i])); break;
-    case kSub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) - fin(b[i])); break;
-    case kMul: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) * fin(b[i])); break;
-    case kMadd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(r.acc.w[i]) + norm(fin(s.w[i]) * fin(b[i]))); break;
-    case kMsub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(r.acc.w[i]) - norm(fin(s.w[i]) * fin(b[i]))); break;
+    case kAdd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(add_cut(fin(s.w[i]), fin(b[i]))); break;
+    case kSub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(sub_cut(fin(s.w[i]), fin(b[i]))); break;
+    case kMul: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(mul_cut(fin(s.w[i]), fin(b[i]))); break;
+    case kMadd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(add_cut(fin(r.acc.w[i]), norm(mul_cut(fin(s.w[i]), fin(b[i]))))); break;
+    case kMsub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(sub_cut(fin(r.acc.w[i]), norm(mul_cut(fin(s.w[i]), fin(b[i]))))); break;
     case kMax: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::max(s.w[i], b[i]); break;
     case kMin: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::min(s.w[i], b[i]); break;
     default: break;
@@ -1663,7 +1691,9 @@ void trace_dump(const char *path) {
     for (int i = 0; i < 32; ++i) {
         float v[4];
         std::memcpy(v, &g_vu1.vf[i], 16);
-        std::fprintf(f, "vf%02d %g %g %g %g\n", i, v[0], v[1], v[2], v[3]);
+        std::uint32_t w[4];
+        std::memcpy(w, &g_vu1.vf[i], 16);
+        std::fprintf(f, "vf%02d %g %g %g %g | %08X %08X %08X %08X\n", i, v[0], v[1], v[2], v[3], w[0], w[1], w[2], w[3]);
     }
     for (int qw = 0; qw < 1024; ++qw) {
         float v[4];

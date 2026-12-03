@@ -261,7 +261,11 @@ void spr_to_ram(Channel &c, std::uint32_t qwc) {
     for (std::uint32_t i = 0; i < qwc; ++i) {
         const std::uint32_t at = wrap ? ring(c.madr + i * 16) : c.madr + i * 16;
         std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 1)), 16);
-        watch_span(at, 16, "dma:spr_to_ram");
+        if (g_watch_on) [[unlikely]] {
+            char via[48];
+            std::snprintf(via, sizeof via, "dma:spr_to_ram from 0x%08X", kScratchpadBase + ((c.sadr + i * 16) & (kScratchpadSize - 1)));
+            watch_span(at, 16, via);
+        }
     }
     c.sadr = (c.sadr + qwc * 16) & (kScratchpadSize - 1);
 }

@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1337,9 +1338,16 @@ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
 // instructions instead of six); a denormal may stay in the value, because every add, subtract and multiply that reads it sees the zero
 // it stands for. The flags see the same too (zero is "exponent 0", the sign bit is the same). Only where the bits themselves are read
 // (a store to memory, MAX, MINI, ABS, ITOF, MOVE, MTIR, the end of the program ...) the generator puts the second half first (vflush),
-// for exactly the lanes an add, subtract or multiply wrote since. Rounding is untouched: DAZ changes how operands are read, never how a
-// result is rounded (the flush-to-zero bit, which does, stays off: it disagrees with vfix for products just below the smallest normal
-// number).
+// for exactly the lanes an add, subtract or multiply wrote since. DAZ changes how operands are read, never how a result is rounded (the
+// flush-to-zero bit, which does, stays off: it disagrees with vfix for products just below the smallest normal number).
+//
+// The rounding: the vector units cut a sum, difference or product to 24 bits instead of rounding it to nearest (fp::add and fp::mul
+// in fpu.hpp, the model the interpreters and VU0 use). So the body also runs with the rounding control of MXCSR set to "toward zero".
+// For a product and for a sum of two numbers of the same sign that is the console's result to the bit; for a difference it is too,
+// except where the smaller operand has bits more than one place below the larger one's last place, which the console drops before it
+// subtracts (one unit in the last place, rare). Round to nearest was a unit off in about half of all inexact results: Call of Duty 3
+// builds a frame base with a float add of 2.5 and a page count, and the nearest rounding moved every texture whose 16 blocks start in
+// the first half of a GS page one page up (issue #128: no letters on the name entry keys).
 //
 // What keeps this exact against the compiler, which assumes the default MXCSR:
 //  - every float instruction of a program is in its body function, which is never inlined into the function that sets and restores
@@ -1347,7 +1355,8 @@ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
 //    time of the call; a hop to the interpreter is done after the body has returned;
 //  - the compiler works out arithmetic on constants with the default rules, so no denormal constant may reach a float instruction:
 //    every value that becomes an operand goes through vopaque (no instruction, but the compiler no longer knows the value), except the
-//    constant vf00 and what comes from it alone (whole numbers) and the I register after a full vfix.
+//    constant vf00 and what comes from it alone (whole numbers). The same keeps the compiler from working out a sum or product of
+//    constants with its own rounding (to nearest) instead of the body's (toward zero).
 // Without SSE4.1 (and on other processors) nothing changes: the helpers below are the old eager ones and vflush does nothing.
 #if defined(__SSE4_1__) && !defined(PS2_VU_NO_DAZ)
 #define PS2_VU_DAZ 1
@@ -1364,6 +1373,8 @@ PS2_VU_INLINE void vhop(std::uint32_t &hop, std::uint32_t pc) { hop = pc; }
 #if PS2_VU_DAZ
 #define PS2_VU_BODY static __attribute__((noinline))
 inline constexpr unsigned kMxcsrDaz = 0x0040u;
+inline constexpr unsigned kMxcsrRoundZero = 0x6000u;  // rounding control 11: toward zero
+inline constexpr unsigned kMxcsrVu = kMxcsrDaz | kMxcsrRoundZero;  // what a body runs with
 PS2_VU_INLINE v4u vopaque(v4u x) {
     __m128i t = (__m128i)x;
     __asm__("" : "+x"(t));
@@ -1428,7 +1439,7 @@ PS2_VU_INLINE unsigned vcsr() {
 struct VuDaz {
     unsigned csr;
     bool on = true;  // false once the body has put MXCSR back itself (vkick_last)
-    VuDaz() : csr(vcsr()) { _mm_setcsr(csr | kMxcsrDaz); }
+    VuDaz() : csr(vcsr()) { _mm_setcsr(csr | kMxcsrVu); }
     ~VuDaz() {
         if (on) _mm_setcsr(csr);
     }
@@ -1438,7 +1449,7 @@ struct VuDaz {
 inline __attribute__((noinline)) void vkick(unsigned csr, int unit, std::uint32_t address) {
     _mm_setcsr(csr);
     vu::kick(unit, address);
-    _mm_setcsr(csr | kMxcsrDaz);
+    _mm_setcsr(csr | kMxcsrVu);
 }
 // The last XGKICK of a run: no add, subtract or multiply follows it on any path (the generator says so), so MXCSR stays as the caller
 // has it for the rest of the body.
@@ -1450,10 +1461,10 @@ inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint
 inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     _mm_setcsr(csr);
     efu(r, index, fs, fsf);
-    _mm_setcsr(csr | kMxcsrDaz);
+    _mm_setcsr(csr | kMxcsrVu);
 }
 #else
-#define PS2_VU_BODY static inline __attribute__((always_inline))
+#define PS2_VU_BODY static __attribute__((noinline))  // not inlined into the function that sets the rounding, as above
 PS2_VU_INLINE v4u vopaque(v4u x) { return x; }
 PS2_VU_INLINE v4u vclamp(v4u x) { return vfix(x); }
 PS2_VU_INLINE v4u vclamp_result(v4f x) { return vfix((v4u)x); }
@@ -1468,12 +1479,40 @@ PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vsubn(a, b); }
 PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vmuln(a, b); }
 PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vmaddn(acc, a, b); }
 PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vmsubn(acc, a, b); }
+// No DAZ here, but the same rounding as above: toward zero for the body, the caller's (round to nearest, which nothing in the runtime
+// changes) for XGKICK and the elementary-function unit. Through <cfenv>, which also reaches the rounding mode of other processors.
+#if defined(FE_TOWARDZERO) && defined(FE_TONEAREST)
+inline void vround_body() { std::fesetround(FE_TOWARDZERO); }
+inline void vround_caller() { std::fesetround(FE_TONEAREST); }
+#else
+inline void vround_body() {}
+inline void vround_caller() {}
+#endif
 struct VuDaz {
     unsigned csr = 0;
+    bool on = true;  // false once the body has put the rounding back itself (vkick_last)
+    VuDaz() { vround_body(); }
+    ~VuDaz() {
+        if (on) vround_caller();
+    }
+    VuDaz(const VuDaz &) = delete;
+    VuDaz &operator=(const VuDaz &) = delete;
 };
-PS2_VU_INLINE void vkick(unsigned, int unit, std::uint32_t address) { vu::kick(unit, address); }
-PS2_VU_INLINE void vkick_last(VuDaz &, int unit, std::uint32_t address) { vu::kick(unit, address); }
-PS2_VU_INLINE void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) { efu(r, index, fs, fsf); }
+inline __attribute__((noinline)) void vkick(unsigned, int unit, std::uint32_t address) {
+    vround_caller();
+    vu::kick(unit, address);
+    vround_body();
+}
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+    vround_caller();
+    daz.on = false;
+    vu::kick(unit, address);
+}
+inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+    vround_caller();
+    efu(r, index, fs, fsf);
+    vround_body();
+}
 #endif
 
 }

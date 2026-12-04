@@ -239,7 +239,10 @@ if [ "$explore" = 1 ]; then
     rm -f "$game/misses.txt" "$game/explore.ps2" "$game/explore_ram.bin"
     programs_before=$(count_programs)
     code=0
-    PS2_DUMP="$game/explore_ram.bin" PS2_GPU_LOW_POWER=1 PS2_VU0_RECORD="$game/vu0" PS2_VU_RECORD="$game/vu1" "$native/ps2run" "$elf" --disc "$iso" --misses "$game/misses.txt" --memcard "$game/explore.ps2" \
+    # The exploring run takes the same graphics adapter as the game will (no PS2_GPU_LOW_POWER): on a laptop with two graphics chips the
+    # low-power one is the integrated chip, and Direct3D 12 on an Intel UHD 630 ran out of memory there and stopped the run inside
+    # wgpuQueueSubmit (#199), which no fallback in the runner can catch. The run is headless, so the faster chip costs nothing.
+    PS2_DUMP="$game/explore_ram.bin" PS2_VU0_RECORD="$game/vu0" PS2_VU_RECORD="$game/vu1" "$native/ps2run" "$elf" --disc "$iso" --misses "$game/misses.txt" --memcard "$game/explore.ps2" \
       "${wide[@]}" "${patches[@]}" --frames "$frames" "${presses[@]}" --frames-dir "$game/shots" --frame-every 300 > "$game/explore.log" 2>&1 || code=$?
     [ "$code" = 0 ] || echo "[port] ps2run exited with code $code" | tee -a "$game/explore.log"
     captured=0

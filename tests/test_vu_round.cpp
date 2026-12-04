@@ -12,6 +12,8 @@
 //   3. The interpreter's add_cut / sub_cut / mul_cut (after fin/fout, as fast_upper does it) against the compiled add, subtract and
 //      multiply inside VuDaz, to the bit, once with the thread rounding to nearest and once rounding toward zero.
 //   4. After VuDaz the thread rounds to nearest again.
+//   5. What the generator writes for "LOI -FLT_MAX; ADDi vf1, vf00, I", with I and vf00 known to the compiler: only vopaque keeps it
+//      from working out 1 + -FLT_MAX with its own rounding (FF7FFFFF instead of the cut FF7FFFFE), in both builds.
 //
 // Build and run: c++ -std=c++20 -O2 -msse4.1 -Iruntime/include tests/test_vu_round.cpp -o t && ./t     (or: ninja ps2vuroundtest)
 // Without SSE4.1 VuDaz sets the rounding with fesetround; the test says which of the two it ran.
@@ -216,6 +218,27 @@ void check_restore() {
     if (out != 0x3F800001u) fail("rounding after VuDaz", 0x3F800000u, 0x33800001u, out, 0x3F800001u);
 }
 
+// The generated code's own shape: a body function (never inlined into the scope that sets the rounding), the I register written just
+// before and read back through vopaque (recomp/vurecomp_gen.cpp), vf00 a constant.
+PS2_VU_BODY void loi_addi_body(Reg128 &out) {
+    std::uint32_t i = 0;
+    i = 0xFF7FFFFFu;  // LOI
+    const v4u vf00 = v4u{0u, 0u, 0u, 0x3F800000u};
+    vstore(out, vaddd(vf00, vopaque(vfix(vsplat(i)))));
+}
+
+void check_loi() {
+    Reg128 out{};
+    {
+        VuDaz daz;
+        loi_addi_body(out);
+    }
+    const std::uint32_t want[4] = {0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFEu};
+    for (int k = 0; k < 4; ++k)
+        if (out.w[k] != want[k]) fail("LOI then ADDi with vf00", 0x3F800000u, 0xFF7FFFFFu, out.w[k], want[k]);
+    std::printf("LOI -FLT_MAX, ADDi vf00: w = %08X\n", out.w[3]);
+}
+
 }  // namespace
 
 int main() {
@@ -230,6 +253,7 @@ int main() {
     check_interp(rng, FE_TONEAREST, "rounding to nearest");
     check_interp(rng, FE_TOWARDZERO, "rounding toward zero");
     check_restore();
+    check_loi();
     if (g_fail) {
         std::printf("%d FAILED\n", g_fail);
         return 1;

@@ -1465,7 +1465,22 @@ inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned in
 }
 #else
 #define PS2_VU_BODY static __attribute__((noinline))  // not inlined into the function that sets the rounding, as above
+// Opaque as above, so that a LOI just before cannot make the compiler work out vf00.w + I with its own rounding (to nearest; found by
+// scripts/test_vu_codegen.py: 1 + -FLT_MAX gave FF7FFFFF instead of the cut FF7FFFFE). Where no register constraint is known (Wasm,
+// which has no rounding control either) it stays a plain copy.
+#if defined(__x86_64__) || defined(__i386__)
+PS2_VU_INLINE v4u vopaque(v4u x) {
+    __asm__("" : "+x"(x));
+    return x;
+}
+#elif defined(__aarch64__)
+PS2_VU_INLINE v4u vopaque(v4u x) {
+    __asm__("" : "+w"(x));
+    return x;
+}
+#else
 PS2_VU_INLINE v4u vopaque(v4u x) { return x; }
+#endif
 PS2_VU_INLINE v4u vclamp(v4u x) { return vfix(x); }
 PS2_VU_INLINE v4u vclamp_result(v4f x) { return vfix((v4u)x); }
 PS2_VU_INLINE v4u vflush_value(v4u x, v4u) { return x; }

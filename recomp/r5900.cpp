@@ -287,6 +287,33 @@ Vu0Flags vu0_flag_effect(const Insn &insn) {
     }
 }
 
+Vu0Write vu0_vf_write(const Insn &insn) {
+    switch (insn.op) {
+    case Vaddabc: case Vsubabc: case Vmaddabc: case Vmsubabc: case Vmulabc: case Vmulaq: case Vmulai:
+    case Vaddaq: case Vmaddaq: case Vaddai: case Vmaddai: case Vsubaq: case Vmsubaq: case Vsubai: case Vmsubai:
+    case Vadda: case Vmadda: case Vmula: case Vsuba: case Vmsuba:
+        return {32u, insn.dest(), true};
+    case Vopmula: return {32u, 14u, true};
+    case Vopmsub: return {insn.fd(), 14u, true};
+    case Vaddbc: case Vsubbc: case Vmaddbc: case Vmsubbc: case Vmulbc: case Vmulq: case Vmuli:
+    case Vaddq: case Vmaddq: case Vaddi: case Vmaddi: case Vsubq: case Vmsubq: case Vsubi: case Vmsubi:
+    case Vadd: case Vmadd: case Vmul: case Vsub: case Vmsub:
+        return {insn.fd(), insn.dest(), true};
+    case Vmaxbc: case Vminibc: case Vmaxi: case Vminii: case Vmax: case Vmini: return {insn.fd(), insn.dest(), false};
+    case Vitof0: case Vitof4: case Vitof12: case Vitof15: case Vftoi0: case Vftoi4: case Vftoi12: case Vftoi15:
+    case Vabs: case Vmove: case Vmr32: case Vmfir: case Vrnext: case Vrget:
+        return {insn.ft(), insn.dest(), false};
+    case Lqc2: return {insn.ft(), 15u, false};
+    case Qmtc2: return {insn.fs(), 15u, false};
+    // COP2 instructions that write no vf register and not ACC (integer registers, Q, P, R, CLIP, control registers).
+    case Viadd: case Visub: case Viaddi: case Viand: case Vior: case Vclip: case Vnop: case Vdiv: case Vsqrt: case Vrsqrt:
+    case Vwaitq: case Vmtir: case Vrinit: case Vrxor: case Qmfc2: case Cfc2: case Ctc2:
+        return {};
+    default:
+        return (insn.word >> 26) == 0x12u ? Vu0Write{65u, 0u, false} : Vu0Write{};  // COP2 not listed: not known
+    }
+}
+
 std::string disassemble(const Insn &insn) {
     char text[96];
     std::snprintf(text, sizeof text, "%08X: %08X %s", insn.pc, insn.word, name(insn.op));

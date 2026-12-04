@@ -14,6 +14,12 @@
 //   3. The same lines with a liveness that is wrong on purpose (flags dropped everywhere; flags dropped across a
 //      reader). The comparison of part 2 must notice both, or the test could not see a dropped flag.
 //   4. A few lines written by hand with the answers recomp::vu0_flags_dead must give.
+//   5. Random straight lines again, run once with the old helpers and once with the four-lane ones told which operands
+//      hold no denormal (the K arguments), where recomp::vu0_known_flushed says so. Every lane it claims must hold no
+//      denormal, and the two machines must be the same after every instruction. Two claims that are wrong on purpose
+//      (a write by MOVE, MAX and the like counts as arithmetic; a write of some lanes counts for all four) must be
+//      caught by the same check, or the test could not see a wrong claim. Every COP2 instruction the flags analysis
+//      crosses must be listed in recomp::vu0_vf_write (an unlisted one ends the walk: safe, but it should be listed).
 //
 // Usage: ps2vu0inlinetest [rounds]   (rounds multiplies the number of random cases; 1 when missing)
 #include "ps2/vu.hpp"
@@ -189,11 +195,26 @@ int singles(std::uint64_t cases) {
 
 // --- part 2: straight lines, the way the recompiler writes them
 
-enum Mode { Old, WithFlags, WithoutFlags };
+enum Mode { Old, WithFlags, WithoutFlags, Known };
+
+// Calls fn.operator()<KS, KT, KA>() for the three bits of k (1: vf[fs], 2: vf[ft], 4: ACC known to hold no denormal).
+template <typename Fn>
+void with_known(unsigned k, Fn &&fn) {
+    switch (k & 7u) {
+    case 0: fn.template operator()<false, false, false>(); break;
+    case 1: fn.template operator()<true, false, false>(); break;
+    case 2: fn.template operator()<false, true, false>(); break;
+    case 3: fn.template operator()<true, true, false>(); break;
+    case 4: fn.template operator()<false, false, true>(); break;
+    case 5: fn.template operator()<true, false, true>(); break;
+    case 6: fn.template operator()<false, true, true>(); break;
+    default: fn.template operator()<true, true, true>(); break;
+    }
+}
 
 // One instruction on a machine; false when this test does not know the instruction. The calls are the ones
-// recomp/codegen.cpp writes for the instruction.
-bool exec(Vu0Regs &v, const Insn &i, Mode mode) {
+// recomp/codegen.cpp writes for the instruction; Known: with the flags and the K arguments `k` (with_known).
+bool exec(Vu0Regs &v, const Insn &i, Mode mode, [[maybe_unused]] unsigned k = 0u) {
     using enum Op;
     const unsigned dest = i.dest(), fd = i.fd(), fs = i.fs(), ft = i.ft();
     const unsigned fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
@@ -202,7 +223,8 @@ bool exec(Vu0Regs &v, const Insn &i, Mode mode) {
     do { \
         if (mode == Old) vu::name(v, __VA_ARGS__); \
         else if (mode == WithFlags) vu::name##4<true>(v, __VA_ARGS__); \
-        else vu::name##4<false>(v, __VA_ARGS__); \
+        else if (mode == WithoutFlags) vu::name##4<false>(v, __VA_ARGS__); \
+        else with_known(k, [&]<bool S, bool T, bool A>() { vu::name##4<true, S, T, A>(v, __VA_ARGS__); }); \
         return true; \
     } while (0)
 #define PLAIN(name, name4, ...) \
@@ -253,7 +275,12 @@ bool exec(Vu0Regs &v, const Insn &i, Mode mode) {
     case Vmula: ARITH(mula, dest, fs, ft);
     case Vsuba: ARITH(suba, dest, fs, ft);
     case Vmsuba: ARITH(msuba, dest, fs, ft);
-    case Vopmula: ARITH(opmula, fs, ft);
+    case Vopmula:  // opmula4 reads no accumulator: <F, KS, KT>
+        if (mode == Old) vu::opmula(v, fs, ft);
+        else if (mode == WithFlags) vu::opmula4<true>(v, fs, ft);
+        else if (mode == WithoutFlags) vu::opmula4<false>(v, fs, ft);
+        else with_known(k, [&]<bool S, bool T, bool>() { vu::opmula4<true, S, T>(v, fs, ft); });
+        return true;
     case Vmaxbc: PLAIN(maxbc, maxbc4, dest, fd, fs, bcv);
     case Vminibc: PLAIN(minibc, minibc4, dest, fd, fs, bcv);
     case Vmaxi: PLAIN(maxbc, maxbc4, dest, fd, fs, v.i);
@@ -427,6 +454,141 @@ int known() {
     return failures;
 }
 
+// --- part 5: operands known to hold no denormal
+
+// The lanes of vf[fs], of vf[ft] (or the one lane of a broadcast) and of ACC that a flag-setting instruction reads, the
+// way recomp/codegen.cpp asks recomp::vu0_known_flushed about them; ft_lanes 0: the operand is Q or I, no register.
+struct Operands {
+    unsigned fs_lanes = 0u, ft_lanes = 0u, acc_lanes = 0u;
+};
+Operands operands(const Insn &i) {
+    using enum Op;
+    const unsigned d = i.dest(), lane = 8u >> i.bc();
+    switch (i.op) {
+    case Vadd: case Vmul: case Vsub: case Vadda: case Vmula: case Vsuba: return {d, d, 0u};
+    case Vmadd: case Vmsub: case Vmadda: case Vmsuba: return {d, d, d};
+    case Vaddbc: case Vsubbc: case Vmulbc: case Vaddabc: case Vsubabc: case Vmulabc: return {d, lane, 0u};
+    case Vmaddbc: case Vmsubbc: case Vmaddabc: case Vmsubabc: return {d, lane, d};
+    case Vmulq: case Vmuli: case Vaddq: case Vaddi: case Vsubq: case Vsubi:
+    case Vmulaq: case Vmulai: case Vaddaq: case Vaddai: case Vsubaq: case Vsubai: return {d, 0u, 0u};
+    case Vmaddq: case Vmaddi: case Vmsubq: case Vmsubi: case Vmaddaq: case Vmaddai: case Vmsubaq: case Vmsubai: return {d, 0u, d};
+    case Vopmula: return {14u, 14u, 0u};
+    case Vopmsub: return {14u, 14u, 14u};
+    default: return {};
+    }
+}
+
+bool denormal(std::uint32_t w) { return (w & 0x7F800000u) == 0u && (w & 0x7FFFFFu) != 0u; }
+
+enum Claims { Honest, AnyWrite, AllLanes };
+struct Tally {
+    std::uint64_t claims = 0, wrong = 0;
+};
+
+// Runs one line on two machines: the old helpers, and the four-lane ones with the K arguments that
+// recomp::vu0_known_flushed gives (AnyWrite, AllLanes: a walk that is wrong on purpose, by changing what it is shown).
+// Counts the claims and the wrong ones (a claimed lane held a denormal); false when the machines differ after an
+// instruction.
+bool run_known(const std::vector<Insn> &line, const Vu0Regs &start, Claims mode, Tally &tally, bool report) {
+    Vu0Regs want, got;
+    copy(want, start);
+    copy(got, start);
+    const auto prev = [&](std::uint32_t pc, Insn &insn) {
+        if (pc == 0u || pc / 4u > line.size()) return false;
+        insn = line[pc / 4u - 1u];
+        const recomp::Vu0Write w = recomp::vu0_vf_write(insn);
+        if (w.reg < 32u && ((mode == AnyWrite && !w.arithmetic) || (mode == AllLanes && w.arithmetic && w.lanes != 15u)))  // vadd fd = vf0 + vf0
+            insn = recomp::decode(0x4A000028u | (mode == AllLanes ? 15u : w.lanes) << 21 | w.reg << 6, insn.pc);
+        return true;
+    };
+    for (const Insn &insn : line) {
+        if (recomp::vu0_flag_effect(insn) == Vu0Flags::Reads) continue;
+        unsigned k = 0u;
+        if (recomp::vu0_flag_effect(insn) == Vu0Flags::Sets) {
+            const Operands o = operands(insn);
+            const auto claim = [&](unsigned bit, unsigned reg, unsigned lanes, const std::uint32_t *w) {
+                if (!lanes || !recomp::vu0_known_flushed(insn.pc, reg, lanes, prev)) return;
+                k |= bit;
+                ++tally.claims;
+                for (unsigned n = 0; n < 4; ++n)
+                    if ((lanes & (8u >> n)) && denormal(w[n])) {
+                        ++tally.wrong;
+                        if (report) std::printf("FAIL known: %s claims a denormal %08X\n", recomp::disassemble(insn).c_str(), w[n]);
+                        break;
+                    }
+            };
+            claim(1u, insn.fs(), o.fs_lanes, got.vf[insn.fs()].w);
+            claim(2u, insn.ft(), o.ft_lanes, got.vf[insn.ft()].w);
+            claim(4u, 32u, o.acc_lanes, got.acc.w);
+        }
+        Vu0Regs before;
+        copy(before, got);
+        exec(want, insn, Old);
+        exec(got, insn, Known, k);
+        if (!same(want, got)) {
+            if (report) {
+                std::printf("FAIL known: the machines differ after %s (K %u)\n", recomp::disassemble(insn).c_str(), k);
+                show("after it", before, want, got);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+// Every COP2 instruction that recomp::vu0_flag_effect lets the walk cross is listed in recomp::vu0_vf_write.
+int vf_writes_listed() {
+    int failures = 0;
+    std::vector<std::uint32_t> words;
+    for (std::uint32_t f = 0; f < 0x3Cu; ++f) words.push_back(0x4BE00000u | (1u << 16) | (2u << 11) | (3u << 6) | f);   // special1
+    for (std::uint32_t i = 0; i < 0x80u; ++i) words.push_back(0x4BE00000u | (1u << 16) | (2u << 11) | (i >> 2) << 6 | 0x3Cu | (i & 3u));  // special2
+    for (const std::uint32_t mov : {0x48200000u, 0x48400000u, 0x48A00000u, 0x48C00000u})                               // qmfc2 cfc2 qmtc2 ctc2
+        for (const std::uint32_t fs : {1u, 16u}) words.push_back(mov | (8u << 16) | (fs << 11));
+    for (const std::uint32_t word : words) {
+        const Insn insn = recomp::decode(word, 0);
+        if (recomp::vu0_flag_effect(insn) != Vu0Flags::Reads && recomp::vu0_vf_write(insn).reg == 65u) {
+            std::printf("FAIL %s is crossed by the flags analysis but not listed in vu0_vf_write\n", recomp::disassemble(insn).c_str());
+            ++failures;
+        }
+    }
+    std::printf("COP2 instructions checked against vu0_vf_write: %zu\n", words.size());
+    return failures;
+}
+
+int known_lines(std::uint64_t count) {
+    int failures = 0, shown = 0;
+    Tally honest, any_write, all_lanes;
+    std::uint64_t differ_any = 0, differ_all = 0;
+    for (std::uint64_t n = 0; n < count; ++n) {
+        std::vector<Insn> line(2 + pick(14));
+        for (std::size_t k = 0; k < line.size(); ++k) line[k] = recomp::decode(random_word(), static_cast<std::uint32_t>(4 * k));
+        Vu0Regs start;
+        fill(start, 4);
+        const std::uint64_t wrong_before = honest.wrong;
+        if (!run_known(line, start, Honest, honest, shown < 3) || honest.wrong != wrong_before) {
+            ++failures;
+            if (shown++ < 3)
+                for (const Insn &insn : line) std::printf("    %s\n", recomp::disassemble(insn).c_str());
+        }
+        differ_any += !run_known(line, start, AnyWrite, any_write, false);
+        differ_all += !run_known(line, start, AllLanes, all_lanes, false);
+    }
+    std::printf("known operands: %llu lines, %llu claims\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(honest.claims));
+    std::printf("wrong on purpose: any write as arithmetic: %llu wrong claims, machines differed in %llu lines; "
+                "some lanes as all: %llu wrong claims, machines differed in %llu lines\n",
+                static_cast<unsigned long long>(any_write.wrong), static_cast<unsigned long long>(differ_any),
+                static_cast<unsigned long long>(all_lanes.wrong), static_cast<unsigned long long>(differ_all));
+    if (!any_write.wrong || !all_lanes.wrong) {
+        std::printf("FAIL a claim that is wrong on purpose was not caught\n");
+        ++failures;
+    }
+    if (!honest.claims) {
+        std::printf("FAIL no operand was ever claimed, so nothing was tested\n");
+        ++failures;
+    }
+    return failures;
+}
+
 // VFTOI on every exponent, both signs and a spread of significands (the ends of each exponent included), every scale,
 // every lane: the four-lane form against fp::to_fixed one lane at a time.
 int ftoi_all() {
@@ -459,6 +621,8 @@ int main(int argc, char **argv) {
     failures += singles(cases);
     std::printf("single instructions: %zu kinds, %llu cases each\n", sizeof kSingles / sizeof *kSingles, static_cast<unsigned long long>(cases));
     failures += lines(cases);
+    failures += known_lines(cases);
+    failures += vf_writes_listed();
     failures += ftoi_all();
     std::printf(failures ? "FAILED: %d\n" : "ok\n", failures);
     return failures ? 1 : 0;

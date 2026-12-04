@@ -1278,7 +1278,8 @@ namespace ps2::vurecomp {
 // 20: the float arithmetic of VU0 programs on four lanes at once (vu::v4), lane by lane with fp:: when a lane is marked.
 // 21: VU0 flag sites nothing reads keep only their sticky status bits; live ones work the flags out from the vector.
 // 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
-const char *const kGeneratorVersion = "vurecomp 22";
+// 23: adds, subtracts and multiplies round toward zero as the console does (#128).
+const char *const kGeneratorVersion = "vurecomp 23";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

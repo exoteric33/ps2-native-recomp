@@ -115,4 +115,41 @@ bool vu0_flags_dead(std::uint32_t pc, Next &&next) {
     return false;
 }
 
+// What an instruction writes in the registers of the first vector unit: the register (0 to 31 vf, 32 ACC, 64 none of
+// them, 65 not known: a COP2 instruction this table does not list), the lanes (destination bits, x = 8) and whether the
+// values are results of the unit's own flag-setting arithmetic, which never leaves a denormal. MAX, MINI, MOVE, ABS, the
+// conversions, LQC2 and QMTC2 can write anything. Only COP2 instructions and LQC2 write these registers.
+struct Vu0Write {
+    unsigned reg = 64u, lanes = 0u;
+    bool arithmetic = false;
+};
+Vu0Write vu0_vf_write(const Insn &insn);
+
+// True when the lanes `lanes` of vf[reg] (32: ACC), as the instruction at `pc` reads them, are known to hold no
+// denormal, so that the flush of the four-lane helpers can be left out (runtime/include/ps2/vu.hpp, fl<K>): on the
+// straight line before it, flag-setting arithmetic wrote each of those lanes last. The walk back crosses the Sets and
+// Keeps instructions of vu0_flag_effect and LQC2 (whose write counts); it ends, as not known, at every other
+// instruction and at a write of one of the lanes by anything but that arithmetic. vf0 holds (0, 0, 0, 1).
+// `prev(pc, insn)` fills in the instruction in front of `pc` and answers false where the straight line ends there:
+// something can jump to pc, the code starts there, or the instruction in front is a branch or the delay slot of one.
+template <typename Prev>
+bool vu0_known_flushed(std::uint32_t pc, unsigned reg, unsigned lanes, Prev &&prev) {
+    lanes &= 15u;
+    if (!lanes) return false;
+    if (reg == 0u) return true;
+    while (lanes) {
+        Insn insn;
+        if (!prev(pc, insn)) return false;
+        if (insn.op != Op::Lqc2 && vu0_flag_effect(insn) == Vu0Flags::Reads) return false;
+        const Vu0Write write = vu0_vf_write(insn);
+        if (write.reg == 65u) return false;  // an instruction the table does not know: it could write anything
+        if (write.reg == reg && (write.lanes & lanes)) {
+            if (!write.arithmetic) return false;
+            lanes &= ~write.lanes;
+        }
+        pc -= 4u;
+    }
+    return true;
+}
+
 }

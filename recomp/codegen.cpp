@@ -659,6 +659,29 @@ private:
         });
     }
 
+    // "Known flushed" (recomp::vu0_known_flushed, vu.hpp fl<K>): the lanes `lanes` (dest bits, x = 8) of vf[reg] (reg 32:
+    // ACC), as the instruction at `pc` reads them, are results of the unit's own arithmetic. The straight line ends, here,
+    // at anything the code can be entered at (a label, a probe, a switched instruction), at the start of the unit, and at
+    // a branch, jump or call or the delay slot of one. PS2_VU0_KNOWN=0 in the environment writes every call without it.
+    bool vu0_known_flushed(std::uint32_t pc, unsigned reg, unsigned lanes) const {
+        if (vu0_old_ || known_off_) return false;
+        return recomp::vu0_known_flushed(pc, reg, lanes, [&](std::uint32_t a, Insn &prev) {
+            if (labels_.count(a) || options_.probes.count(a) || options_.toggles.count(a)) return false;
+            if (a < base_ + 8u || !in_unit(a - 4u) || !p_.is_code(a - 4u) || !p_.is_code(a - 8u)) return false;
+            prev = at(a - 4u);
+            if (flow(prev.op) != Flow::None || flow(at(a - 8u).op) != Flow::None) return false;  // a jump, or the delay slot of one
+            return !options_.probes.count(a - 4u) && !options_.toggles.count(a - 4u);
+        });
+    }
+    // The K arguments for a call: "<F, KS, KT, KA>" when any is known, else "" (the call stays as it was).
+    std::string known_args(const char *name, const Insn &i, bool flagged, unsigned fs, unsigned fs_lanes, int ft, unsigned ft_lanes, unsigned acc_lanes) const {
+        const bool ks = vu0_known_flushed(i.pc, fs, fs_lanes), kt = ft >= 0 && vu0_known_flushed(i.pc, static_cast<unsigned>(ft), ft_lanes),
+                   ka = acc_lanes && vu0_known_flushed(i.pc, 32u, acc_lanes);
+        if (!ks && !kt && !ka) return "";
+        (void)name;
+        return std::format("<{}, {}, {}, {}>", flagged ? (flags_dead_ ? 0 : 1) : 1, ks, kt, ka);
+    }
+
     // The name of a helper of the first vector unit (runtime/include/ps2/vu.hpp). The four-lane forms end in 4; the ones
     // that set flags take whether the flags are wanted as a template argument. PS2_VU0_HELPERS=old in the environment
     // writes the calls of the one-lane helpers as before (to compare the two, or to rule the new ones out).
@@ -673,20 +696,34 @@ private:
         return !o.starts_with("max") && !o.starts_with("mini");
     }
 
+    // The name with its K arguments (known_args) for a flag-setting four-lane helper; reads_acc: madd/msub forms.
+    std::string vu_name_k(const char *op, const Insn &i, int ft, unsigned ft_lanes) const {
+        if (vu0_old_ || !vu_sets_flags(op)) return vu_name(op, vu_sets_flags(op));
+        const std::string_view o = op;
+        const bool reads_acc = o.starts_with("madd") || o.starts_with("msub");
+        const std::string k = known_args(op, i, true, i.fs(), i.dest(), ft, ft_lanes, reads_acc ? i.dest() : 0u);
+        if (k.empty()) return vu_name(op, true);
+        return std::string(o) + "4" + k;
+    }
+    static unsigned bc_lane(const Insn &i) { return 8u >> i.bc(); }
+    bool bc_of_vf(const std::string &t, const Insn &i) { return t == bcv(i); }
+
     void vec(const char *op, const Insn &i) {
-        line(std::format("vu::{}(c.vu0, {}u, {}u, {}u, {}u);", vu_name(op, vu_sets_flags(op)), i.dest(), i.fd(), i.fs(), i.ft()));
+        line(std::format("vu::{}(c.vu0, {}u, {}u, {}u, {}u);", vu_name_k(op, i, static_cast<int>(i.ft()), i.dest()), i.dest(), i.fd(), i.fs(), i.ft()));
     }
 
     void vecbc(const char *op, const Insn &i, const std::string &t) {
-        line(std::format("vu::{}(c.vu0, {}u, {}u, {}u, {});", vu_name(op, vu_sets_flags(op)), i.dest(), i.fd(), i.fs(), t));
+        const bool lane = bc_of_vf(t, i);
+        line(std::format("vu::{}(c.vu0, {}u, {}u, {}u, {});", vu_name_k(op, i, lane ? static_cast<int>(i.ft()) : -1, lane ? bc_lane(i) : 0u), i.dest(), i.fd(), i.fs(), t));
     }
 
     void vacc(const char *op, const Insn &i) {
-        line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", vu_name(op), i.dest(), i.fs(), i.ft()));
+        line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", vu_name_k(op, i, static_cast<int>(i.ft()), i.dest()), i.dest(), i.fs(), i.ft()));
     }
 
     void vaccbc(const char *op, const Insn &i, const std::string &t) {
-        line(std::format("vu::{}(c.vu0, {}u, {}u, {});", vu_name(op), i.dest(), i.fs(), t));
+        const bool lane = bc_of_vf(t, i);
+        line(std::format("vu::{}(c.vu0, {}u, {}u, {});", vu_name_k(op, i, lane ? static_cast<int>(i.ft()) : -1, lane ? bc_lane(i) : 0u), i.dest(), i.fs(), t));
     }
 
     std::string bcv(const Insn &i) { return std::format("{}.w[{}]", vf(i.ft()), i.bc()); }
@@ -983,7 +1020,11 @@ private:
         case Vsub: vec("sub", i); break;
         case Vmsub: vec("msub", i); break;
         case Vmini: vec("mini", i); break;
-        case Vopmsub: line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", vu_name("opmsub"), i.fd(), i.fs(), i.ft())); break;
+        case Vopmsub: {
+            const std::string k = vu0_old_ ? "" : known_args("opmsub", i, true, i.fs(), 14u, static_cast<int>(i.ft()), 14u, 14u);
+            line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", k.empty() ? vu_name("opmsub") : "opmsub4" + k, i.fd(), i.fs(), i.ft()));
+            break;
+        }
         case Viadd: line(std::format("vu::set_vi(c.vu0, {}u, {} + {});", i.id(), vi(i.is()), vi(i.it()))); break;
         case Visub: line(std::format("vu::set_vi(c.vu0, {}u, {} - {});", i.id(), vi(i.is()), vi(i.it()))); break;
         case Viaddi: line(std::format("vu::set_vi(c.vu0, {}u, {} + {});", i.it(), vi(i.is()), i.imm5())); break;
@@ -1011,7 +1052,12 @@ private:
         case Vmula: vacc("mula", i); break;
         case Vsuba: vacc("suba", i); break;
         case Vmsuba: vacc("msuba", i); break;
-        case Vopmula: line(std::format("vu::{}(c.vu0, {}u, {}u);", vu_name("opmula"), i.fs(), i.ft())); break;
+        case Vopmula: {
+            std::string k = vu0_old_ ? "" : known_args("opmula", i, true, i.fs(), 14u, static_cast<int>(i.ft()), 14u, 0u);
+            if (!k.empty()) k = k.substr(0, k.rfind(',')) + ">";  // opmula4 has no accumulator argument: <F, KS, KT>
+            line(std::format("vu::{}(c.vu0, {}u, {}u);", k.empty() ? vu_name("opmula") : "opmula4" + k, i.fs(), i.ft()));
+            break;
+        }
         case Vitof0: case Vitof4: case Vitof12: case Vitof15: {
             const int frac = i.op == Vitof0 ? 0 : i.op == Vitof4 ? 4 : i.op == Vitof12 ? 12 : 15;
             line(std::format("vu::itof(c.vu0, {}u, {}u, {}u, {});", i.dest(), i.ft(), i.fs(), frac));
@@ -1070,6 +1116,7 @@ private:
     std::set<std::uint32_t> labels_;
     bool flags_dead_{};  // the instruction simple() is writing sets vector-unit flags that nothing can see (vu0_flags_unseen)
     const bool vu0_old_ = [] { const char *e = std::getenv("PS2_VU0_HELPERS"); return e && std::string_view(e) == "old"; }();
+    const bool known_off_ = [] { const char *e = std::getenv("PS2_VU0_KNOWN"); return e && std::string_view(e) == "0"; }();
     const bool countdown_off_ = [] { const char *e = std::getenv("PS2_EE_COUNTDOWN"); return e && std::string_view(e) == "0"; }();
     std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
     std::string *capture_{};

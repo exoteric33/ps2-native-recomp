@@ -1693,3 +1693,13 @@ void state(ps2::state::Stream &s) {
 }
 
 }
+
+#if defined(PS2_VU4_CHECK_KNOWN)
+// The check build of the recompiler's "known flushed" operands (vu.hpp fl<K>): an operand it claimed to be flushed that is not.
+namespace ps2::vu::v4 {
+void known_flush_miss(u32x4 x) {
+    static std::atomic<unsigned> n{0};
+    if (n++ < 20) std::fprintf(stderr, "[vu-known] an operand said to be flushed is not: %08X %08X %08X %08X (pc 0x%08X)\n", x[0], x[1], x[2], x[3], ps2::g_cpu.pc);
+}
+}
+#endif

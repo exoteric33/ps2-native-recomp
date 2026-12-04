@@ -56,6 +56,11 @@ namespace ps2::iop::kernel {
 
 namespace {
 
+// What the console's kernel spends between a DelayThread's time being up and the thread running again (see DelayThread below):
+// about 40 us of IOP time. An estimate, not a measurement. Suikoden V's wait ends with anything above a few microseconds; the
+// larger the value, the sooner.
+constexpr std::uint64_t kDelayWakeCycles = 1500;
+
 constexpr int kErrorUnknownThread = -407;
 constexpr int kErrorUnknownSema = -408;
 constexpr int kErrorUnknownEvent = -409;
@@ -601,7 +606,12 @@ void install_thbase() {
         if (!t) return;
         const int id = t->id;
         block(c, kWaitDelay, 0);
-        schedule(now() + std::max<std::uint64_t>(1, usec_to_cycles(arg(c, 0))), Job{kJobDelayWake, static_cast<std::uint32_t>(id)});
+        // On the console the thread does not run again the cycle its time is up: the call, the timer interrupt, the alarm list and
+        // the two thread switches take tens of microseconds. Suikoden V's sound driver (SSM) relies on it. Its loop sleeps "a frame"
+        // with DelayThread(16666) and sends a stop for a voice group on every pass; the field-paced sound tick sees the group quiet
+        // only once a pass has slipped past it. Woken on the dot, the loop (16,666 us plus about 15 us of its own work) was shorter
+        // than an NTSC field of 16,683 us, never slipped, and the game waited forever after the throne room.
+        schedule(now() + kDelayWakeCycles + std::max<std::uint64_t>(1, usec_to_cycles(arg(c, 0))), Job{kJobDelayWake, static_cast<std::uint32_t>(id)});
     });
     def("thbase", 34, "GetSystemTime", [](Cpu &c) { write_clock(arg(c, 0), now()); c.r[2] = 0; });
     auto set_alarm = [](Cpu &c) {

@@ -218,6 +218,9 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 - A game controller works too (any controller SDL knows).
 - **F5** quick save, **F8** quick load, **F11** full screen, **F2** switches between picture styles.
 - Twice the resolution: set `PS2_SCALE=2` before starting the game (for a strong graphics card).
+- A game that also slows down on a real console (a heavy scene, or a 60 fps patch from *Choose extras*): `PS2_EE_SPEED=200`
+  gives its main processor twice the console's time per frame (100 to 400; 100 is the console). It needs a faster PC and can
+  upset games that count on the console's timing.
 - Widescreen and other patches: in the app, *Choose extras...* looks up PCSX2's community patches for the game when you
   ask it to. On the command line: `port.sh --pnach FILE --pnach-section "Widescreen 16:9"`.
 - Parts of a game that the first build did not see are translated while you play and kept for the next start. The first

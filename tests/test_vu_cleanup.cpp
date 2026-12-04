@@ -6,7 +6,7 @@
 //      are zero" bit set, on every bit pattern that is not a NaN.
 //   1c. The flush done as a multiply by one (vflush_mul_value), with that bit set, against the integer one on every bit pattern
 //      whose exponent is not 255.
-//   2. With the processor's "denormals are zero" bit set, as inside a compiled program: add, subtract, multiply, multiply-add and
+//   2. With the processor's "denormals are zero" bit set and rounding toward zero, as inside a compiled program: add, subtract, multiply, multiply-add and
 //      multiply-subtract done the late way give, after the flush, the bits of the old functions that clean at once; the flags taken
 //      from the unflushed result are the flags of the clean one; and a second operation fed with the unflushed result gives what it
 //      gives fed with the clean one. On every pair of a pool of edge values, on products and sums aimed at the edges (just below the
@@ -100,7 +100,13 @@ __attribute__((noinline)) void late(const std::uint32_t *a, const std::uint32_t 
 int compare(const char *what, const std::vector<std::uint32_t> &a, const std::vector<std::uint32_t> &b, const std::vector<std::uint32_t> &c) {
     const std::size_t quads = a.size() / 4;
     std::vector<Out> want(quads), got(quads);
-    eager(a.data(), b.data(), c.data(), want.data(), quads);
+    {
+        // both inside VuDaz: the body of every compiled VU1 program with arithmetic cuts toward zero (issue #128), the old
+        // functions included (the build without SSE4.1); the operands of the old ones are clean, so "denormals are zero" changes nothing
+        VuDaz daz;
+        eager(a.data(), b.data(), c.data(), want.data(), quads);
+        (void)daz;
+    }
     {
         VuDaz daz;
         late(a.data(), b.data(), c.data(), got.data(), quads);

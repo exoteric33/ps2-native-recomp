@@ -358,6 +358,13 @@ if(NOT EMSCRIPTEN)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
         target_compile_options(ps2vucliptest PRIVATE -msse4.1)
     endif()
+    # the VU float rounding (cut toward zero, issue #128): the compiled VU1 helpers inside VuDaz against the model fp::add/fp::mul
+    # and against the fast interpreter's add_cut/mul_cut (ps2/vu_cut.hpp), no game needed: ninja ps2vuroundtest
+    add_executable(ps2vuroundtest EXCLUDE_FROM_ALL tests/test_vu_round.cpp)
+    target_include_directories(ps2vuroundtest PRIVATE runtime/include)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+        target_compile_options(ps2vuroundtest PRIVATE -msse4.1)
+    endif()
     # the decode cache's blocks (runtime/src/gs/gpu/gpu.cpp, for_cells) against the drawing program's address tables, no game needed: ninja ps2decodecachetest
     add_executable(ps2decodecachetest EXCLUDE_FROM_ALL tests/decode_cache.cpp)
     target_link_libraries(ps2decodecachetest PRIVATE ps2runtime)

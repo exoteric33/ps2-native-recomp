@@ -971,12 +971,15 @@ bool cache_find(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std
     return false;
 }
 
+void flush_pending_vram_copies();
+
 bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset) {
     const auto words = static_cast<std::uint32_t>((n + 3) / 4 + 1);
     if (words > kCacheWords / 4) return false;
     const auto evict_front = [] {
         CacheEntry &front = g_cache_ring.front();
         if (front.used == g_serial) return false;
+        flush_pending_vram_copies();
         const auto [first, last] = g_cache_index.equal_range(front.key);
         for (auto it = first; it != last; ++it)
             if (it->second == &front) {
@@ -1448,6 +1451,21 @@ std::unordered_map<std::uint64_t, std::uint64_t> g_ident_tex_key;
 bool g_tex_size_in_index[11][11] = {};
 std::vector<std::uint64_t> g_tracked_tex_keys;
 std::uint64_t g_dbp_tex_key[16384] = {};
+struct WholeUploadInfo {
+    std::uint64_t key = 0;
+    std::uint32_t w = 0, h = 0, psm = 0;
+};
+WholeUploadInfo g_dbp_whole_upload[16384] = {};
+struct PendingVramCopy {
+    std::uint32_t dbp = 0, dbw = 0, dpsm = 0, dsax = 0, dsay = 0, rrw = 0, done = 0, bpp = 0;
+    std::uint32_t offset = 0;
+    std::size_t n = 0;
+    std::uint32_t pixels = 0, lead_bits = 0;
+    std::uint64_t range_lo = 0, range_hi = 0;
+    bool from_cache = false;
+};
+std::vector<PendingVramCopy> g_pending_vram_copies;
+std::vector<std::uint8_t> g_pending_vram_bytes;
 std::vector<std::uint8_t> g_state_vram_1x;
 std::uint32_t g_override_used = 0;
 bool g_tex_overrides_enabled = false;
@@ -2029,6 +2047,10 @@ void init_tex_overrides() {
     g_tex_index.clear();
     g_ident_tex_key.clear();
     std::memset(g_tex_size_in_index, 0, sizeof g_tex_size_in_index);
+    std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
+    std::memset(g_dbp_whole_upload, 0, sizeof g_dbp_whole_upload);
+    g_pending_vram_copies.clear();
+    g_pending_vram_bytes.clear();
     g_tracked_tex_keys.clear();
     g_override_used = 0;
     g_tex_overrides_enabled = false;
@@ -2111,6 +2133,7 @@ void init_tex_overrides() {
 }
 
 std::uint64_t recover_state_vram_tex_key(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+    flush_pending_vram_copies();
     if (g_state_vram_1x.size() < kMemorySize || g_swizzle.empty() || base_w > 1024 || base_h > 1024) return 1ull;
     const std::uint32_t psm = w[14];
     const std::uint32_t *f = w + 25;
@@ -2408,6 +2431,37 @@ void copy_upload_to_vram_1x(const Image &im, const std::uint8_t *bytes, std::siz
     }
 }
 
+void flush_pending_vram_copies() {
+    if (g_pending_vram_copies.empty()) return;
+    for (const PendingVramCopy &c : g_pending_vram_copies) {
+        const std::uint8_t *src = c.from_cache
+            ? (reinterpret_cast<const std::uint8_t *>(g_cache_copy.data()) + c.offset)
+            : (g_pending_vram_bytes.data() + c.offset);
+        Image im{};
+        im.dbp = c.dbp;
+        im.dbw = c.dbw;
+        im.dpsm = c.dpsm;
+        im.dsax = c.dsax;
+        im.dsay = c.dsay;
+        im.rrw = c.rrw;
+        im.done = c.done;
+        im.bpp = c.bpp;
+        copy_upload_to_vram_1x(im, src, c.n, c.pixels, c.lead_bits);
+    }
+    g_pending_vram_copies.clear();
+    g_pending_vram_bytes.clear();
+}
+
+void flush_pending_vram_copies_overlapping(std::uint64_t lo, std::uint64_t hi) {
+    if (g_pending_vram_copies.empty() || hi <= lo) return;
+    for (const PendingVramCopy &c : g_pending_vram_copies) {
+        if (c.range_lo < hi && lo < c.range_hi) {
+            flush_pending_vram_copies();
+            return;
+        }
+    }
+}
+
 std::uint64_t lookup_drawn_tex_key(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     std::uint64_t ident = 0;
@@ -2422,10 +2476,19 @@ std::uint64_t lookup_drawn_tex_key(const std::uint32_t *w, std::uint32_t base_w,
         auto it = g_tex_index.find(key);
         if (it == g_tex_index.end() || it->second.orig_w != base_w || it->second.orig_h != base_h) key = 1ull;
     }
-    if ((!key || key == 1ull) && !g_state_vram_1x.empty()) {
-        key = recover_state_vram_tex_key(w, base_w, base_h);
-        if (!ident) note_tex_upload_key(dbp, key);
-        else track_tex_key(key);
+    if (!key || key == 1ull) {
+        const WholeUploadInfo &u = g_dbp_whole_upload[dbp];
+        if (u.key != 0 && u.w == base_w && u.h == base_h && u.psm == w[14]) {
+            key = u.key ? u.key : 1ull;
+            if (key != 1ull) {
+                if (!ident) note_tex_upload_key(dbp, key);
+                else track_tex_key(key);
+            }
+        } else if (!g_state_vram_1x.empty()) {
+            key = recover_state_vram_tex_key(w, base_w, base_h);
+            if (!ident) note_tex_upload_key(dbp, key);
+            else track_tex_key(key);
+        }
     }
     if (ident != 0) {
         if (g_ident_tex_key.size() >= 16384) g_ident_tex_key.clear();
@@ -3260,12 +3323,41 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
         if (op.range.lo < op.range.hi) {
             const std::uint32_t b0 = static_cast<std::uint32_t>(op.range.lo >> 8) & 0x3FFFu;
             const std::uint32_t b1 = static_cast<std::uint32_t>((op.range.hi - 1) >> 8) & 0x3FFFu;
-            for (std::uint32_t b = b0; b <= b1; ++b) g_dbp_tex_key[b] = 1ull;
+            for (std::uint32_t b = b0; b <= b1; ++b) {
+                g_dbp_tex_key[b] = 1ull;
+                g_dbp_whole_upload[b].key = 0;
+            }
         }
-        const bool single_whole = (im.done == 0 && pixels >= im.total && im.dsax == 0 && im.dsay == 0 && im.dpsm != PSMCT32 && im.dpsm != PSMZ32);
-        if (single_whole && upload_key != 0 && g_tex_index.find(upload_key) != g_tex_index.end())
-            note_tex_upload_key(im.dbp, upload_key);
-        if (upload_changed) copy_upload_to_vram_1x(im, bytes, n, pixels, lead_bits);
+        const bool raw_match_fmt = (im.dpsm == PSMCT32 || im.dpsm == PSMCT16 || im.dpsm == PSMCT16S || im.dpsm == PSMT8 || im.dpsm == PSMT4);
+        const bool single_whole = (im.done == 0 && pixels >= im.total && im.dsax == 0 && im.dsay == 0 && lead_bits == 0 && raw_match_fmt);
+        if (single_whole && upload_key != 0) {
+            const std::uint32_t up_h = im.rrw ? (im.total / im.rrw) : 0u;
+            g_dbp_whole_upload[im.dbp & 0x3FFFu] = {upload_key, im.rrw, up_h, im.dpsm};
+            if (g_tex_index.find(upload_key) != g_tex_index.end()) note_tex_upload_key(im.dbp, upload_key);
+        }
+        if (upload_changed) {
+            if (g_tex_dump_enabled) {
+                copy_upload_to_vram_1x(im, bytes, n, pixels, lead_bits);
+            } else if (source != 0) {
+                if (g_pending_vram_copies.size() >= 4096) flush_pending_vram_copies();
+                g_pending_vram_copies.push_back({im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, im.bpp, offset * 4u, n, pixels, lead_bits, op.range.lo, op.range.hi, true});
+            } else {
+                if (!g_pending_vram_copies.empty()) {
+                    PendingVramCopy &last = g_pending_vram_copies.back();
+                    if (!last.from_cache && last.n == n && last.dbp == im.dbp && last.dbw == im.dbw && last.dpsm == im.dpsm &&
+                        last.dsax == im.dsax && last.dsay == im.dsay && last.rrw == im.rrw && last.done == im.done &&
+                        last.pixels == pixels && last.lead_bits == lead_bits) {
+                        std::memcpy(g_pending_vram_bytes.data() + last.offset, bytes, n);
+                        goto vram_copy_done;
+                    }
+                }
+                if (g_pending_vram_bytes.size() + n > (16u << 20) || g_pending_vram_copies.size() >= 4096) flush_pending_vram_copies();
+                const auto byte_off = static_cast<std::uint32_t>(g_pending_vram_bytes.size());
+                g_pending_vram_bytes.insert(g_pending_vram_bytes.end(), bytes, bytes + n);
+                g_pending_vram_copies.push_back({im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, im.bpp, byte_off, n, pixels, lead_bits, op.range.lo, op.range.hi, false});
+            }
+        }
+    vram_copy_done:;
     }
     if (g_live) hw::pal_upload(im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, pixels, static_cast<std::uint32_t>(lead_bits), im.bpp, bytes, size, pal_range_of_upload.lo, pal_range_of_upload.hi);
     if (hwcache::g_on)  // after queue_pre: a batch that reads this memory was flushed by it and saw the old numbers
@@ -5583,6 +5675,7 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
                    : region(cbp, 1, cpsm, 0, 0, 15, 15);
     queue_pre(op);
     if ((g_tex_dump_enabled || g_tex_overrides_enabled) && !g_swizzle.empty() && g_state_vram_1x.size() >= kMemorySize) {
+        flush_pending_vram_copies_overlapping(op.range.lo, op.range.hi);
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
         g_dump_clut[next] = g_dump_clut[g_clut_slot];
         std::uint32_t f[5];
@@ -5832,6 +5925,9 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
     if ((g_tex_overrides_enabled || g_tex_dump_enabled) && from > 0 && vram.size() >= words * from) {
         std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
+        std::memset(g_dbp_whole_upload, 0, sizeof g_dbp_whole_upload);
+        g_pending_vram_copies.clear();
+        g_pending_vram_bytes.clear();
         g_ident_tex_key.clear();
         g_state_vram_1x.resize(kMemorySize);
         for (std::size_t w = 0; w < words; ++w) {

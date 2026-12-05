@@ -30,9 +30,13 @@ void check(bool ok, const char *message) {
     if (!ok) { ++failed; std::fprintf(stdout, "FAIL: %s\n", message); }
 }
 
-constexpr std::uint32_t kDCtrl = 0x1000E000u, kDEnableW = 0x1000F590u, kHold = 0x10000u;
+constexpr std::uint32_t kDCtrl = 0x1000E000u, kDRbsr = 0x1000E040u, kDRbor = 0x1000E050u, kDStadr = 0x1000E060u;
+constexpr std::uint32_t kDEnableW = 0x1000F590u, kHold = 0x10000u;
+constexpr std::uint32_t kD1Chcr = 0x10009000u, kD1Qwc = 0x10009020u, kD1Tadr = 0x10009030u;
+constexpr std::uint32_t kD2Chcr = 0x1000A000u, kD2Qwc = 0x1000A020u, kD2Tadr = 0x1000A030u;
 constexpr std::uint32_t kD3Chcr = 0x1000B000u, kD3Madr = 0x1000B010u, kD3Qwc = 0x1000B020u;
 constexpr std::uint32_t kD4Chcr = 0x1000B400u, kD4Madr = 0x1000B410u, kD4Qwc = 0x1000B420u, kD4Tadr = 0x1000B430u;
+constexpr std::uint32_t kD8Chcr = 0x1000D000u, kD8Madr = 0x1000D010u, kD8Qwc = 0x1000D020u, kD8Sadr = 0x1000D080u;
 constexpr std::uint32_t kIpuCmd = 0x10002000u, kIpuCtrl = 0x10002010u;
 constexpr std::uint32_t kStart = 0x100u, kFromMemory = 0x1u, kChain = 0x4u, kTie = 0x80u;
 
@@ -129,6 +133,49 @@ void stopped_channel() {
     check((hw::read32(kD4Chcr) & 0xFFFFu) == kFromMemory, "stopped: a write clears the mode");
 }
 
+// 4. GIF MFIFO (D_CTRL.MFD = 3): fromSPR wraps in the ring and wakes a waiting GIF chain.
+void gif_mfifo() {
+    constexpr std::uint32_t kRingBase = 0x00180000u, kRingMask = 0x000000F0u;
+    hw::write32(kDRbor, kRingBase);
+    hw::write32(kDRbsr, kRingMask);
+    hw::write32(kDCtrl, 0x0Du);  // DMAE | MFD=3 (GIF)
+    hw::write32(kD8Madr, kRingBase + kRingMask);
+    hw::write32(kD2Tadr, kRingBase + kRingMask);
+    hw::write32(kD2Qwc, 0);
+    hw::write32(kD2Chcr, kFromMemory | kChain | kStart);
+    check(running(kD2Chcr), "gif mfifo: GIF stalls when TADR == D8_MADR");
+
+    // Two tags in SPR: cnt (0 qwc) at ring end, then end (0 qwc) wrapped to ring base.
+    const std::uint64_t cnt_tag = static_cast<std::uint64_t>(1u) << 28;
+    const std::uint64_t end_tag = static_cast<std::uint64_t>(7u) << 28;
+    std::memset(ps2::g_spr, 0, 32);
+    std::memcpy(ps2::g_spr + 0, &cnt_tag, 8);
+    std::memcpy(ps2::g_spr + 16, &end_tag, 8);
+    hw::write32(kD8Sadr, 0);
+    hw::write32(kD8Qwc, 2);
+    hw::write32(kD8Chcr, kStart);
+    check(hw::read32(kD8Madr) == kRingBase + 0x10u, "gif mfifo: fromSPR wraps D8_MADR inside the ring");
+    check(!running(kD2Chcr), "gif mfifo: fromSPR wakes GIF and the chain completes");
+    hw::write32(kDCtrl, 0x1u);
+}
+
+// 5. CPU-driven stall control (D_CTRL.STS = 0, STD = 1): VIF1 stalls on refs until the EE advances D_STADR.
+void cpu_stall_control() {
+    constexpr std::uint32_t kData = 0x00190000u, kChainAt = 0x00198000u;
+    std::memset(ps2::g_ram + kData, 0, 32);  // VIF1 NOPs
+    write_tag(kChainAt, 4, 2, kData);        // refs: 2 qwords at kData
+    write_tag(kChainAt + 16, 7, 0, 0);       // end
+    hw::write32(kDStadr, kData);
+    hw::write32(kDCtrl, 0x41u);              // DMAE | STD=1 (VIF1) | STS=0 (none/CPU)
+    hw::write32(kD1Qwc, 0);
+    hw::write32(kD1Tadr, kChainAt);
+    hw::write32(kD1Chcr, kFromMemory | kChain | kStart);
+    check(running(kD1Chcr) && hw::read32(kD1Qwc) == 2u, "cpu stall: VIF1 stalls on refs when STS=0 and addr >= D_STADR");
+    hw::write32(kDStadr, kData + 32u);
+    check(!running(kD1Chcr) && hw::read32(kD1Qwc) == 0u, "cpu stall: advancing D_STADR resumes VIF1 and finishes the chain");
+    hw::write32(kDCtrl, 0x1u);
+}
+
 }  // namespace
 
 int main() {
@@ -138,6 +185,8 @@ int main() {
     reference();
     suspended_chain();
     stopped_channel();
+    gif_mfifo();
+    cpu_stall_control();
     std::printf("dma chcr stop: %d failed\n", failed);
     return failed ? 1 : 0;
 }

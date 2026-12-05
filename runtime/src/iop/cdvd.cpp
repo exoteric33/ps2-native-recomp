@@ -322,6 +322,13 @@ void install_cdvd() {
     });
     def("cdvdman", 74, "sceCdPowerOff", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 75, "sceCdMmode", [](Cpu &c) { c.r[2] = 1; });
+    // #77 sceCdStSeekF (ps2sdk iop/cdvd/cdvdman/src/exports.tab, AFL-2.0): fast stream seek, same target LSN contract as #58 sceCdStSeek.
+    def("cdvdman", 77, "sceCdStSeekF", [](Cpu &c) {
+        if (trace_cd()) std::fprintf(stderr, "[cd] StSeekF %u (was at %u)\n", arg(c, 0), g_st.position);
+        g_st.position = arg(c, 0);
+        disc::ready(g_st.position, g_st.buffer_sectors ? g_st.buffer_sectors : 16u);
+        c.r[2] = 1;
+    });
     def("cdvdman", 78, "sceCdPOffCallback", [](Cpu &c) { c.r[2] = 0; });
     def("cdvdman", 83, "sceCdReadDvdDualInfo", [](Cpu &c) {
         write32(arg(c, 0), disc::layer1_start() ? 1u : 0u);

@@ -45,10 +45,13 @@ bool g_mfifo_waiting = false;
 constexpr std::uint32_t kHold = 0x10000u;
 std::uint32_t g_start_pending = 0;
 
-// MFIFO: with D_CTRL.MFD set to VIF1, fromSPR fills a ring buffer in main memory (D_RBOR,
-// D_RBSR) and VIF1 runs a chain out of it, stalling while its tag address has caught up
-// with fromSPR's write address.
-bool mfifo_vif1() { return ((g_ctrl >> 2) & 3u) == 2u; }
+// MFIFO: with D_CTRL.MFD set to 2 (VIF1) or 3 (GIF), fromSPR fills a ring buffer in main
+// memory (D_RBOR, D_RBSR) and the chosen drain channel runs a chain out of it, stalling
+// while its tag address has caught up with fromSPR's write address.
+int mfifo_channel() {
+    const std::uint32_t mfd = (g_ctrl >> 2) & 3u;
+    return mfd == 2u ? 1 : mfd == 3u ? 2 : -1;
+}
 std::uint32_t ring(std::uint32_t a) { return g_rbor | (a & g_rbsr); }
 bool tag_data_in_ring(std::uint32_t chcr) {
     const std::uint32_t id = (chcr >> 28) & 7u;
@@ -161,7 +164,10 @@ int stall_drain() {
     return drain == 1 ? 1 : drain == 2 ? 2 : -1;
 }
 
-bool stall_active() { return (g_ctrl & 0xF0u) && stall_source() >= 0 && stall_drain() >= 0 && stall_switch(); }
+bool stall_active() {
+    const std::uint32_t sts = (g_ctrl >> 4) & 3u;
+    return (g_ctrl & 0xF0u) && sts != 1u && stall_drain() >= 0 && stall_switch();
+}
 
 // Whether the next read of this channel is held at D_STADR: the drain, in normal mode reading memory or on a refs tag of a chain (the tag
 // ID is in CHCR's upper half). VIF1 as the MFIFO's drain is held by the ring instead.
@@ -169,7 +175,7 @@ bool stall_checked(int ch, const Channel &c) {
     if (!(g_ctrl & 0xF0u) || ch != stall_drain() || !stall_active()) return false;
     const std::uint32_t mode = (c.chcr >> 2) & 3u;
     if (mode == 0) return ch == 2 || (c.chcr & 1u);
-    return mode == 1 && ((c.chcr >> 28) & 7u) == 4u && !(ch == 1 && mfifo_vif1());
+    return mode == 1 && ((c.chcr >> 28) & 7u) == 4u && ch != mfifo_channel();
 }
 
 bool stall_ram(std::uint32_t a) { return !(a & 0x80000000u) && (a & 0x7FFF0000u) != 0x11000000u; }
@@ -250,14 +256,15 @@ void finish(int ch) {
     c.chcr &= ~0x100u;
     if (ch == 1) gif::vif1_idle();
     hw::dmac_raise(static_cast<unsigned>(ch));
-    if (ch == 8 && g_mfifo_waiting && (g_ch[1].chcr & 0x100u) && !g_ch[1].paused) {
+    const int mch = mfifo_channel();
+    if (ch == 8 && mch >= 0 && g_mfifo_waiting && (g_ch[mch].chcr & 0x100u) && !g_ch[mch].paused) {
         g_mfifo_waiting = false;
-        run_chain(1);
+        run_chain(mch);
     }
 }
 
 void spr_to_ram(Channel &c, std::uint32_t qwc) {
-    const bool wrap = mfifo_vif1();
+    const bool wrap = mfifo_channel() >= 0;
     for (std::uint32_t i = 0; i < qwc; ++i) {
         const std::uint32_t at = wrap ? ring(c.madr + i * 16) : c.madr + i * 16;
         std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 1)), 16);
@@ -271,7 +278,7 @@ void spr_to_ram(Channel &c, std::uint32_t qwc) {
 }
 
 std::uint32_t spr_advance(std::uint32_t madr, std::uint32_t qwc) {
-    return mfifo_vif1() ? ring(madr + qwc * 16) : madr + qwc * 16;
+    return mfifo_channel() >= 0 ? ring(madr + qwc * 16) : madr + qwc * 16;
 }
 
 void run_from_spr_chain() {
@@ -393,7 +400,7 @@ bool chain_ends_after_current(const Channel &c) {
 
 void run_chain(int ch) {
     Channel &c = g_ch[ch];
-    const bool mfifo = ch == 1 && mfifo_vif1();
+    const bool mfifo = ch == mfifo_channel();
     if (c.qwc) {
         const bool end = chain_ends_after_current(c);
         if (mfifo && tag_data_in_ring(c.chcr)) {
@@ -762,11 +769,9 @@ void write(std::uint32_t a, std::uint32_t v) {
             if (!(v & 0x100u)) {
                 c.paused = false;
                 g_start_pending &= ~(1u << ch);
-                if (ch == 1) {
-                    g_mfifo_waiting = false;
-                    if (scheduled_at(hw::kEventVif1Read) != UINT64_MAX)
-                        schedule(hw::kEventVif1Read, UINT64_MAX, [] {});
-                }
+                if (ch == mfifo_channel()) g_mfifo_waiting = false;
+                if (ch == 1 && scheduled_at(hw::kEventVif1Read) != UINT64_MAX)
+                    schedule(hw::kEventVif1Read, UINT64_MAX, [] {});
             }
             if (!was && (v & 0x100u)) {
                 if (g_enable & kHold) g_start_pending |= 1u << ch;
@@ -802,8 +807,9 @@ void state(ps2::state::Stream &s) {
     s.pod(g_stadr);
     s.pod(g_enable);
     if (s.loading()) {
-        const Channel &v = g_ch[1];
-        g_mfifo_waiting = mfifo_vif1() && (v.chcr & 0x100u) && !v.paused && !v.qwc && ring(v.tadr) == ring(g_ch[8].madr);
+        const int mch = mfifo_channel();
+        g_mfifo_waiting = mch >= 0 && (g_ch[mch].chcr & 0x100u) && !g_ch[mch].paused && !g_ch[mch].qwc
+            && ring(g_ch[mch].tadr) == ring(g_ch[8].madr);
     }
 }
 

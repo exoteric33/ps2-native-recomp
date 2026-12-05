@@ -32,6 +32,75 @@ TOC_ENTRY_STRUCT = struct.Struct("<BBHIQQQ")
 assert FOOTER_STRUCT.size == 64
 assert TOC_ENTRY_STRUCT.size == 32
 
+# Windows refuses to start a program file of 4 GiB or more ("This app can't run on your PC", ERROR_BAD_EXE_FORMAT), whatever is
+# inside it: measured on Windows 11 (build 26200) with a small program padded to 4,294,967,295 bytes (starts) and 4,294,967,296
+# bytes (refused). A Windows pack that would reach that size is split: the program keeps only the runner and ends with
+# <data file name> <u32 name length> "PS2PACKS"; the payload goes into <name>.ps2pack beside it, with the same offsets (the
+# runtime reads that file at offset - bundle_start). Issue #200 (PaRappa the Rapper 2, Rayman Revolution).
+WINDOWS_PROGRAM_LIMIT = (1 << 32) - 1
+SPLIT_MAGIC = b"PS2PACKS"
+DATA_SUFFIX = ".ps2pack"
+
+# Disc files are copied in pieces of this size; a piece that is all zero bytes is left out of the pack (the runtime reads zeros
+# where no span lies). Many discs carry big dummy files of zeros that push the game's data outward on the DVD.
+ZERO_PIECE = 1 << 20
+_ZEROS = bytes(ZERO_PIECE)
+
+
+def data_file_path(output_path: str) -> str:
+    """The data file of a split Windows pack: <output without .exe>.ps2pack, beside it."""
+    stem = output_path[:-4] if output_path.lower().endswith(".exe") else output_path
+    return stem + DATA_SUFFIX
+
+
+class _OffsetWriter:
+    """A file whose tell() counts from `base`: the payload of a split pack keeps the offsets it would have after the runner."""
+
+    def __init__(self, f, base: int) -> None:
+        self.f = f
+        self.base = base
+
+    def tell(self) -> int:
+        return self.base + self.f.tell()
+
+    def write(self, data: bytes) -> int:
+        return self.f.write(data)
+
+
+def _copy_disc_file_into_bundle(src_path: str, dst_file) -> List[Tuple[int, int, int]]:
+    """Copies one disc file, 2048-aligned, leaving out pieces of zeros. Returns its spans: (offset in the file, bundle offset, length)."""
+    _align_up_file(dst_file, 2048)
+    spans: List[Tuple[int, int, int]] = []
+    file_off = 0
+    run: Optional[List[int]] = None  # [file offset, bundle offset, length] of the span being written
+    with open(src_path, "rb") as sf:
+        while True:
+            chunk = sf.read(ZERO_PIECE)
+            if not chunk:
+                break
+            if chunk == _ZEROS[: len(chunk)]:
+                if run:
+                    spans.append((run[0], run[1], run[2]))
+                    run = None
+            else:
+                if run is None:
+                    run = [file_off, dst_file.tell(), 0]
+                dst_file.write(chunk)
+                run[2] += len(chunk)
+            file_off += len(chunk)
+    if run:
+        spans.append((run[0], run[1], run[2]))
+    return spans
+
+
+def _append_file(src_path: str, dst) -> None:
+    with open(src_path, "rb") as sf:
+        while True:
+            chunk = sf.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            dst.write(chunk)
+
 
 def _detect_binary_os(binary_path: str) -> str:
     """Detect target OS ('windows', 'linux', or 'macos') from executable header or extension."""
@@ -398,7 +467,6 @@ def build_single_file_bundle(
         boot_raw = f"cdrom0:\\{boot_name};1"
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-    shutil.copyfile(binary_path, output_path)
 
     # Tuple layout: (kind, disk_offset, bundle_offset, byte_length, vpath)
     toc_entries: List[Tuple[int, int, int, int, str]] = []
@@ -453,9 +521,34 @@ def build_single_file_bundle(
             )
         resolved_file_rows.append((layer_idx, new_sec, actual_size, iso_path, local_rel))
 
-    with open(output_path, "ab") as out:
-        exe_size = out.tell()
-        bundle_start = _align_up_file(out, 4096)
+    exe_size = os.path.getsize(binary_path)
+    bundle_start = (exe_size + 4095) // 4096 * 4096
+    limit = WINDOWS_PROGRAM_LIMIT if target_os == "windows" else None
+    data_path = data_file_path(output_path)
+
+    # The most the pack can hold (every byte of every file, each aligned, the TOC); zero pieces left out make it smaller.
+    def _size(path: Optional[str]) -> int:
+        return os.path.getsize(path) if path and os.path.isfile(path) else 0
+    extra_files = [elf_path]
+    for d in (translations_dir, ee_live_dir, vu1_live_dir):
+        if d and os.path.isdir(d):
+            extra_files += [os.path.join(d, n) for n in os.listdir(d)]
+    upper = bundle_start + len(meta_buf) + 1024 * 1024
+    upper += sum(_size(f) + 64 for f in extra_files)
+    upper += sum(r[2] + 2048 + 64 + len(r[3].encode("utf-8")) for r in resolved_file_rows)
+    upper += sum(32 * (r[2] // ZERO_PIECE + 1) for r in resolved_file_rows)  # spans split by zero pieces
+    to_data_file = limit is not None and upper > limit
+
+    if to_data_file:
+        out_raw = open(data_path, "wb")
+        out = _OffsetWriter(out_raw, bundle_start)
+    else:
+        shutil.copyfile(binary_path, output_path)
+        out_raw = open(output_path, "ab")
+        out = _OffsetWriter(out_raw, 0)
+        _align_up_file(out, 4096)
+        assert out.tell() == bundle_start
+    with out_raw:
 
         # 1. Embed boot.elf & boot_name.txt
         boot_off, boot_sz = _copy_file_into_bundle(elf_path, out, align=64)
@@ -519,21 +612,26 @@ def build_single_file_bundle(
                 )
             )
 
-        # 5. Embed all virtual disc files (sector-aligned to 2048 bytes)
-        written_files: Dict[str, Tuple[int, int]] = {}
+        # 5. Embed all virtual disc files (sector-aligned to 2048 bytes; pieces of zeros left out)
+        written_files: Dict[str, List[Tuple[int, int, int]]] = {}
         disc_file_count = 0
+        zero_bytes_left_out = 0
         for layer_idx, sec, size_b, iso_path, local_rel in resolved_file_rows:
             if size_b <= 0:
                 continue
             if local_rel in written_files:
-                foff, fsz = written_files[local_rel]
+                spans = written_files[local_rel]
             else:
                 src_file = os.path.join(disc_dir, local_rel)
-                foff, fsz = _copy_file_into_bundle(src_file, out, align=2048)
-                written_files[local_rel] = (foff, fsz)
-            toc_entries.append(
-                (KIND_DISC_SPAN, sec * 2048, foff, size_b, iso_path)
-            )
+                spans = _copy_disc_file_into_bundle(src_file, out)
+                written_files[local_rel] = spans
+                zero_bytes_left_out += size_b - sum(sp[2] for sp in spans)
+            for file_off, b_off, length in spans:
+                length = min(length, size_b - file_off)
+                if length > 0:
+                    toc_entries.append(
+                        (KIND_DISC_SPAN, sec * 2048 + file_off, b_off, length, iso_path)
+                    )
             disc_file_count += 1
 
         # 6. Serialize TOC
@@ -572,6 +670,26 @@ def build_single_file_bundle(
         out.write(footer)
         final_size = out.tell()
 
+    split = False
+    if to_data_file and final_size <= limit:
+        # The pieces of zeros made it small enough after all: the runner and the payload into one program file.
+        shutil.copyfile(binary_path, output_path)
+        with open(output_path, "ab") as prog:
+            _align_up_file(prog, 4096)
+            _append_file(data_path, prog)
+            final_size = prog.tell()
+        os.remove(data_path)
+    elif to_data_file:
+        split = True
+        name_bytes = os.path.basename(data_path).encode("utf-8")
+        shutil.copyfile(binary_path, output_path)
+        with open(output_path, "ab") as prog:
+            prog.write(name_bytes + struct.pack("<I", len(name_bytes)) + SPLIT_MAGIC)
+    elif os.path.exists(data_path):
+        os.remove(data_path)  # a data file of an earlier, bigger pack of the same name: this program does not use it
+    program_size = os.path.getsize(output_path)
+    data_size = os.path.getsize(data_path) if split else 0
+
     # Ensure executable permission bit is set on POSIX
     st = os.stat(output_path)
     os.chmod(output_path, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -582,6 +700,10 @@ def build_single_file_bundle(
         "target_os": target_os,
         "exe_size_bytes": exe_size,
         "final_size_bytes": final_size,
+        "program_size_bytes": program_size,
+        "data_path": data_path if split else None,
+        "data_size_bytes": data_size,
+        "zero_bytes_left_out": zero_bytes_left_out,
         "game_id": detected_game_id,
         "boot_raw": boot_raw,
         "total_sectors": total_sectors,
@@ -594,10 +716,17 @@ def build_single_file_bundle(
         "elapsed_sec": elapsed,
     }
     mod_note = f" ({modified_files_count} modded size/LBA patched)" if modified_files_count else ""
+    split_note = (
+        f"  - Split       : too big for one Windows program file (4 GiB and more are refused), so the game's data is in\n"
+        f"                  {data_path} ({data_size:,} bytes); keep it in the same folder as the program\n"
+        if split else ""
+    )
     print(
         f"[ps2-bundler] Built single-file executable ({target_os}): {output_path}\n"
         f"  - Base runner : {exe_size / (1 << 20):.2f} MiB\n"
-        f"  - Total size  : {final_size / (1 << 30):.2f} GiB ({final_size:,} bytes)\n"
+        f"  - Total size  : {(program_size + data_size) / (1 << 30):.2f} GiB ({program_size + data_size:,} bytes; "
+        f"{zero_bytes_left_out / (1 << 20):.0f} MiB of zeros left out)\n"
+        f"{split_note}"
         f"  - Game ID     : {detected_game_id} ({boot_raw}, {total_sectors} sectors)\n"
         f"  - Embedded    : {disc_file_count} disc files{mod_note}, {trans_count} translation JSONs, "
         f"{ee_live_count} ee-live files, {vu1_live_count} vu1-live files\n"

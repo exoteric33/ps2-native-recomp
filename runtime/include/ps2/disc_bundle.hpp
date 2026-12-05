@@ -55,6 +55,9 @@ bool detect_self_bundle(SelfBundleInfo *out_info = nullptr, const std::string &e
 // (or the current executable when `path == "@bundle"`).
 bool open_bundle(const std::string &path);
 
+// Why the program's own game could not be opened (a split pack whose data file is missing or damaged), in plain words; "" if none.
+std::string bundle_problem();
+
 // Reads a named virtual asset (e.g. "boot.elf", "translations/01_ui_system.json")
 // from the active self-bundle into `out`.
 bool read_bundle_asset(const std::string &virtual_path, std::vector<std::uint8_t> &out);

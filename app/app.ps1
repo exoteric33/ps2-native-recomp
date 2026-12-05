@@ -1224,7 +1224,7 @@ $U.updDone = Add-Button $w 'UpdateDone' 'Done' 440 502 320 60 'primary' 17
 
 # --- pack: the one file is made (Make one file)
 $w = $P['pack']
-[void](Add-Label $w 'packTitle' 'Your one file is ready' 38 16 720 54 (New-Font 26 $false $TitleFont) $C.Ink)
+$U.packTitle = Add-Label $w 'packTitle' 'Your one file is ready' 38 16 720 54 (New-Font 26 $false $TitleFont) $C.Ink
 $U.packCard = New-Glass $w 'PackCard' 40 84 720 330
 $U.packStatus = Add-Label $U.packCard 'packStatus' '' 18 14 684 60 (New-Font 14 $true) $C.Ink
 $U.packStatus.AutoEllipsis = $true
@@ -2154,7 +2154,7 @@ function Start-Stage([int]$index) {
     $stage = $b.Plan[$index]
     $b.Stage = $stage
     $b.StageClock = [Diagnostics.Stopwatch]::StartNew()
-    $b.Chd = $false; $b.ChdPct = 0; $b.Step = 0; $b.Round = 0; $b.Testing = 0; $b.TestMax = 8; $b.TestSeen = $false; $b.TestClock = [Diagnostics.Stopwatch]::StartNew(); $b.LastLine = [DateTime]::Now; $b.F = 0.0; $b.ExitSeen = $null; $b.Error = ''; $b.Phase = 0; $b.Ninja = $null; $b.NinjaAt = [DateTime]::MinValue
+    $b.Chd = $false; $b.ChdPct = 0; $b.Step = 0; $b.Round = 0; $b.Testing = 0; $b.TestMax = 8; $b.TestSeen = $false; $b.TestClock = [Diagnostics.Stopwatch]::StartNew(); $b.LastLine = [DateTime]::Now; $b.F = 0.0; $b.ExitSeen = $null; $b.Error = ''; $b.Phase = 0; $b.Ninja = $null; $b.NinjaAt = [DateTime]::MinValue; $b.Copied = 0.0; $b.CopySizes = @{}
     $bash = Join-Path $ToolsDir 'mingit\usr\bin\bash.exe'
     switch ($stage.Id) {
         'tools' {
@@ -2329,10 +2329,37 @@ function Update-Progress($b) {
                 Set-Status 'Compiling the one-file program' ('Compiling file {0} of {1}. This is done once for each game.' -f $b.Ninja.N, $b.Ninja.M)
             }
         }
-        'packextract' { $f = [Math]::Max($b.F, 0.9 * (1 - [Math]::Exp(-$seconds / 60))) }
+        'packextract' {
+            # the bytes copied so far against the disc's size (looked at once a second), so the bar moves with the copying and does not
+            # jump at its end; the slow creep is only for the start, before the first big file grows
+            $f = [Math]::Max($b.F, 0.9 * (1 - [Math]::Exp(-$seconds / 60)))
+            if (([DateTime]::Now - $b.NinjaAt).TotalSeconds -ge 1) {
+                $b.NinjaAt = [DateTime]::Now
+                $copied = 0.0
+                # A folder listing gives a file that is still being written an old size until it is closed (God of War II's bar stood
+                # still for 18 s while its 4 GB file was copied). Asking the file itself gives its real size, so each
+                # file is asked when it is new and while it grew in the last 5 s; a finished file keeps its last size.
+                $now = [DateTime]::Now
+                try {
+                    foreach ($file in (New-Object IO.DirectoryInfo((Get-GameFile $b.Name 'disc_files'))).EnumerateFiles('*', 'AllDirectories')) {
+                        $s = $b.CopySizes[$file.FullName]
+                        if (-not $s -or ($now - $s.T).TotalSeconds -lt 5) {
+                            $real = (New-Object IO.FileInfo($file.FullName)).Length
+                            if (-not $s) { $s = @{ L = $real; T = $now }; $b.CopySizes[$file.FullName] = $s }
+                            elseif ($real -ne $s.L) { $s.L = $real; $s.T = $now }
+                        }
+                        $copied += [Math]::Max($s.L, $file.Length)
+                    }
+                } catch { }
+                $b.Copied = $copied
+            }
+            if ($b.Copied -gt 0) { $f = [Math]::Max($f, [Math]::Min(0.98, $b.Copied / [Math]::Max(1.0, [double]$b.Pack.Expect - 70MB))) }
+        }
         'packbundle' {
             $f = 0.9 * (1 - [Math]::Exp(-$seconds / 30))
-            try { $f = [Math]::Max($f, [Math]::Min(0.98, ([double](New-Object IO.FileInfo($b.Pack.Out)).Length) / [double]$b.Pack.Expect)) } catch { }
+            $written = 0.0
+            foreach ($file in @($b.Pack.Out, (Get-PackDataFile $b.Pack.Out))) { try { $i = New-Object IO.FileInfo($file); if ($i.Exists) { $written += $i.Length } } catch { } }
+            $f = [Math]::Max($f, [Math]::Min(0.98, $written / [double]$b.Pack.Expect))
         }
         'port' {
             if ($b.Step -ge 1) {
@@ -2679,6 +2706,11 @@ function Start-Faster([string]$name) {
 
 $PackHint = 'Puts the game into one file you can copy to another PC. It is about as big as the disc. Only for your own copy.'
 
+# Windows does not start a program file of 4 GB or more ("This app can't run on your PC", issue #200). A bigger game comes as
+# two files: <name>.exe and its data, <name>.ps2pack, which has to stay beside it (extract_disc.py bundle decides).
+$PackLimit = 4GB - 1
+function Get-PackDataFile([string]$out) { [IO.Path]::ChangeExtension($out, '.ps2pack') }
+
 # What a pack of this game needs, or why it cannot start: @{ Error = <plain sentence> } or @{ Iso; Size; Extras }.
 function Get-PackPlan([string]$name) {
     $game = Read-Game $name
@@ -2707,7 +2739,9 @@ function Remove-PackFiles([string]$name) {
 # After a pack that stopped (failed or cancelled): no copied disc files and no half-written file.
 function Clear-PackLeftovers($b) {
     Remove-PackFiles $b.Name
-    if ($b.Pack.Writing -and -not $b.Pack.Done) { try { Remove-Item -LiteralPath $b.Pack.Out -Force -ErrorAction Stop } catch { } }
+    if ($b.Pack.Writing -and -not $b.Pack.Done) {
+        foreach ($f in @($b.Pack.Out, (Get-PackDataFile $b.Pack.Out))) { try { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } catch { } }
+    }
 }
 
 # The button "Make one file": say what it does, ask where to put it, then run.
@@ -2720,8 +2754,16 @@ function Start-PackAsk([string]$name) {
     if ($plan.ContainsKey('Error')) { [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information'); return }
     $size = Format-Size ($plan.Size + 70MB)
     $text = "Make one file of '$name'?`n`nThis puts the game into one file you can copy to another PC. It is about as big as the disc (about $size). Only for your own copy."
+    if ($plan.Size -ge $PackLimit) {
+        # the disc alone is over 4 GB: two files for sure (the bundler splits at 4 GB, see Complete-Pack)
+        $text += "`n`nThis game is bigger than 4 GB, more than Windows can start as one program, so it becomes two files: $name.exe and $name.ps2pack. Keep both together in the same folder."
+    } elseif ($plan.Size + 70MB -ge $PackLimit) {
+        $text += "`n`nThis game is close to 4 GB, more than Windows can start as one program: if the file would reach that, it becomes two files instead, $name.exe and $name.ps2pack. Then keep both together in the same folder."
+    }
     if ($plan.Extras) { $text += "`n`nThe extras you chose (widescreen, 60 fps ...) are not part of the one file: it plays like the plain disc." }
-    $text += "`n`nThe first time takes a few minutes more, because the game's program is made once more for it. Next you choose the folder to save the file in."
+    # the one-file program is made once per game (Start-PackRun); when it is there already, the first-time note would be wrong
+    if (-not (Test-Path -LiteralPath (Join-Path $Root "build\pack-$name\ps2run.exe"))) { $text += "`n`nThe first time takes a few minutes more, because the game's program is made once more for it." }
+    $text += "`n`nNext you choose the folder to save the file in."
     if ([Windows.Forms.MessageBox]::Show($text, $AppTitle, 'OKCancel', 'Question') -ne 'OK') { return }
     $dialog = New-Object Windows.Forms.FolderBrowserDialog
     $dialog.Description = "Choose the folder for $name.exe (about $size)"
@@ -2732,7 +2774,7 @@ function Start-PackAsk([string]$name) {
     $dialog.Dispose()
     if (-not $folder) { return }
     $out = Join-Path $folder "$name.exe"
-    if ((Test-Path -LiteralPath $out) -and ([Windows.Forms.MessageBox]::Show("There is a file '$name.exe' in that folder already. Replace it?", $AppTitle, 'YesNo', 'Question') -ne 'Yes')) { return }
+    if (((Test-Path -LiteralPath $out) -or (Test-Path -LiteralPath (Get-PackDataFile $out))) -and ([Windows.Forms.MessageBox]::Show("There is a file '$name.exe' (or '$name.ps2pack') in that folder already. Replace it?", $AppTitle, 'YesNo', 'Question') -ne 'Yes')) { return }
     # room for the copied disc files here, and for the file where it goes
     foreach ($check in @(@{ Path = $Root; Need = ($plan.Size + 1GB); Where = 'the app''s folder' }, @{ Path = $folder; Need = ($plan.Size + 200MB); Where = 'the folder you chose' })) {
         $drive = [IO.Path]::GetPathRoot($check.Path)
@@ -2797,11 +2839,20 @@ function Complete-Pack($b) {
     if (-not (Test-Path -LiteralPath $out)) { Set-BuildFailed $b 'The file was not made. The log has the details.'; return }
     $b.Pack.Done = $true
     $size = (Get-Item -LiteralPath $out).Length
+    $data = Get-PackDataFile $out
+    $two = Test-Path -LiteralPath $data   # the bundler writes it only for a game of 4 GB or more
+    if ($two) { $size += (Get-Item -LiteralPath $data).Length }
     Remove-PackFiles $b.Name
     $State.Game = $b.Name
     $State.PackOut = $out
     $U.packStatus.Text = "Done: $out"
-    $U.packDetail.Text = ("Size: {0}. Copy this one file to another PC and double-click it: nothing else is needed.`n`n" -f (Format-Size $size)) +
+    $U.packTitle.Text = if ($two) { 'Your game files are ready' } else { 'Your one file is ready' }
+    $how = if ($two) {
+        "Size: {0}. This game is bigger than 4 GB, more than Windows can start as one program, so it is two files: {1} and {2}. Copy both together into the same folder on the other PC and double-click {1}.`n`n" -f (Format-Size $size), [IO.Path]::GetFileName($out), [IO.Path]::GetFileName($data)
+    } else {
+        "Size: {0}. Copy this one file to another PC and double-click it: nothing else is needed.`n`n" -f (Format-Size $size)
+    }
+    $U.packDetail.Text = $how +
         "Its saves and settings are kept in a folder called 'saves' next to the file. The first start can take up to ten seconds.`n`n" +
         "This is only for your own copy of the game: please do not share it.`n`n" +
         "The temporary copy of the disc files was deleted again; $($b.Name) here in the app is as it was."

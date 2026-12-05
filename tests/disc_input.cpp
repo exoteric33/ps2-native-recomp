@@ -454,8 +454,9 @@ void disc_bundle_tests() {
     std::error_code ec;
     std::filesystem::remove(bundle_path, ec);
 
+    std::vector<std::uint8_t> blob(128, 0x90);  // synthetic runner prefix
+    std::uint64_t payload_start = 0;
     {
-        std::vector<std::uint8_t> blob(128, 0x90);  // synthetic runner prefix
         const auto append_bytes = [&](const void *src, std::size_t len) -> std::uint64_t {
             const std::uint64_t off = blob.size();
             const auto *p = static_cast<const std::uint8_t *>(src);
@@ -464,6 +465,7 @@ void disc_bundle_tests() {
         };
 
         const std::uint64_t bundle_start = blob.size();
+        payload_start = bundle_start;
         const std::uint64_t boot_off = append_bytes(boot_arg, 11);
         const std::uint64_t meta_off = append_bytes(img.data() + 16 * S, 5 * S);
         const std::uint64_t cnf_off = append_bytes(cnf_text, 19);
@@ -508,6 +510,45 @@ void disc_bundle_tests() {
     const auto data = iop::kernel::read_disc_file("cdrom0:\\SYSTEM.CNF;1");
     check(data.size() == 19 && std::memcmp(data.data(), cnf_text, 19) == 0, "disc_bundle: virtual disc file reads back from bundle");
     std::filesystem::remove(bundle_path, ec);
+
+    // The split layout (a game too big for one Windows program file): the program ends with the data file's name, its length and
+    // "PS2PACKS"; the data file beside it holds the payload from bundle_start on, with the same offsets.
+    const auto dir = std::filesystem::temp_directory_path() / "ps2-disc-bundle-split";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string data_name = "game.ps2pack";
+    const auto program_path = dir / "game.exe";
+    const auto data_path = dir / data_name;
+    {
+        std::ofstream prog(program_path, std::ios::binary);
+        prog.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(payload_start));
+        const std::uint32_t len = static_cast<std::uint32_t>(data_name.size());
+        prog.write(data_name.data(), len);
+        prog.write(reinterpret_cast<const char *>(&len), 4);
+        prog.write("PS2PACKS", 8);
+        std::ofstream dat(data_path, std::ios::binary);
+        dat.write(reinterpret_cast<const char *>(blob.data() + payload_start), static_cast<std::streamsize>(blob.size() - payload_start));
+    }
+    info = {};
+    check(disc::detect_self_bundle(&info, program_path.string()), "disc_bundle: split pack found through the program's tail");
+    check(info.game_id == "testgame" && info.boot_elf_arg == boot_arg, "disc_bundle: split pack's TOC read at its offset");
+    check(disc::open(disc::kBundleSentinel), "disc_bundle: split pack mounts as virtual disc");
+    const auto split_data = iop::kernel::read_disc_file("cdrom0:\\SYSTEM.CNF;1");
+    check(split_data.size() == 19 && std::memcmp(split_data.data(), cnf_text, 19) == 0, "disc_bundle: split pack file reads back");
+    check(disc::detect_self_bundle(&info, data_path.string()), "disc_bundle: the data file alone opens too (--disc)");
+    const auto lonely_path = dir / "lonely.exe";  // a program whose data file is not there
+    {
+        std::ofstream prog(lonely_path, std::ios::binary);
+        prog.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(payload_start));
+        const std::string gone = "gone.ps2pack";
+        const std::uint32_t len = static_cast<std::uint32_t>(gone.size());
+        prog.write(gone.data(), len);
+        prog.write(reinterpret_cast<const char *>(&len), 4);
+        prog.write("PS2PACKS", 8);
+    }
+    check(!disc::detect_self_bundle(&info, lonely_path.string()) && disc::bundle_problem().find("missing") != std::string::npos,
+          "disc_bundle: a missing data file is refused and said in plain words");
+    std::filesystem::remove_all(dir, ec);
 }
 
 }

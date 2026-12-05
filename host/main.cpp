@@ -755,6 +755,18 @@ int main(int argc, char **argv) {
     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
     const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
+    if ((argc < 2 || argv[1][0] == '-') && !use_self_bundle && !ps2::disc::bundle_problem().empty()) {
+        // A game too big for one Windows program file comes as the program plus a data file beside it; that file is missing or
+        // damaged. Said in plain words (a box on a double-click, where no console shows).
+        const std::string problem = ps2::disc::bundle_problem();  // already in the log ([disc-bundle] ...)
+#ifdef _WIN32
+        if (argc < 2) {
+            const std::wstring text = ps2::os::path(problem).wstring();
+            MessageBoxW(nullptr, text.c_str(), L"The game cannot start", MB_OK | MB_ICONERROR);
+        }
+#endif
+        return 1;
+    }
     if (argc < 2 && !use_self_bundle) return usage();
     const bool from_disc = use_self_bundle || argv[1][0] == '-';
     std::string program = from_disc ? std::string() : argv[1];

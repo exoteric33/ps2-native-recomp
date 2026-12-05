@@ -169,16 +169,28 @@ int main() {
     check((reg(0x10) & 0x8) == 0, "ctrl2: no SOK while the link is off");
     set_reg(0x10, 0x2);
     check((reg(0x10) & 0xA) == 0xA, "ctrl2: LPSEn written, SOK (clock stable) reads set");
+    check(reg(0x00) == 0xFFC00001u, "NodeID: iDValid set on local bus 0x3FF, node 0 once LPSEn is on");
     set_reg(0x08, 0x03000000u | 0x800u);
     check(reg(0x08) == 0x800u, "ctrl0: the transmitter and receiver resets are done at once, other bits stay");
     set_reg(0x20, 0xFFFFFFFFu);
     check(reg(0x20) == 0, "intr0: writing 1s clears, it does not set");
+    hw::set_interrupt_mask(24, true);
+    hw::write(0x1F801078u, 1u, 4);  // I_CTRL = 1
+    hw::acknowledge_interrupt(24);
     set_reg(0x14, (3u << 24) | 0x80000000u);
     check((reg(0x14) & 0xC0000000u) == 0, "PHYAccess: the read is done at once");
     check(((reg(0x14) >> 8) & 0xF) == 3 && (reg(0x14) & 0xFF) == 0, "PHYAccess: register 3 comes back, value 0");
     check((reg(0x20) & 0x40000000u) != 0, "intr0: PhyRRx is set after the PHY read");
+    check(hw::next_pending_interrupt() != 24, "IOP IRQ 24 stays low while intr0Mask masks PhyRRx");
+    set_reg(0x24, 0x40000000u);
+    check(hw::next_pending_interrupt() == 24, "unmasking PhyRRx in intr0Mask raises IOP IRQ 24");
+    hw::acknowledge_interrupt(24);
     set_reg(0x20, 0x40000000u);
     check((reg(0x20) & 0x40000000u) == 0, "intr0: PhyRRx clears when written as 1");
+    set_reg(0x14, (4u << 24) | 0x80000000u);
+    check(hw::next_pending_interrupt() == 24, "PHY read with PhyRRx unmasked raises IOP IRQ 24");
+    hw::acknowledge_interrupt(24);
+    set_reg(0x20, 0x40000000u);
     set_reg(0x14, (4u << 24) | (0x55u << 16) | 0x40000000u);
     check((reg(0x14) & 0xC0000000u) == 0, "PHYAccess: a write is done at once");
     set_reg(0x7C, 0x40);

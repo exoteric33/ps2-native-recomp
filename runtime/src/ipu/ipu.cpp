@@ -891,6 +891,13 @@ void write32(std::uint32_t a, std::uint32_t v) {
         g_qsc = (v >> 16) & 0x1Fu;
         g_first = true;
         g_count = v & 0x7FFu;
+        // On real hardware IDEC takes hundreds of cycles to produce its first macroblock. Holding fromIPU briefly when it is
+        // already running avoids draining decoded output synchronously inside the IPU_CMD write before the program finishes
+        // configuring its real fromIPU transfer (e.g. Atelier Iris 2, issue #111).
+        if (g_last == kIdec && !g_out_held && (dmac::read(kD3Chcr) & 0x100u)) {
+            g_out_held = true;
+            schedule(kOutEvent, now() + 128ull, release_output);
+        }
         step();
         {
             static const char *trace = std::getenv("PS2_TRACE_IPU");

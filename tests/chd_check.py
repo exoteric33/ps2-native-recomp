@@ -29,6 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))
 import chd  # noqa: E402
+from zstd_check import text as zstd_text  # noqa: E402
 
 MKISO = os.path.join(HERE, '..', 'scripts', 'mkiso.py')
 EXTRACT = os.path.join(HERE, '..', 'scripts', 'extract_disc.py')
@@ -195,6 +196,11 @@ def run_chdman(chdman, args):
         raise RuntimeError('chdman failed: %s %s' % (' '.join(args), done.stdout[-300:] + done.stderr[-300:]))
 
 
+def zstd64k_image():
+    """64 KiB of made-up text (the words of tests/zstd_check.py), one 64 KiB hunk."""
+    return zstd_text(random.Random(1), 65536)
+
+
 def build_all(chdman, tmp, iso, dvd, big=False):
     """Returns {name: (chd path, expected image bytes)}."""
     made = {}
@@ -205,6 +211,14 @@ def build_all(chdman, tmp, iso, dvd, big=False):
         out = os.path.join(tmp, 'dvd-%s.chd' % kind)
         run_chdman(chdman, ['createdvd', '-i', src, '-o', out, '-f', '-hs', '2048'] + (['-c', codec] if codec else []))
         made['dvd-' + kind] = (out, dvd)
+    # zstd with 64 KiB hunks: chdman's zstd then writes FSE tables in which one code has a probability above 127 (the decoder of
+    # chdunpack kept those in a signed byte until recently and refused this file at hunk 0)
+    src = os.path.join(tmp, 'dvd64k.iso')
+    with open(src, 'wb') as f:
+        f.write(zstd64k_image())
+    out = os.path.join(tmp, 'dvd-zstd64k.chd')
+    run_chdman(chdman, ['createdvd', '-i', src, '-o', out, '-f', '-hs', '65536', '-c', 'zstd'])
+    made['dvd-zstd64k'] = (out, zstd64k_image())
     for mode in (1, 2):
         cue, data = cd_files(tmp, iso, mode)
         for kind, codec in CD_KINDS.items():
@@ -337,7 +351,7 @@ def main():
                 check_native(name, NATIVE, path, open(path + '.iso', 'rb').read(), sha1)
         check(len(FIXTURES) >= 11, 'fixtures are missing')
         # the codecs really are in the files (a fixture that fell back to "none" would test nothing)
-        want = {'dvd-zlib': b'zlib', 'dvd-lzma': b'lzma', 'dvd-huff': b'huff', 'dvd-flac': b'flac', 'dvd-zstd': b'zstd', 'cd1-cdzl': b'cdzl', 'cd1-cdlz': b'cdlz', 'cd2-cdzs': b'cdzs', 'cd2-cdfl': b'cdfl'}
+        want = {'dvd-zlib': b'zlib', 'dvd-lzma': b'lzma', 'dvd-huff': b'huff', 'dvd-flac': b'flac', 'dvd-zstd': b'zstd', 'dvd-zstd64k': b'zstd', 'cd1-cdzl': b'cdzl', 'cd1-cdlz': b'cdlz', 'cd2-cdzs': b'cdzs', 'cd2-cdfl': b'cdfl'}
         for name, tag in want.items():
             c = chd.Chd(os.path.join(tmp, name + '.chd'))
             used = {c.codecs[t] for t in c.types if t <= 3}
@@ -426,6 +440,16 @@ def live(chdman, tmp, iso, dvd):
         made['big-' + kind] = (out, big)
     run_chdman(chdman, ['createdvd', '-i', src, '-o', os.path.join(tmp, 'big-hs.chd'), '-f', '-hs', '65536', '-c', 'zstd,lzma'])
     made['big-hs'] = (os.path.join(tmp, 'big-hs.chd'), big)
+    # zstd alone with 64 KiB hunks, and a CD with cdzs at its default hunk size: both make zstd write tables with probabilities above 127
+    words = bytes(big[:len(iso)]) + zstd_text(random.Random(2), 6 << 20)
+    src = os.path.join(tmp, 'words.iso')
+    with open(src, 'wb') as f:
+        f.write(words)
+    run_chdman(chdman, ['createdvd', '-i', src, '-o', os.path.join(tmp, 'words-zstd64k.chd'), '-f', '-hs', '65536', '-c', 'zstd'])
+    made['words-zstd64k'] = (os.path.join(tmp, 'words-zstd64k.chd'), words)
+    cue, data = cd_files(tmp, words[:3 << 20], 1)
+    run_chdman(chdman, ['createcd', '-i', cue, '-o', os.path.join(tmp, 'words-cdzs.chd'), '-f', '-c', 'cdzs'])
+    made['words-cdzs'] = (os.path.join(tmp, 'words-cdzs.chd'), data)
     for name, (path, expect) in made.items():
         check_image(name, path, expect)
         check(hashlib.sha1(open(path + '.iso', 'rb').read()).digest() == hashlib.sha1(expect).digest(), '%s: sha1 differs' % name)

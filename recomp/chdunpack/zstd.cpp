@@ -14,10 +14,10 @@ const uint32_t kMlBase[53] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1
                               35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539};
 const uint8_t kMlBits[53] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                              1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-const int8_t kLlDefault[36] = {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1};
-const int8_t kMlDefault[53] = {1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+const int16_t kLlDefault[36] = {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1};
+const int16_t kMlDefault[53] = {1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
                                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1};
-const int8_t kOfDefault[29] = {1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1};
+const int16_t kOfDefault[29] = {1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1};
 
 [[noreturn]] void bad(const char *what) { throw ChdError(std::string("Zstandard: ") + what); }
 
@@ -68,7 +68,7 @@ struct Fse {
 };
 using FsePtr = std::shared_ptr<const Fse>;
 
-FsePtr fse_table(int al, const int8_t *probs, size_t np) {
+FsePtr fse_table(int al, const int16_t *probs, size_t np) {
     auto t = std::make_shared<Fse>();
     const size_t size = (size_t)1 << al;
     t->al = al;
@@ -105,8 +105,11 @@ FsePtr fse_table(int al, const int8_t *probs, size_t np) {
 }
 
 // Reads an FSE table description (forward, least significant bit first). Returns the next byte position.
-size_t fse_counts(const uint8_t *data, size_t dlen, size_t pos, int max_symbol, int max_al, int &al_out, std::vector<int8_t> &probs) {
-    const size_t window = std::min<size_t>(64, dlen - std::min(pos, dlen));
+// Probabilities are int16_t: at accuracy log 9 one symbol may have up to 512 (RFC 8878 4.1.1); a signed byte refused about a third of
+// libzstd 1.6's frames. The description is read up to the end of the data, not a fixed 64 bytes: 53 match-length codes at up to
+// 10 bits each, plus the 2-bit zero-repeat flags, can take more than 64 bytes.
+size_t fse_counts(const uint8_t *data, size_t dlen, size_t pos, int max_symbol, int max_al, int &al_out, std::vector<int16_t> &probs) {
+    const size_t window = dlen - std::min(pos, dlen);
     auto bits_at = [&](size_t bp, int nb) -> uint32_t {  // up to 16 bits
         uint32_t v = 0;
         for (int i = 0; i < 4; ++i) {
@@ -147,7 +150,7 @@ size_t fse_counts(const uint8_t *data, size_t dlen, size_t pos, int max_symbol, 
         }
         count -= 1;
         remaining -= count < 0 ? -count : count;
-        probs.push_back((int8_t)count);
+        probs.push_back((int16_t)count);
         prev0 = count == 0;
         while (remaining < threshold) {
             --nb;
@@ -181,7 +184,7 @@ size_t huffman_weights(const uint8_t *data, size_t dlen, size_t pos, HufTable &o
         const size_t stop = pos + (size_t)hb;
         if (stop > dlen) bad("data ends too early");
         int al;
-        std::vector<int8_t> probs;
+        std::vector<int16_t> probs;
         const size_t bpos = fse_counts(data, stop, pos, 255, 6, al, probs);
         FsePtr t = fse_table(al, probs.data(), probs.size());
         Back back(data, (ptrdiff_t)bpos, (ptrdiff_t)stop);
@@ -401,7 +404,7 @@ void block(const uint8_t *d, size_t dlen, size_t pos, size_t end, Out &out, Stat
             pos += 1;
         } else if (s.mode == 2) {
             int al;
-            std::vector<int8_t> probs;
+            std::vector<int16_t> probs;
             pos = fse_counts(d, end, pos, s.maxsym, s.maxal, al, probs);
             *s.slot = fse_table(al, probs.data(), probs.size());
         } else if (!*s.slot) {

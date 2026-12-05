@@ -55,6 +55,7 @@ struct CdState {
     std::int32_t read_timeout = 0;
     std::int32_t spin_control = 0;
     std::int32_t ee_call = 0;             // the EE's N command that runs (cdvdfsv tells it with code 0xFFFFFFF6)
+    std::uint32_t tray_check = 1;         // SCECdTrayCheck reports 1 once after boot/reset, then 0 (console CDVDMAN behavior)
 } g_cd;
 
 // The disc stream of the IOP library (sceCdSt*). A game's own IOP module (Robotech: Battlecry's vcIOPFile) streams music and
@@ -185,7 +186,15 @@ void install_cdvd() {
     });
     def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = 0x14; });
     def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = 2; });
-    def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) { if (arg(c, 1)) write32(arg(c, 1), 0); c.r[2] = 1; });
+    def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) {
+        std::uint32_t traycnt = 0;
+        if (arg(c, 0) == 2) {  // SCECdTrayCheck
+            traycnt = g_cd.tray_check;
+            g_cd.tray_check = 0;
+        }
+        if (arg(c, 1)) write32(arg(c, 1), traycnt);
+        c.r[2] = 1;
+    });
     def("cdvdman", 15, "sceCdStop", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 22, "sceCdRI", [](Cpu &c) {
         for (std::uint32_t i = 0; i < 8; ++i) write8(arg(c, 0) + i, 0);

@@ -1207,7 +1207,7 @@ $U.faster = Add-Button $U.fasterBox 'MakeFaster' 'Make it faster' 496 15 208 50 
 [void](Add-Label $w 'doneTip' 'Tip: in the game window, F1 opens the menu (saves, keys, picture) and F11 switches full screen on and off.' 40 470 720 22 (New-Font 10) $C.Muted 'TopCenter')
 $U.another = Add-Button $w 'BuildAnother' 'Add another game' 40 512 210 48 'secondary' 12
 $U.changeExtras = Add-Button $w 'ChangeExtras' 'Change extras...' 262 512 210 48 'secondary' 12
-$U.close = Add-Button $w 'Close' 'Close' 620 512 140 48 'secondary' 12
+$U.myGames = Add-Button $w 'MyGames' 'My games' 620 512 140 48 'secondary' 12
 
 # --- update: downloading the newest version, a failure, and the result of Build my games again
 $w = $P['update']
@@ -3432,7 +3432,8 @@ $U.another.Add_Click({
     $U.chooseSub.Text = 'Pick your disc, choose extras if you like, then press Build.'
     Show-Screen 'choose'
 })
-$U.close.Add_Click({ $form.Close() })
+# My games goes back to the list of games on the first screen (the window's own X still closes the app).
+$U.myGames.Add_Click({ Show-Screen 'welcome' })
 
 $form.Add_FormClosing({
     param($sender, $e)
@@ -3453,6 +3454,7 @@ $form.Add_KeyDown({
     if ($P['choose'].Visible) { $e.Handled = $true; $U.chooseBack.PerformClick() }
     elseif ($P['patches'].Visible) { $e.Handled = $true; $U.patchesDone.PerformClick() }
     elseif ($P['report'].Visible) { $e.Handled = $true; $U.reportBack.PerformClick() }
+    elseif ($P['done'].Visible) { $e.Handled = $true; $U.myGames.PerformClick() }
 })
 $form.Add_Shown({ $form.Activate() })
 # The game window was in front while it recorded vector programs: look again when this window comes back.

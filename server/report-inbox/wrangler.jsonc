@@ -1,0 +1,16 @@
+// The report inbox of the app's "Send a report" button.
+// Deploy from this folder: npx wrangler deploy. The salt is a secret: npx wrangler secret put IP_SALT (never in git).
+{
+  "name": "ps2-reports",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // no request logs: they would hold the senders' addresses
+  "observability": { "enabled": false },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "ps2-reports", "database_id": "80f8e987-73cb-4747-8868-b63b01d7184e" }
+  ],
+  // once a day: drop the per-sender hashes of past days and reports older than 90 days
+  "triggers": { "crons": ["17 0 * * *"] }
+}

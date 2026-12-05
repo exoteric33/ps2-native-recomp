@@ -32,6 +32,11 @@ struct Path {
 
 Path g_paths[4];
 std::uint32_t g_stat = 0;
+// Channel 2 (PATH3) finishes synchronously here; games that start PATH3 and immediately poll
+// GIF_STAT for OPH (bit 9) and APATH (bits 10..11) to see PATH3 active before kicking VIF1
+// (e.g. 007: Quantum of Solace) otherwise spin forever. Report PATH3 active for two reads,
+// then idle so wait-for-idle loops also terminate immediately.
+std::uint32_t g_path3_active_reads = 0;
 std::uint64_t g_tags[4][4];
 
 template <typename Sink>
@@ -383,6 +388,7 @@ void drop_held() {
 
 void reset() {
     g_stat = 0;
+    g_path3_active_reads = 0;
     if (hold_here()) {
         drop_held();
         g_scan[1] = Path{};  // PATH1's reader belongs to the thread that runs VU1; the vector thread resets its own (reset_path1_scan)
@@ -445,6 +451,9 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (path & kEndPacket) [[unlikely]] {  // the message above, should it come through the vector thread's queue
         end_runaway_kick(qwc);
         return;
+    }
+    if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu) {
+        g_path3_active_reads = 2;
     }
     Held &h = g_held;
     if (path & kTripFlag) [[unlikely]] {  // a depth trip's ticket (out() above, or VIF1 DIRECT data: transfer_ticket), here on the vector thread
@@ -596,7 +605,14 @@ std::uint32_t read(std::uint32_t a) {
     // While PATH3 is masked a real GIF holds the stalled channel 2 transfer in its FIFO, and
     // games wait for FQC to read non-zero before they touch the GS; channel 2 finishes at
     // once here, so report the FIFO full for as long as the mask is up.
-    if ((a & 0xF0u) == 0x20u) return g_stat | ((g_stat & 2u) ? 16u << 24 : 0u);
+    if ((a & 0xF0u) == 0x20u) {
+        std::uint32_t v = g_stat | ((g_stat & 2u) ? 16u << 24 : 0u);
+        if (g_path3_active_reads && !(g_stat & 2u)) {
+            --g_path3_active_reads;
+            v |= (1u << 9) | (3u << 10);  // OPH = 1, APATH = 3 (PATH3)
+        }
+        return v;
+    }
     return 0;
 }
 

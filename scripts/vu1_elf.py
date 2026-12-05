@@ -7,9 +7,10 @@ command later. The bytes are taken from the loaded segment at the EE source addr
 section is all zeros), and a row is kept only when the MPG command in front of them matches: opcode 0x4A, a size of (NUM, or 256
 for 0) x 8 bytes equal to the section's, and IMM x 8 equal to the VU address.
 
-Each kept overlay goes into a 16 KiB image of VU1 code memory at its address, with the overlays that do not overlap it around it: a
-program often runs on into the next overlay, and its key (program_key_moved) covers all the code it can reach. Overlays that overlap
-each other are alternatives the game swaps in; each one is placed in turn (at most kImages images per overlay).
+Each kept overlay goes into one 16 KiB image of VU1 code memory at its address, with the overlays that do not overlap it around it:
+a program often runs on into the next overlay, and its key (program_key_moved) covers all the code it can reach. Overlays that overlap
+each other are alternatives the game swaps in; around an overlay only the first of them in the table is placed, so each overlay gives
+one image (placing every combination of alternatives in turn made far more candidates and, in the games tried, no program more).
 
 The entries are only those the code itself gives a reason for:
   - the first pair of the overlay;
@@ -30,7 +31,6 @@ import os
 import struct
 import sys
 
-kImages = 16  # at most this many images (choices of alternatives around it) per overlay
 kBranches = (0x20, 0x21, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F)  # B, BAL, IBEQ, IBNE, IBLTZ, IBGTZ, IBLEZ, IBGEZ
 
 
@@ -90,29 +90,17 @@ def entries(vu, code):
     return sorted(e for e in found if vu <= e < vu + len(code))
 
 
-def images(rows, i):
-    """The images for overlay i: it, and the overlays that do not overlap it, one of each group of overlapping ones."""
-    vu, code = rows[i]
+def code_memory(rows, i):
+    """The image for overlay i: it, and around it each overlay that overlaps neither it nor one placed before."""
     overlaps = lambda a, b: a[0] < b[0] + len(b[1]) and b[0] < a[0] + len(a[1])
-    groups = []
+    placed = []
     for j, other in enumerate(rows):
-        if j == i or overlaps(other, rows[i]):
-            continue
-        for group in groups:
-            if any(overlaps(other, member) for member in group):
-                group.append(other)
-                break
-        else:
-            groups.append([other])
-    choices = [[]]
-    for group in groups:
-        grown = [chosen + [member] for chosen in choices for member in group]
-        choices = grown if len(grown) <= kImages else [chosen + [group[0]] for chosen in choices]
-    for chosen in choices:
-        image = bytearray(16384)
-        for other_vu, other_code in chosen + [rows[i]]:
-            image[other_vu:other_vu + len(other_code)] = other_code
-        yield bytes(image)
+        if j != i and not any(overlaps(other, p) for p in placed + [rows[i]]):
+            placed.append(other)
+    memory = bytearray(16384)
+    for vu, code in placed + [rows[i]]:
+        memory[vu:vu + len(code)] = code
+    return bytes(memory)
 
 
 def main():
@@ -123,9 +111,9 @@ def main():
         rows = overlays(f.read())
     wanted = {}
     for i, (vu, code) in enumerate(rows):
-        for image in images(rows, i):
-            for entry in entries(vu, code):
-                wanted[f'{len(wanted):016X}_{entry:04X}.bin'] = image
+        memory = code_memory(rows, i)
+        for entry in entries(vu, code):
+            wanted[f'{len(wanted):016X}_{entry:04X}.bin'] = memory
     if wanted:
         os.makedirs(folder, exist_ok=True)
     kept = written = 0

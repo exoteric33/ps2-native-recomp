@@ -10,8 +10,8 @@ games) and the code in the loaded segment behind an MPG command each:
 The checks:
   1. the entries: A at 0x00 (start, BAL target), 0x18 (branch target), 0x28 (after the E bit), 0x40 (where the BAL returns); C at
      0x00; D at 0x800 (start and branch target); nothing outside an overlay, nothing for B;
-  2. the images: A and C alone (D does not overlap them but is placed with them), D once with A and once with C at 0x0000, the code
-     taken from the segment, not from the zero sections;
+  2. the images: one per overlay; A and C each with D around it, D with A (the first of the alternatives A and C in the table), the
+     code taken from the segment, not from the zero sections;
   3. a second run writes nothing and leaves the file times as they were; a file that is no candidate any more is deleted;
   4. an ELF without the table: one line that says so, no folder; given a folder of an earlier run, its candidates are removed.
 
@@ -107,20 +107,20 @@ with tempfile.TemporaryDirectory(prefix='vu1-elf-') as tmp:
     for f in files:
         entry = int(f.stem.split('_')[1], 16)
         got.setdefault(entry, []).append(f.read_bytes())
-    check(said == '3 VU1 overlays in the boot ELF, 7 candidate programs (7 written, 0 as before)', f'one line: {said!r}')
+    check(said == '3 VU1 overlays in the boot ELF, 6 candidate programs (6 written, 0 as before)', f'one line: {said!r}')
     check(sorted(got) == [0x00, 0x18, 0x28, 0x40, 0x800], f'entries {sorted(hex(e) for e in got)}')
-    check(len(got[0x18]) == len(got[0x28]) == len(got[0x40]) == 1 and len(got[0x00]) == 2 and len(got[0x800]) == 2, 'A and C once each, D with each of them')
+    check(len(got[0x18]) == len(got[0x28]) == len(got[0x40]) == 1 and len(got[0x00]) == 2 and len(got[0x800]) == 1, 'one image per overlay')
     image = got[0x18][0]
     check(image[:len(A)] == A and image[0x800:0x1000] == D and len(image) == 16384, 'A with D around it, from the segment')
-    check(sorted(i[:len(C)] == C for i in got[0x00]) == [False, True], 'one image at 0x0000 is C')
-    check(sorted(i[:16] for i in got[0x800]) == sorted([A[:16], C[:16]]) and all(i[0x800:0x1000] == D for i in got[0x800]),
-          'D once with A and once with C at 0x0000')
+    check(sorted(i[:len(C)] == C for i in got[0x00]) == [False, True] and all(i[0x800:0x1000] == D for i in got[0x00]),
+          'one image at 0x0000 is C, both with D')
+    check(got[0x800][0][:len(A)] == A and got[0x800][0][0x800:0x1000] == D, 'D with A, not C, at 0x0000')
     check(not any(i[0x100:0x110] == B for imgs in got.values() for i in imgs), 'B (wrong MPG address) not placed')
     times = {f.name: f.stat().st_mtime_ns for f in files}
     time.sleep(0.05)
     (folder / '00000000000000FF_0100.bin').write_bytes(bytes(16384))
     said = run(tmp / 'game.elf', folder)
-    check(said.endswith('(0 written, 7 as before)'), f'second run: {said!r}')
+    check(said.endswith('(0 written, 6 as before)'), f'second run: {said!r}')
     check({f.name: f.stat().st_mtime_ns for f in folder.iterdir()} == times, 'the same files with the same times, the stale one gone')
 
     (tmp / 'plain.elf').write_bytes(elf([]))

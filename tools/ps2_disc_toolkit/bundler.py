@@ -21,6 +21,16 @@ from typing import Dict, List, Optional, Tuple
 
 BUNDLE_MAGIC = b"PS2PACK1"
 
+# Windows NtCreateSection refuses to execute PE images >= 4 GiB (ERROR_BAD_EXE_FORMAT).
+# Leave 16 MiB of headroom for alignment, live caches, and the TOC/footer.
+WIN32_MAX_EXE_BYTES = (1 << 32) - (16 << 20)
+
+
+def _sidecar_pack_path(output_path: str) -> str:
+    if output_path.lower().endswith(".exe"):
+        return output_path[:-4] + ".ps2pack"
+    return output_path + ".ps2pack"
+
 KIND_ASSET = 0
 KIND_DISC_SPAN = 1
 
@@ -453,9 +463,20 @@ def build_single_file_bundle(
             )
         resolved_file_rows.append((layer_idx, new_sec, actual_size, iso_path, local_rel))
 
-    with open(output_path, "ab") as out:
-        exe_size = out.tell()
-        bundle_start = _align_up_file(out, 4096)
+    exe_size = os.path.getsize(output_path)
+    unique_disc_bytes = 0
+    seen_rels = set()
+    for _, _, size_b, _, local_rel in resolved_file_rows:
+        if size_b > 0 and local_rel not in seen_rels:
+            seen_rels.add(local_rel)
+            unique_disc_bytes += size_b + 2048
+    estimated_total = exe_size + os.path.getsize(elf_path) + len(meta_buf) + unique_disc_bytes + (4 << 20)
+    use_sidecar = target_os == "windows" and estimated_total >= WIN32_MAX_EXE_BYTES
+    payload_path = _sidecar_pack_path(output_path) if use_sidecar else output_path
+    open_mode = "wb" if use_sidecar else "ab"
+
+    with open(payload_path, open_mode) as out:
+        bundle_start = 0 if use_sidecar else _align_up_file(out, 4096)
 
         # 1. Embed boot.elf & boot_name.txt
         boot_off, boot_sz = _copy_file_into_bundle(elf_path, out, align=64)
@@ -579,9 +600,10 @@ def build_single_file_bundle(
     elapsed = time.time() - t0
     summary = {
         "output_path": output_path,
+        "pack_path": payload_path if use_sidecar else None,
         "target_os": target_os,
         "exe_size_bytes": exe_size,
-        "final_size_bytes": final_size,
+        "final_size_bytes": (exe_size + final_size) if use_sidecar else final_size,
         "game_id": detected_game_id,
         "boot_raw": boot_raw,
         "total_sectors": total_sectors,
@@ -594,15 +616,26 @@ def build_single_file_bundle(
         "elapsed_sec": elapsed,
     }
     mod_note = f" ({modified_files_count} modded size/LBA patched)" if modified_files_count else ""
-    print(
-        f"[ps2-bundler] Built single-file executable ({target_os}): {output_path}\n"
-        f"  - Base runner : {exe_size / (1 << 20):.2f} MiB\n"
-        f"  - Total size  : {final_size / (1 << 30):.2f} GiB ({final_size:,} bytes)\n"
-        f"  - Game ID     : {detected_game_id} ({boot_raw}, {total_sectors} sectors)\n"
-        f"  - Embedded    : {disc_file_count} disc files{mod_note}, {trans_count} translation JSONs, "
-        f"{ee_live_count} ee-live files, {vu1_live_count} vu1-live files\n"
-        f"  - Completed in {elapsed:.1f}s"
-    )
+    if use_sidecar:
+        print(
+            f"[ps2-bundler] Built Windows runner + sidecar pack (>4 GiB PE limit):\n"
+            f"  - Runner      : {output_path} ({exe_size / (1 << 20):.2f} MiB)\n"
+            f"  - Disc pack   : {payload_path} ({final_size / (1 << 30):.2f} GiB, keep beside the .exe)\n"
+            f"  - Game ID     : {detected_game_id} ({boot_raw}, {total_sectors} sectors)\n"
+            f"  - Embedded    : {disc_file_count} disc files{mod_note}, {trans_count} translation JSONs, "
+            f"{ee_live_count} ee-live files, {vu1_live_count} vu1-live files\n"
+            f"  - Completed in {elapsed:.1f}s"
+        )
+    else:
+        print(
+            f"[ps2-bundler] Built single-file executable ({target_os}): {output_path}\n"
+            f"  - Base runner : {exe_size / (1 << 20):.2f} MiB\n"
+            f"  - Total size  : {final_size / (1 << 30):.2f} GiB ({final_size:,} bytes)\n"
+            f"  - Game ID     : {detected_game_id} ({boot_raw}, {total_sectors} sectors)\n"
+            f"  - Embedded    : {disc_file_count} disc files{mod_note}, {trans_count} translation JSONs, "
+            f"{ee_live_count} ee-live files, {vu1_live_count} vu1-live files\n"
+            f"  - Completed in {elapsed:.1f}s"
+        )
     return summary
 
 

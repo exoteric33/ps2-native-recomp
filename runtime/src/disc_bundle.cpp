@@ -242,6 +242,25 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
     return bundle;
 }
 
+std::string sidecar_pack_path(const std::string &exe_path) {
+    if (exe_path.empty()) return {};
+    std::string lower = exe_path;
+    for (char &c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
+        return exe_path.substr(0, exe_path.size() - 4) + ".ps2pack";
+    }
+    return exe_path + ".ps2pack";
+}
+
+std::shared_ptr<LoadedBundle> parse_bundle_or_sidecar(const std::string &exe_path) {
+    if (auto embedded = parse_bundle_file(exe_path)) return embedded;
+    const std::string sidecar = sidecar_pack_path(exe_path);
+    if (sidecar.empty()) return nullptr;
+    return parse_bundle_file(sidecar);
+}
+
 }  // namespace
 
 std::string current_executable_path() {
@@ -264,13 +283,13 @@ std::string current_executable_path() {
 bool detect_self_bundle(SelfBundleInfo *out_info, const std::string &exe_path) {
     std::lock_guard<std::mutex> lock(g_bundle_mutex);
     if (!exe_path.empty()) {
-        auto custom = parse_bundle_file(exe_path);
+        auto custom = parse_bundle_or_sidecar(exe_path);
         if (!custom) return false;
         g_active_bundle = custom;
         g_probed_self = true;
     } else if (!g_probed_self) {
         g_probed_self = true;
-        g_active_bundle = parse_bundle_file(current_executable_path());
+        g_active_bundle = parse_bundle_or_sidecar(current_executable_path());
     }
     if (!g_active_bundle) return false;
     if (out_info) *out_info = g_active_bundle->info;

@@ -394,6 +394,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2discinputtest PRIVATE synchronization)
     endif()
+    # PS2PACK1 sidecar (.ps2pack) discovery for >4 GiB Windows bundles, no game needed: ninja ps2bundlesidecartest
+    add_executable(ps2bundlesidecartest EXCLUDE_FROM_ALL tests/disc_bundle_sidecar.cpp)
+    target_include_directories(ps2bundlesidecartest PRIVATE runtime/include)
+    target_link_libraries(ps2bundlesidecartest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2bundlesidecartest PRIVATE synchronization)
+    endif()
     # bad guest pointers and sizes at the IOP's libraries and the SIF cut or refused, no game needed: ninja ps2iopboundstest
     add_executable(ps2iopboundstest EXCLUDE_FROM_ALL tests/iop_bounds.cpp)
     target_include_directories(ps2iopboundstest PRIVATE runtime/src)

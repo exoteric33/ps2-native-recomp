@@ -2322,6 +2322,14 @@ function Read-BuildLine($b, [string]$raw) {
         'packextract' {
             if ($line -match '^\[ps2-disc-toolkit\] (\d+)/(\d+) files') { $b.F = [Math]::Max($b.F, [double]$Matches[1] / [Math]::Max(1.0, [double]$Matches[2])) }
         }
+        'packbundle' {
+            # extract_disc.py bundle packs the disc's files smaller and says how far it is about every 2 %
+            if ($line -match '^\[ps2-bundler\] packing the disc data: (\d+) %') {
+                $b.F = [Math]::Max($b.F, 0.97 * [int]$Matches[1] / 100.0)
+                Set-Status 'Putting everything into one file' ('The game''s disc is packed smaller as it goes in: {0} % done. A big game takes a few minutes.' -f $Matches[1])
+            }
+            elseif ($line -match '^\[ps2-bundler\] the pack is 4 GiB or more') { Set-Status 'Putting everything into one file' 'The game is still bigger than 4 GB packed, so it becomes two files.' }
+        }
         'port' {
             if ($line -match '^== \[(\d)/6\]') {
                 $b.Step = [int]$Matches[1]; $b.StepClock = [Diagnostics.Stopwatch]::StartNew()
@@ -2436,10 +2444,8 @@ function Update-Progress($b) {
             if ($b.Copied -gt 0) { $f = [Math]::Max($f, [Math]::Min(0.98, $b.Copied / [Math]::Max(1.0, [double]$b.Pack.Expect - 70MB))) }
         }
         'packbundle' {
-            $f = 0.9 * (1 - [Math]::Exp(-$seconds / 30))
-            $written = 0.0
-            foreach ($file in @($b.Pack.Out, (Get-PackDataFile $b.Pack.Out))) { try { $i = New-Object IO.FileInfo($file); if ($i.Exists) { $written += $i.Length } } catch { } }
-            $f = [Math]::Max($f, [Math]::Min(0.98, $written / [double]$b.Pack.Expect))
+            # the bundler's "packing ... %" lines (Add-ChildLine); before the first one a slow creep
+            $f = [Math]::Max($b.F, [Math]::Min(0.03, $seconds / 600))
         }
         'port' {
             if ($b.Step -ge 1) {
@@ -2921,14 +2927,16 @@ function Start-Faster([string]$name) {
 # Make one file: a built game packed into one .exe that runs on another PC.
 # Three steps through the same build screen: (1) scripts\pack_runner.sh makes the game's program once more, linked so that it needs
 # no other file (build\pack-<name>, a folder of its own: the normal build and Play are not touched); (2) extract_disc.py extract
-# copies the files off the disc image into games\<name>\disc_files, (3) extract_disc.py bundle writes <folder>\<name>.exe. The
+# copies the files off the disc image into games\<name>\disc_files, (3) extract_disc.py bundle packs them smaller (compressed blocks)
+# into <folder>\<name>.ps2pack.part and renames that to <folder>\<name>.exe at the end. The
 # copied disc files are deleted again afterwards (they are as big as the disc, only the pack needs them, and step 2 makes them
 # again in under a minute). The player's own disc image, built game and saves are never changed.
 
 $PackHint = 'Puts the game into one file you can copy to another PC. It is about as big as the disc. Only for your own copy.'
 
-# Windows does not start a program file of 4 GB or more ("This app can't run on your PC", issue #200). A bigger game comes as
-# two files: <name>.exe and its data, <name>.ps2pack, which has to stay beside it (extract_disc.py bundle decides).
+# Windows does not start a program file of 4 GB or more ("This app can't run on your PC", issue #200). A game still that big
+# after packing comes as two files: <name>.exe and its data, <name>.ps2pack, which has to stay beside it (extract_disc.py bundle
+# decides from the packed size).
 $PackLimit = 4GB - 1
 function Get-PackDataFile([string]$out) { [IO.Path]::ChangeExtension($out, '.ps2pack') }
 
@@ -2961,7 +2969,7 @@ function Remove-PackFiles([string]$name) {
 function Clear-PackLeftovers($b) {
     Remove-PackFiles $b.Name
     if ($b.Pack.Writing -and -not $b.Pack.Done) {
-        foreach ($f in @($b.Pack.Out, (Get-PackDataFile $b.Pack.Out))) { try { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } catch { } }
+        foreach ($f in @($b.Pack.Out, (Get-PackDataFile $b.Pack.Out), ((Get-PackDataFile $b.Pack.Out) + '.part'))) { try { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } catch { } }
     }
 }
 
@@ -2974,12 +2982,13 @@ function Start-PackAsk([string]$name) {
     $plan = Get-PackPlan $name
     if ($plan.ContainsKey('Error')) { [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information'); return }
     $size = Format-Size ($plan.Size + 70MB)
-    $text = "Make one file of '$name'?`n`nThis puts the game into one file you can copy to another PC. It is about as big as the disc (about $size). Only for your own copy."
+    $text = "Make one file of '$name'?`n`nThis puts the game into one file you can copy to another PC. The disc is packed smaller on the way, so the file is a little smaller than the disc (at most about $size). Only for your own copy."
     if ($plan.Size -ge $PackLimit) {
-        # the disc alone is over 4 GB: two files for sure (the bundler splits at 4 GB, see Complete-Pack)
-        $text += "`n`nThis game is bigger than 4 GB, more than Windows can start as one program, so it becomes two files: $name.exe and $name.ps2pack. Keep both together in the same folder."
+        # the disc alone is over 4 GB: packed it may still fit, so
+        # the bundler decides from the packed size and Complete-Pack says which it was
+        $text += "`n`nThis game is bigger than 4 GB, more than Windows can start as one program. If it is still that big packed, it becomes two files: $name.exe and $name.ps2pack. Then keep both together in the same folder."
     } elseif ($plan.Size + 70MB -ge $PackLimit) {
-        $text += "`n`nThis game is close to 4 GB, more than Windows can start as one program: if the file would reach that, it becomes two files instead, $name.exe and $name.ps2pack. Then keep both together in the same folder."
+        $text += "`n`nThis game is close to 4 GB, more than Windows can start as one program: if the file would still reach that packed, it becomes two files instead, $name.exe and $name.ps2pack. Then keep both together in the same folder."
     }
     if ($plan.Extras) { $text += "`n`nThe extras you chose (widescreen, 60 fps ...) are not part of the one file: it plays like the plain disc." }
     # the one-file program is made once per game (Start-PackRun); when it is there already, the first-time note would be wrong
@@ -3043,7 +3052,7 @@ function Start-PackRun([string]$name, [string]$folder) {
     Set-Status 'Getting ready' ''
     $U.cancel.Visible = $true; $U.retry.Visible = $false; $U.buildBack.Visible = $false; $U.buildReport.Visible = $false
     $first = if (Test-Path -LiteralPath $runner) { 4 } else { 50 }   # the program is made once per game; later only a check
-    $b.Plan = @(@{ Id = 'packrunner'; Weight = $first }, @{ Id = 'packextract'; Weight = 24 }, @{ Id = 'packbundle'; Weight = 26 })
+    $b.Plan = @(@{ Id = 'packrunner'; Weight = $first }, @{ Id = 'packextract'; Weight = 18 }, @{ Id = 'packbundle'; Weight = 36 })
     $sum = 0.0
     foreach ($s in $b.Plan) { $sum += $s.Weight }
     $base = 0.0

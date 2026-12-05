@@ -108,13 +108,27 @@ int main() {
     ee_iop_reset("", 0, 0x80000001u);
     check(kernel::modules().count(id) == 1, "a command other than 0x80000003 sent to address 0 leaves the modules alone");
 
-    // --- 3. a reset with an image (what IOPRP games do) is not changed: the modules of the game stay
+    // --- 3. a reset with an image (what IOPRP games and chained ELFs do) also clears old modules, threads and queued commands
     ee_iop_reset("rom0:UDNL cdrom0:\\NFSUNDER\\IOPRP271.IMG;1", 0);
-    check(kernel::modules().count(id) == 1, "a reset with an image leaves the modules alone (as before)");
+    std::uint32_t polls = 0;
+    while (!(sif::get_reg(4) & kBootEnd) && polls++ < 1000) iop::run(1000);   // while (!SifIopSync())
+    check(polls < 1000, "SifIopSync() sees the boot-end bit after an image reset");
+    check(kernel::modules().empty(), "a reset with an image clears the old game's modules");
+    check(kernel::thread_ids().size() == base_threads, "a reset with an image clears the old game's threads");
+    ee_init_cmd(kRecv1);
+    id = iop::load_module_buffer(module(), "game.irx", "");
+    check(id > 0, "the module loads again after an image reset");
+    if (id <= 0) return 1;
+    base = kernel::modules().at(id).base;
+    iop::run(8192);
+    ps2::st32(kRecv1, 0); ps2::st32(kRecv1 + 8, 0);
+    check(iop_sends(base, 0xAAAA0001u), "the module sends a command after an image reset");
+    check(ps2::ld32(kRecv1 + 8) == 0xAAAA0001u, "it arrives in the EE's receive buffer after an image reset");
+    check(iop_sends(base, 0xAAAA0002u), "the module queues a second command before the empty reset");
 
     // --- 4. SifIopReset("", 0): the IOP starts again from its own modules
     ee_iop_reset("", 0);
-    std::uint32_t polls = 0;
+    polls = 0;
     while (!(sif::get_reg(4) & kBootEnd) && polls++ < 1000) iop::run(1000);   // while (!SifIopSync())
     check(polls < 1000, "SifIopSync() sees the boot-end bit");
     check((sif::get_reg(4) & (kSifInit | kCmdInit | kBootEnd)) == (kSifInit | kCmdInit | kBootEnd), "SMFLAG has SIFINIT, CMDINIT and BOOTEND after the reset");

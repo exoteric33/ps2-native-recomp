@@ -23,6 +23,8 @@ options:
                      presses start at frame 300 and cross every 300 frames
   --rounds N         exploring runs at most (default 8)
   --no-explore       translate and build without running the game
+  --no-vu1-elf       don't compile the VU1 programs found in the boot ELF's
+                     overlay table ahead of time; only those the runs record
   --native-only      skip the browser build and the Emscripten SDK it needs
   --pnach FILE       apply a PCSX2 patch file, repeatable; patches that land in
                      the executable are translated with it, the rest are
@@ -42,13 +44,14 @@ name="$1"; source_path="$2"; shift 2
 if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == .* ]]; then
   echo "game name '$name': use letters, digits, . _ and - only, not starting with a dot" >&2; exit 2
 fi
-frames=3600; rounds=8; explore=1; web=1; presses=(); pnach=(); wide=()
+frames=3600; rounds=8; explore=1; vu1elf=1; web=1; presses=(); pnach=(); wide=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --frames) frames="$2"; shift ;;
     --press) presses+=(--press "$2"); shift ;;
     --rounds) rounds="$2"; shift ;;
     --no-explore) explore=0 ;;
+    --no-vu1-elf) vu1elf=0 ;;
     --native-only) web=0 ;;
     --pnach) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; pnach+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift ;;
     --pnach-section) pnach=(--section "$2" "${pnach[@]}"); shift ;;
@@ -281,8 +284,14 @@ else
 fi
 
 echo "== [5/6] vector unit programs"
-if compgen -G "$game/vu1/*.bin" > /dev/null || compgen -G "$game/vu0/*.bin" > /dev/null; then
-  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" | tail -1
+# VU1 programs the boot ELF carries in its overlay table, compiled before the game first runs them (scripts/vu1_elf.py, #183).
+vu1_elf=()
+if [ "$vu1elf" = 1 ]; then
+  "${py[@]}" -I "$here/vu1_elf.py" "$elf" "$game/vu1-elf"
+  ! compgen -G "$game/vu1-elf/*.bin" > /dev/null || vu1_elf=(--vu1-dir "$game/vu1-elf")
+fi
+if compgen -G "$game/vu1/*.bin" > /dev/null || compgen -G "$game/vu0/*.bin" > /dev/null || [ ${#vu1_elf[@]} -gt 0 ]; then
+  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" "${vu1_elf[@]}" | tail -1
 else
   # vurecomp replaces the old files itself; with nothing recorded it never runs, so programs of an earlier run would stay in the build.
   rm -f "$generated"/vu1_*.cpp

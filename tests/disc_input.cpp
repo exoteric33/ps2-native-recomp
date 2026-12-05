@@ -12,6 +12,7 @@
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -551,12 +552,168 @@ void disc_bundle_tests() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// A deflate stream of one stored block (RFC 1951 3.2.4: BFINAL=1, BTYPE=00, LEN, NLEN, the bytes): the runtime's inflate takes it
+// like any other, so a hand-made pack can have compressed blocks without a compressor here (tests/pack_split.py packs real ones).
+std::vector<std::uint8_t> deflate_stored(const std::uint8_t *p, std::size_t n) {
+    std::vector<std::uint8_t> out = {0x01, static_cast<std::uint8_t>(n), static_cast<std::uint8_t>(n >> 8),
+                                     static_cast<std::uint8_t>(~n), static_cast<std::uint8_t>(~n >> 8)};
+    out.insert(out.end(), p, p + n);
+    return out;
 }
 
-int main() {
+// PS2PACK2: the disc's files in a stream of blocks, block 0 stored, blocks 1 and 2 deflated; SYSTEM.CNF lies
+// across the edge of blocks 0 and 1, BIG.BIN over all three, the last block shorter than the others.
+void disc_bundle_v2_tests() {
+    const std::size_t S = disc::kSector;
+    auto img = image(20, S);
+    std::size_t at = dots(img, 20 * S, 20, 20);
+    record(img, at, 30, 19, false, "SYSTEM.CNF;1");
+    const char *cnf_text = "BOOT2 = cdrom0:\\X;1";
+    constexpr std::uint32_t kBlock = 4096;
+    std::vector<std::uint8_t> stream(10000);
+    for (std::size_t i = 0; i < stream.size(); ++i) stream[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    std::memcpy(stream.data() + 4090, cnf_text, 19);
+
+    struct Built {
+        std::vector<std::uint8_t> blob;
+        std::uint64_t block_table = 0;  // where the first index entry lies
+        std::uint64_t block2 = 0;       // where block 2's stored bytes lie
+    };
+    const auto build = [&]() {
+        Built b;
+        std::vector<std::uint8_t> &blob = b.blob;
+        blob.assign(128, 0x90);
+        const auto append = [&](const void *src, std::size_t len) {
+            const std::uint64_t off = blob.size();
+            blob.insert(blob.end(), static_cast<const std::uint8_t *>(src), static_cast<const std::uint8_t *>(src) + len);
+            return off;
+        };
+        const std::uint64_t bundle_start = blob.size();
+        const std::uint64_t boot_off = append("cdrom0:\\X;1", 11);
+        const std::uint64_t meta_off = append(img.data() + 16 * S, 5 * S);
+        disc::Ps2BundleBlock blocks[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            const std::size_t from = static_cast<std::size_t>(i) * kBlock, len = std::min<std::size_t>(kBlock, stream.size() - from);
+            const std::vector<std::uint8_t> stored = i == 0 ? std::vector<std::uint8_t>(stream.begin() + from, stream.begin() + from + len)
+                                                            : deflate_stored(stream.data() + from, len);
+            blocks[i].offset = append(stored.data(), stored.size());
+            blocks[i].stored = static_cast<std::uint32_t>(stored.size());
+            blocks[i].codec = i == 0 ? 0 : 1;
+        }
+        b.block2 = blocks[2].offset;
+        disc::Ps2BundleBlockIndexHeader ih{};
+        std::memcpy(ih.magic, "BLK1", 4);
+        ih.block_size = kBlock;
+        ih.block_count = 3;
+        const std::uint64_t index_off = append(&ih, sizeof ih);
+        b.block_table = append(blocks, sizeof blocks);
+        const std::uint64_t toc_offset = blob.size();
+        int entries = 0;
+        const auto add_toc = [&](std::uint8_t kind, std::uint8_t flags, std::uint64_t disk_off, std::uint64_t b_off, std::uint64_t len, const std::string &vpath) {
+            disc::Ps2BundleTocEntryHeader hdr{};
+            hdr.kind = kind;
+            hdr.flags = flags;
+            hdr.path_len = static_cast<std::uint32_t>(vpath.size());
+            hdr.disk_offset = disk_off;
+            hdr.bundle_offset = b_off;
+            hdr.byte_length = len;
+            append(&hdr, sizeof hdr);
+            append(vpath.data(), vpath.size());
+            ++entries;
+        };
+        add_toc(disc::kBundleKindAsset, 0, 0, boot_off, 11, "boot_name.txt");
+        add_toc(disc::kBundleKindSpan, 0, 16 * S, meta_off, 5 * S, "__META__");
+        add_toc(disc::kBundleKindSpan, disc::kBundleFlagPacked, 30 * S, 4090, 19, "SYSTEM.CNF");
+        add_toc(disc::kBundleKindSpan, disc::kBundleFlagPacked, 40 * S, 0, stream.size(), "BIG.BIN");
+        add_toc(disc::kBundleBlockIndex, 0, stream.size(), index_off, sizeof ih + sizeof blocks, "__BLOCKS__");
+        disc::Ps2BundleFooter footer{};
+        std::memcpy(footer.magic, "PS2PACK2", 8);
+        footer.bundle_start = bundle_start;
+        footer.toc_offset = toc_offset;
+        footer.toc_size = blob.size() - toc_offset;
+        footer.total_sectors = kSectors;
+        footer.entry_count = static_cast<std::uint32_t>(entries);
+        std::strcpy(footer.game_id, "packed");
+        append(&footer, sizeof footer);
+        return b;
+    };
+    const auto write = [](const std::filesystem::path &path, const std::vector<std::uint8_t> &blob) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    };
+    const auto dir = std::filesystem::temp_directory_path() / "ps2-disc-bundle-v2";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    const Built good = build();
+    write(dir / "good.exe", good.blob);
+    disc::SelfBundleInfo info{};
+    check(disc::detect_self_bundle(&info, (dir / "good.exe").string()) && info.version == 2 && info.game_id == "packed",
+          "disc_bundle v2: PS2PACK2 footer and block index read");
+    check(disc::open(disc::kBundleSentinel), "disc_bundle v2: mounts as virtual disc");
+    const auto cnf = iop::kernel::read_disc_file("cdrom0:\\SYSTEM.CNF;1");
+    check(cnf.size() == 19 && std::memcmp(cnf.data(), cnf_text, 19) == 0, "disc_bundle v2: a file across a block edge reads back");
+    std::vector<std::uint8_t> big(5 * S);
+    check(disc::read(40, 5, big.data()) && std::memcmp(big.data(), stream.data(), stream.size()) == 0 &&
+              std::all_of(big.begin() + static_cast<std::ptrdiff_t>(stream.size()), big.end(), [](std::uint8_t v) { return v == 0; }),
+          "disc_bundle v2: stored and deflated blocks read back, up to the very end of the stream");
+    std::vector<std::uint8_t> last(S);
+    check(disc::read(44, 1, last.data()) && std::memcmp(last.data(), stream.data() + 4 * S, stream.size() - 4 * S) == 0,
+          "disc_bundle v2: the last sector alone (only the end of the short last block)");
+
+    Built damaged = good;  // block 2 says BTYPE=11, which deflate does not have
+    damaged.blob[static_cast<std::size_t>(damaged.block2)] = 0x07;
+    write(dir / "damaged.exe", damaged.blob);
+    check(disc::detect_self_bundle(&info, (dir / "damaged.exe").string()) && disc::open(disc::kBundleSentinel),
+          "disc_bundle v2: a pack with a damaged block still mounts");
+    std::fill(big.begin(), big.end(), 0xEE);
+    const bool read_ok = disc::read(40, 5, big.data());
+    check(read_ok && std::memcmp(big.data(), stream.data(), 2 * kBlock) == 0 &&
+              std::all_of(big.begin() + 2 * kBlock, big.end(), [](std::uint8_t v) { return v == 0; }),
+          "disc_bundle v2: a damaged block reads as zeros (and is said in the log), the others read right, no crash");
+
+    Built outside = good;  // block 1's stored bytes said to lie past the end of the file
+    const std::uint64_t far = 1ull << 40;
+    std::memcpy(outside.blob.data() + outside.block_table + sizeof(disc::Ps2BundleBlock), &far, 8);
+    write(dir / "outside.exe", outside.blob);
+    check(!disc::detect_self_bundle(&info, (dir / "outside.exe").string()), "disc_bundle v2: a block index pointing outside the file is refused");
+    std::filesystem::remove_all(dir, ec);
+}
+
+// tests/pack_split.py: reads the whole virtual disc of a pack the bundler made, through the runtime's reader, in reads of varying
+// length, into a file to compare with the disc. ps2discinputtest --read-pack <pack> <out>
+int read_pack(const char *pack, const char *out_path) {
+    if (!disc::open(pack)) {
+        std::fprintf(stderr, "read-pack: %s does not open\n", pack);
+        return 2;
+    }
+    const std::uint64_t sectors = disc::sector_count();
+    std::FILE *out = std::fopen(out_path, "wb");
+    if (!out) return 2;
+    static const std::uint32_t steps[] = {1, 3, 64, 7, 2, 129, 16, 5};
+    std::vector<std::uint8_t> buf;
+    std::uint64_t s = 0;
+    for (std::size_t k = 0; s < sectors; ++k) {
+        const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::uint64_t>(steps[k % 8], sectors - s));
+        buf.assign(static_cast<std::size_t>(n) * disc::kSector, 0);
+        disc::read(static_cast<std::uint32_t>(s), n, buf.data());
+        std::fwrite(buf.data(), 1, buf.size(), out);
+        s += n;
+    }
+    std::fclose(out);
+    std::printf("read-pack: %llu sectors\n", static_cast<unsigned long long>(sectors));
+    return 0;
+}
+
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--read-pack") == 0) return read_pack(argv[2], argv[3]);
     disc_tests();
     disc_folder_tests();
     disc_bundle_tests();
+    disc_bundle_v2_tests();
     irx_tests();
     elf_tests();
     boot_disc_tests();

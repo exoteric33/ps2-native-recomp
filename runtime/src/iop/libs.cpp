@@ -365,10 +365,19 @@ void install_loadcore() {
         const std::uint32_t table = arg(c, 0);
         char raw[9] = {};
         std::memcpy(raw, ram_ptr(table + 12), 8);
-        register_library(raw, table);
+        // KE_LIBRARY_FOUND (-200) when the same library (same or newer version) is already resident:
+        // prevents a second LIBSD.IRX from replacing the first and hijacking its DMA4/DMA7 handlers.
+        c.r[2] = register_library(raw, table) ? 0u : static_cast<std::uint32_t>(-200);
+    });
+    def("loadcore", 7, "ReleaseLibraryEntries", [](Cpu &c) {
+        const std::uint32_t table = arg(c, 0);
+        if (table) {
+            char raw[9] = {};
+            std::memcpy(raw, ram_ptr(table + 12), 8);
+            release_library(raw, table);
+        }
         c.r[2] = 0;
     });
-    def("loadcore", 7, "ReleaseLibraryEntries", [](Cpu &c) { c.r[2] = 0; });
     def("loadcore", 12, "QueryBootMode", [](Cpu &c) { c.r[2] = 0; });
     def("loadcore", 27, "SetRebootTimeLibraryHandlingMode", [](Cpu &c) { c.r[2] = 0; });
 }

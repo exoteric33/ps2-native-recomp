@@ -532,9 +532,24 @@ void move_hle_stubs(const std::vector<std::pair<std::uint32_t, std::uint32_t>> &
     }
 }
 
-void register_library(const std::string &name, std::uint32_t table) {
+bool register_library(const std::string &name, std::uint32_t table) {
+    const std::uint16_t new_ver = read16(table + 8);
+    if (const auto it = g_libraries.find(name); it != g_libraries.end()) {
+        const std::uint16_t old_ver = read16(it->second + 8);
+        if (old_ver >= new_ver) {
+            if (g_trace_modules) std::fprintf(stderr, "[iop] library %s v%04X already registered (v%04X at 0x%08X): refused\n", name.c_str(), new_ver, old_ver, it->second);
+            return false;
+        }
+    }
     g_libraries[name] = table;
     if (g_trace_modules) std::fprintf(stderr, "[iop] library %s at 0x%08X\n", name.c_str(), table);
+    return true;
+}
+
+void release_library(const std::string &name, std::uint32_t table) {
+    if (const auto it = g_libraries.find(name); it != g_libraries.end() && it->second == table) {
+        g_libraries.erase(it);
+    }
 }
 
 void register_hle_library(const std::string &name, std::uint32_t version) { g_hle_versions[name] = version; }

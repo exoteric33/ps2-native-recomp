@@ -53,7 +53,9 @@ if(NOT EMSCRIPTEN)
     # chdunpack: unpacks a .chd disc image on all cores (recomp/chdunpack/). scripts/port.sh uses it when it is built and
     # falls back to scripts/chd.py when it is not. Plain C++20, no libraries; on Windows linked static so it needs no DLL of the compiler.
     find_package(Threads REQUIRED)
-    add_executable(chdunpack recomp/chdunpack/chdunpack.cpp recomp/chdunpack/codecs.cpp recomp/chdunpack/flac.cpp recomp/chdunpack/zstd.cpp)
+    add_executable(chdunpack recomp/chdunpack/chdunpack.cpp recomp/chdunpack/codecs.cpp recomp/chdunpack/flac.cpp recomp/chdunpack/zstd.cpp
+        runtime/src/inflate.cpp)
+    target_include_directories(chdunpack PRIVATE runtime/include)  # ps2/inflate.hpp: the deflate decoder it shares with the runner
     target_compile_options(chdunpack PRIVATE -Wall -Wextra)
     target_link_libraries(chdunpack PRIVATE Threads::Threads)
     if(WIN32)
@@ -82,6 +84,7 @@ else()
         runtime/src/disc.cpp
         runtime/src/disc_folder.cpp
         runtime/src/disc_bundle.cpp
+        runtime/src/inflate.cpp
         runtime/src/dmac.cpp
         runtime/src/vif.cpp
         runtime/src/vu_micro.cpp

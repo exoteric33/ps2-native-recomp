@@ -1,208 +1,25 @@
 // Deflate, LZMA, CHD's Huffman code and SHA-1 for chdunpack. Written for this project from the public descriptions:
-//   deflate: RFC 1951; LZMA: Igor Pavlov's lzma-specification (public domain); SHA-1: FIPS 180-4;
+//   deflate: RFC 1951 (runtime/src/inflate.cpp); LZMA: Igor Pavlov's lzma-specification (public domain); SHA-1: FIPS 180-4;
 //   the CHD Huffman code: the CHD v5 format as MAME's chd.h and codecs describe it (libchdr, BSD-3-Clause, was read to learn
 //   it; nothing is copied). The same rules as scripts/chd.py, which is the reference.
 #include "codecs.hpp"
+
+#include "ps2/inflate.hpp"
 
 #include <algorithm>
 #include <cstring>
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Deflate
+// Deflate: the shared decoder (runtime/src/inflate.cpp, which the runner uses for packed games too), its errors as ChdError.
 // ---------------------------------------------------------------------------------------------------------------------
-namespace {
-
-struct InBits {
-    const uint8_t *p;
-    size_t n, pos = 0;  // pos counts bytes taken into acc (also zero bytes past the end)
-    uint64_t acc = 0;
-    int cnt = 0;
-    InBits(const uint8_t *p_, size_t n_) : p(p_), n(n_) {}
-    void refill() {
-        while (cnt <= 56) {
-            const uint64_t b = pos < n ? p[pos] : 0;
-            ++pos;
-            acc |= b << cnt;
-            cnt += 8;
-        }
-        if (pos > n + 16) throw ChdError("deflate data ends too early");
+size_t inflate_raw(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    size_t got = 0;
+    const char *why = nullptr;
+    if (!ps2::inflate_raw(in, n, out, cap, &got, &why)) {
+        if (std::strcmp(why, "deflate data is longer than its block") == 0) throw ChdError("a hunk came out with the wrong size");
+        throw ChdError(why);
     }
-    uint32_t bits(int k) {  // k <= 16 and refill() was called not long ago
-        const uint32_t v = (uint32_t)(acc & ((1u << k) - 1));
-        acc >>= k;
-        cnt -= k;
-        return v;
-    }
-    size_t consumed_bits() const { return pos * 8 - (size_t)cnt; }
-};
-
-constexpr int kFast = 10;
-
-struct Inf {
-    uint16_t count[16];
-    uint16_t symbol[288];
-    uint16_t fast[1 << kFast];  // (length << 9) | symbol, 0 when the code is longer than kFast
-};
-
-void build(Inf &h, const uint8_t *len, int n) {
-    std::memset(&h, 0, sizeof h);
-    for (int i = 0; i < n; ++i) ++h.count[len[i]];
-    h.count[0] = 0;
-    int left = 1;
-    for (int l = 1; l <= 15; ++l) {
-        left <<= 1;
-        left -= h.count[l];
-        if (left < 0) throw ChdError("bad deflate code lengths");
-    }
-    uint16_t offs[17] = {};
-    for (int l = 1; l <= 15; ++l) offs[l + 1] = (uint16_t)(offs[l] + h.count[l]);
-    for (int i = 0; i < n; ++i)
-        if (len[i]) h.symbol[offs[len[i]]++] = (uint16_t)i;
-    int idx = 0;
-    uint32_t code = 0;
-    for (int l = 1; l <= 15; ++l) {
-        for (int k = 0; k < h.count[l]; ++k, ++code) {
-            const int sym = h.symbol[idx++];
-            if (l <= kFast) {
-                uint32_t rev = 0;
-                for (int b = 0; b < l; ++b) rev |= ((code >> b) & 1u) << (l - 1 - b);
-                for (uint32_t j = rev; j < (1u << kFast); j += 1u << l) h.fast[j] = (uint16_t)((l << 9) | sym);
-            }
-        }
-        code <<= 1;
-    }
-}
-
-int decode_sym(InBits &in, const Inf &h) {
-    const uint16_t e = h.fast[in.acc & ((1u << kFast) - 1)];
-    if (e) {
-        const int l = e >> 9;
-        in.acc >>= l;
-        in.cnt -= l;
-        return e & 511;
-    }
-    int code = 0, first = 0, index = 0;
-    for (int l = 1; l <= 15; ++l) {
-        code |= (int)((in.acc >> (l - 1)) & 1);
-        const int count = h.count[l];
-        if (code - count < first) {
-            in.acc >>= l;
-            in.cnt -= l;
-            return h.symbol[index + (code - first)];
-        }
-        index += count;
-        first += count;
-        first <<= 1;
-        code <<= 1;
-    }
-    throw ChdError("bad deflate code");
-}
-
-const uint16_t kLBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-const uint8_t kLExt[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-const uint16_t kDBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-const uint8_t kDExt[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-
-[[noreturn]] void wrong_size() { throw ChdError("a hunk came out with the wrong size"); }
-
-}  // namespace
-
-size_t inflate_raw(const uint8_t *in_p, size_t n, uint8_t *out, size_t cap) {
-    InBits in(in_p, n);
-    size_t o = 0;
-    thread_local Inf lit, dist;
-    static const struct Fixed {
-        Inf lit, dist;
-        Fixed() {
-            uint8_t l[288], d[30];
-            for (int i = 0; i < 288; ++i) l[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
-            for (int i = 0; i < 30; ++i) d[i] = 5;
-            build(lit, l, 288);
-            build(dist, d, 30);
-        }
-    } fixed;
-    for (;;) {
-        in.refill();
-        const uint32_t last = in.bits(1);
-        const uint32_t type = in.bits(2);
-        if (type == 0) {
-            in.bits(in.cnt & 7);
-            in.refill();
-            const uint32_t len = in.bits(16), nlen = in.bits(16);
-            if (len != (~nlen & 0xFFFFu)) throw ChdError("bad deflate stored block");
-            for (uint32_t i = 0; i < len; ++i) {
-                if (in.cnt < 8) in.refill();
-                if (o >= cap) wrong_size();
-                out[o++] = (uint8_t)in.bits(8);
-            }
-        } else if (type == 1 || type == 2) {
-            const Inf *lc = &fixed.lit, *dc = &fixed.dist;
-            if (type == 2) {
-                const int nlen = (int)in.bits(5) + 257, ndist = (int)in.bits(5) + 1, ncode = (int)in.bits(4) + 4;
-                if (nlen > 286 || ndist > 30) throw ChdError("bad deflate block header");
-                static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-                uint8_t lengths[320] = {};
-                for (int i = 0; i < ncode; ++i) {
-                    in.refill();
-                    lengths[order[i]] = (uint8_t)in.bits(3);
-                }
-                Inf cl;
-                build(cl, lengths, 19);
-                uint8_t ll[320] = {};
-                int idx = 0;
-                while (idx < nlen + ndist) {
-                    in.refill();
-                    int sym = decode_sym(in, cl);
-                    if (sym < 16) {
-                        ll[idx++] = (uint8_t)sym;
-                    } else {
-                        int rep, val = 0;
-                        if (sym == 16) {
-                            if (idx == 0) throw ChdError("bad deflate lengths");
-                            val = ll[idx - 1];
-                            rep = 3 + (int)in.bits(2);
-                        } else if (sym == 17) {
-                            rep = 3 + (int)in.bits(3);
-                        } else {
-                            rep = 11 + (int)in.bits(7);
-                        }
-                        if (idx + rep > nlen + ndist) throw ChdError("bad deflate lengths");
-                        while (rep--) ll[idx++] = (uint8_t)val;
-                    }
-                }
-                if (ll[256] == 0) throw ChdError("bad deflate lengths");
-                build(lit, ll, nlen);
-                build(dist, ll + nlen, ndist);
-                lc = &lit;
-                dc = &dist;
-            }
-            for (;;) {
-                in.refill();
-                int sym = decode_sym(in, *lc);
-                if (sym < 256) {
-                    if (o >= cap) wrong_size();
-                    out[o++] = (uint8_t)sym;
-                } else if (sym == 256) {
-                    break;
-                } else {
-                    sym -= 257;
-                    if (sym >= 29) throw ChdError("bad deflate length");
-                    const size_t len = kLBase[sym] + in.bits(kLExt[sym]);
-                    const int ds = decode_sym(in, *dc);
-                    if (ds >= 30) throw ChdError("bad deflate distance");
-                    const size_t d = kDBase[ds] + in.bits(kDExt[ds]);
-                    if (d > o) throw ChdError("bad deflate distance");
-                    if (o + len > cap) wrong_size();
-                    for (size_t i = 0; i < len; ++i, ++o) out[o] = out[o - d];
-                }
-            }
-        } else {
-            throw ChdError("bad deflate block");
-        }
-        if (in.consumed_bits() > n * 8) throw ChdError("deflate data ends too early");
-        if (last) break;
-    }
-    return o;
+    return got;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

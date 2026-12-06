@@ -244,6 +244,7 @@ std::uint64_t fnv1a_bytes(const void *data, std::size_t len, std::uint64_t h = 0
 
 std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
     if (exe_path.empty()) return nullptr;
+    const auto opened_at = std::chrono::steady_clock::now();
     std::FILE *fp = os::open(exe_path, "rb");
     if (!fp) return nullptr;
 
@@ -427,6 +428,10 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
     if (bundle->info.boot_elf_arg.empty()) {
         bundle->info.boot_elf_arg = "cdrom0:\\BOOT.ELF;1";
     }
+    if (pack_stats_on())
+        std::fprintf(stderr, "[disc-bundle] PS2PACK%d opened in %.2f ms (%zu TOC entries, %zu blocks in the index)\n", version,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opened_at).count(), entries.size(),
+                     bundle->blocks.size());
 
     return bundle;
 }

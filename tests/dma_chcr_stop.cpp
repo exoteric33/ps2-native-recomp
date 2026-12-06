@@ -129,6 +129,28 @@ void stopped_channel() {
     check((hw::read32(kD4Chcr) & 0xFFFFu) == kFromMemory, "stopped: a write clears the mode");
 }
 
+// 4. CHCR.MOD == 3 acts as chain mode (Final Fantasy XII sets D1_CHCR = 0x14D), and sub-word I/O stores
+//    (sb to 0x10009001) modify only their byte lane inside the aligned 32-bit register.
+void mod3_and_subword_io() {
+    constexpr std::uint32_t kDRbsr = 0x1000E040u, kDRbor = 0x1000E050u;
+    constexpr std::uint32_t kD1Chcr = 0x10009000u, kD1Qwc = 0x10009020u, kD1Tadr = 0x10009030u;
+    constexpr std::uint32_t kD8Madr = 0x1000D010u;
+    constexpr std::uint32_t kRingBase = 0x001A0000u, kRingMask = 0x000000F0u;
+    hw::write32(kDRbor, kRingBase);
+    hw::write32(kDRbsr, kRingMask);
+    hw::write32(kDCtrl, 0x09u);  // DMAE | MFD=2 (VIF1)
+    hw::write32(kD8Madr, kRingBase);
+    hw::write32(kD1Tadr, kRingBase);
+    hw::write32(kD1Qwc, 0);
+    hw::write32(kD1Chcr, 0x0000014Du);  // DIR=1, MOD=3 (chain), TTE=1, STR=1
+    check(running(kD1Chcr), "mod3: CHCR.MOD==3 enters chain mode and stalls in MFIFO");
+
+    const std::uint8_t hi = ps2::ld8(kD1Chcr + 1);
+    ps2::st8(kD1Chcr + 1, static_cast<std::uint8_t>(hi & ~1u));
+    check(!running(kD1Chcr), "subword io: sb to D1_CHCR+1 clears STR");
+    check((hw::read32(kD1Chcr) & 0xFFu) == 0x4Du, "subword io: sb to D1_CHCR+1 preserves low byte of CHCR");
+    hw::write32(kDCtrl, 0x1u);
+}
 }  // namespace
 
 int main() {
@@ -138,6 +160,7 @@ int main() {
     reference();
     suspended_chain();
     stopped_channel();
+    mod3_and_subword_io();
     std::printf("dma chcr stop: %d failed\n", failed);
     return failed ? 1 : 0;
 }

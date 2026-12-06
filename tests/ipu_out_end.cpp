@@ -380,6 +380,34 @@ void saved_while_waiting() {
     hw::write32(kDStat, kSis | (1u << kFromIpu) | (1u << 2));
 }
 
+// 9. #111 (Atelier Iris 2): fromIPU is started before IDEC, then immediately reconfigured (new MADR/QWC) right after
+// writing IDEC. IDEC must not drain synchronously inside the IPU_CMD write into the stale transfer.
+void idec_reconfigures_from_ipu() {
+    constexpr std::uint32_t kIdecIn = 0x001C0000u, kStale = 0x001D0000u, kReal = 0x001E0000u;
+    // One valid MPEG-2 intra macroblock (DC diff 0 + EOB for 4 Y and 2 C blocks) followed by zero padding and a start code.
+    static constexpr std::uint8_t kOneMb[16] = {0xCA, 0x52, 0x91, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xB7, 0, 0, 0, 0};
+    std::memcpy(ps2::g_ram + kIdecIn, kOneMb, sizeof kOneMb);
+    std::memset(ps2::g_ram + kStale, 0, 64 * 16);
+    std::memset(ps2::g_ram + kReal, 0, 64 * 16);
+    reset_ipu();
+    hw::write32(kDCtrl, kCtrlOff);
+    hw::write32(kD4Madr, kIdecIn);
+    hw::write32(kD4Qwc, 1);
+    hw::write32(kD4Chcr, kStart);
+    start_from_ipu(kStale, 64);
+    hw::write32(kIpuCmd, 0x10010000u);  // IDEC, QSC=1, RGB32
+    check(running(kD3Chcr), "IDEC with running fromIPU: channel stays running right after IPU_CMD");
+    check(zero(kStale, 64 * 16), "IDEC with running fromIPU: stale buffer untouched before delay");
+    // Reconfigure fromIPU to the real destination right after IDEC, before the first macroblock arrives.
+    start_from_ipu(kReal, 64);
+    advance(128);
+    check(!running(kD3Chcr) && hw::read32(kD3Qwc) == 0, "IDEC with running fromIPU: real transfer completes after delay");
+    check(zero(kStale, 64 * 16), "IDEC with running fromIPU: stale buffer remains empty");
+    check(!zero(kReal, 64 * 16), "IDEC with running fromIPU: real buffer received the decoded macroblock");
+    hw::write32(kDStat, 1u << kFromIpu);
+    hw::write32(kDCtrl, kCtrlLogo);
+}
+
 }  // namespace
 
 int main() {
@@ -396,6 +424,7 @@ int main() {
     control_off();
     spr_source();
     saved_while_waiting();
+    idec_reconfigures_from_ipu();
     std::printf("ipu fromIPU end and stall control: %d failed\n", failed);
     return failed ? 1 : 0;
 }

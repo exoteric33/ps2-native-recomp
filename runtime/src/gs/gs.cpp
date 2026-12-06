@@ -1076,16 +1076,81 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
     packed_one(reg, q);
 }
 
+// Fast path for the dominant 3-register PACKED vertex triplet (ST, RGBAQ, XYZF2/XYZ2 -> regs 0x412 / 0x512).
+// Keeps g_state (st, q, rgbaq, queue, count) and g_writes bit-identical to running packed_one() on each qword,
+// while eliminating per-qword register decode, switch dispatch, wrap checks, and rgbaq/st pack-then-unpack.
+template <bool Xyzf>
+[[gnu::always_inline]] static inline std::uint32_t packed_run_st_rgbaq_xyz(const std::uint8_t *data, std::uint32_t count) {
+    State &s = g_state;
+    const std::uint32_t triplets = count / 3u;
+    const std::uint8_t *p = data;
+    for (std::uint32_t t = 0; t < triplets; ++t, p += 48) {
+        Reg128 q0, q1, q2;
+        std::memcpy(&q0, p, 16);
+        std::memcpy(&q1, p + 16, 16);
+        std::memcpy(&q2, p + 32, 16);
+        // 0x2: ST + Q
+        const std::uint64_t st = q0.d[0];
+        const std::uint32_t qbits = q0.w[2];
+        s.st = st;
+        std::memcpy(&s.q, &qbits, 4);
+        // 0x1: RGBAQ
+        const std::uint8_t r = static_cast<std::uint8_t>(q1.w[0]);
+        const std::uint8_t g = static_cast<std::uint8_t>(q1.w[1]);
+        const std::uint8_t b = static_cast<std::uint8_t>(q1.w[2]);
+        const std::uint8_t a = static_cast<std::uint8_t>(q1.w[3]);
+        s.rgbaq = static_cast<std::uint64_t>(r) | (static_cast<std::uint64_t>(g) << 8) |
+                  (static_cast<std::uint64_t>(b) << 16) | (static_cast<std::uint64_t>(a) << 24) |
+                  (static_cast<std::uint64_t>(qbits) << 32);
+        // 0x4 (XYZF2) or 0x5 (XYZ2)
+        const bool adc = (q2.d[1] >> 47) & 1u;
+        ++g_writes[Xyzf ? (adc ? 0x0C : 0x04) : (adc ? 0x0D : 0x05)];
+        if (s.count >= 3) s.count = 2;
+        Vertex &v = s.queue[s.count++];
+        v.x = q2.w[0] & 0xFFFFu;
+        v.y = q2.w[1] & 0xFFFFu;
+        v.z = Xyzf ? ((q2.w[2] >> 4) & 0xFFFFFFu) : q2.w[2];
+        v.f = Xyzf ? static_cast<std::uint8_t>((q2.w[3] >> 4) & 0xFFu) : static_cast<std::uint8_t>(s.fog >> 56);
+        v.r = r;
+        v.g = g;
+        v.b = b;
+        v.a = a;
+        const std::uint32_t sbits = static_cast<std::uint32_t>(st), tbits = static_cast<std::uint32_t>(st >> 32);
+        std::memcpy(&v.q, &qbits, 4);
+        std::memcpy(&v.s, &sbits, 4);
+        std::memcpy(&v.t, &tbits, 4);
+        v.u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
+        v.v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
+        kick(!adc);
+    }
+    return triplets * 3u;
+}
+
 // `count` qwords of PACKED data in a row, the first for descriptor `reg` of `regs` (`nreg` of them): the same writes in the same order as
 // write_packed for each one, but one call for the run instead of one per qword. On the God of War ship (about 53,000 small triangles a
 // frame, nine qwords each) the calls, the trace check and the reloads around them took about 0.3 ms of the drawing thread a frame.
 void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64_t regs, std::uint32_t nreg, std::uint32_t reg) {
-    for (std::uint32_t k = 0; k < count; ++k) {
+    if (gsseq()) [[unlikely]] {
+        for (std::uint32_t k = 0; k < count; ++k) {
+            Reg128 q;
+            std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);
+            const std::uint32_t r = static_cast<std::uint32_t>(regs >> (reg * 4)) & 0xFu;
+            write_packed_generic(r, q);
+            if (++reg >= nreg) reg = 0;
+        }
+        return;
+    }
+    std::uint32_t k = 0;
+    if (nreg == 3 && reg == 0 && count >= 3) {
+        const std::uint32_t pat = static_cast<std::uint32_t>(regs) & 0xFFFu;
+        if (pat == 0x412u) k = packed_run_st_rgbaq_xyz<true>(data, count);
+        else if (pat == 0x512u) k = packed_run_st_rgbaq_xyz<false>(data, count);
+    }
+    for (; k < count; ++k) {
         Reg128 q;
         std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);
         const std::uint32_t r = static_cast<std::uint32_t>(regs >> (reg * 4)) & 0xFu;
-        if (gsseq()) [[unlikely]] write_packed_generic(r, q);
-        else packed_one(r, q);
+        packed_one(r, q);
         if (++reg >= nreg) reg = 0;
     }
 }

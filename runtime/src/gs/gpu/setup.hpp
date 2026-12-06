@@ -88,6 +88,7 @@ inline bool triangle_scalar(std::uint32_t *rec, int box[4], const Vertex *v, int
         return gx > 0.0f || (gx == 0.0f && gy > 0.0f);
     };
     rec[27] = (inclusive(x1, y1, x2, y2) ? 1u : 0u) | (inclusive(x2, y2, x0, y0) ? 2u : 0u) | (inclusive(x0, y0, x1, y1) ? 4u : 0u);
+    rec[11] = 0;
     for (int i = 0; i < 3; ++i) corner_attrs(rec, i, v[i], fst, iip ? nullptr : &v[2]);
     rec[24] = v[0].z;
     rec[25] = bits_of(static_cast<float>(static_cast<std::int64_t>(v[1].z) - static_cast<std::int64_t>(v[0].z)));

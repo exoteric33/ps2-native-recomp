@@ -3,6 +3,7 @@
 #include "thread.hpp"
 #include "switch_clock.hpp"
 #include "big_stack_thread.hpp"
+#include "stick_map.hpp"
 
 #include "ps2/system.hpp"
 
@@ -278,9 +279,13 @@ bool attach_gpu() {
 #endif  // !PS2_DEKO3D_RENDER
 }
 
-std::uint8_t axis(SDL_GameController *pad, SDL_GameControllerAxis a) {
-    const int v = SDL_GameControllerGetAxis(pad, a);
-    return static_cast<std::uint8_t>(std::clamp((v + 32768) >> 8, 0, 255));
+// A controller's stick, stretched from the pad's round gate to the console's square one (host/stick_map.hpp). An axis the keyboard
+// or the mouse already pushed (not 0x80) is left alone; the keyboard's own diagonal is shorter on purpose (push_stick).
+void stick(SDL_GameController *pad, SDL_GameControllerAxis ax, SDL_GameControllerAxis ay, std::uint8_t &x, std::uint8_t &y) {
+    std::uint8_t px, py;
+    stick_map::to_bytes(SDL_GameControllerGetAxis(pad, ax), SDL_GameControllerGetAxis(pad, ay), px, py);
+    if (x == 0x80) x = px;
+    if (y == 0x80) y = py;
 }
 
 void rumble(int port) {
@@ -843,15 +848,13 @@ void poll_port(int port) {
         };
         trigger(SDL_CONTROLLER_AXIS_TRIGGERLEFT, kL2, l2);
         trigger(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, kR2, r2);
-        if (lx == 0x80) lx = axis(pad, SDL_CONTROLLER_AXIS_LEFTX);
-        if (ly == 0x80) ly = axis(pad, SDL_CONTROLLER_AXIS_LEFTY);
-        if (rx == 0x80) rx = axis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
-        if (ry == 0x80) ry = axis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
+        stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
+        stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
         // The D-pad reaches SDL as a joystick hat, and a generic controller mapping does not always turn the hat into DPAD_* buttons -
         // on the Switch it did not, so the four directions never arrived in the log while Cross, Circle and Start did. Read the hat as
         // well; asking for both costs nothing and covers the pads where the mapping does work.
-        if (SDL_Joystick *stick = SDL_GameControllerGetJoystick(pad)) {
-            hat = SDL_JoystickGetHat(stick, 0);
+        if (SDL_Joystick *joy = SDL_GameControllerGetJoystick(pad)) {
+            hat = SDL_JoystickGetHat(joy, 0);
             if (hat & SDL_HAT_UP) pressed |= kUp;
             if (hat & SDL_HAT_DOWN) pressed |= kDown;
             if (hat & SDL_HAT_LEFT) pressed |= kLeft;
@@ -953,11 +956,12 @@ void menu_paint(bool show_again = true) {
     int w = 0, h = 0;
     window_pixels(w, h);
     if (g_menu.is_open()) {
+        g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
-        v.scale_locked = g_scale_locked;
+        v.scale_locked = false;
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
@@ -1138,15 +1142,12 @@ void menu_command(quickmenu::Command c, int step) {
         return;
     case Command::look: cycle_look(step); break;
     case Command::scale:
-        if (g_scale_locked) {
-            set_notice("The resolution is set by PS2_SCALE; remove it to choose here");
-            break;
-        }
-        g_scale_next = (g_scale_next - 1 + step + 4) % 4 + 1;
+        g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + 4) % 4 + 1;
+        ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_next));
         g_keys.scale = g_scale_next;
         rewrite_keys_file([](const std::string &t) { return keymap::with_scale(t, g_scale_next); }, "resolution");
-        set_notice("Resolution " + std::to_string(g_scale_next) + "x" + (g_scale_next == g_scale_now ? "" : ": used when the game starts the next time"));
-        std::fprintf(stderr, "[menu] resolution %dx for the next start (this run: %dx)\n", g_scale_next, g_scale_now);
+        set_notice("Resolution " + std::to_string(g_scale_next) + "x" + (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
+        std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
         break;
     case Command::sharp_2d:
         if (g_sharp_locked) {
@@ -1504,7 +1505,7 @@ void pace() {
         const double started = audio_seconds();
         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
         const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
-        const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60.0) * (1.0 + steer));
+        const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
         // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
         if (g_last && now < g_last + 2 * period) {
@@ -1539,7 +1540,7 @@ void pace() {
         return;
     }
     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
-    const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60);
+    const std::uint64_t period = ps2::g_options.pal ? frequency / 50 : frequency * 1001 / 60000;  // NTSC fields are 59.94 a second (system.cpp, frame_cycles)
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (g_last && now - g_last < period) {
         SDL_Delay(static_cast<Uint32>((period - (now - g_last)) * 1000 / frequency));
@@ -1590,6 +1591,11 @@ void show_speed() {
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0;
     const std::uint64_t now = SDL_GetPerformanceCounter();
+    const int cur_scale = static_cast<int>(ps2::video_scale());
+    if (cur_scale != g_scale_now) {
+        g_scale_now = g_scale_next = g_keys.scale = cur_scale;
+        rewrite_keys_file([cur_scale](const std::string &t) { return keymap::with_scale(t, cur_scale); }, "resolution");
+    }
     if (!start) {
         start = now;
         cpu_start = process_cpu_seconds();
@@ -1651,7 +1657,10 @@ struct WaitLog {
         frames = 0;
     }
 };
-WaitLog g_waits;
+WaitLog &waits() {  // made on first use, not when the program loads, so switches.txt can set PS2_PRESENT_LOG
+    static WaitLog log;
+    return log;
+}
 
 // PS2_FRAME_LOG=<file>: one line per emulated frame, to find what happens when a scene suddenly gets slow (docs/speed.md, the arena).
 // Columns: frame number, milliseconds since the previous frame, CPU milliseconds all the threads used meanwhile, milliseconds the emulation
@@ -1682,14 +1691,17 @@ struct FrameLog {
         if (ps2::frames_run() % 60 == 0) std::fflush(file);
     }
 };
-FrameLog g_frame_log;
+FrameLog &frame_log() {  // made on first use, so switches.txt can set PS2_FRAME_LOG
+    static FrameLog log;
+    return log;
+}
 
 void on_vblank() {
     show_speed();
     poll();
     present();
     pace();
-    if (g_frame_log.file) g_frame_log.frame(0.0, 0.0, queued_ms());
+    if (frame_log().file) frame_log().frame(0.0, 0.0, queued_ms());
     if (g_menu.is_open()) {  // the quick menu: this thread is the window's too, so it answers the window while the game waits
         const double since = audio_seconds();
         while (g_menu.is_open()) {
@@ -1777,7 +1789,10 @@ struct PushLog {
         path.clear();
     }
 };
-PushLog g_pushlog;
+PushLog &pushlog() {  // made on first use, so switches.txt can set PS2_AUDIO_PUSHLOG
+    static PushLog log;
+    return log;
+}
 
 struct Tone {
     int hz, ms;
@@ -1824,7 +1839,7 @@ void mix_beep(std::int16_t *samples, std::size_t frames) {
 // The sound chip's batches of 32 frames arrive here on the emulation thread.
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
     const double now = audio_seconds();
-    g_pushlog.add(0, static_cast<int>(frames), now);
+    pushlog().add(0, static_cast<int>(frames), now);
     g_pipe->push(samples, frames, now);
 }
 
@@ -1858,7 +1873,7 @@ void write_audio_dumps() {
 void note_audio() {
     static std::uint64_t seen = 0, last_report = 0;
     write_audio_dumps();
-    g_pushlog.add(1, 0, audio_seconds());
+    pushlog().add(1, 0, audio_seconds());
     const std::uint64_t dry = g_pipe->stats().dry;
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (dry > seen && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
@@ -1886,7 +1901,7 @@ void finish_audio() {
                          static_cast<double>(s.at_cap) / 48000.0, g_pipe->config().max_ratio);
         else
             std::fprintf(stderr, "[audio] stretching is off (PS2_AUDIO_STRETCH=0)\n");
-        g_pushlog.write();
+        pushlog().write();
         g_dump.close();
         g_heard.close();
     }
@@ -1934,7 +1949,8 @@ bool open_window(bool fullscreen) {
         ps2::os::set_env("PS2_PACE_FROM", g_keys_path);
     }
     g_scale_now = std::clamp(std::atoi(ps2::os::env("PS2_SCALE").c_str()), 1, 4);
-    g_scale_next = g_scale_locked ? g_scale_now : (g_keys.scale >= 1 ? g_keys.scale : g_scale_now);
+    g_scale_next = g_scale_now;
+    ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_now));
     // the 2D art filter the same way: PS2_SHARP_2D, else the 'sharp_2d' line of keys.ini, else sharp (gpu.cpp reads it at its start)
     g_sharp_locked = !ps2::os::env("PS2_SHARP_2D").empty();
     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
@@ -2116,7 +2132,7 @@ void watchdog() {
 #endif
 
 int run_window(const std::function<int()> &emulate) {
-    g_waits.on = std::getenv("PS2_PRESENT_LOG") != nullptr;  // again: on the Switch, launch.txt sets it after the program started
+    waits().on = std::getenv("PS2_PRESENT_LOG") != nullptr;  // again: on the Switch, launch.txt sets it after the program started
     ps2::init_graphics();
     g_gpu_present = attach_gpu();
     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
@@ -2151,12 +2167,12 @@ int run_window(const std::function<int()> &emulate) {
             last = now;
             last_cpu = cpu;
         }
-        if (g_frame_log.file)
-            g_frame_log.frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
-        if (g_waits.on) {
-            g_waits.post += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            g_waits.sound += WaitLog::ms(t1);
-            g_waits.emulation_frame();
+        if (frame_log().file)
+            frame_log().frame(std::chrono::duration<double, std::milli>(t1 - t0).count(), WaitLog::ms(t1), queued_ms());
+        if (waits().on) {
+            waits().post += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            waits().sound += WaitLog::ms(t1);
+            waits().emulation_frame();
         }
     };
     ps2::start_render_thread();
@@ -2191,13 +2207,13 @@ int run_window(const std::function<int()> &emulate) {
             } else {
                 poll();
             }
-            if (g_waits.on) {  // [waits]: how much of the window thread's second the loop's own overhead takes
-                g_waits.polled.store(g_waits.polled.load() + std::chrono::duration<double, std::milli>(WaitLog::Clock::now() - p0).count());
-                g_waits.polls.fetch_add(1, std::memory_order_relaxed);
+            if (waits().on) {  // [waits]: how much of the window thread's second the loop's own overhead takes
+                waits().polled.store(waits().polled.load() + std::chrono::duration<double, std::milli>(WaitLog::Clock::now() - p0).count());
+                waits().polls.fetch_add(1, std::memory_order_relaxed);
             }
         }
         window_stage("drawing the pictures of the emulation (render_pending)");
-        if (!g_waits.on) {
+        if (!waits().on) {
             if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) {
                 window_stage("waiting for the emulation to post work (wait_render_work)");
                 ps2::wait_render_work(4);
@@ -2211,8 +2227,8 @@ int run_window(const std::function<int()> &emulate) {
             window_stage("waiting for the emulation to post work (wait_render_work)");
             ps2::wait_render_work(4);
         }
-        g_waits.working.store(g_waits.working.load() + std::chrono::duration<double, std::milli>(t1 - t0).count());
-        if (idle) g_waits.idle.store(g_waits.idle.load() + WaitLog::ms(t1));
+        waits().working.store(waits().working.load() + std::chrono::duration<double, std::milli>(t1 - t0).count());
+        if (idle) waits().idle.store(waits().idle.load() + WaitLog::ms(t1));
     }
     emulation.join();
     ps2::flush_memory_card();

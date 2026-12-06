@@ -133,7 +133,10 @@ int main() {
     check(ps2::pace::parse("30") == 2 && ps2::pace::parse(" 30 flip ") == 2 && ps2::pace::parse("20") == 3 && ps2::pace::parse("15") == 4,
           "setting: 30, '30 flip', 20, 15");
     check(ps2::pace::parse("off") == 1 && ps2::pace::parse("60") == 1 && ps2::pace::parse("OFF") == 1, "setting: off and 60 turn it off");
-    check(!ps2::pace::parse("45") && !ps2::pace::parse("30 copy") && !ps2::pace::parse(""), "setting: 45, '30 copy' and nothing are not settings");
+    check(!ps2::pace::parse("45") && !ps2::pace::parse("30 swap") && !ps2::pace::parse(""), "setting: 45, '30 swap' and nothing are not settings");
+    check(ps2::pace::parse("30 copy") == 2 && ps2::pace::parse_setting("30 copy").sign == ps2::pace::Sign::copy &&
+              ps2::pace::parse_setting("30").sign == ps2::pace::Sign::flip && ps2::pace::parse_setting("30 flip").sign == ps2::pace::Sign::flip,
+          "setting: '30 copy' is 30 with the copy sign, '30' and '30 flip' the swap sign");
     check(ps2::pace::serial_of("games/hsx/disc/SLUS_205.92") == "SLUS-20592" && ps2::pace::serial_of("cdrom0:\\SLUS_205.92;1") == "SLUS-20592",
           "serial: SLUS_205.92 -> SLUS-20592");
     check(ps2::pace::serial_of("ps2run.elf").empty(), "serial: a name that is not one");

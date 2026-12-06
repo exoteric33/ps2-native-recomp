@@ -348,7 +348,7 @@ def main(argv=None):
     p_ver.add_argument('iso', help='Path to original disc image (.iso, .bin, .cue, .cso, .chd)')
     p_ver.add_argument('out_dir', help='Path to extracted virtual disc folder')
 
-    p_bnd = sub.add_parser('bundle', help='Build a self-contained Single-File Executable (PS2PACK1) for Linux, Windows, or both')
+    p_bnd = sub.add_parser('bundle', help='Build a self-contained Single-File Executable (PS2PACK2, compressed) for Linux, Windows, or both')
     p_bnd.add_argument('--game', default=None, help='Short game name (e.g. mhdos, norrath) to auto-resolve disc_files, translations, and per-OS binaries/caches')
     p_bnd.add_argument('--os', default='auto', choices=['auto', 'linux', 'windows', 'all'], help='Target OS when using --game (linux, windows, or all)')
     p_bnd.add_argument('--binary', default=None, help='Explicit path to compiled ps2run or ps2run.exe binary')
@@ -359,6 +359,7 @@ def main(argv=None):
     p_bnd.add_argument('--ee-live', default=None, help='Optional ee-live folder containing pre-compiled overlay libraries')
     p_bnd.add_argument('--vu1-live', default=None, help='Optional vu1-live folder containing pre-compiled VU1 libraries')
     p_bnd.add_argument('--game-id', default=None, help='Optional short game identifier (default: --game or disc_id from disc_info.json)')
+    p_bnd.add_argument('--store', action='store_true', help='Keep the disc data uncompressed (the PS2PACK1 format of before; bigger, for comparisons)')
 
     args = parser.parse_args(argv)
     if args.cmd == 'inspect':
@@ -387,6 +388,7 @@ def main(argv=None):
             ee_live_dir=args.ee_live,
             vu1_live_dir=args.vu1_live,
             game_id=args.game_id,
+            store=args.store,
         )
 
 

@@ -436,38 +436,20 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     return flush(r);
 }
 
-#if defined(__aarch64__)
-// A NaN or an infinity among the operands always gives a NaN or an infinity in the product and in the sum (IEEE: inf * x is inf or NaN,
-// inf + x is inf or NaN), so only the results need the check for them; the operands do not.
-PS2_VU4 u32x4 nonfinite(u32x4 x) { return (u32x4)((x & 0x7F800000u) == 0x7F800000u); }
-PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)flush(a), (float32x4_t)flush(b));
-    bad |= nonfinite(r);
-    return flush(r);
+// An operand the recompiler knows to be flushed already (K: a result of the unit's own arithmetic, which never holds a denormal;
+// recomp::vu0_known_flushed in recomp/r5900.hpp) skips flush(). PS2_VU4_CHECK_KNOWN: a build that tests every such claim and reports one
+// that is wrong.
+#if defined(PS2_VU4_CHECK_KNOWN)
+void known_flush_miss(u32x4 x);
+#endif
+// `m`: the lanes the claim is about (the instruction's dest; the rest of the result is thrown away).
+template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
+#if defined(PS2_VU4_CHECK_KNOWN)
+    if (K && __builtin_reduce_or((u32x4)(flush(x) != x) & m)) known_flush_miss(x);
+#endif
+    return K ? x : flush(x);
 }
-PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)flush(a), (float32x4_t)flush(b));
-    bad |= nonfinite(r);
-    return flush(r);
-}
-PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 r = (u32x4)vmulq_f32((float32x4_t)flush(a), (float32x4_t)flush(b));
-    bad |= nonfinite(r);
-    return flush(r);
-}
-PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)flush(a), (float32x4_t)flush(b)));
-    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)flush(acc), (float32x4_t)p);
-    bad |= nonfinite(p) | nonfinite(r);
-    return flush(r);
-}
-PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)flush(a), (float32x4_t)flush(b)));
-    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)flush(acc), (float32x4_t)p);
-    bad |= nonfinite(p) | nonfinite(r);
-    return flush(r);
-}
-#else
+
 PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b), bad); }
 PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b) ^ 0x80000000u, bad); }
 PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { return mul_flushed(flush(a), flush(b), bad); }
@@ -479,7 +461,19 @@ PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
     const u32x4 product = mul(a, b, bad);
     return add_flushed(flush(acc), product ^ 0x80000000u, bad);
 }
-#endif
+
+// The same with the K arguments (KS, KT: the operands; KA: the accumulator). With all of them false these are the ones above.
+template <bool KS, bool KT> PS2_VU4 u32x4 add_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return add_flushed(fl<KS>(a, m), fl<KT>(b, m), bad); }
+template <bool KS, bool KT> PS2_VU4 u32x4 sub_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return add_flushed(fl<KS>(a, m), fl<KT>(b, m) ^ 0x80000000u, bad); }
+template <bool KS, bool KT> PS2_VU4 u32x4 mul_k(u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) { return mul_flushed(fl<KS>(a, m), fl<KT>(b, m), bad); }
+template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 madd_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) {
+    const u32x4 product = mul_k<KS, KT>(a, b, bad, m);
+    return add_flushed(fl<KA>(acc, m), product, bad);
+}
+template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad, u32x4 m) {
+    const u32x4 product = mul_k<KS, KT>(a, b, bad, m);
+    return add_flushed(fl<KA>(acc, m), product ^ 0x80000000u, bad);
+}
 
 // fp::order_key, fp::vu_max and fp::vu_min.
 PS2_VU4 s32x4 order(u32x4 x) {
@@ -555,54 +549,54 @@ PS2_VU4 void keep(Vu0Regs &v, unsigned dest, unsigned fd, u32x4 r) {
 }
 
 #define PS2_VU4_FD(name, expr) \
-    template <bool F> PS2_VU4 void name##4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { \
+    template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4; \
         const u32x4 r = expr; \
         v4::put<F>(v, dest, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_COLD { name(v, dest, fd, fs, ft); }); \
     } \
-    template <bool F> PS2_VU4 void name##bc4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t bc) { \
+    template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##bc4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t bc) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v4::splat(bc); \
         const u32x4 r = expr; \
         v4::put<F>(v, dest, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_COLD { name##bc(v, dest, fd, fs, bc); }); \
     }
 #define PS2_VU4_ACC(name, expr) \
-    template <bool F> PS2_VU4 void name##a4(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { \
+    template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##a4(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4; \
         const u32x4 r = expr; \
         v4::put<F>(v, dest, v.acc, true, r, bad, [&]() PS2_VU4_COLD { name##a(v, dest, fs, ft); }); \
     } \
-    template <bool F> PS2_VU4 void name##abc4(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t bc) { \
+    template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##abc4(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t bc) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v4::splat(bc); \
         const u32x4 r = expr; \
         v4::put<F>(v, dest, v.acc, true, r, bad, [&]() PS2_VU4_COLD { name##abc(v, dest, fs, bc); }); \
     }
-PS2_VU4_FD(add, v4::add(s, t, bad))
-PS2_VU4_FD(sub, v4::sub(s, t, bad))
-PS2_VU4_FD(mul, v4::mul(s, t, bad))
-PS2_VU4_FD(madd, v4::madd(v.acc.uw4, s, t, bad))
-PS2_VU4_FD(msub, v4::msub(v.acc.uw4, s, t, bad))
-PS2_VU4_ACC(add, v4::add(s, t, bad))
-PS2_VU4_ACC(sub, v4::sub(s, t, bad))
-PS2_VU4_ACC(mul, v4::mul(s, t, bad))
-PS2_VU4_ACC(madd, v4::madd(v.acc.uw4, s, t, bad))
-PS2_VU4_ACC(msub, v4::msub(v.acc.uw4, s, t, bad))
+PS2_VU4_FD(add, (v4::add_k<KS, KT>(s, t, bad, v4::lanes(dest))))
+PS2_VU4_FD(sub, (v4::sub_k<KS, KT>(s, t, bad, v4::lanes(dest))))
+PS2_VU4_FD(mul, (v4::mul_k<KS, KT>(s, t, bad, v4::lanes(dest))))
+PS2_VU4_FD(madd, (v4::madd_k<KA, KS, KT>(v.acc.uw4, s, t, bad, v4::lanes(dest))))
+PS2_VU4_FD(msub, (v4::msub_k<KA, KS, KT>(v.acc.uw4, s, t, bad, v4::lanes(dest))))
+PS2_VU4_ACC(add, (v4::add_k<KS, KT>(s, t, bad, v4::lanes(dest))))
+PS2_VU4_ACC(sub, (v4::sub_k<KS, KT>(s, t, bad, v4::lanes(dest))))
+PS2_VU4_ACC(mul, (v4::mul_k<KS, KT>(s, t, bad, v4::lanes(dest))))
+PS2_VU4_ACC(madd, (v4::madd_k<KA, KS, KT>(v.acc.uw4, s, t, bad, v4::lanes(dest))))
+PS2_VU4_ACC(msub, (v4::msub_k<KA, KS, KT>(v.acc.uw4, s, t, bad, v4::lanes(dest))))
 #undef PS2_VU4_FD
 #undef PS2_VU4_ACC
 
-template <bool F> PS2_VU4 void opmula4(Vu0Regs &v, unsigned fs, unsigned ft) {
+template <bool F, bool KS = false, bool KT = false> PS2_VU4 void opmula4(Vu0Regs &v, unsigned fs, unsigned ft) {
     u32x4 bad{};
     const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4;
-    const u32x4 r = v4::mul(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3), bad);
+    const u32x4 r = v4::mul_k<KS, KT>(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3), bad, v4::lanes(14u));
     v4::put<F>(v, 14u, v.acc, true, r, bad, [&]() PS2_VU4_COLD { opmula(v, fs, ft); });
 }
-template <bool F> PS2_VU4 void opmsub4(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
+template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void opmsub4(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
     u32x4 bad{};
     const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4;
-    const u32x4 r = v4::msub(v.acc.uw4, __builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3), bad);
+    const u32x4 r = v4::msub_k<KA, KS, KT>(v.acc.uw4, __builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3), bad, v4::lanes(14u));
     v4::put<F>(v, 14u, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_COLD { opmsub(v, fd, fs, ft); });
 }
 

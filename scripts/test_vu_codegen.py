@@ -481,7 +481,7 @@ int main(int argc, char **argv) {
     const fs::path out = argv[1];
     std::ofstream native(out / "native.cpp");
     native << "#include <stdexcept>\n#include <chrono>\n#include <cstdio>\n#include <cstdlib>\n#include \"cases.h\"\n"
-              "namespace ps2::vu { void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } }\n"
+              "namespace ps2::vu { std::uint32_t entry() { return 0; } void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
               "using namespace ps2; using namespace ps2::vuops;\n";
     constexpr std::uint32_t nop = 0x8000033C, unop = 0x000002FF, end = 0x40000000;
     const auto addi = [](unsigned it, unsigned is, unsigned imm) { return (8u << 25) | (it << 16) | (is << 11) | imm; };
@@ -520,10 +520,36 @@ int main(int argc, char **argv) {
             put(8, (0x16u << 25) | (2u << 16));
         }
         std::string name;
-        native << generate(p, name);
+        const std::string text = generate(p, name);
+        if (text.find("steps") != std::string::npos) { std::fprintf(stderr, "regression %d has no loop but counts steps\n", test); return 1; }
+        native << text;
         std::vector<std::uint8_t> wasm;
         if (!ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm)) return 1;
         std::ofstream(out / std::format("{}.wasm", test), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
+    }
+
+    // #177: VU1 programs that never reach an E bit (IADDIU vi1, vi1, 1 and B back to it), one cleaning its float results at once and
+    // one with enough float arithmetic in the loop for the late clean-up (a body function, `_b`). Compiled, they must give up with the
+    // interpreter's line, with vi1 in the register file (1000192 rounds: the count is looked at every 256), and come back without
+    // it, after 256 rounds, when the runner stops (the window was closed).
+    const auto addf = [](unsigned fd, unsigned fs, unsigned ft) { return (15u << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x28u; };
+    for (const bool body : {false, true}) {
+        Program p{950u + body, 0, std::vector<std::uint8_t>(16384)};
+        const auto put = [&](unsigned pc, std::uint32_t lo, std::uint32_t hi = unop) {
+            std::memcpy(p.code.data() + pc, &lo, 4);
+            std::memcpy(p.code.data() + pc + 4, &hi, 4);
+        };
+        const unsigned n = body ? 5 : 0;
+        put(0, addi(1, 1, 1), body ? addf(6, 6, 1) : unop);
+        for (unsigned k = 1; k < n; ++k) put(k * 8, nop, addf(6, 6, 1));
+        const unsigned at = std::max(n, 1u) * 8;
+        put(at, branch(0x20, 0, 0, at, 0));
+        put(at + 8, nop);
+        std::string name;
+        const std::string text = generate(p, name);
+        if (text.find("vu::g_stop->load(") == std::string::npos || text.find("vu::give_up(1, ") == std::string::npos) { std::fprintf(stderr, "the loop of program %u does not count its rounds\n", 950u + body); return 1; }
+        if (body != (text.find(name + "_b(") != std::string::npos)) { std::fprintf(stderr, "program %u: the late clean-up is %s\n", 950u + body, body ? "missing" : "there"); return 1; }
+        native << text;
     }
 
     // A branch with a branch in its delay slot is left to the interpreter (upstream c243416): at the entry the program is not
@@ -546,7 +572,7 @@ int main(int argc, char **argv) {
         if (ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm) == at_entry) { std::fprintf(stderr, "Wasm translation of a double branch %s\n", at_entry ? "worked at the entry" : "failed further in"); return 1; }
         std::string name;
         const std::string text = generate(p, name);
-        if (text.find(std::format("vhop(hop, {}u)", at)) == std::string::npos && text.find(std::format("vu::interpret(1, {}u)", at)) == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at); return 1; }
+        if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at); return 1; }
     }
 
     // The pipeline stall cases: compiled here, run by the interpreter harness, the native main and node.
@@ -740,6 +766,13 @@ static void bench() {
         native << (test >= 6 ? "if (r.tpc != 8) return 1;\n" : test == 4 ? "if (r.mac != 0xF0 || r.status != 0x82) return 1;\n" : "if (r.vi[2] != 2) return 1;\n");
         native << "}\n";
     }
+    for (unsigned key : {950u, 951u}) {
+        native << std::format("{{ Vu0Regs r{{}}; std::uint8_t mem[16384]{{}}; r.tpc = 0x1230; vu::g_stop_flag = false; vu1_{:016X}(r, mem);\n", key);
+        native << std::format("if (r.vi[1] != 0x4300 || r.tpc != 0x1230) {{ std::printf(\"program {} did not give up after 1000192 rounds: vi1 %04X tpc %04X\\n\", r.vi[1], r.tpc); return 1; }}\n", key);
+        native << std::format("r = Vu0Regs{{}}; vu::g_stop_flag = true; vu1_{:016X}(r, mem); vu::g_stop_flag = false;\n", key);
+        native << std::format("if (r.vi[1] != 256) {{ std::printf(\"program {} did not stop with the runner after 256 rounds: vi1 %04X\\n\", r.vi[1]); return 1; }} }}\n", key);
+    }
+    native << "std::puts(\"2 native VU runaway programs gave up\");\n";
     native << "std::puts(\"8 native VU regressions passed\"); }\n";
     std::ofstream offsets(out / "offsets.json");
     offsets << std::format("{{\"vi\":{},\"vf\":{},\"clip\":{},\"mac\":{},\"status\":{},\"tpc\":{},\"fl_t\":{},\"fl_ch\":{},\"fl_clip_ts\":{},\"fl_clip_v\":{}}}", offsetof(ps2::Vu0Regs, vi), offsetof(ps2::Vu0Regs, vf), offsetof(ps2::Vu0Regs, clip), offsetof(ps2::Vu0Regs, mac), offsetof(ps2::Vu0Regs, status), offsetof(ps2::Vu0Regs, tpc),
@@ -996,7 +1029,14 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
             except subprocess.CalledProcessError as e:
                 sys.exit(e.stderr or str(e))
     for name in variants:
-        run(str(tmp / name))
+        done = subprocess.run([str(tmp / name)], cwd=ROOT, capture_output=True, text=True)
+        sys.stdout.write(done.stdout)
+        sys.stderr.write(done.stderr)
+        if done.returncode:
+            sys.exit(f'{name} failed')
+        said = done.stderr.splitlines().count('[vu1] program at 0x0000 did not end')
+        if said != 2:
+            sys.exit(f'{name}: the runaway VU1 programs said "did not end" {said} times, want 2')
     for _ in range(5 if os.environ.get('VU_BENCH') else 0):
         for name in variants:
             print(f'{name:20}', end=' ', flush=True)

@@ -1,10 +1,14 @@
+#include "interp.hpp"
+
 #include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
+#include "dispatch_cache.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <set>
@@ -47,7 +51,12 @@ std::deque<ModuleInfo> g_modules;
 std::deque<int> g_ranks;
 // The soft checks of each module, in step with g_modules (empty for a module that has none).
 std::deque<SoftIndex> g_soft;
+// What each module is, in step with g_modules: a module of the build or of a live library (kModule), or a view of one that ee_live.cpp made
+// when the memory holds the same code under another image name (kViewCovers, kViewPartial; ee_live.hpp, add_view_module).
+enum ModuleKind : std::uint8_t { kModule, kViewCovers, kViewPartial };
+std::deque<std::uint8_t> g_kinds;
 int g_max_rank = 0;
+std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while the game runs
 std::uint32_t g_module_span = 0;
 std::vector<Instance> g_instances;
 
@@ -146,7 +155,10 @@ const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
         if (const std::uint32_t magic = ld32(at); magic == kModuleMagic || magic == kXffMagic) {
             for (const ModuleInfo &m : g_modules)
                 if (pc - at < m.size && loaded_at(m, at)) {
-                    return add_instance(at, &m, 0);
+                    // The same answer as the loops above give a module that is an instance already: it stays registered either way, and
+                    // with needs_entry it serves pc only when it has that entry (a pc inside a function it translated is not an entry).
+                    const Instance *added = add_instance(at, &m, 0);
+                    return !needs_entry || module_entry(*added, pc, unit) ? added : nullptr;
                 }
             // A stray "xff2" word (a string, data) is not a header: look further back
             if (magic == kModuleMagic) return nullptr;
@@ -187,11 +199,24 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
     for (const UnitInfo &u : g_units) g_index[(u.base - g_origin) / g_unit_size] = &u;
 }
 
+// The units serve the boot program's code without looking at memory. A program the game starts with LoadExecPS2 or ExecPS2 usually sits
+// at the same addresses, and the boot program's code would run in its place: kernel.cpp switches them off then, and on again when the
+// boot program itself runs again. Off, no pc has a unit, and modules, live translation or the interpreter serve it.
+void set_program_units(bool on) {
+    static std::vector<const UnitInfo *> parked;
+    if (!on && !g_index.empty()) parked.swap(g_index), g_index.clear();
+    else if (on && g_index.empty() && !parked.empty()) g_index.swap(parked);
+}
+
+bool program_units_on() { return !g_index.empty() || g_units.empty(); }
+
 void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_modules.assign(modules, modules + count);
     g_ranks.assign(count, 0);
     g_soft.assign(count, SoftIndex{});
+    g_kinds.assign(count, kModule);
     g_max_rank = 0;
+    ++g_epoch;
     g_instances.clear();
     g_module_span = 0;
     for (std::uint32_t k = 0; k < count; ++k) g_module_span = std::max(g_module_span, modules[k].size);
@@ -199,37 +224,78 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
 
 void add_modules(const ModuleInfo *modules, std::uint32_t count) { add_modules_ranked(modules, count, 0); }
 
+void invalidate_window_instances() { g_instances.clear(); }
+
 void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft) {
     for (std::uint32_t k = 0; k < count; ++k) {
         g_modules.push_back(modules[k]);
         g_ranks.push_back(rank);
+        g_kinds.push_back(kModule);
         SoftIndex &index = g_soft.emplace_back();
         if (soft && soft[k].words)
             for (std::uint32_t at = 0; at + 2 <= soft[k].count && at + 2 + 2 * soft[k].words[at + 1] <= soft[k].count; at += 2 + 2 * soft[k].words[at + 1])
                 index.groups.emplace(soft[k].words[at], soft[k].words + at);
         g_module_span = std::max(g_module_span, modules[k].size);
     }
+    ++g_epoch;
     // A module of a better rank than the ones in use must be looked at first: the instances made so far are made again when they are
     // needed (they are only a cache of which modules are in place; a function that is running goes on in the code it started in).
     if (rank > g_max_rank) g_max_rank = rank;
     if (rank > 0) g_instances.clear();
 }
 
+void add_view_module(const ModuleInfo &view, int rank, bool covers) {
+    g_modules.push_back(view);
+    g_ranks.push_back(rank);
+    g_kinds.push_back(covers ? kViewCovers : kViewPartial);
+    g_soft.emplace_back();
+    g_module_span = std::max(g_module_span, view.size);
+    ++g_epoch;
+    if (rank > g_max_rank) g_max_rank = rank;
+    if (rank > 0) g_instances.clear();
+}
+
+std::vector<CoveringModule> modules_covering(std::uint32_t pc) {
+    std::vector<CoveringModule> out;
+    for (std::size_t k = 0; k < g_modules.size(); ++k)
+        if (g_kinds[k] == kModule && g_modules[k].fixed_base && pc - g_modules[k].fixed_base < g_modules[k].size) out.push_back({&g_modules[k], g_ranks[k]});
+    return out;
+}
+
+bool window_reused(std::uint32_t base, std::uint32_t size) {
+    for (std::size_t k = 0; k < g_modules.size(); ++k) {
+        const ModuleInfo &m = g_modules[k];
+        if (g_kinds[k] == kViewCovers && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base)) return true;
+    }
+    return false;
+}
+
+bool module_in_place(const ModuleInfo &m) { return m.fixed_base && loaded_at(m, m.fixed_base); }
+
 bool window_module_in_place(std::uint32_t pc) { return instance_for(pc) != nullptr; }
+
+int serving_rank(std::uint32_t pc) {
+    if (const Instance *i = instance_for(pc, true)) return i->rank;
+    return -1;
+}
 
 bool window_covered(std::uint32_t base, std::uint32_t size) {
     // A module that holds the range, whatever base it begins at (windows are steps of 16 KiB in one area, and a window inside a
     // translated one holds the same code).
-    for (const ModuleInfo &m : g_modules)
-        if (m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base)) return true;
+    // A view that serves only part of its module (ee_live.cpp, add_view_module) does not count: the window still wants a translation of its own.
+    for (std::size_t k = 0; k < g_modules.size(); ++k) {
+        const ModuleInfo &m = g_modules[k];
+        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base)) return true;
+    }
     return false;
 }
 
 std::string module_report(std::uint32_t pc) {
     std::size_t covering = 0, changed = 0;
     std::string example;
-    for (const ModuleInfo &m : g_modules) {
-        if (!m.fixed_base || pc - m.fixed_base >= m.size) continue;
+    for (std::size_t i = 0; i < g_modules.size(); ++i) {
+        const ModuleInfo &m = g_modules[i];
+        if (g_kinds[i] != kModule || !m.fixed_base || pc - m.fixed_base >= m.size) continue;   // views are said by ee_live.cpp itself
         ++covering;
         std::uint32_t bad = 0, first = 0;
         for (std::uint32_t k = 0; k < m.check_count; ++k)
@@ -252,10 +318,73 @@ bool has_code(std::uint32_t pc) {
     return instance_for(pc, true) != nullptr;
 }
 
+// ---------------------------------------------------------------------------------------------------------------- the interpreter (interp.cpp)
+
+namespace {
+
+// PS2_INTERP_RANGE=lo,hi (hex) or "all". A plain struct the dispatcher tests directly, filled by read_dispatch_switches() at the start
+// of main(): a constructor would read the environment when the program loads, before main() puts switches.txt in.
+struct InterpRange {
+    bool on = false;
+    std::uint32_t lo = 0, hi = 0;
+};
+InterpRange g_forced;
+
+}
+
+void read_dispatch_switches() {
+#ifndef __EMSCRIPTEN__
+    InterpRange r;
+    if (const char *s = std::getenv("PS2_INTERP_RANGE"); s && *s) {
+        if (std::string(s) == "all") r = {true, 0, 0xFFFFFFFFu};
+        else if (std::sscanf(s, "%x,%x", &r.lo, &r.hi) == 2) r.on = true;
+    }
+    if (r.on && !(g_forced.on && g_forced.lo == r.lo && g_forced.hi == r.hi))
+        std::fprintf(stderr, "[interp] code entered in 0x%08X..0x%08X runs in the interpreter\n", r.lo, r.hi);
+    g_forced = r;
+#endif
+}
+
+bool interp_forced_any() { return g_forced.on; }
+bool interp_forced(std::uint32_t pc) { return g_forced.on && pc - g_forced.lo < g_forced.hi - g_forced.lo; }
+
+std::uint32_t modules_epoch() { return g_epoch; }
+
+bool code_translated(std::uint32_t pc) { return !interp_forced(pc) && has_code(pc); }
+
+bool same_image(std::uint32_t from, std::uint32_t target) {
+    const std::uint32_t end = g_origin + static_cast<std::uint32_t>(g_index.size()) * g_unit_size;
+    const bool a = from - g_origin < end - g_origin, b = target - g_origin < end - g_origin;
+    if (a || b) return a && b;
+    return (from > target ? from - target : target - from) < 0x400000u;
+}
+
+void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
+    if (depth >= kMaxDepth) {
+        c.pc = target;
+        return;
+    }
+    if (!interp_forced(target) && !(target & kUnwind)) {
+        const UnitInfo *u = unit_for(target);
+        if (const std::uint16_t id = u ? u->entries[(target - u->base) >> 2] : 0) [[clang::musttail]] return u->function(c, id, depth);
+        if (const Instance *m = instance_for(target, true)) {
+            const UnitInfo *mu = nullptr;
+            const std::uint16_t entry = module_entry(*m, target, mu);
+            c.base = m->base;
+            [[clang::musttail]] return mu->function(c, entry, depth);
+        }
+        // nothing translated: the dispatcher's own miss path
+        c.pc = target;
+        [[clang::musttail]] return dispatch(c, 0u, depth);
+    }
+    [[clang::musttail]] return interpret_from(c, target, depth);
+}
+
 void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
     if (pc == kHandlerReturn || pc == kIdle) return;
+    if (g_forced.on && interp_forced(pc)) [[clang::musttail]] return interpret(c, 0u, depth);
     const UnitInfo *u = unit_for(pc);
     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;
     if (!id) {
@@ -265,8 +394,12 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
                 const UnitInfo *mu = nullptr;
                 const std::uint16_t entry = module_entry(*m, pc, mu);
                 c.base = base;
-                mu->function(c, entry, depth);
-                return;
+                // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
+                // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
+                // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,
+                // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp). module_entry() takes mu by reference, so the compiler
+                // did not make this a tail call by itself.
+                [[clang::musttail]] return mu->function(c, entry, depth);
             }
             // Code the build does not have: translate it now, while the game waits, and look again (ee_live.cpp, docs/ee-live.md).
             if (translated || !ee::live::translate_missing(pc)) break;
@@ -281,7 +414,8 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
         c.pc = pc | kUnwind;
         return;
     }
-    u->function(c, id, depth);
+    // A tail call in every build (an optimised one made it one by itself, a debug build would not)
+    [[clang::musttail]] return u->function(c, id, depth);
 }
 
 #ifndef PS2_PIN
@@ -291,7 +425,7 @@ void enter(Cpu &c) { dispatch(c, 0, 0); }
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth) {
     c.pc = target;
     if (depth >= kMaxDepth) return;
-    dispatch(c, 0, depth);
+    [[clang::musttail]] return dispatch(c, 0, depth);
 }
 
 void bad_entry(Cpu &c, std::uint32_t unit_base) {

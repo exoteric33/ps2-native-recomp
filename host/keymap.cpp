@@ -294,7 +294,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
-            else bad("pace is 30, 20, 15, 60 or off, ignored");
+            else bad("pace is 30, 20, 15, 60 or off (30 copy for a game with one shown buffer), ignored");
             continue;
         }
         if (name == "mousespeed") {
@@ -396,7 +396,8 @@ std::string default_file_text() {
         "# sharp_2d = sharp\n"
         "\n# The picture pace, for a game that runs too fast because it moves on once per picture: 30 holds it to one new picture every\n"
         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
-        "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line.\n"
+        "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line. When the log's last [pace] line says the game\n"
+        "# copies its pictures into one buffer, write 'copy' after the number (pace = 30 copy).\n"
         "# pace = 30\n";
     return t;
 }

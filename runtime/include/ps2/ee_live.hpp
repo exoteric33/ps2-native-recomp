@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <span>
+#include <vector>
 
 namespace ps2::ee::live {
 
@@ -28,6 +29,14 @@ bool active();
 // looks again); false when that is not possible (nothing is changed; the reason is in the log).
 bool translate_missing(std::uint32_t pc);
 
+// The game started another program (LoadExecPS2 or ExecPS2): from now on "the program" whose segments, code windows
+// and analysis the translation uses is `elf` (empty: code put in memory by the game, nothing known of it). `name` is the module name the
+// build gives that program (port.sh: prog_<file name>), under which entry points of it go to entries.txt; empty for the boot program.
+// Emulation thread only.
+void program_changed(std::span<const std::uint8_t> elf, const std::string &name);
+// The boot program runs again (it started itself, or a state saved in it was loaded): the program is the one start() was given.
+void boot_program_runs();
+
 // Called by the emulation thread at every frame boundary (the vertical blank), after the frame's own work. It watches the code windows
 // (a few memory areas the game fills with different code as it goes); when the content of one has stopped changing and nothing
 // translated serves it, it starts translating that window on a thread of its own, so that the pause of translate_missing shrinks to
@@ -38,6 +47,11 @@ void frame_tick();
 }  // namespace ps2::ee::live
 
 namespace ps2 {
+
+// The translation of the boot program (its units) serves its addresses only while it runs: off while a program it started runs
+// (runtime/src/dispatch.cpp). program_units_on() says which.
+void set_program_units(bool on);
+bool program_units_on();
 
 // Is there a translated module in place for the code that sits in the window at `base` over its first `size` bytes? A question only
 // (runtime/src/dispatch.cpp): nothing is added or dropped and the spot-check cursor stays where it is, so asking does not change what
@@ -61,5 +75,26 @@ struct SoftChecks {
     std::uint32_t count = 0;
 };
 void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft = nullptr);
+
+// The rank of the module that serves pc as an entry (the one dispatch() would run), or -1 when none does. For tests and the log.
+int serving_rank(std::uint32_t pc);
+
+// Reuse of a translation for the same code under another image name (runtime/src/ee_live.cpp).
+//
+// The fixed base modules that cover pc, oldest first: those of the build and of live libraries, not the views made from them.
+struct CoveringModule {
+    const ModuleInfo *module;
+    int rank;
+};
+std::vector<CoveringModule> modules_covering(std::uint32_t pc);
+// Adds a view of a module: the same translated code (the same unit functions), but only the entries whose code is word for word what
+// memory holds now, and as check words only the words that code runs. The arrays `view` points at must stay alive for good. `covers`:
+// the view serves (nearly) all its module did, so window_covered() counts it and the window needs no translation of its own; a view that
+// serves only some functions does not count.
+void add_view_module(const ModuleInfo &view, int rank, bool covers);
+// Is a view that covers its module (add_view_module with `covers`) in place for the window at `base` over its first `size` bytes?
+bool window_reused(std::uint32_t base, std::uint32_t size);
+// Are all check words of the fixed base module m (a module or a view) what memory holds now? A question only, like window_covered().
+bool module_in_place(const ModuleInfo &m);
 
 }  // namespace ps2

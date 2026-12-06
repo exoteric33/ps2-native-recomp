@@ -86,7 +86,7 @@ both next to the `.nro`. Without `launch.txt` the `.nro` looks for a boot progra
 
 ## How far it is
 
-Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 46
+Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 61
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. 54 of the 55 programs of a free PS2 test suite print exactly what a
@@ -121,8 +121,7 @@ in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [Ho
 
 Not promises, just where this can go:
 
-- **An in-game menu** for resolution, picture look and 16:9.
-- **A folder you can move:** the game program and your disc image together, to take to another PC.
+- **More in the quick menu (F1):** resolution, picture look and 16:9.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
 - **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
@@ -136,7 +135,7 @@ translated cache is complete or correct; the offline build and cache validation 
 
 ## What runs
 
-Tried with real discs (mine are US releases), as far as each was played; known problems are named in the row:
+Tried with real discs (mine are mostly US releases), as far as each was played; known problems are named in the row:
 
 | Game | How far | Tested by |
 |---|---|---|
@@ -147,6 +146,7 @@ Tried with real discs (mine are US releases), as far as each was played; known p
 | Silent Hill 2 | plays well, not played through yet: the opening at the rest stop and about 20 minutes of play from there but works fine| me |
 | Shadow of the Colossus | plays well, not played through yet: played like 30 minutes that went very well | me |
 | Grand Theft Auto III | plays well, not played through yet: from power-on through the first mission, and the game's own save and load work, also in 16:9 | Chewing_Character, me |
+| Grand Theft Auto: Vice City | plays, not played through yet: from power-on through the opening film, the first streets and the first mission ("An Old Friend") | me |
 | The Super Dimension Fortress Macross | plays well, not played through yet: menus and gameplay at about 60 fps (Windows 11, a laptop with Intel graphics, a game controller; [#3](https://github.com/exoteric33/ps2-native-recomp/issues/3)) | omegakatana92 |
 | The King of Fighters XI | plays well, not played through yet: works perfectly | TsimpleD (Reddit) |
 | God Hand | plays well, not played through yet: as far as the casino hub, no problems so far | theraineydaze (Reddit) |
@@ -168,7 +168,7 @@ Tried with real discs (mine are US releases), as far as each was played; known p
 | Gundam vs. Zeta Gundam | plays, not played through yet: menus at full speed, a fight at 45 to 55 fps, a short pause the first time a new part loads ([#2](https://github.com/exoteric33/ps2-native-recomp/issues/2)) | omegakatana92, me |
 | Kidou Senshi Gundam: Ichinen Sensou (Japan) | plays, not played through yet: from power-on through the logos, the opening film and the title into the first mission; it needs a memory card in slot 1 ([#61](https://github.com/exoteric33/ps2-native-recomp/issues/61)) | omegakatana92, me |
 | Tales of the Abyss (USA) | plays, not played through yet: the opening films, the title and exploration at about 30 fps like the PS2, menus at 60 fps; battles not tried; at 2x resolution a dashed line shows along the bottom of the picture (SteamOS on a ROG Ally X, a DualShock 3; [#59](https://github.com/exoteric33/ps2-native-recomp/issues/59)) | Kush Peshin |
-| Final Fantasy X International (Japan) | runs, not played through yet: on this project's code from power-on through the opening film into Zanarkand (the first fight not reached yet); a tester reached Besaid Village in their own copy with three fixes of their own, and the one for long folder paths on Windows is now in the project (Windows 11, an RTX 4070 Ti Super, an Xbox controller) | a tester, by mail; me |
+| Final Fantasy X International (Japan) | plays well, not played through yet: a tester is a third of the way in (Djose Temple) with few problems; on this project's code from power-on through the opening film into Zanarkand (Windows 11, an RTX 4070 Ti Super, an Xbox controller) | LazyPeasant, me |
 | Digimon World Data Squad | plays, not played through yet: the opening film, menus, gameplay and a battle look and sound right; about 80 % of full speed on a very weak PC (Windows, Intel N100, 4 GB, 1x resolution, an Xbox 360 controller; Vulkan is as fast as Direct3D 12 there) | mizushucku |
 | Football Kingdom | plays, not played through yet: no crashes; the crowd sometimes goes black for a moment and the free kick aiming arrow is half as wide as it should be | a tester, by mail |
 | College Basketball 2K5 | plays, not played through yet: no glitches except one small sound stutter | a tester, by mail |
@@ -195,6 +195,12 @@ Tried with real discs (mine are US releases), as far as each was played; known p
 | Champions of Norrath (USA) | runs, not played through yet: into the game and playing; heavy slowdown in places with many torches and fire effects ([#57](https://github.com/exoteric33/ps2-native-recomp/issues/57)) | davidsdullea |
 | Red Faction (USA) | plays well, not played through yet: about 3 hours (a third of the game) at full speed (about 30 fps) with a game controller; no problems found ([#107](https://github.com/exoteric33/ps2-native-recomp/issues/107)) | m3tabolic |
 | Half-Life (USA) | runs, not played through yet: menus and maps at full speed; the missing sound in the maps is fixed since the update of 2026-11-14 ([#105](https://github.com/exoteric33/ps2-native-recomp/issues/105)) | ChuckBurry200 |
+| Wacky Races: Starring Dastardly & Muttley (Europe) | plays well: played from start to end at full speed with a game controller, and at 60 Hz the picture fits the window without being cropped; at 50 Hz the picture shakes, so 60 Hz is the way to play it (Linux, a Radeon RX 6900 XT; [#129](https://github.com/exoteric33/ps2-native-recomp/issues/129)) | Roblox90864 |
+| Resident Evil Code: Veronica X (USA) | plays well, not played through yet: the first areas at 60 fps with a game controller; it slowed down with several zombies until *Make it faster*; thin lines around text and in the inventory at 2x and above, which PCSX2 shows too ([#135](https://github.com/exoteric33/ps2-native-recomp/issues/135)) | ultra-magic-peta |
+| Mortal Kombat: Deception (USA) | plays well, not played through yet: the Konquest story mode with Shujinko at 60 fps, no problems found (Windows 10, an RTX 5050, keyboard and mouse; [#138](https://github.com/exoteric33/ps2-native-recomp/issues/138)) | udiorusfm-tech |
+| Mortal Kombat: Armageddon (USA) | plays well, not played through yet: fights, Konquest and Motor Kombat, "runs perfectly fine" ([#26](https://github.com/exoteric33/ps2-native-recomp/issues/26)) | nahshongraham97 |
+| Syphon Filter: Logan's Shadow (USA) | plays well, not played through yet: into gameplay, pretty smooth; the first start stays black for a few minutes while the game's code is translated (Windows 10, an RTX 4070 Ti Super, a game controller; [#147](https://github.com/exoteric33/ps2-native-recomp/issues/147)) | 2r1zt-byte |
+| Steambot Chronicles (USA) | plays well, not played through yet: to the Hayabusa Plateau in 16:9 with no visual or game-breaking bugs, about 60 fps at 2x resolution; at 3x it slows to 20 to 30 fps, and some new areas slow down for a few seconds (Windows 11, an RTX 3050 laptop, keyboard and mouse and a game controller; [#148](https://github.com/exoteric33/ps2-native-recomp/issues/148)) | GoofyLackin69 |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 
@@ -205,7 +211,7 @@ Known not to work yet (reported by playtesters, on my list to fix):
 54 of the 55 programs of the free [ps2autotests](https://github.com/unknownbrackets/ps2autotests) suite print exactly
 what the console prints (`python scripts/autotests.py`).
 
-Not checked yet: any other game from start to end, macOS since my changes, Windows 10, and every other game.
+Not checked yet: most games from start to end, and most PS2 games in general.
 
 ## Playtesters wanted
 
@@ -215,7 +221,8 @@ don't have, from weak laptops to big graphics cards.
 
 1. Build a game you own (see *Get started* below) and play it.
 2. When something looks, sounds or behaves wrong, press **F9** right there. It notes the spot, and the game goes on.
-3. Open a [playtest report](https://github.com/exoteric33/ps2-native-recomp/issues/new?template=playtest.yml): the game,
+3. In the app press **Send a report**, add a note and press *Send*. Or open a
+   [playtest report](https://github.com/exoteric33/ps2-native-recomp/issues/new?template=playtest.yml): the game,
    your PC, how far you got, what went wrong, and the text of `log.txt` and `info.txt` from the newest folder in
    `reports\`. If you'd rather not use GitHub, write to me at exoteric54@gmail.com.
 
@@ -249,12 +256,16 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 
 ## Playing
 
-- **F1** shows all keys. They can be changed in `keys.ini` (the F1 card has a button for it).
+- **F1** opens the quick menu (or hold Select, then Start on a controller): keys, quick save and load, full screen. Keys can be
+  changed there or in `keys.ini`.
 - Keyboard and mouse: **W A S D** is the left stick, the mouse buttons, **Space**, **E**, **Q**, **F** and **Shift** are the
   game's buttons (the F1 card shows which is which), **Esc** is Start.
 - A game controller works too (any controller SDL knows).
 - **F5** quick save, **F8** quick load, **F11** full screen, **F2** switches between picture styles.
 - Twice the resolution: set `PS2_SCALE=2` before starting the game (for a strong graphics card).
+- A game that also slows down on a real console (a heavy scene, or a 60 fps patch from *Choose extras*): `PS2_EE_SPEED=200`
+  gives its main processor twice the console's time per frame (100 to 400; 100 is the console). It needs a faster PC and can
+  upset games that count on the console's timing.
 - Widescreen and other patches: in the app, *Choose extras...* looks up PCSX2's community patches for the game when you
   ask it to. On the command line: `port.sh --pnach FILE --pnach-section "Widescreen 16:9"`.
 - Parts of a game that the first build did not see are translated while you play and kept for the next start. The first
@@ -509,3 +520,15 @@ timestamp measurements. The frame identifies when the log is emitted, which may
 be ahead of the rendering thread. Only reads with a measured wait/encoding
 interval of at least 10 ms are reported: the first 20, then every 100th slow read
 across both paths. With the variable unset, no readback timers or lines are added.
+
+### Texture dumping and overrides
+
+Set `PS2_TEX_DUMP=<folder>` (or `PS2_TEX_DUMP=1` for `tex_dump/`) to write each texture the first time it is drawn as `<key>.png` alongside a `textures_index.tsv` manifest:
+
+```sh
+PS2_TEX_DUMP=tex_dump ./ps2run game.elf --window
+PS2_TEX_OVERRIDES=tex_dump ./ps2run game.elf --window
+```
+
+Set `PS2_TEX_OVERRIDES=<folder>` (or `PS2_TEX_OVERRIDE_DIR=<folder>`) to load modified `.png` files from that folder at 1x, 2x, 4x, or 8x resolution. Only files whose size or modification time differs from the `textures_index.tsv` baseline are loaded; set `PS2_TEX_HOT_RELOAD=1` to poll tracked files every 120 frames while the game runs. Screen copies and dynamic text pages are runtime snapshots that should not be edited.
+

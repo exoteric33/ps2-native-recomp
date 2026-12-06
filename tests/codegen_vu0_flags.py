@@ -66,8 +66,9 @@ def translate(work, name, words, env=None):
     return out, '\n'.join(unit.read_text() for unit in sorted(out.glob('*unit*.cpp')))
 
 def calls(text):
-    """The four-lane calls that take the flag argument, in the order they are written: [(name, '0' or '1')]."""
-    return re.findall(r'vu::(\w+?)4<([01])>\(', text)
+    """The four-lane calls that take the flag argument, in the order they are written: [(name, '0' or '1')]. A call may
+    carry three more arguments, which operands are known to hold no denormal (tests/codegen_vu0_known.py)."""
+    return re.findall(r'vu::(\w+?)4<([01])(?:, \w+){0,3}>\(', text)
 
 def compile_errors(out):
     if not compiler:

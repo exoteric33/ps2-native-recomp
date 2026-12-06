@@ -34,6 +34,8 @@ inline void watch_span(std::uint32_t a, std::uint32_t n, const char *via) {
     watch_span_slow(a, n, via);
 }
 void init_watch();
+// The end-of-run line: how many accesses went to an address that is not memory (each one prints only up to a limit, memory.cpp).
+void unmapped_report();
 
 template <typename T>
 inline bool watched(std::uint32_t a, std::uint32_t v) {

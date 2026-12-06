@@ -40,7 +40,7 @@ def wgsl_hash(text: str) -> int:
 
 def specialise(text: str, scale: int, tile: int, fma: bool, mip: bool) -> str:
     # SHARP (the filter of upscaled 2D art) only acts when SCALE > 1, and every variant here is SCALE 1: it is fixed at its default
-    values = {"SCALE": f"{scale}u", "TILE": f"{tile}u", "EXPLICIT_FMA": "true" if fma else "false", "HAS_MIP": "true" if mip else "false", "SHARP": "0u"}
+    values = {"SCALE": f"{scale}u", "TILE": f"{tile}u", "EXPLICIT_FMA": "true" if fma else "false", "HAS_MIP": "true" if mip else "false", "SHARP": "0u", "STRIPS": "false", "ROWS": f"{tile}u", "SPLIT": "false", "EDGE_CLAMP": "true"}
     seen = set()
 
     def repl(m):

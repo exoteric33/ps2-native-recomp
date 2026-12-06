@@ -94,8 +94,8 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         if (mode == kFlagsEnd) return std::format("fl.push_last<{}u, kSticky>({}); ", d, value);
         return late_flags ? std::format("fl.push<{}u, kSticky>({}); ", d, value) : std::format("flags(r, {}, {}u); fl.set_mac(r.mac, r.status); ", value, d);
     };
-    // the flags of a site are written when it is live, and of a VU1 program also when it is dead (its sticky bits)
-    const bool flags_out = flags_live || !exact;
+    // the flags of a site are written when it is live, and when it is dead its sticky bits (set_flags)
+    const bool flags_out = true;
     const unsigned dest = (hi >> 21) & 15u, ft = (hi >> 16) & 31u, fs = (hi >> 11) & 31u, fd = (hi >> 6) & 31u, bc = hi & 3u;
     const unsigned funct = hi & 63u;
     enum Kind { Nop, Add, Sub, Madd, Msub, Max, Min, Mul, Abs, Ftoi, Itof, Clip, Opmula, Opmsub } kind = Nop;
@@ -174,7 +174,7 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
     }
     if (kind == Nop) return u;
     if (kind == Clip) {
-        u.pre = std::format("const std::uint32_t uclip = clip_value(r, r.vf[{}], r.vf[{}].w[3]); ", fs, ft);
+        u.pre = std::format("const std::uint32_t uclip = vclip_value(r, r.vf[{}], r.vf[{}].w[3]); ", fs, ft);
         u.post = "r.clip = uclip; fl.set_clip(uclip, fl.t); ";
         return u;
     }
@@ -190,8 +190,12 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         }
     };
     const std::string dst = target == kAcc ? "r.acc" : std::format("r.vf[{}]", target);
-    const bool vector = !exact && (kind == Add || kind == Sub || kind == Mul || kind == Madd || kind == Msub || kind == Max || kind == Min || kind == Abs || kind == Ftoi || kind == Itof);
-    const bool arithmetic = kind == Add || kind == Sub || kind == Mul || kind == Madd || kind == Msub;
+    // OPMULA and OPMSUB (the cross product) are a MUL and an MSUB of the operands' lanes turned (y, z, x) and (z, x, y): done as one
+    // vector operation on the turned shadows, they give the bits of the three scalar mul()/msub() of the lanes (the same per-lane rule as
+    // MUL and MSUB, vu_ops.hpp), without three separate 4-byte stores that the next 16-byte read of the register waits for.
+    const bool outer = kind == Opmula || kind == Opmsub;
+    const bool vector = !exact && (kind == Add || kind == Sub || kind == Mul || kind == Madd || kind == Msub || kind == Max || kind == Min || kind == Abs || kind == Ftoi || kind == Itof || outer);
+    const bool arithmetic = kind == Add || kind == Sub || kind == Mul || kind == Madd || kind == Msub || outer;
     if (target != 0) {
         u.target = target;
         u.mask = d;
@@ -212,10 +216,15 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
             nb = ft ? std::format("vsplat(n{}[{}])", ft, bc) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
             break;
         case Q: nb = "vqd(r.q)"; break;
-        default: nb = "vfix(vsplat(r.i))"; break;
+        // opaque: a LOI just before makes I known to the compiler, which would work out vf00 + I with its own rounding (to nearest)
+        default: nb = "vopaque(vfix(vsplat(r.i)))"; break;
         }
-        const std::string ns = operand(fs);
-        if (kind == Madd || kind == Msub) u.shadow_reads.push_back(kAcc);
+        std::string ns = operand(fs);
+        if (outer) {
+            ns = std::format("vswz<1, 2, 0, 3>({})", ns);
+            nb = std::format("vswz<2, 0, 1, 3>({})", nb);
+        }
+        if (kind == Madd || kind == Msub || kind == Opmsub) u.shadow_reads.push_back(kAcc);
         // vf00 is the constant (0, 0, 0, 1), and its broadcast lanes are 0 or 1. Both operands have been through vfix, so a sum, difference
         // or product with such a constant needs no vfix of its own: x +- 0 is x (or +0 for -0), x +- 1 stays clear of the largest
         // float (it rounds back to it) and of the denormals (a sum with 1 is 0 or at least 2^-24 away from it), x * 1 is x and x * 0 is
@@ -227,10 +236,75 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         switch (kind) {
         case Add: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} + (v4f){}); ", ns, nb) : std::format("const v4u uv = vaddd({}, {}); ", ns, nb); break;
         case Sub: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} - (v4f){}); ", ns, nb) : std::format("const v4u uv = vsubd({}, {}); ", ns, nb); break;
-        case Mul: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} * (v4f){}); ", ns, nb) : std::format("const v4u uv = vmuld({}, {}); ", ns, nb); break;
+        case Mul:
+        case Opmula: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} * (v4f){}); ", ns, nb) : std::format("const v4u uv = vmuld({}, {}); ", ns, nb); break;
         case Madd: u.pre += constant_lanes ? std::format("const v4u uv = vaddd(nacc, (v4u)((v4f){} * (v4f){})); ", ns, nb) : std::format("const v4u uv = vmaddd(nacc, {}, {}); ", ns, nb); break;
         default: u.pre += constant_lanes ? std::format("const v4u uv = vsubd(nacc, (v4u)((v4f){} * (v4f){})); ", ns, nb) : std::format("const v4u uv = vmsubd(nacc, {}, {}); ", ns, nb); break;
         }
+    }
+    // The exact form (VU0) of ADD, SUB, MUL, MADD, MSUB, OPMULA and OPMSUB: all four lanes at once with the four-lane helpers of
+    // vu.hpp (vu::v4), which give the bits of fp::add/fp::mul for every lane they do not mark. A lane they mark (an exponent of 255
+    // as operand or result, the one product on the edge of underflow) sends the instruction to the scalar code below, on the operands
+    // read here, so the result is fp:: lane for lane either way. The store and the flags are the scalar form's.
+    if (arithmetic && exact && d != 0) {
+        std::string ns = vreg(fs), nb;
+        switch (src) {
+        case Vec: nb = vreg(ft); break;
+        case Bc: nb = std::format("vsplat({})", vf(ft, static_cast<int>(bc))); break;
+        case Q: nb = "vsplat(r.q)"; break;
+        default: nb = "vsplat(r.i)"; break;
+        }
+        if (outer) {
+            ns = std::format("vswz<1, 2, 0, 3>({})", ns);
+            nb = std::format("vswz<2, 0, 1, 3>({})", nb);
+        }
+        const bool with_acc = kind == Madd || kind == Msub || kind == Opmsub;
+        u.pre += std::format("const v4u us = {}, ut = {}; ", ns, nb);
+        if (with_acc) u.pre += "const v4u ua = vload(r.acc); ";
+        u.pre += "v4u ub{}; ";
+        std::string op;
+        switch (kind) {
+        case Add: op = "vu::v4::add(us, ut, ub)"; break;
+        case Sub: op = "vu::v4::sub(us, ut, ub)"; break;
+        case Mul:
+        case Opmula: op = "vu::v4::mul(us, ut, ub)"; break;
+        case Madd: op = "vu::v4::madd(ua, us, ut, ub)"; break;
+        default: op = "vu::v4::msub(ua, us, ut, ub)"; break;
+        }
+        u.pre += std::format("v4u uv = {}; ", op);
+        std::string slow;
+        for (int i = 0; i < 4; ++i) {
+            if (!lane(d, i)) continue;
+            std::string e;
+            switch (kind) {
+            case Add: e = std::format("fp::add(us[{0}], ut[{0}])", i); break;
+            case Sub: e = std::format("fp::sub(us[{0}], ut[{0}])", i); break;
+            case Mul:
+            case Opmula: e = std::format("fp::mul(us[{0}], ut[{0}])", i); break;
+            case Madd: e = std::format("fp::add(ua[{0}], fp::mul(us[{0}], ut[{0}]))", i); break;
+            default: e = std::format("fp::sub(ua[{0}], fp::mul(us[{0}], ut[{0}]))", i); break;
+            }
+            slow += std::format("uv[{}] = {}; ", i, e);
+        }
+        u.pre += std::format("const bool uslow = __builtin_expect(vu::v4::tops(ub & {}) != 0u, 0); if (uslow) {{ {}}} ", lane_mask(d), slow);
+        // The flags of a dead site (nothing reads its MAC or low status bits) are only its sticky status bits. A result of the
+        // four-lane helpers has no exponent of 255, so of those it can only add the sticky zero and sign bits (0xC0): once the status
+        // holds both, as it does in nearly every call, there is nothing to add. A result from fp:: above can set the sticky overflow bit
+        // too, so after it the site always does its sticky work.
+        const auto lane_flags = [&]() {
+            if (flags_live || late_flags) return set_flags("uv", d);
+            return std::format("if (__builtin_expect(uslow || (r.status & 0xC0u) != 0xC0u, 0)) {}", set_flags("uv", d));
+        };
+        if (target == 0) {
+            u.post = "{ " + lane_flags() + "} ";
+            u.sets_flags = true;
+            return u;
+        }
+        if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
+        else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
+        u.sets_flags = flags;
+        if (flags && flags_out) u.post += lane_flags();
+        return u;
     }
     if (vector) {
         std::string vb;
@@ -346,8 +420,11 @@ struct Lower {
     std::vector<std::pair<int, unsigned>> raw_reads;
 };
 
-Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, bool unit0 = false) {
+// moved: a VU1 program that stands for the copy of its code at any address (ps2::vu::program_key_moved). The addresses it leaves behind are
+// then the ones of the copy that runs: `sh` (the generated function's, see generate) is how far that copy is from the one this was made from.
+Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, bool unit0 = false, bool moved = false) {
     const std::uint32_t kMask = code_mask;
+    const auto link = [&]() { return moved ? std::format("((({}u + sh) & {}u) + 16u) / 8u", pc, kMask) : std::format("{}u", (pc + 16u) / 8u); };
     Lower l;
     const unsigned dest = (w >> 21) & 15u, it = (w >> 16) & 15u, is = (w >> 11) & 15u, id = (w >> 6) & 15u;
     const unsigned ft = (w >> 16) & 31u, fs = (w >> 11) & 31u;
@@ -511,9 +588,9 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
     case 0x1B: c = std::format("set_vi(r, {}, (fl.mac() & 0xFFFFu) | r.vi[{}]); ", it, is); l.reads_flags = true; break;
     case 0x1C: c = std::format("set_vi(r, {}, fl.clip() & 0xFFFu); ", it); break;
     case 0x20: c = "pend = true; "; l.branch = true; l.target = target; break;
-    case 0x21: c = std::format("set_vi(r, {}, {}u); pend = true; ", it, (pc + 16u) / 8u); l.branch = true; l.target = target; break;
+    case 0x21: c = std::format("set_vi(r, {}, {}); pend = true; ", it, link()); l.branch = true; l.target = target; break;
     case 0x24: c = std::format("jpc = (static_cast<std::uint32_t>(r.vi[{}]) * 8u) & {}u; pendj = true; ", is, kMask); l.jump = true; break;
-    case 0x25: c = std::format("jpc = (static_cast<std::uint32_t>(r.vi[{}]) * 8u) & {}u; set_vi(r, {}, {}u); pendj = true; ", is, kMask, it, (pc + 16u) / 8u); l.jump = true; break;
+    case 0x25: c = std::format("jpc = (static_cast<std::uint32_t>(r.vi[{}]) * 8u) & {}u; set_vi(r, {}, {}); pendj = true; ", is, kMask, it, link()); l.jump = true; break;
     case 0x28: c = std::format("pend = r.vi[{}] == r.vi[{}]; ", is, it); l.branch = true; l.target = target; break;
     case 0x29: c = std::format("pend = r.vi[{}] != r.vi[{}]; ", is, it); l.branch = true; l.target = target; break;
     case 0x2C: c = std::format("pend = static_cast<std::int16_t>(r.vi[{}]) < 0; ", is); l.branch = true; l.target = target; break;
@@ -549,6 +626,7 @@ std::string local_vi(std::string o) {
     if (!sync.empty()) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
         replace_all(o, "r.tpc = ", sync + "r.tpc = ");
+        replace_all(o, "vu::give_up(", sync + "vu::give_up(");
     }
     return o;
 }
@@ -678,11 +756,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (!plan.ok) return {};
     std::set<std::uint32_t> in(pcs.begin(), pcs.end());
     std::map<std::uint32_t, Lower> lowers;
-    bool any_status = p.unit == 0, any_flags = false, any_q = false, any_status_low = false;
+    // A VU0 program's MAC and status are read by the EE after it: every way out counts as a reader in live_in below, so the last flag
+    // sites before an end stay live; the others only add their sticky bits, as in a VU1 program.
+    bool any_status = false, any_flags = false, any_q = false, any_status_low = false;
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+        // A synchronous compiled call cannot hand execution back to the EE mid-program.
+        if (p.unit == 0 && ps2::vu::vu0_poll_mask(p.code.data(), pc)) return {};
         Lower l;
-        if (!(hi & 0x80000000u)) l = lower(lo, pc, kMask, p.unit == 0);
+        if (!(hi & 0x80000000u)) l = lower(lo, pc, kMask, p.unit == 0, p.unit == 1);
         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc)) l.supported = false;
         any_status = any_status || l.reads_status;
         any_status_low = any_status_low || l.reads_status_low;
@@ -790,36 +872,22 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         Lanes observed{}, kill{}, gen{};
         bool stops = false;
     };
-    // Setting the bit and putting it back are two writes of MXCSR per call, which cost far more than an instruction: the processor
-    // waits at each of them (measured on a Zen 3: a short program of 15 multiplies and adds took more than twice as long with them).
-    // So a program gets the late clean-up only where its arithmetic makes up for that: an estimate of the adds, subtracts and
-    // multiplies one call runs, each one in a loop counted as kLoopRounds. Every other program of unit 1 cleans each result at once,
-    // as before (the same code as without SSE4.1; both ways give the same bits, so the choice only changes the speed).
-    constexpr int kLoopRounds = 8, kDazWorth = 40;
-    int worth = 0;
-    if (p.unit != 0) {
+    // A unit 1 program with float arithmetic runs its body with MXCSR set to the console's rounding (toward zero) and "denormals are
+    // zero" (ps2/vu_ops.hpp, VuDaz). Setting the bits and putting them back are two writes of MXCSR per call, which cost far more than
+    // an instruction (measured on a Zen 3: a short program of 15 multiplies and adds took more than twice as long with them), but the
+    // rounding needs them in every program that adds, subtracts or multiplies, however short. Once they are paid, the late clean-up
+    // only saves, so every such program gets it. A program without float arithmetic leaves MXCSR alone. (Until 2026-12 only programs
+    // with an estimated 40 or more operations per call set MXCSR, for DAZ alone, and the rest rounded to nearest: issue #128.)
+    bool lazy = false;
+    if (p.unit != 0)
         for (std::uint32_t pc : pcs) {
             const std::uint32_t hi = word(p.code, pc + 4);
-            const bool has_lower = !(hi & 0x80000000u);
-            if (has_lower && !lowers[pc].supported) continue;
-            if (!upper(hi, true, false).arith) continue;
-            // in a loop when the pair can reach itself again
-            std::set<std::uint32_t> seen;
-            std::vector<std::uint32_t> todo{pc};
-            bool loop = false;
-            while (!todo.empty() && !loop) {
-                const std::uint32_t q = todo.back();
-                todo.pop_back();
-                for (std::int64_t s : successors(q)) {
-                    if (s < 0 || !in.count(static_cast<std::uint32_t>(s))) continue;
-                    if (static_cast<std::uint32_t>(s) == pc) loop = true;
-                    else if (seen.insert(static_cast<std::uint32_t>(s)).second) todo.push_back(static_cast<std::uint32_t>(s));
-                }
+            if (!(hi & 0x80000000u) && !lowers[pc].supported) continue;
+            if (upper(hi, true, false).arith) {
+                lazy = true;
+                break;
             }
-            worth += loop ? kLoopRounds : 1;
         }
-    }
-    const bool lazy = p.unit != 0 && worth >= kDazWorth;
     bool any_arith = false;
     std::map<std::uint32_t, Effect> effect;
     std::map<std::uint32_t, Lanes> a_in, a_out, raw_live;
@@ -944,9 +1012,17 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         return flush(lanes, from);
     };
     name = std::format("vu{}_{:016X}", p.unit, p.key);
-    // Unit 1: the program is a body that every float instruction lives in, and a small function around it that sets the "denormals
-    // are zero" bit of the processor for the body (when the program has float arithmetic at all) and does a hop to the interpreter
-    // after it.
+    // A VU1 program stands for every copy of its code at any address (ps2::vu::program_key_moved): the key that picked it does not hold the
+    // address. It is generated from one copy, at `p.entry`; the copy that runs starts at vu::entry(), and `sh` is the distance. Every address
+    // the program hands on is written as the address in this copy plus `sh`: the program counter it leaves (TPC), the place the interpreter
+    // goes on at when the program cannot (an instruction it does not compile, the end of the code it holds), the hop to it, and the return
+    // address a call writes (lower()). Addresses that come out of the registers (a JR) are the running copy's already. The labels inside
+    // the function stay as they are: the code is the same, only where it stands differs. VU0 programs keep their addresses.
+    const bool moved = p.unit == 1;
+    const auto addr = [&](std::uint32_t a) { return moved ? std::format("(({}u + sh) & {}u)", a, kMask) : std::format("{}u", a); };
+    // Unit 1: the program is a body that every float instruction lives in, and a small function around it that sets the rounding
+    // toward zero and the "denormals are zero" bit of the processor for the body (when the program has float arithmetic at all) and
+    // does a hop to the interpreter after it.
     const std::string head = !lazy ? std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n", name)
                              : any_arith ? std::format("PS2_VU_BODY void {}_b(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop) {{\n    (void)daz;\n", name)
                                          : std::format("static inline __attribute__((always_inline)) void {}_b(Vu0Regs &r, std::uint8_t *mem, std::uint32_t &hop) {{\n", name);
@@ -963,8 +1039,27 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // (it has no FSSET), and its sticky overflow bit is never set (vu_ops.hpp), so the sticky work would change nothing. That is
     // one branch per call instead of the sticky work at every flag site (in Silent Hill 2 and both God of War
     // games every call starts so).
-    std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n");
-    if (p.unit == 0) o += "    std::uint32_t steps = 0;\n";
+    std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
+                    (moved ? std::format("    const std::uint32_t sh = (vu::entry() - {}u) & {}u;\n    (void)sh;\n", p.entry & kMask, kMask) : std::string());
+    // A VU1 program that never reaches its E bit (bad data, a wrong loop count) gives up after a limit as the interpreter does
+    // (vu_micro.cpp), instead of running on the vector-unit thread for ever (#177). The pairs stand in the function in address order
+    // and every other way from one to the next goes forward, so a loop needs a taken branch to its own pair or an earlier one: only
+    // those count (`back`), and a program without one pays nothing. Each round is at least two pairs (the branch and its delay
+    // slot), so 1000000 rounds are more instructions than the interpreter's 1000000 steps: a program that ends in the interpreter
+    // ends here as before. The count is looked at every 256 rounds, where the runner's stop switch also lets a closed window end
+    // the run. It is read as the flag itself (vu::g_stop, the one vu::stopped() reads): a call there, after which the loop goes on,
+    // would make the compiler keep every vector register the loop holds safe across it. Both go to one way out per program
+    // (give_up), which writes the registers back like every other way out and flushes the lanes of the site that came (`site`).
+    const auto back = [&](std::uint32_t pc) {
+        const std::uint32_t prev = (pc - 8u) & kMask;
+        return p.unit == 1 && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch && (lowers[prev].target & kMask) <= pc;
+    };
+    bool any_back = false;
+    for (std::uint32_t pc : pcs) any_back = any_back || back(pc);
+    if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
+    // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
+    std::vector<std::string> give_up_flush;
+    if (any_back && lazy) o += "    unsigned site = 0;\n    (void)site;\n";
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
@@ -982,6 +1077,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     }
     for (int reg : shadowed) o += std::format("    v4u {} = vshadow({});\n", shadow(reg), raw(reg));
     o += std::format("    goto {};\n", label(p.entry & kMask));
+    std::set<std::uint32_t> split_slot;
+    for (std::uint32_t pc : pcs) {
+        if (!lowers[pc].branch) continue;
+        const std::uint32_t slot = (pc + 8u) & kMask;
+        if (targets.count(slot) && in.count(slot)) split_slot.insert(slot);
+    }
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         bool out_live = false;
@@ -1006,7 +1107,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             }
         }
         if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
-        else if (!l.supported) body += std::format("vu::interpret(1, {}u); return; ", pc);
+        else if (!l.supported) body += "vu::interpret(1, " + addr(pc) + "); return; ";
         else {
             if (lazy && any_arith && !daz_in[pc]) replace_all(lcode, "vu::kick(1, ", "vkick_last(daz, 1, ");
             body += lcode;
@@ -1020,15 +1121,39 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             stop = std::format("if (steps >= 1000000u) {{ std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\"); return; }} ", p.entry);
             stop += "if (!(steps & 255u) && vu::stopped()) return; ++steps; ";
         }
+        const auto edge = [&](std::uint32_t to) -> std::string {
+            const auto *e = plan.edge(pc, to);
+            if (!e) return {};
+            if (plan.tracked[pc >> 3]) return std::format("st = ke_{:04X}_{:04X}[st]; ", pc, to);
+            return std::format("st = {}u; ", e->next[0]);
+        };
         const unsigned stall = plan.stall[pc >> 3];
-        if (plan.tracked[pc >> 3]) o += std::format("{}: {{ {}fl.t += 1u + ks_{:04X}[st]; ", label(pc), stop, pc);
-        else if (stall) o += std::format("{}: {{ {}fl.t += {}u; ", label(pc), stop, 1 + stall);
-        else o += std::format("{}: {{ {}++fl.t; ", label(pc), stop);
+        const std::string pro = plan.tracked[pc >> 3] ? std::format("fl.t += 1u + ks_{:04X}[st]; ", pc)
+                                : stall              ? std::format("fl.t += {}u; ", 1 + stall)
+                                                     : std::string("++fl.t; ");
+        // an instruction that reads Q brings the quotient up to date first, on both ways into a split slot
+        std::string qread;
         if (any_q && ps2::vu::reads_q(hi)) {
-            const ps2::vu::QRead kind = ps2::vu::q_read_kind(p.code.data(), kMask, pc);
-            if (kind == ps2::vu::kQNew) o += "fl.flush_q(r); ";
-            else if (kind == ps2::vu::kQDynamic) o += "fl.sync_q(r); ";
+            const ps2::vu::QRead kind = ps2::vu::q_read_kind(p.code.data(), kMask, pcs, p.entry, pc);
+            if (kind == ps2::vu::kQNew) qread = "fl.flush_q(r); ";
+            else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
         }
+        const std::uint32_t next_pc = (pc + 8u) & kMask;
+        if (split_slot.count(pc)) {
+            o += std::format("{}: {{ {}{}{}{}", label(pc), stop, pro, qread, body);
+            const int lw = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
+            if (lw >= 0 && shadowed.count(lw)) o += std::format("{} = vshadow({}); ", shadow(lw), raw(lw));
+            if (u.target >= 0 && u.target != lw && shadowed.count(u.target)) {
+                if (!u.normalized) o += std::format("{} = vshadow({}); ", shadow(u.target), raw(u.target));
+                else if (u.mask == 0xF) o += std::format("{} = uv; ", shadow(u.target));
+                else o += std::format("{0} = vsel({0}, uv, {1}); ", shadow(u.target), lane_mask(u.mask));
+            }
+            if (hi & 0x40000000u) o += "ending = true; ";
+            const std::uint32_t resume = (lowers[pc].branch || lowers[pc].jump) ? pc : next_pc;
+            if (!in.count(next_pc)) o += std::format("}}{}vu::interpret(1, {});\n    return;\n", meet(pc, next_pc), addr(resume));
+            else o += std::format("}}{}{}goto {};\n", meet(pc, next_pc), edge(next_pc), label(next_pc));
+        }
+        o += std::format("{}: {{ {}{}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), stop, pro, qread);
         o += body;
         const int lower_write = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
         if (lower_write >= 0 && shadowed.count(lower_write)) o += std::format("{} = vshadow({}); ", shadow(lower_write), raw(lower_write));
@@ -1039,22 +1164,27 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         }
         if (hi & 0x40000000u) o += "ending = true; ";
         o += "}\n";
-        const auto edge = [&](std::uint32_t to) -> std::string {
-            const auto *e = plan.edge(pc, to);
-            if (!e) return {};
-            if (plan.tracked[pc >> 3]) return std::format("st = ke_{:04X}_{:04X}[st]; ", pc, to);
-            return std::format("st = {}u; ", e->next[0]);
-        };
         const std::uint32_t prev = (pc - 8u) & kMask;
         if (in.count(prev)) {
             const Lower &pl = lowers[prev];
             const std::uint32_t phi = word(p.code, prev + 4);
             if (phi & 0x40000000u) {
-                const std::string after = std::format("{}u", (pc + 8u) & kMask);
-                const std::string tpc = pl.branch ? std::format("pend ? {}u : {}", pl.target & kMask, after) : pl.jump ? "pendj ? jpc : " + after : after;
+                const std::string after = addr((pc + 8u) & kMask);
+                const std::string tpc = pl.branch ? std::format("pend ? {} : {}", addr(pl.target & kMask), after) : pl.jump ? "pendj ? jpc : " + after : after;
                 o += std::format("    if (ending) {{ {}r.tpc = {}; return; }}\n", leave(pc), tpc);
             }
-            if (pl.branch) o += std::format("    if (pend) {{ pend = false; {}{}goto {}; }}\n", meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+            if (pl.branch) {
+                std::string count;
+                if (back(pc)) {
+                    std::string to = "goto give_up;";
+                    if (const std::string f = leave(pc); !f.empty()) {
+                        to = std::format("site = {}u; goto give_up;", give_up_flush.size());
+                        give_up_flush.push_back(f);
+                    }
+                    count = std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
+                }
+                o += std::format("    if (pend) {{ pend = false; {}{}{}goto {}; }}\n", count, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+            }
             if (pl.jump && dyn) {
                 // a call or a return (vu0_calls above): the targets this function knows, else the whole program in the interpreter
                 o += "    if (pendj) {\n        pendj = false;\n        switch (jpc) {\n";
@@ -1067,10 +1197,20 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             }
         }
         const std::uint32_t next = (pc + 8u) & kMask;
-        if (!in.count(next)) o += std::format("    {}vu::interpret(1, {}u);\n    return;\n", leave(pc), next);
+        if (!in.count(next)) o += std::format("    {}vu::interpret(1, {});\n    return;\n", leave(pc), addr(next));
+        else if (split_slot.count(next)) o += std::format("    {}{}goto LF_{:04X};\n", meet(pc, next), edge(next), next);
         else if (const std::string e = meet(pc, next) + edge(next); !e.empty()) o += "    " + e + "\n";
     }
     if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
+    if (any_back) {
+        o += "give_up:\n";
+        if (!give_up_flush.empty()) {
+            o += "    switch (site) {\n";
+            for (std::size_t i = 0; i < give_up_flush.size(); ++i) o += std::format("    case {}u: {}break;\n", i, give_up_flush[i]);
+            o += "    default: break;\n    }\n";
+        }
+        o += std::format("    vu::give_up(1, {}, steps);\n    return;\n", addr(p.entry & kMask));
+    }
     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
     // A FlagPipeV program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is called
     // through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
@@ -1080,10 +1220,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         // outside the program) leaves the MAC and status in the registers
         replace_all(o, "vu::interpret(", "fl.finish(r); vu::interpret(");
         replace_all(o, "r.tpc = ", "fl.finish(r); r.tpc = ");
+        replace_all(o, "vu::give_up(", "fl.finish(r); vu::give_up(");
     }
     if (any_q) {
         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+        replace_all(o, "vu::give_up(", "fl.flush_q(r); vu::give_up(");
     }
     if (p.unit == 0) {
         replace_all(o, "qword(mem,", "qword<255u>(mem,");
@@ -1093,7 +1235,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // Keep VI state in the register file for VU0 early-stop/budget exits.
     if (p.unit == 0) return o;
     if (!lazy) {
-        // the clean-up at once (see `worth` above): every operand and every result goes through the whole vfix
+        // no float arithmetic (see `lazy` above): every operand and every result goes through the whole vfix
         for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{
                  {"vaddd(", "vaddn("}, {"vsubd(", "vsubn("}, {"vmuld(", "vmuln("}, {"vmaddd(", "vmaddn("}, {"vmsubd(", "vmsubn("}, {"vshadow(", "vshadow_eager("}, {"vqd(", "vqd_eager("}})
             replace_all(o, from, to);
@@ -1133,12 +1275,35 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
 namespace ps2::vurecomp {
 
 // Bump this when the generated code changes in a way the headers do not show (a change in this file): libraries made earlier
-// are then left alone and built again (vu_live.cpp).
-const char *const kGeneratorVersion = "vurecomp 16";
+// are then left alone and built again (vu_live.cpp). 16: VU1 programs keyed by program_key_moved, with the shift `sh` in them.
+// 17: a read of Q decided from the program's own pairs only (q_read_kind with the entry), so one key always means one result.
+// 19: VU0 programs that poll the EE in a branch to themselves are built to park there and go on at the CTC2 (#152).
+// 20: the float arithmetic of VU0 programs on four lanes at once (vu::v4), lane by lane with fp:: when a lane is marked.
+// 21: VU0 flag sites nothing reads keep only their sticky status bits; live ones work the flags out from the vector.
+// 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
+// 23: adds, subtracts and multiplies round toward zero as the console does (#128).
+const char *const kGeneratorVersion = "vurecomp 23";
+
+// The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
+// (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
+// label only: it gets its new key here and every copy of one piece of code that it brought is one program from now on.
+std::uint64_t key_of(int unit, const std::vector<std::uint8_t> &code, std::uint32_t entry) {
+    const std::uint32_t kMask = unit == 0 ? 4095u : 16383u;
+    const auto pcs = ps2::vu::reachable(code.data(), kMask, entry);
+    return unit == 0 ? ps2::vu::program_key(code.data(), pcs, entry) : ps2::vu::program_key_moved(code.data(), pcs, entry, kMask);
+}
+
+// Of two recordings of one program, the one that is built from: the earlier recorded (a later recording of the same code at another address
+// then changes nothing in the generated files), the lower address when the time is the same or unknown.
+template <class T>
+bool better_copy(const T &a, const T &b) {
+    const std::uint64_t oa = a.order ? a.order : ~0ull, ob = b.order ? b.order : ~0ull;
+    return oa != ob ? oa < ob : a.entry < b.entry;
+}
 
 Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets) {
     std::vector<Program> programs;
-    std::set<std::pair<int, std::uint64_t>> recorded_keys;
+    std::map<std::pair<int, std::uint64_t>, std::size_t> recorded_keys;  // the program of each key, as an index into programs
     for (Input &in : inputs) {
         Program p{in.key, in.entry, std::move(in.code), in.unit, in.order};
         const std::uint32_t kMask = p.unit == 0 ? 4095u : 16383u;
@@ -1146,13 +1311,16 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
             std::fprintf(stderr, "vu%d %016llX at %04X: invalid input or unsupported VU0 live-library request, skipped\n", p.unit, static_cast<unsigned long long>(p.key), p.entry);
             continue;
         }
-        const auto pcs = ps2::vu::reachable(p.code.data(), kMask, p.entry);
-        if (ps2::vu::program_key(p.code.data(), pcs, p.entry) != p.key) {
+        const std::uint64_t key = key_of(p.unit, p.code, p.entry);
+        if (p.unit == 0 && key != p.key) {
             std::fprintf(stderr, "%016llX_%04X: key mismatch, skipped\n", static_cast<unsigned long long>(p.key), p.entry);
             continue;
         }
+        p.key = key;
         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, p.entry)) continue;
-        if (recorded_keys.emplace(p.unit, p.key).second) programs.push_back(std::move(p));
+        const auto [at, fresh] = recorded_keys.emplace(std::make_pair(p.unit, p.key), programs.size());
+        if (fresh) programs.push_back(std::move(p));
+        else if (better_copy(p, programs[at->second])) programs[at->second] = std::move(p);
     }
     std::set<std::pair<int, std::uint64_t>> keys;
     for (const Program &p : programs) keys.emplace(p.unit, p.key);
@@ -1180,7 +1348,7 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
             if (op == 0x08 && ((lo >> 11) & 15u) == 0) targets.insert(((((lo >> 10) & 0x7800u) | (lo & 0x7FFu)) * 8u) & kMask);
         }
         for (std::uint32_t target : targets) {
-            const std::uint64_t key = ps2::vu::program_key(programs[i].code.data(), ps2::vu::reachable(programs[i].code.data(), kMask, target), target);
+            const std::uint64_t key = key_of(programs[i].unit, programs[i].code, target);
             if (ps2::vu::branch_in_delay_slot(programs[i].code.data(), kMask, target)) continue;
             if (keys.emplace(programs[i].unit, key).second) programs.push_back(Program{key, target, programs[i].code, programs[i].unit, programs[i].order, programs[i].root, true});
         }
@@ -1257,16 +1425,19 @@ ps2::vu::LiveHost g_host;
 }}
 
 namespace ps2::vu {{
+const std::atomic<bool> *g_stop = nullptr;  // host->stop, set below
 void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
 void kick(int unit, std::uint32_t address) {{ g_host.kick(unit, address); }}
 std::uint32_t top() {{ return g_host.top(); }}
 std::uint32_t itop() {{ return g_host.itop(); }}
+std::uint32_t entry() {{ return g_host.entry(); }}
 }}
 
 PS2_LIVE_EXPORT std::uint64_t ps2_vu_live_stamp() {{ return 0x{:016X}ull; }}
 
 PS2_LIVE_EXPORT const ps2::vu::Program *ps2_vu_live_init(const ps2::vu::LiveHost *host, std::uint32_t *count) {{
     g_host = *host;
+    ps2::vu::g_stop = host->stop;
     *count = {}u;
     return gen::kVuPrograms;
 }}
@@ -1281,5 +1452,12 @@ PS2_LIVE_EXPORT const ps2::vu::Program *ps2_vu_live_init(const ps2::vu::LiveHost
     for (const Program &p : programs) result.keys.push_back(p.key);
     return result;
 }
+
+std::uint64_t input_key(const Input &in) {
+    if ((in.unit != 0 && in.unit != 1) || in.entry > (in.unit == 0 ? 4095u : 16383u) || (in.entry & 7u) || in.code.size() != (in.unit == 0 ? 4096u : 16384u)) return 0;
+    return key_of(in.unit, in.code, in.entry);
+}
+
+bool better_input(const Input &a, const Input &b) { return better_copy(a, b); }
 
 }  // namespace ps2::vurecomp

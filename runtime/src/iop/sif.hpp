@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace ps2::state {
@@ -32,6 +33,7 @@ std::string iop_thread_rpc_wait(int thread, int queue);
 std::uint64_t unhandled_commands(std::uint32_t cid);
 
 void register_hle_server(std::uint32_t id, HleServer server);
+std::optional<std::uint32_t> held_method(std::uint32_t id);
 void complete_call(std::uint32_t id);
 
 }

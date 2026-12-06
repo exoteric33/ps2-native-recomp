@@ -336,7 +336,9 @@ void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
     else g_rec.buffer += "start state " + os::utf8(state.filename()) + " frame " + std::to_string(g_frames) + "\n";
     g_rec.buffer += "recorded " + stamp() + "\n";
     if (g_options.rtc_epoch) g_rec.buffer += "rtc " + std::to_string(g_options.rtc_epoch) + "\n";
-    g_rec.buffer += "pace " + std::to_string(kernel::pace_every()) + "\n";  // refreshes per picture (ps2/pace.hpp); a replay holds the game the same way
+    // refreshes per picture (ps2/pace.hpp), with 'copy' when the hold follows the game's drawing into the shown buffer; a replay holds the
+    // game the same way
+    g_rec.buffer += "pace " + std::to_string(kernel::pace_every()) + (kernel::pace_sign() == pace::Sign::copy ? " copy" : "") + "\n";
     const char *card_line = "card none\n";
     if (!g_options.memcard_path.empty()) {
         if (card_at == CardAt::state) {
@@ -815,7 +817,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     };
     t += "Problem report of ps2run (pressed F9 in the game window)\n\n";
     add("written:", stamp() + " (local time)");
-    const double fps_target = g_options.pal ? 50.0 : 60.0;
+    const double fps_target = g_options.pal ? 50.0 : 60000.0 / 1001.0;
     add("frame:", std::to_string(g_frames) + " (about " + minutes_text(static_cast<double>(g_frames) / fps_target) + " of game time)");
     add("time since start:", minutes_text(std::chrono::duration<double>(Clock::now() - g_started).count()));
     char speed[200];
@@ -839,6 +841,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     // The thread lists are read on this thread, between two instructions. An emergency report is written by the window while the
     // emulation is stuck, where the maps could be half changed, so it gets none.
     t += "\nthreads (what each game thread waits for):\n";
+    t += kernel::routine_report("    ");  // an interrupt handler or callback the EE is stuck in, safe to read here
     if (emergency) {
         t += "    (not listed: the emulation did not answer, so the lists could not be read safely)\n";
     } else {
@@ -847,9 +850,11 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
         t += kernel::thread_report() + iop::thread_report();
         const std::string calls = sif::open_calls_text();
         t += calls.empty() ? std::string("    no RPC call the EE sent is waiting for a reply\n") : calls;
+        // Interrupts on or off, the INTC/DMAC mask and status and the handlers the game installed. Read on this thread too.
+        t += "\nEE interrupts (are they on, and which handlers could run):\n" + kernel::interrupt_report("    ");
     }
     const std::string first = g_options.first_log ? g_options.first_log(80) : std::string();
-    const std::string startup = pick_lines(first, {"[gpu]", "[window]", "[audio] sound device", "[pad]"});
+    const std::string startup = pick_lines(first, {"[env]", "[switches]", "[gpu]", "[window]", "[audio] sound device", "[pad]"});
     t += "\nfrom the start of the log:\n" + (startup.empty() ? std::string("    (not captured)\n") : startup);
     return t;
 }
@@ -896,8 +901,11 @@ void report(bool emergency) {
             inputs_card = with_suffix(g_rec.path, ".ps2");  // the recording's own card copy, if it has one (header line "card file")
         }
     }
-    const std::string log = g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n");
-    const std::string info = report_info(emergency, dir, has_state, has_card, has_picture, state.size());
+    // The home folder shows as "~" in the text files of the report (ps2/hide_home.hpp): a report is posted in public,
+    // and the paths in it would name the player. The log copy has it already; the paths of info.txt and the recording's header do not.
+    const std::string log = os::hide_home(g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n"));
+    const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, state.size()));
+    if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));  // only the report's copy: the recording itself keeps the real paths
     worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card]() {
         std::string why;
         bool ok = write_whole(dir / "info.txt", info.data(), info.size(), why);
@@ -1018,6 +1026,7 @@ bool replay_begin() {
     char line[256];
     bool magic = false;
     unsigned pace_every = 1;  // a recording without a 'pace' line was made before the picture pace existed: off
+    pace::Sign pace_sign = pace::Sign::flip;  // 'pace 2' with no word after it: the hold followed the shown buffer's changes
     while (std::fgets(line, sizeof line, f)) {
         unsigned long long frame = 0, begin = 0;
         unsigned buttons, a0, a1, a2, a3, l2, r2, conn;
@@ -1045,6 +1054,7 @@ bool replay_begin() {
             r.began = begin;
         } else if (std::sscanf(line, "pace %u", &a0) == 1 && a0 >= 1 && a0 <= 8) {
             pace_every = a0;
+            pace_sign = std::sscanf(line, "pace %u %199s", &a0, name) == 2 && std::strcmp(name, "copy") == 0 ? pace::Sign::copy : pace::Sign::flip;
         } else if (std::sscanf(line, "rtc %llu", &begin) == 1) {
             if (!g_options.rtc_epoch) g_options.rtc_epoch = begin;  // the clock the game read when this was recorded (--rtc wins)
         } else if (std::sscanf(line, "check-every %u slices %u", &a0, &a1) == 2 && a0 == quick::kCheckEvery && a1 >= 1 && a1 <= 4096 && kRamSize % a1 == 0) {
@@ -1058,7 +1068,8 @@ bool replay_begin() {
         return false;
     }
     r.active = true;
-    if (static_cast<int>(pace_every) != kernel::pace_every()) kernel::pace_setup(static_cast<int>(pace_every), "as the recording was made");
+    if (static_cast<int>(pace_every) != kernel::pace_every() || pace_sign != kernel::pace_sign())
+        kernel::pace_setup(static_cast<int>(pace_every), pace_sign, "as the recording was made");
     std::fprintf(stderr, "[replay] %s: frames %llu to %llu, %zu checkpoints\n", g_options.replay_path.c_str(), static_cast<unsigned long long>(r.began),
                  static_cast<unsigned long long>(r.end), r.checks.size());
     return true;

@@ -480,6 +480,8 @@ WGPUStatus wgpuAdapterGetLimits(WGPUAdapter, WGPULimits *limits) {
     return WGPUStatus_Success;
 }
 
+WGPUStatus wgpuDeviceGetLimits(WGPUDevice, WGPULimits *limits) { return wgpuAdapterGetLimits(nullptr, limits); }
+
 WGPUBool wgpuAdapterHasFeature(WGPUAdapter, WGPUFeatureName feature) {
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     // Dual-source blending is on the hardware and in hw.wgsl. Timestamp queries: deko3d has no query sets, so gpu.cpp's own timing is off.
@@ -1140,6 +1142,9 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice d, WGPUCommandEncod
 }
 
 void wgpuCommandEncoderRelease(WGPUCommandEncoder e) { delete e; }
+
+// Picture read-back for the debug captures (profile_submit, blit_check): not on deko3d, the copy is left out.
+void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder, WGPUTexelCopyTextureInfo const *, WGPUTexelCopyBufferInfo const *, WGPUExtent3D const *) {}
 
 void wgpuCommandEncoderCopyBufferToBuffer(WGPUCommandEncoder e, WGPUBuffer source, std::uint64_t source_offset, WGPUBuffer destination,
                                           std::uint64_t destination_offset, std::uint64_t size) {

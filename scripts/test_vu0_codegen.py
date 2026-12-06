@@ -6,6 +6,7 @@ unit registry, cache, fallback and full-state verifier, including code replaceme
 """
 import ast
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -158,6 +159,9 @@ int main(int argc, char **argv) {
     add({{tc::kLnop, tc::fmac(0x28, 0, 3, 1, 2) | tc::kEnd}, tc::kNop});
     // A cycle without an end bit must stop at the reference interpreter's budget.
     add({{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop});
+    // A flag site nothing reads (the next ADD sets the flags again) whose lanes come from fp:: (operands with an exponent of 255):
+    // its sticky overflow bit must still reach the status, also when the status already holds the sticky zero and sign bits.
+    add({{tc::kLnop, tc::add(3, 1, 2)}, {tc::kLnop, tc::add(4, 5, 5)}, tc::kNop, tc::kNop, tc::kNop, {tc::kLnop, tc::kUnop | tc::kEnd}, tc::kNop});
     // The rules VU1 got from the original project (c243416, b7371e8) hold for compiled VU0 too: FSSET takes effect after the upper
     // instruction of its pair (the code must contain the late flag write), and a branch with a branch in its delay slot is left to the
     // interpreter (the whole VU0 program is refused, at the entry and further in).
@@ -242,7 +246,7 @@ static unsigned calls = 0, equivalent_calls = 0;
 static void equivalent(Vu0Regs &, std::uint8_t *) { ++equivalent_calls; ps2::vu::interpret(0, 0); }
 static void wrong(Vu0Regs &r, std::uint8_t *) { ++calls; r.vi[7] = 0xBAD; }
 static void compare(const std::vector<tc::Pair> &pairs, unsigned seed, unsigned entry = 0,
-                    int unit = 0, bool replace_code = true) {
+                    int unit = 0, bool replace_code = true, void (*init)(Vu0Regs &, std::uint8_t *) = nullptr) {
     const unsigned size = unit ? 16384u : 4096u;
     auto *code = unit ? g_vu1_code : g_vu0_code;
     auto *data = unit ? g_vu1_mem : g_vu0_mem;
@@ -253,7 +257,7 @@ static void compare(const std::vector<tc::Pair> &pairs, unsigned seed, unsigned 
     }
     auto &r = vu::regs(unit);
     std::memset(data, 0, size);
-    tc::random_init(r, data, seed);
+    if (init) { std::memset(&r, 0, sizeof r); init(r, data); } else tc::random_init(r, data, seed);
     const auto before = r;
     const std::vector<std::uint8_t> memory(data, data + size);
     vu::run(unit, entry);
@@ -326,6 +330,11 @@ int main(int argc, char **argv) {
     compare({{tc::kLnop, tc::fmac(0x28, 0, 3, 1, 2) | tc::kEnd}, tc::kNop}, 17);
     compare({{(0x24u << 25) | (1u << 11), tc::kUnop | tc::kEnd}, tc::kNop}, 17);
     compare({{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop}, 17);
+    compare({{tc::kLnop, tc::add(3, 1, 2)}, {tc::kLnop, tc::add(4, 5, 5)}, tc::kNop, tc::kNop, tc::kNop, {tc::kLnop, tc::kUnop | tc::kEnd}, tc::kNop}, 0, 0, 0, true, [](Vu0Regs &v, std::uint8_t *) {
+        v.vf[0].w[3] = 0x3F800000u;
+        for (int i = 0; i < 4; ++i) v.vf[1].w[i] = v.vf[2].w[i] = 0x7F900000u, v.vf[5].w[i] = 0x3F800000u;
+        v.status = 0x0C0u;
+    });
     // A branch in the delay slot of a branch: the interpreter runs it (compiled or not, the result must be the interpreter's).
     compare({{tc::branch(0x28, 1, 0, 0, 32), tc::kUnop}, {tc::branch(0x28, 1, 0, 8, 40), tc::kUnop}, {tc::kLnop, tc::kUnop | tc::kEnd},
              tc::kNop, {tc::kLnop, tc::kUnop | tc::kEnd}, {tc::kLnop, tc::kUnop | tc::kEnd}}, 23);
@@ -415,7 +424,8 @@ with tempfile.TemporaryDirectory(prefix='vu0-codegen-') as tmp:
     assert 'vu0_' + key in (tmp / 'only-zero' / 'vu1_table.cpp').read_text()
     run([cli, str(one_dir), str(tmp / 'mixed'), '--vu0-dir', str(record)])
     table = (tmp / 'mixed' / 'vu1_table.cpp').read_text()
-    assert 'vu0_' + key in table and 'vu1_' + key in table
+    # The VU1 copy of the same code has a key of its own: a VU1 key leaves the address out (program_key_moved), a VU0 key keeps it.
+    assert 'vu0_' + key in table and re.search(r'vu1_[0-9A-F]{16}', table)
     run([cli, str(one_dir), str(tmp / 'legacy')])
     assert 'vu0_' not in (tmp / 'legacy' / 'vu1_table.cpp').read_text()
     for args in [['-', str(tmp / 'bad')], [str(one_dir), str(tmp / 'bad'), '--unknown', str(record)],

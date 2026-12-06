@@ -128,6 +128,7 @@ void vblank_edge(bool start);
 void install_sif();
 void install_cdvdfsv();
 void install_cdvd();
+std::uint32_t cd_status();
 void install_io();
 void install_io_stubs();  // after every other install_*: see io.cpp
 

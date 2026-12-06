@@ -121,11 +121,14 @@ std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
     for (std::uint32_t i = 0; i < phnum; ++i) {
         const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
         if (at + 32 > elf.size()) break;
-        const std::uint32_t type = u32(at), vaddr = u32(at + 8), filesz = u32(at + 16), flags = u32(at + 24);
-        if (type != 1 || filesz || !(flags & 1)) continue;  // no PT_LOAD, has contents, not executable
+        const std::uint32_t type = u32(at), vaddr = u32(at + 8), filesz = u32(at + 16), memsz = u32(at + 20), flags = u32(at + 24);
+        // no PT_LOAD, code in the file, empty, not executable, or outside RAM
+        if (type != 1 || !no_file_code(elf, u32(at + 4), filesz) || !memsz || !(flags & 1) || vaddr >= 0x02000000u) continue;
         std::uint32_t base = vaddr & ~(kWindowUnit - 1);
-        while (std::find(out.begin(), out.end(), base) != out.end()) base += kWindowUnit;
-        out.push_back(base);
+        const std::uint32_t limit = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(0x02000000ull, (std::uint64_t{vaddr} + memsz + kWindowUnit - 1) & ~std::uint64_t{kWindowUnit - 1}));
+        while (base < limit && std::find(out.begin(), out.end(), base) != out.end()) base += kWindowUnit;
+        if (base < limit) out.push_back(base);
     }
     return out;
 }
@@ -148,7 +151,9 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> file_segments(const std::ve
     for (std::uint32_t i = 0; i < phnum; ++i) {
         const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
         if (at + 32 > elf.size()) break;
-        if (u32(at) == 1 && u32(at + 16)) out.emplace_back(u32(at + 8), u32(at + 20));
+        const std::uint32_t filesz = u32(at + 16);
+        const bool window = (u32(at + 24) & 1) && no_file_code(elf, u32(at + 4), filesz);   // zero bytes of a code window are not contents
+        if (u32(at) == 1 && filesz && !window && u32(at + 8) < 0x02000000u) out.emplace_back(u32(at + 8), u32(at + 20));
     }
     return out;
 }
@@ -172,16 +177,44 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> code_segments(const std::ve
         const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
         if (at + 32 > elf.size()) break;
         const std::uint32_t type = u32(at), vaddr = u32(at + 8), filesz = u32(at + 16), memsz = u32(at + 20), flags = u32(at + 24);
-        if (type == 1 && filesz && (flags & 1)) out.emplace_back(vaddr, memsz);
+        if (type == 1 && (flags & 1) && !no_file_code(elf, u32(at + 4), filesz) && vaddr < 0x02000000u) out.emplace_back(vaddr, memsz);
     }
     return out;
 }
 
-std::uint32_t window_extent(const std::uint8_t *ram, std::uint32_t ram_size, std::uint32_t base) {
+std::uint32_t window_cap(const std::vector<std::uint8_t> &elf, std::uint32_t base) {
+    std::uint32_t cap = kWindowCap;
+    if (elf.size() < 52) return cap;
+    const auto u32 = [&](std::size_t at) {
+        std::uint32_t v = 0;
+        if (at + 4 <= elf.size()) std::memcpy(&v, elf.data() + at, 4);
+        return v;
+    };
+    const auto u16 = [&](std::size_t at) {
+        std::uint16_t v = 0;
+        if (at + 2 <= elf.size()) std::memcpy(&v, elf.data() + at, 2);
+        return v;
+    };
+    const std::uint32_t phoff = u32(28);
+    const std::uint16_t phentsize = u16(42), phnum = u16(44);
+    for (std::uint32_t i = 0; i < phnum; ++i) {
+        const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
+        if (at + 32 > elf.size()) break;
+        const std::uint32_t type = u32(at), vaddr = u32(at + 8), filesz = u32(at + 16), memsz = u32(at + 20), flags = u32(at + 24);
+        if (type != 1 || !no_file_code(elf, u32(at + 4), filesz) || !memsz || !(flags & 1) || vaddr >= 0x02000000u) continue;
+        const std::uint32_t first = vaddr & ~(kWindowUnit - 1);
+        const std::uint32_t limit = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(0x02000000ull, (std::uint64_t{vaddr} + memsz + kWindowUnit - 1) & ~std::uint64_t{kWindowUnit - 1}));
+        if (base >= first && base < limit) cap = std::max(cap, limit - base);
+    }
+    return cap;
+}
+
+std::uint32_t window_extent(const std::uint8_t *ram, std::uint32_t ram_size, std::uint32_t base, std::uint32_t cap) {
     // The ELF only says the window begins here; what the game unpacks decides how far it reaches, so the image covers the units it
     // wrote, stopping at the first entirely empty one.
     std::uint32_t size = 0;
-    while (size < kWindowCap && base <= ram_size && size + kWindowUnit <= ram_size - base) {
+    while (size < cap && base <= ram_size && size + kWindowUnit <= ram_size - base) {
         const std::uint8_t *unit = ram + base + size;
         bool empty = true;
         for (std::uint32_t i = 0; i < kWindowUnit; i += 8) {

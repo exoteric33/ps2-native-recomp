@@ -3,6 +3,10 @@
 
   python scripts/mcformat.py card.ps2            make a formatted, empty 8 MB card (refuses to overwrite a file)
   python scripts/mcformat.py card.ps2 --force    ... and replace an existing file (it deletes what is on that card)
+  python scripts/mcformat.py card.ps2 --put BOOT/PROG.ELF=prog.elf --folder SAVES
+                                                 ... with files and folders on it: each --put copies a file of this
+                                                 computer to a path on the card, each --folder makes an empty folder, and
+                                                 the folders a path names are made when they are not there yet
   python scripts/mcformat.py check card.ps2      verify the error-check bytes (ECC) of every page, and the card's layout
 
 The file is the usual ".ps2" layout that consoles' tools, PCSX2 and this runner (`ps2run --memcard card.ps2`) all use: 16384
@@ -21,7 +25,8 @@ Both sources agree on every number below. The card 8 MB layout (superblock at pa
 
 Options for tests: --break-ecc PAGE spoils the first ECC byte of that page (repeat it for more pages), --date "YYYY-MM-DD
 HH:MM:SS" sets the clock written into the directory entries (the console clock is Japan time, [mymc] time_to_tod), so two runs
-give the same file.
+give the same file. --put and --folder make the test cards of programs and images that start from a card (tests/card_files.py
+reads them back with the runtime's card reader, runtime/src/iop/mcfs.cpp).
 """
 
 import argparse
@@ -58,6 +63,7 @@ ENTRIES_PER_CLUSTER = CLUSTER_SIZE // 4
 # [mymc] ps2mc_dir.py
 DIRENT_LENGTH = 512
 DF_READ, DF_WRITE, DF_EXECUTE, DF_DIR, DF_0400, DF_HIDDEN, DF_EXISTS = 0x0001, 0x0002, 0x0004, 0x0020, 0x0400, 0x2000, 0x8000
+DF_FILE = 0x0010
 MODE_DOT = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS   # 0x8427, [mcman] McCreateDirentry says so too
 MODE_DOTDOT = DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_HIDDEN | DF_EXISTS  # 0xA426 for the root directory's ".."
 SUPERBLOCK_FORMAT = "<28s12sHHHHLLLLLL8x128s128sbbxx"  # [mymc] pack_superblock; 340 bytes, [mcman] MCDevInfo up to cardtype/cardflags
@@ -167,9 +173,144 @@ def layout():
                 alloc_offset=alloc_offset, alloc_end=alloc_end, backup1=backup1, backup2=backup2)
 
 
-def make_card(when, break_ecc=()):
-    """Returns the bytes of a formatted, empty card, following [mymc] ps2mc.format() and [mcman] mcman_format2()."""
+# ---------------------------------------------------------------------------------------------------------------------
+# Files and folders on a new card (--put, --folder). Each entry and each cluster is made when [mymc] would make it, so the card
+# looks like one mymc writes from an empty card with the same steps:
+#  - [mymc] create_dir_entry: a new entry goes after the folder's last one. A folder takes its first cluster before its entry is
+#    written and gets "." (its parent's first cluster and its own index there) and ".." (cluster 0). A file starts empty (length
+#    0, cluster 0xFFFFFFFF) and gets its clusters as its bytes are written ([mymc] ps2mc_file.write), each cluster padded with 0.
+#  - [mymc] allocate_cluster: the lowest free cluster first. A folder holds two entries per cluster and takes another cluster
+#    when an entry does not fit.
+#  - The entry count of the top folder is in its "." entry, the count of any other folder in its entry in the parent (the way
+#    check_file_system below reads them).
+# Modes: [mymc] open() makes files DF_FILE | DF_RWX | DF_0400 and mkdir() folders DF_DIR | DF_RWX | DF_0400, both DF_EXISTS.
+MODE_FILE = DF_READ | DF_WRITE | DF_EXECUTE | DF_FILE | DF_0400 | DF_EXISTS     # 0x8417
+MODE_FOLDER = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS    # 0x8427, also the mode of a folder's "." and ".."
+MAX_NAME = 31  # [mymc] create_dir_entry keeps name[:32]; one byte less keeps the 0 that ends a name inside those 32 bytes
+
+
+class CardTree:
+    """The files and folders of a new card, laid out as they are added."""
+
+    def __init__(self, alloc_end, created):
+        self.alloc_end = alloc_end
+        self.created = created
+        self.fat = [FAT_FREE] * alloc_end
+        self.fat[0] = FAT_CHAIN_END   # the top folder's first cluster [mymc] format()
+        self.lowest = 1               # no cluster below this one is free (nothing is freed here)
+        self.data = {}                # allocatable cluster -> the bytes of a file there
+        self.root = self._folder("/", None, 0, [0])
+        self.folders = [self.root]
+        self.files = 0
+
+    @staticmethod
+    def _folder(path, parent, index, chain):
+        if parent is None:   # the top folder as format() writes it
+            entries = [[MODE_DOT, 2, 0, 0, "."], [MODE_DOTDOT, 0, 0, 0, ".."]]
+        else:
+            entries = [[MODE_FOLDER, 0, parent["chain"][0], index, "."], [MODE_FOLDER, 0, 0, 0, ".."]]
+        return {"path": path, "parent": parent, "index": index, "entries": entries, "chain": chain, "names": {}}
+
+    def _take(self):
+        while self.lowest < self.alloc_end and self.fat[self.lowest] & FAT_ALLOCATED_BIT:
+            self.lowest += 1
+        if self.lowest >= self.alloc_end:
+            raise ValueError("the files and folders do not fit on the card (%d clusters of %d bytes)" % (self.alloc_end, CLUSTER_SIZE))
+        self.fat[self.lowest] = FAT_CHAIN_END
+        return self.lowest
+
+    def _grow(self, chain):
+        cluster = self._take()
+        if chain:
+            self.fat[chain[-1]] = FAT_ALLOCATED_BIT | cluster
+        chain.append(cluster)
+        return cluster
+
+    def _add_entry(self, folder, entry):
+        folder["entries"].append(entry)
+        if len(folder["entries"]) * DIRENT_LENGTH > len(folder["chain"]) * CLUSTER_SIZE:
+            self._grow(folder["chain"])
+        count = len(folder["entries"])
+        if folder["parent"] is None:
+            folder["entries"][0][1] = count
+        else:
+            folder["parent"]["entries"][folder["index"]][1] = count
+        return count - 1
+
+    def _mkdir(self, parent, name):
+        cluster = self._take()   # [mymc] create_dir_entry takes the folder's cluster before it writes the folder's entry
+        index = self._add_entry(parent, [MODE_FOLDER, 2, cluster, 0, name])
+        folder = self._folder(_card_join(parent["path"], name), parent, index, [cluster])
+        parent["names"][name] = folder
+        self.folders.append(folder)
+        return folder
+
+    def _put(self, parent, name, data):
+        index = self._add_entry(parent, [MODE_FILE, 0, FAT_CHAIN_END, 0, name])
+        chain = []
+        for start in range(0, len(data), CLUSTER_SIZE):
+            self.data[self._grow(chain)] = data[start:start + CLUSTER_SIZE]
+        parent["entries"][index][1] = len(data)
+        if chain:
+            parent["entries"][index][2] = chain[0]
+        parent["names"][name] = None
+        self.files += 1
+
+    def add(self, kind, path, data=b""):
+        """Puts a file ("file", path, bytes) or a folder ("folder", path) on the card, making the folders of its path that are
+        not there yet. Raises ValueError, in words, for a path that cannot be made."""
+        names = [name for name in path.split("/") if name]   # [mymc] pathname_split
+        if not names:
+            raise ValueError("%r names no file or folder" % path)
+        for name in names:
+            if name in (".", "..") or len(name) > MAX_NAME or any(not " " <= ch <= "~" or ch in "?*" for ch in name):
+                raise ValueError("%s: the name %r cannot be used on a card (1 to %d printable ASCII characters, no ? or *, not . or ..)"
+                                 % (path, name, MAX_NAME))
+        folder = self.root
+        for name in names[:-1]:
+            if name not in folder["names"]:
+                folder = self._mkdir(folder, name)
+            elif folder["names"][name] is None:
+                raise ValueError("%s is a file, not a folder" % _card_join(folder["path"], name))
+            else:
+                folder = folder["names"][name]
+        name = names[-1]
+        there = folder["names"].get(name, False)
+        if kind == "folder":
+            if there is None:
+                raise ValueError("%s is a file, not a folder" % _card_join(folder["path"], name))
+            if there is False:
+                self._mkdir(folder, name)
+        elif there is not False:
+            raise ValueError("%s is on the card already" % _card_join(folder["path"], name))
+        else:
+            self._put(folder, name, data)
+
+    def clusters(self):
+        """(allocatable cluster, its bytes) for every cluster the files and folders fill, each padded with 0 to a whole cluster."""
+        for cluster, content in self.data.items():
+            yield cluster, content + bytes(CLUSTER_SIZE - len(content))
+        for folder in self.folders:
+            packed = b"".join(dirent(mode, length, cluster, index, self.created, name.encode("ascii"))
+                              for mode, length, cluster, index, name in folder["entries"])
+            packed += bytes(len(folder["chain"]) * CLUSTER_SIZE - len(packed))
+            for n, cluster in enumerate(folder["chain"]):
+                yield cluster, packed[n * CLUSTER_SIZE:(n + 1) * CLUSTER_SIZE]
+
+
+def _card_join(folder, name):
+    return ("" if folder == "/" else folder) + "/" + name
+
+
+def make_card(when, break_ecc=(), items=(), summary=None):
+    """Returns the bytes of a formatted card, following [mymc] ps2mc.format() and [mcman] mcman_format2(), empty or holding
+    `items`: ("file", card path, bytes) and ("folder", card path) in the order they are made (CardTree). `summary`, a dict, gets
+    the numbers of files, folders and clusters in use."""
     lay = layout()
+    created = tod(when)
+    tree = CardTree(lay["alloc_end"], created)
+    for item in items:
+        tree.add(*item)
     data = bytearray(PAGES_PER_CARD * PAGE_SIZE)
     used = bytearray(PAGES_PER_CARD)  # 1 for the pages the format writes; every other page is left erased
 
@@ -184,19 +325,19 @@ def make_card(when, break_ecc=()):
     ifc += [0xFFFFFFFF] * (ENTRIES_PER_CLUSTER - len(ifc))
     put_cluster(lay["first_ifc"], struct.pack("<%dL" % ENTRIES_PER_CLUSTER, *ifc))
 
-    # FAT: cluster 0 is the root directory (in use, end of chain), the clusters up to alloc_end are free, the ones after that
-    # (the two backup blocks and the rounding of the table) are marked in use so nothing is put there [mymc] format()
-    fat = [FAT_FREE] * lay["fat_entries"]
-    fat[0] = FAT_CHAIN_END
-    for i in range(lay["alloc_end"], lay["fat_entries"]):
-        fat[i] = FAT_CHAIN_END
+    # FAT: cluster 0 is the root directory (in use, end of chain), then whatever the files and folders use; the other clusters up
+    # to alloc_end are free, the ones after that (the two backup blocks and the rounding of the table) are marked in use so
+    # nothing is put there [mymc] format()
+    fat = tree.fat + [FAT_CHAIN_END] * (lay["fat_entries"] - lay["alloc_end"])
     for n in range(lay["fat_clusters"]):
         put_cluster(ifc[n], struct.pack("<%dL" % ENTRIES_PER_CLUSTER, *fat[n * ENTRIES_PER_CLUSTER:(n + 1) * ENTRIES_PER_CLUSTER]))
 
-    # root directory: "." and ".." in the first allocatable cluster [mymc] format(), [mcman] McCreateDirentry
-    created = tod(when)
-    root = dirent(MODE_DOT, 2, 0, 0, created, b".") + dirent(MODE_DOTDOT, 0, 0, 0, created, b"..")
-    put_cluster(lay["alloc_offset"], root)
+    # root directory: "." and ".." in the first allocatable cluster [mymc] format(), [mcman] McCreateDirentry; then the clusters
+    # of the files and folders
+    for cluster, content in tree.clusters():
+        put_cluster(lay["alloc_offset"] + cluster, content)
+    if summary is not None:
+        summary.update(files=tree.files, folders=len(tree.folders) - 1, clusters=sum(1 for e in tree.fat if e & FAT_ALLOCATED_BIT))
 
     # superblock (page 0) [mymc] pack_superblock/write_superblock
     ifc_list = [lay["first_ifc"] + i for i in range(lay["ifc_clusters"])] + [0] * (MAX_INDIRECT_FAT_CLUSTERS - lay["ifc_clusters"])
@@ -466,11 +607,28 @@ def selftest():
     print("self test passed")
 
 
+def put_item(text):
+    """--put CARDPATH=FILE: the card path, then the file of this computer whose bytes go there (the first = splits them)."""
+    card_path, equals, host = text.partition("=")
+    if not equals or not card_path or not host:
+        raise argparse.ArgumentTypeError("%r: give a card path, =, and a file of this computer (BOOT/PROG.ELF=prog.elf)" % text)
+    try:
+        with open(host, "rb") as f:
+            return ("file", card_path, f.read())
+    except OSError as error:
+        raise argparse.ArgumentTypeError("%s: %s" % (host, error.strerror or error))
+
+
 def main(argv):
-    parser = argparse.ArgumentParser(description="Make a formatted empty PS2 memory card image, or check the ECC of one.",
-                                     usage="mcformat.py [check] card.ps2 [--force] [--break-ecc PAGE] [--date 'YYYY-MM-DD HH:MM:SS']")
+    parser = argparse.ArgumentParser(description="Make a formatted PS2 memory card image, empty or with files on it, or check one.",
+                                     usage="mcformat.py [check] card.ps2 [--force] [--put CARDPATH=FILE] [--folder CARDPATH] "
+                                           "[--break-ecc PAGE] [--date 'YYYY-MM-DD HH:MM:SS']")
     parser.add_argument("words", nargs="+", metavar="[check] card.ps2")
     parser.add_argument("--force", action="store_true", help="replace the file if it exists (this deletes the saves on it)")
+    parser.add_argument("--put", dest="items", action="append", default=[], type=put_item, metavar="CARDPATH=FILE",
+                        help="put a copy of FILE on the new card at CARDPATH (folders made as needed); repeat it for more")
+    parser.add_argument("--folder", dest="items", action="append", type=lambda path: ("folder", path), metavar="CARDPATH",
+                        help="make an empty folder on the new card; --put and --folder are done in the order given")
     parser.add_argument("--break-ecc", type=int, action="append", default=[], metavar="PAGE", help="test aid: spoil the ECC of this page")
     parser.add_argument("--date", metavar="'YYYY-MM-DD HH:MM:SS'", help="clock value to write into the directory entries (default: now)")
     parser.add_argument("--selftest", action="store_true", help="run the built-in checks of the ECC code and exit")
@@ -480,6 +638,8 @@ def main(argv):
     args = parser.parse_args(argv)
     words = args.words
     if words[0] == "check" and len(words) == 2:
+        if args.items:
+            parser.error("--put and --folder make a new card; they do not go with check")
         return check_card(words[1])
     if len(words) != 1:
         parser.error("give one card file name (or: check card.ps2)")
@@ -491,13 +651,22 @@ def main(argv):
         when = time.strptime(args.date, "%Y-%m-%d %H:%M:%S")
     else:
         when = time.gmtime(time.time() + 9 * 3600)
-    card = make_card(when, args.break_ecc)
+    summary = {}
+    try:
+        card = make_card(when, args.break_ecc, args.items, summary)
+    except ValueError as error:
+        print("error: %s; nothing was written" % error, file=sys.stderr)
+        return 2
     assert len(card) == CARD_BYTES
     temp = path + ".tmp"
     with open(temp, "wb") as f:
         f.write(card)
     os.replace(temp, path)
-    print("wrote %s: %d bytes, formatted, empty%s" % (path, len(card), "; ECC spoiled on page(s) %s" % ", ".join(map(str, args.break_ecc)) if args.break_ecc else ""))
+    holds = "empty"
+    if args.items:
+        holds = "%d file(s) and %d folder(s) in %d clusters" % (summary["files"], summary["folders"], summary["clusters"])
+    spoiled = "; ECC spoiled on page(s) %s" % ", ".join(map(str, args.break_ecc)) if args.break_ecc else ""
+    print("wrote %s: %d bytes, formatted, %s%s" % (path, len(card), holds, spoiled))
     return 0
 
 

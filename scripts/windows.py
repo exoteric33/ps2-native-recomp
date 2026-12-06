@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Code window support: the segments a game rewrites at runtime.
 
-An executable LOAD segment with no file contents is a code window: the game
-unpacks a different image into it as it goes, so no single translation of the
-area can be right. The recompiler instead takes one module per image of the
-window, and the runtime picks the image in place by its check words.
+An executable LOAD segment with no file contents (or only zero bytes) is a
+code window: the game unpacks a different image into it as it goes, so no
+single translation of the area can be right. The recompiler instead takes one
+module per image of the window, and the runtime picks the image in place by
+its check words.
 
   windows.py list <elf>              print "base size" per window, one per line
   windows.py capture <elf> <dump> <dir> [<misses file>]
@@ -36,6 +37,7 @@ import struct
 import sys
 
 UNIT = 0x4000
+CAP = 0x40000   # recomp::kWindowCap
 PER_BASE, TOTAL, TOTAL_BYTES = 8, 32, 16 << 20
 NAME = re.compile(r'^([0-9A-Fa-f]{8})_[0-9A-Fa-f]{8}\.bin$')
 
@@ -47,23 +49,46 @@ def load_phdrs(elf):
         yield struct.unpack_from('<8I', elf, phoff + i * phentsize)
 
 
+def no_file_code(elf, v):
+    # no contents in the file, or only zero bytes (recomp/elf.cpp no_file_code: Suikoden V links its overlays to 0x92A80 zero bytes)
+    return not v[4] or (v[1] + v[4] <= len(elf) and not any(elf[v[1]:v[1] + v[4]]))
+
+
+def window_segments(elf):
+    # no PT_LOAD, code in the file, empty, not executable, or outside RAM
+    return [v for v in load_phdrs(elf) if v[0] == 1 and no_file_code(elf, v) and v[5] and v[6] & 1 and v[2] < 0x02000000]
+
+
 def windows(elf):
     out = []
-    for v in load_phdrs(elf):
-        if v[0] != 1 or v[4] or not (v[6] & 1):  # no PT_LOAD, has contents, not executable
-            continue
+    for v in window_segments(elf):
         base = v[2] & ~(UNIT - 1)
-        while base in [b for b, _ in out]:
+        limit = min(0x02000000, (v[2] + v[5] + UNIT - 1) & ~(UNIT - 1))
+        while base < limit and base in [b for b, _ in out]:
             base += UNIT
-        out.append((base, UNIT))
+        if base < limit:
+            out.append((base, UNIT))
     return out
 
 
-def extent(dump, base, cap=0x40000):
+def window_cap(elf, base):
+    # How far an image in the window at base may reach (recomp::window_cap): 256 KiB, or as far as the window segment at base reaches
+    # when that is further. Past a segment the memory may be the game's data (Tekken 5), so the cap stays there.
+    cap = CAP
+    for v in window_segments(elf):
+        first = v[2] & ~(UNIT - 1)
+        limit = min(0x02000000, (v[2] + v[5] + UNIT - 1) & ~(UNIT - 1))
+        if first <= base < limit:
+            cap = max(cap, limit - base)
+    return cap
+
+
+def extent(dump, base, cap=None):
     # The ELF only says the window begins here; what the game unpacks decides
     # how far it reaches, so the image covers the units it wrote, stopping at
     # the first entirely empty one.
     size = 0
+    cap = CAP if cap is None else cap
     while size < cap and size + UNIT <= len(dump) - base:
         if dump[base + size:base + size + UNIT] == b'\0' * UNIT:
             break
@@ -173,7 +198,7 @@ def main() -> None:
     outdir = sys.argv[4]
     misses = sys.argv[5] if len(sys.argv) > 5 else None
     for base, _ in wins:
-        size = extent(dump, base)
+        size = extent(dump, base, window_cap(elf, base))
         blob = dump[base:base + size]
         if not any(blob):
             continue

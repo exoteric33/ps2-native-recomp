@@ -101,6 +101,11 @@ void save_context(const Cpu &c, ThreadContext &t);
 void load_context(Cpu &c, const ThreadContext &t);
 
 std::uint64_t now();
+// The running slice of the EE (hw.cpp, a waiting loop on a timer's count): the cycles it has used so far, a number that changes
+// with every new slice, and the clock now() gives once the slice has used `used` cycles.
+std::int64_t slice_used();
+std::uint64_t slice_number();
+std::uint64_t now_at(std::int64_t used);
 bool frame_capture_requested(std::uint64_t frame);
 std::uint64_t rtc_seconds();  // the clock the game reads, in seconds since 1970 (UTC), see Options::rtc_epoch
 std::uint64_t hblank_cycles();
@@ -114,9 +119,14 @@ void raise_intc(unsigned cause);
 void request_reschedule();
 void request_iop_sync();
 void sync_iop();
+void sync_iop_for_read();  // the same, unless the IOP is only a few cycles behind: before an uncached read of main memory
 
 bool load_elf(const std::string &path, std::uint32_t &entry);
 bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry);
+// Reads the switches that hot paths test as plain flags (PS2_TRACE_INTC, PS2_INTERP_RANGE, PS2_GPU_HW_MEMLOG). A runner
+// calls it once at the start of main(), after it has put the switches of switches.txt into the environment and before anything runs:
+// a global filled when the program loads would miss the file's switches. Other switches are read on first use.
+void read_switches();
 void boot(std::uint32_t entry, const std::vector<std::string> &args);
 int run();
 void halt(const std::string &reason);

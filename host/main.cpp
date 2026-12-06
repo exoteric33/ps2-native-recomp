@@ -8,6 +8,7 @@ extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
+#include "ps2/hide_home.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "ps2/ee_live.hpp"
@@ -16,6 +17,7 @@ extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
 #include "thread.hpp"
 #include "switch_clock.hpp"
 #include "switch_crash.hpp"
+#include "switch_file.hpp"
 
 #include "big_stack_thread.hpp"
 #ifdef PS2_WINDOW
@@ -33,11 +35,13 @@ extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <filesystem>
 #include <string>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include <atomic>
 #include <chrono>
@@ -70,6 +74,10 @@ extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
+#endif
+
+#ifndef _WIN32
+extern char **environ;  // the process's environment, read once for the log head (log_start_lines)
 #endif
 
 void register_generated_code();
@@ -236,6 +244,7 @@ public:
 #endif
         read_fd_ = fds[0];
         write_fd_ = fds[1];
+        homes_ = &ps2::os::home_names();  // read now, before a crash handler may need it (it must not allocate)
         active_ = true;
         thread_ = std::thread([this] { pump(); });
         if (!file_) std::fprintf(stderr, "[log] no log file could be made in %s or in the temporary folder: this log is not written to disk\n", ps2::os::utf8(folder).c_str());
@@ -246,10 +255,13 @@ public:
 
     // Like flush(), and when the copy thread has not got to the line in time (it is slow or stuck, for example while a virus scanner
     // holds the file), `last` is appended to the log file from here, so a crash line is in the file even then. Used by the crash handlers.
-    void flush_or_write(int wait_ms, const char *last, std::size_t size) {
+    // `last` is changed: the home folder in it becomes "~", as in the rest of the log.
+    void flush_or_write(int wait_ms, char *last, std::size_t size) {
         if (!active_) return;
         if (flush(wait_ms)) return;
         if (path_.empty() || !size) return;
+        char before = 0;
+        size = ps2::os::hide_home(last, size, *homes_, true, before).out;
 #ifdef _WIN32
         const HANDLE h = CreateFileW(ps2::os::path(path_).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
@@ -344,17 +356,37 @@ private:
 #else
             const ssize_t n = read(read_fd_, buffer, sizeof buffer);
 #endif
-            if (n <= 0) return;
+            if (n <= 0) {
+                take({}, true);
+                return;
+            }
             std::string_view chunk(buffer, static_cast<std::size_t>(n));
             for (;;) {
                 const std::size_t at = chunk.find(kMarker);
                 const std::string_view part = at == std::string_view::npos ? chunk : chunk.substr(0, at);
-                if (!part.empty()) record(part);
+                if (!part.empty()) take(part, false);
                 if (at == std::string_view::npos) break;
                 chunk.remove_prefix(at + sizeof kMarker - 1);
+                take({}, true);  // everything written before the flush is out, also an end held back by take()
                 ++seen_;
             }
         }
+    }
+
+    // The player's home folder becomes "~" in everything the copy passes on, writes to the file and keeps in memory (the F9 report
+    // takes its log from there): a log is posted in public, and C:\Users\<name>\... names the player (ps2/hide_home.hpp).
+    // The pipe may cut a home folder in two, so an end of a piece that may still become one is held back until
+    // the next piece decides it, or until a flush or the end of the pipe (`final`). A plain search, no regex: this runs for every piece.
+    void take(std::string_view part, bool final) {
+        if (held_.empty() && (!homes_ || homes_->count == 0)) {
+            if (!part.empty()) record(part);
+            return;
+        }
+        held_.append(part);
+        if (held_.empty()) return;
+        const ps2::os::Hidden r = ps2::os::hide_home(held_.data(), held_.size(), *homes_, final, prev_);
+        if (r.out) record(std::string_view(held_.data(), r.out));
+        held_.erase(0, r.used);
     }
 
     void record(std::string_view part) {
@@ -383,6 +415,9 @@ private:
     int read_fd_ = -1, write_fd_ = -1, saved_ = -1, err_fd_ = 2;
     std::FILE *file_ = nullptr;
     std::string path_;
+    const ps2::os::HomeNames *homes_ = nullptr;
+    std::string held_;  // the end of the last piece, held back by take()
+    char prev_ = 0;     // the last character take() looked at
     std::thread thread_;
     std::mutex m_;
     std::atomic<std::uint64_t> sent_{0}, seen_{0};
@@ -548,6 +583,122 @@ static void log_machine() {
     std::snprintf(detail, sizeof detail, "%u logical processors", logical);
 #endif
     std::fprintf(stderr, "[cpu] %s: %s\n", name.c_str(), detail);
+}
+
+// The log head says how the runner was started (log_start_lines below): the arguments and the PS2_* switches. A log is posted in public
+// by testers, and a path in it holds their folder names (C:\Users\<name>\...), so a path, or a value that holds one, is shortened to its
+// last part: `C:\Users\bob\games\gow2\disc.iso` is `disc.iso`, `games/gow2/` is `gow2`. A leading frame number stays
+// (`--save-state 100:C:\x\a.state` is `100:a.state`), and a last part that is the user's own account name is shown as `<user>`.
+static std::string short_path(const std::string &text) {
+    const auto separator = [](char c) { return c == '/' || c == '\\'; };
+    const auto first_separator = std::find_if(text.begin(), text.end(), separator);
+    if (first_separator == text.end()) return text;  // not a path: --frames, --widescreen, a number
+    std::size_t keep = 0;  // "100:" before a path
+    while (keep < text.size() && text[keep] >= '0' && text[keep] <= '9') ++keep;
+    keep = keep && keep < text.size() && text[keep] == ':' ? keep + 1 : 0;
+    std::string rest = text.substr(keep);
+    while (rest.size() > 1 && separator(rest.back())) rest.pop_back();  // a folder written with a closing slash
+    const auto cut = std::find_if(rest.rbegin(), rest.rend(), separator);
+    std::string last = cut == rest.rend() ? rest : std::string(cut.base(), rest.end());
+    if (last.empty()) last = rest;  // "/" alone
+    std::string user = ps2::os::env("USERNAME");
+    if (user.empty()) user = ps2::os::env("USER");
+    if (!user.empty() && user.size() == last.size() &&
+        std::equal(user.begin(), user.end(), last.begin(), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); }))
+        last = "<user>";
+    return text.substr(0, keep) + last;
+}
+
+// Text for a log line: in quotes when it holds a blank or nothing at all, cut at 100 characters.
+static std::string for_log(std::string text) {
+    if (text.size() > 100) text = text.substr(0, 100) + "...";
+    return text.empty() || text.find_first_of(" \t") != std::string::npos ? "\"" + text + "\"" : text;
+}
+
+// The PS2_* variables that are set, by name, read from the environment in one pass (Windows: the block of the process, UTF-16 made UTF-8;
+// there the names are not case sensitive, so ps2_vu_check counts as it does for the code that reads it).
+static std::vector<std::pair<std::string, std::string>> ps2_environment() {
+    std::vector<std::pair<std::string, std::string>> found;
+    const auto add = [&found](const std::string &entry) {
+        const std::size_t equals = entry.find('=');
+        if (equals == std::string::npos || equals <= 4) return;
+        for (std::size_t i = 0; i < 4; ++i) {
+            const char c = entry[i];
+#ifdef _WIN32
+            if (std::toupper(static_cast<unsigned char>(c)) != "PS2_"[i]) return;
+#else
+            if (c != "PS2_"[i]) return;
+#endif
+        }
+        found.emplace_back(entry.substr(0, equals), entry.substr(equals + 1));
+    };
+#ifdef _WIN32
+    if (wchar_t *block = GetEnvironmentStringsW()) {
+        for (const wchar_t *at = block; *at; at += std::wcslen(at) + 1) add(ps2::os::utf8(at));
+        FreeEnvironmentStringsW(block);
+    }
+#else
+    for (char **at = environ; at && *at; ++at) add(*at);
+#endif
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+// The switch file: switches.txt in the game's folder, next to keys.ini and the quick saves, holds PS2_* switches,
+// one `PS2_NAME=value` per line (host/switch_file.cpp reads it). A tester who types `set PS2_...` in a Command Prompt and then starts the
+// game from its shortcut never hands the switch over; a line in this file always reaches the runner. Applied once, before the log starts
+// and before anything reads a switch; a switch already set in the real environment wins over the file. What it did is said in the log
+// head (log_start_lines), from these lines.
+static std::vector<std::string> g_switch_lines;
+
+[[maybe_unused]] static void apply_switch_file() {
+    std::filesystem::path file = ps2::os::path(ps2::quick_folder(switch_file::kName));
+    if (file.empty()) return;  // a runner without the quick keys has no game folder for it
+    std::string shown = switch_file::kName;
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(file, error)) {
+        // Windows hides known extensions: a file Notepad saved as "switches.txt" with "Text documents" picked is switches.txt.txt
+        std::filesystem::path doubled = file;
+        doubled += ".txt";
+        if (!std::filesystem::is_regular_file(doubled, error)) return;
+        file = doubled;
+        shown += ".txt";
+    }
+    std::string text;
+    std::FILE *f = ps2::os::open(ps2::os::utf8(file), "rb");
+    if (!f) {
+        g_switch_lines.push_back("[switches] could not read " + shown);
+        return;
+    }
+    char buffer[4096];
+    for (std::size_t got; text.size() < (1u << 16) && (got = std::fread(buffer, 1, sizeof buffer, f)) > 0;) text.append(buffer, got);
+    std::fclose(f);
+    const switch_file::Parsed parsed = switch_file::parse(text);
+    std::string taken, ignored;
+    const auto add = [](std::string &list, const std::string &item) { list += (list.empty() ? "" : "; ") + item; };
+    for (const auto &[name, value] : parsed.switches) {
+        if (!ps2::os::env(name.c_str()).empty()) add(ignored, name + " (also set outside the file: that one counts)");
+        else if (!ps2::os::set_env(name.c_str(), value)) add(ignored, name + " (the system refused it)");
+        else taken += (taken.empty() ? "" : " ") + name + "=" + for_log(short_path(value));
+    }
+    for (const std::string &note : parsed.ignored) add(ignored, note);
+    g_switch_lines.push_back(taken.empty() ? "[switches] " + shown + " sets no switch" : "[switches] from " + shown + ": " + taken);
+    if (!ignored.empty()) g_switch_lines.push_back("[switches] ignored in " + shown + ": " + ignored);
+}
+
+// The first lines of every log (window or headless) say how the runner was started: the arguments, which show the extras (--widescreen,
+// --patches <file>) and the disc, and the PS2_* switches that change what it does. Both are read once, here, before anything changes
+// the environment (the runner sets PS2_VU_RECORD and PS2_WINDOW_TITLE itself later; those are not the user's). Paths are shortened
+// (short_path) so the lines can be posted as they are. Nothing here runs per frame.
+static void log_start_lines(int argc, char **argv) {
+    std::string line;
+    for (int i = 0; i < argc; ++i) line += (i ? " " : "") + for_log(short_path(argv[i]));
+    std::fprintf(stderr, "[run] started with: %s\n", line.c_str());
+    for (const std::string &switches : g_switch_lines) std::fprintf(stderr, "%s\n", switches.c_str());
+    line.clear();
+    for (const auto &[name, value] : ps2_environment()) line += (line.empty() ? "" : " ") + name + "=" + for_log(short_path(value));
+    if (line.empty()) std::fprintf(stderr, "[env] no PS2_ variable is set\n");
+    else std::fprintf(stderr, "[env] PS2_ variables set: %s\n", line.c_str());
 }
 
 // The window run's threads without a window (PS2_THREADS=1): this thread draws, one runs the vector units, one is the emulation.
@@ -783,8 +934,6 @@ int main(int argc, char **argv) {
     start_card_helper();
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
-    // PS2_CRASH_TEST=<thread>:<kind>[:<frame>]: a failure on purpose to look at the crash lines, off unless set (ps2/crash.hpp)
-    ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());
 #ifdef _WIN32
     // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.
     timeBeginPeriod(1);
@@ -846,6 +995,18 @@ int main(int argc, char **argv) {
     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
     const bool use_self_bundle = (argc < 2 || argv[1][0] == '-') && ps2::disc::detect_self_bundle(&bundle_info);
+    if ((argc < 2 || argv[1][0] == '-') && !use_self_bundle && !ps2::disc::bundle_problem().empty()) {
+        // A game too big for one Windows program file comes as the program plus a data file beside it; that file is missing or
+        // damaged. Said in plain words (a box on a double-click, where no console shows).
+        const std::string problem = ps2::disc::bundle_problem();  // already in the log ([disc-bundle] ...)
+#ifdef _WIN32
+        if (argc < 2) {
+            const std::wstring text = ps2::os::path(problem).wstring();
+            MessageBoxW(nullptr, text.c_str(), L"The game cannot start", MB_OK | MB_ICONERROR);
+        }
+#endif
+        return 1;
+    }
     if (argc < 2 && !use_self_bundle) return usage();
     const bool from_disc = use_self_bundle || argv[1][0] == '-';
     std::string program = from_disc ? std::string() : argv[1];
@@ -863,8 +1024,7 @@ int main(int argc, char **argv) {
     // whatever ends the run later leaves a log file behind: the app points a player at it ("Logs are not being created", public
     // issue 42). Only the arguments that say where it goes are read here; main reads them all again below.
     {
-        // PS2_LOG_COPY=1 (a test aid): a headless run keeps the log copy too, so the log file can be tested without a window
-        bool window_run = ps2::os::env("PS2_LOG_COPY") == "1";
+        bool window_run = false;
         bool has_max_frames = false;
         std::string early_disc, early_game_dir;
         for (int i = from_disc ? 1 : 2; i < argc; ++i) {
@@ -884,6 +1044,13 @@ int main(int argc, char **argv) {
         // by now, as it is later. An image-only start has no program path yet: its folder stands in for it, as below.
         ps2::g_options.game_dir = use_self_bundle ? ps2::g_options.quick_dir
                                                   : ps2::os::utf8(find_game_dir(from_disc ? early_disc : argv[1], early_disc, early_game_dir).lexically_normal());
+        // the switches of switches.txt (that folder is known now), before any switch is read: the log copy's own two come next
+        apply_switch_file();
+        // PS2_CRASH_TEST=<thread>:<kind>[:<frame>]: a failure on purpose to look at the crash lines, off unless set (ps2/crash.hpp). Read
+        // after the switch file, so the file can hold it too, and before the log copy starts: its thread ("tee") checks the plan at once.
+        ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());
+        // PS2_LOG_COPY=1 (a test aid): a headless run keeps the log copy too, so the log file can be tested without a window
+        if (ps2::os::env("PS2_LOG_COPY") == "1") window_run = true;
         // PS2_NO_LOG_COPY=1 leaves the log alone (no memory copy, no file): the way back if the pipe is ever in the way
         if (window_run && ps2::os::env("PS2_NO_LOG_COPY").empty() && g_log.start(ps2::os::path(ps2::quick_folder("logs")))) {
             ps2::g_options.recent_log = [](std::size_t lines) { return g_log.tail(lines); };
@@ -892,7 +1059,13 @@ int main(int argc, char **argv) {
             std::atexit([] { g_log.stop(); });  // the window run that returns from main
         }
     }
+#else
+    ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());  // as in the block above, a runner without a window
 #endif
+    log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
+    // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
+    // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
+    ps2::read_switches();
     ps2::crash::test_here("main");
 #ifdef __SWITCH__
     switch_clock_start();
@@ -1051,6 +1224,16 @@ int main(int argc, char **argv) {
             if (std::filesystem::is_directory(directory, error) && ps2::os::set_env(setting, ps2::os::utf8(directory)))
                 std::fprintf(stderr, "[vu%d] recording vector programs that are not compiled yet into %s\n", unit, ps2::os::env(setting).c_str());
         }
+    }
+    // A window run with no --memcard has no card in slot 1, so the game cannot save and says so in its own words. The line
+    // port.sh prints at the end did not name a card, and a tester who started a game that way thought memory cards were
+    // broken (issue #129). Say it once at the start, with the card the app uses for this game (games/<name>/<name>.ps2).
+    if (window && ps2::g_options.memcard_path.empty()) {
+        if (game_dir.empty())
+            std::fprintf(stderr, "[mc] no memory card in slot 1, so the game cannot save: start it with --memcard <file>.ps2 (a new file is made)\n");
+        else
+            std::fprintf(stderr, "[mc] no memory card in slot 1, so the game cannot save: start it with --memcard %s (the app's card for this game; a new file is made)\n",
+                         ps2::os::utf8((game_dir / (ps2::os::utf8(game_dir.filename()) + ".ps2")).lexically_normal()).c_str());
     }
     // The window says which game runs: PS2_WINDOW_TITLE when a launcher sets it, else the disc's serial.
     if (window && ps2::os::env("PS2_WINDOW_TITLE").empty())

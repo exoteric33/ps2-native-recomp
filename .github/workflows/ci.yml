@@ -77,7 +77,8 @@ jobs:
           ROOT="$PWD"
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
-          ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2savetest ps2discinputtest ps2iopboundstest
+          ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest chdunpack
+          ninja -C build/ci ps2vifreadbacktest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -85,11 +86,17 @@ jobs:
         run: |
           build/ci/ps2thbasetest
           build/ci/ps2sifcmdtest
+          build/ci/ps2sifbindtest
+          build/ci/ps2vifreadbacktest
           build/ci/ps2savetest "$RUNNER_TEMP/savetest"
           build/ci/ps2discinputtest
           build/ci/ps2iopboundstest
+          build/ci/ps2romdirtest
+          build/ci/ps2cardfilestest
           "$CXX_BIN" -std=c++20 -O2 tests/stretch_test.cpp host/stretch.cpp -o build/ci/stretchtest
           build/ci/stretchtest
+          "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
+          build/ci/switchfiletest
           for t in analysis_tailcall elf_bss codegen_fallthrough codegen_labels; do
             python3 tests/$t.py --recompiler build/tools/eerecomp
           done
@@ -98,6 +105,8 @@ jobs:
           python3 scripts/test_vu_codegen.py "$CXX_BIN"
           CXX="$CXX_BIN" python3 scripts/test_vu0_codegen.py
           python3 tests/vurecomp_incremental.py --vurecomp build/tools/vurecomp
+          python3 tests/chd_check.py --chdunpack build/ci/chdunpack
+          python3 tests/card_files.py --cardtest build/ci/ps2cardfilestest
 
       - name: Free test programs (ps2autotests), one on macOS
         if: runner.os == 'macOS'
@@ -120,3 +129,39 @@ jobs:
           path: games/_autotests/
           if-no-files-found: ignore
           retention-days: 3
+
+  web:
+    # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop
+    # compiling unnoticed again. No game, no tests: building ps2runtime is the check.
+    name: web-ps2runtime
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Cache the Emscripten SDK
+        uses: actions/cache@v4
+        with:
+          path: tools/emsdk
+          key: emsdk-${{ runner.os }}-${{ hashFiles('scripts/setup.sh') }}
+
+      - name: Emscripten SDK (the version scripts/setup.sh pins)
+        run: |
+          version=$(sed -n 's/^EMSDK_VERSION="\(.*\)"$/\1/p' scripts/setup.sh)
+          echo "emsdk $version"
+          [ -d tools/emsdk/.git ] || git clone https://github.com/emscripten-core/emsdk.git tools/emsdk
+          tools/emsdk/emsdk install "$version"
+          tools/emsdk/emsdk activate "$version"
+
+      - name: Runtime (Emscripten)
+        run: |
+          source tools/emsdk/emsdk_env.sh
+          emcc --version | head -n 1
+          emcmake cmake -S . -B build/web-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          ninja -C build/web-ci ps2runtime

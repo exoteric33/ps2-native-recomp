@@ -125,6 +125,12 @@ int g_last_dx = 0, g_last_dy = -1;  // the last direction the walk keys gave, fo
 // change). The choice sits in keys.ini ('look = ...'); PS2_LOOK=0..5 or a look word overrides it for a run and is not written.
 int g_look = keymap::kDefaultLook;
 bool g_look_forced = false;
+constexpr int kOverscanCount = 5;  // 0=off, 1=3%, 2=5%, 3=7%, 4=10%
+int g_overscan = 0;
+
+void apply_video_options() {
+    ps2::set_video_options(static_cast<std::uint32_t>(g_look) | (static_cast<std::uint32_t>(g_overscan) << 8));
+}
 
 // The title shows the speed; for a few seconds after F5, F8 or F9 a message is put in front of it.
 std::string g_speed_title = "ps2-native-recomp";
@@ -519,7 +525,7 @@ void load_keys() {
     g_keys = config;
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
-    ps2::set_video_options(static_cast<std::uint32_t>(g_look));
+    apply_video_options();
     remember_keys_time();
     std::fprintf(stderr, "[keys] %s: %s%zu problem%s; mouse stick %s\n", g_keys_path.c_str(), have ? "read, " : "defaults, ", problems.size(),
                  problems.size() == 1 ? "" : "s", g_keys.mouse_stick == 0 ? "off" : g_keys.mouse_stick == 1 ? "left" : "right");
@@ -864,7 +870,7 @@ void rewrite_keys_file(const std::function<std::string(const std::string &)> &ch
 void cycle_look(int step = 1) {
     g_look = (g_look + step + keymap::kLookCount) % keymap::kLookCount;
     g_keys.look = g_look;
-    ps2::set_video_options(static_cast<std::uint32_t>(g_look));
+    apply_video_options();
     g_notice_text = std::string("Picture look (F2): ") + keymap::look_name(g_look);
     g_notice_until = SDL_GetTicks() + 4000;
     refresh_title();
@@ -908,6 +914,7 @@ void menu_paint(bool show_again = true) {
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
+        v.overscan = g_overscan;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
         if (g_menu.on_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
@@ -1103,6 +1110,14 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice(std::string("Text and menus: ") + keymap::sharp_2d_word(g_sharp_next) + (g_sharp_next == g_sharp_now ? "" : ", used when the game starts the next time"));
         std::fprintf(stderr, "[menu] 2D art %s for the next start (this run: %s)\n", keymap::sharp_2d_word(g_sharp_next), keymap::sharp_2d_word(g_sharp_now));
         break;
+    case Command::overscan: {
+        static const char *const kCrop[] = {"off", "3%", "5%", "7%", "10%"};
+        g_overscan = (g_overscan + step + kOverscanCount) % kOverscanCount;
+        apply_video_options();
+        set_notice(std::string("Overscan crop: ") + kCrop[g_overscan]);
+        std::fprintf(stderr, "[menu] overscan crop: %s\n", kCrop[g_overscan]);
+        break;
+    }
     case Command::fullscreen: toggle_fullscreen(); break;
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)

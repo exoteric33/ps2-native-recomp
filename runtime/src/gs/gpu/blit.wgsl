@@ -239,15 +239,24 @@ fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+    // Optional overscan crop (bits 8..10 of blit.options: 0=off, 1=3%, 2=5%, 3=7%, 4=10%)
+    // trims CRT overscan margins so the active picture fills the viewport edge-to-edge.
+    let crop_idx = (blit.options >> 8u) & 7u;
+    var crop = 0.0;
+    if (crop_idx == 1u) { crop = 0.03; }
+    else if (crop_idx == 2u) { crop = 0.05; }
+    else if (crop_idx == 3u) { crop = 0.07; }
+    else if (crop_idx == 4u) { crop = 0.10; }
+    let uv = in.uv * (1.0 - 2.0 * crop) + vec2<f32>(crop, crop);
     var c: vec3<f32>;
     if (blit.width > blit.out_width + blit.out_width / 16u || blit.height > blit.out_height + blit.out_height / 16u) {
-        return vec4<f32>(clamp(reduced_scene(in.uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        return vec4<f32>(clamp(reduced_scene(uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
     if ((blit.options & 4u) != 0u) {
-        c = sharp_scene(in.uv, (blit.options & 1u) != 0u);
+        c = sharp_scene(uv, (blit.options & 1u) != 0u);
     } else {
-        c = scene(in.uv);
-        if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+        c = scene(uv);
+        if ((blit.options & 1u) != 0u) { c = edge_aa(uv, c); }
     }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

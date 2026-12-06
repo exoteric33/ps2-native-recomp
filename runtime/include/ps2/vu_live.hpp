@@ -27,15 +27,21 @@ bool active();
 // whole 16 KiB of micro memory. Cheap: a program is queued once.
 void unknown(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code);
 
-// An interpreted call of a program the build does not know, by key: the busiest programs are built first.
-void note_call(std::uint64_t key);
+// Same for VU0 (unit 0; code is its whole 4 KiB of micro memory).
+void unknown_vu0(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code);
+
+// An interpreted call of a program the build does not know, by key and unit: the busiest programs are built first.
+void note_call(std::uint64_t key, int unit = 1);
 
 extern std::atomic<bool> g_ready;
+extern std::atomic<bool> g_ready_vu0;
 
 // True when the background thread has loaded programs the vector unit does not use yet.
 inline bool ready() { return g_ready.load(std::memory_order_relaxed); }
+inline bool ready_vu0() { return g_ready_vu0.load(std::memory_order_relaxed); }
 
 // Hands over the programs loaded since the last call (the caller adds them to its table).
 std::vector<Program> take();
+std::vector<Program> take_vu0();
 
 }  // namespace ps2::vu::live

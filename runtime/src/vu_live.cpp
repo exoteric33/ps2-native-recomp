@@ -8,11 +8,14 @@
 // The browser build has its own compiler for vector programs (vu_jit_web.cpp): nothing to do here.
 namespace ps2::vu::live {
 std::atomic<bool> g_ready{false};
+std::atomic<bool> g_ready_vu0{false};
 void start(const std::string &) {}
 bool active() { return false; }
 void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
-void note_call(std::uint64_t) {}
+void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
+void note_call(std::uint64_t, int) {}
 std::vector<Program> take() { return {}; }
+std::vector<Program> take_vu0() { return {}; }
 }  // namespace ps2::vu::live
 
 #else
@@ -45,16 +48,24 @@ namespace lb = ::ps2::live;  // what vector programs and main processor code sha
 namespace ps2::vu::live {
 
 std::atomic<bool> g_ready{false};
+std::atomic<bool> g_ready_vu0{false};
 
 namespace {
 
 using Clock = lb::Clock;
 
 constexpr std::size_t kCodeSize = 16384;
+constexpr std::size_t kVu0CodeSize = 4096;
+
+// Mix the unit bit into the dedup/priority key so VU0 and VU1 programs never collide in seen/calls.
+std::uint64_t unit_key(int unit, std::uint64_t key) {
+    return unit == 0 ? (key ^ 0x9E3779B97F4A7C15ull) : key;
+}
 
 struct Pending {
     std::uint64_t key = 0;
     std::uint32_t entry = 0;
+    int unit = 1;
     std::vector<std::uint8_t> code;
 };
 
@@ -65,6 +76,7 @@ struct State {
     std::condition_variable wake;
     std::vector<Pending> pending;
     std::vector<Program> done;
+    std::vector<Program> done_vu0;
     std::unordered_set<std::uint64_t> seen;
     std::unordered_map<std::uint64_t, std::uint32_t> calls;  // interpreted calls of programs waiting to be built
     std::size_t chunk = 24;      // programs in one library at most: the busiest go first, so a scene gets fast soon
@@ -117,17 +129,37 @@ bool load_library(const fs::path &path, std::size_t &count) {
     const auto init = reinterpret_cast<InitFn>(lb::find_symbol(library, "ps2_vu_live_init"));
     if (!stamp || !init || stamp() != g->stamp) return false;  // stays loaded: it cannot be unloaded safely, and it is rare
     crash::note_live_library(crash::Thread::LiveVu, reinterpret_cast<const void *>(init));  // a crash in it is named as live VU code
-    static const LiveHost host = {&ps2::vu::interpret, &ps2::vu::kick, &ps2::vu::top, &ps2::vu::itop, &ps2::vu::entry, ps2::vu::g_stop};
+    static const LiveHost host = {
+        &ps2::vu::interpret,
+        &ps2::vu::kick,
+        &ps2::vu::top,
+        static_cast<std::uint32_t (*)()>(&ps2::vu::itop),
+        static_cast<std::uint32_t (*)(int)>(&ps2::vu::itop),
+        &ps2::vu::entry,
+        ps2::vu::g_stop,
+        &ps2::vu::stopped,
+        &ps2::vu::vu0_key,
+        &ps2::vu::vu0_restart,
+        &ps2::vu::vu0_yield,
+    };
     std::uint32_t n = 0;
     const Program *table = init(&host, &n);
     std::lock_guard lock(g->mutex);
+    bool got_vu1 = false, got_vu0 = false;
     for (std::uint32_t i = 0; i < n; ++i) {
         if (!table[i].function) continue;
-        g->seen.insert(table[i].key);
-        g->done.push_back(table[i]);
+        g->seen.insert(unit_key(table[i].unit, table[i].key));
+        if (table[i].unit == 0) {
+            g->done_vu0.push_back(table[i]);
+            got_vu0 = true;
+        } else {
+            g->done.push_back(table[i]);
+            got_vu1 = true;
+        }
         ++count;
     }
-    g_ready.store(true, std::memory_order_release);
+    if (got_vu1) g_ready.store(true, std::memory_order_release);
+    if (got_vu0) g_ready_vu0.store(true, std::memory_order_release);
     return true;
 }
 
@@ -155,7 +187,7 @@ bool build(const std::vector<Pending> &batch, const std::string &id, Timing &tim
     auto t = Clock::now();
 
     std::vector<vurecomp::Input> inputs;
-    for (const Pending &p : batch) inputs.push_back({p.key, p.entry, p.code});
+    for (const Pending &p : batch) inputs.push_back({p.key, p.entry, p.code, p.unit});
     // A few programs per file, so that the files can be compiled side by side: a file costs about the same however many programs it holds
     // once it is large, but every file has to read the headers once.
     const std::size_t per_file = std::clamp<std::size_t>((batch.size() * 3 / 2 + g->jobs - 1) / g->jobs, 1, 8);
@@ -220,14 +252,14 @@ void worker() {
             if (g->stopping) return;
             // The busiest programs first (calls counted since they were met), a chunk at a time; the rest waits for the next round.
             std::sort(g->pending.begin(), g->pending.end(), [](const Pending &a, const Pending &b) {
-                const auto ca = g->calls.find(a.key), cb = g->calls.find(b.key);
+                const auto ca = g->calls.find(unit_key(a.unit, a.key)), cb = g->calls.find(unit_key(b.unit, b.key));
                 return (ca == g->calls.end() ? 0u : ca->second) > (cb == g->calls.end() ? 0u : cb->second);
             });
             const std::size_t take = std::min(g->pending.size(), g->first_taken ? g->chunk : std::min(g->chunk, g->first_chunk));
             g->first_taken = true;
             batch.assign(std::make_move_iterator(g->pending.begin()), std::make_move_iterator(g->pending.begin() + static_cast<std::ptrdiff_t>(take)));
             g->pending.erase(g->pending.begin(), g->pending.begin() + static_cast<std::ptrdiff_t>(take));
-            for (const Pending &p : batch) g->calls.erase(p.key);
+            for (const Pending &p : batch) g->calls.erase(unit_key(p.unit, p.key));
         }
         const auto began = Clock::now();
         {
@@ -332,19 +364,33 @@ void start(const std::string &cache) {
 
 bool active() { return g && g->worker; }
 
-void note_call(std::uint64_t key) {
+void note_call(std::uint64_t key, int unit) {
     std::lock_guard lock(g->mutex);
-    ++g->calls[key];
+    ++g->calls[unit_key(unit, key)];
 }
 
 void unknown(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code) {
     if (!g || !g->worker) return;
     std::lock_guard lock(g->mutex);
-    if (!g->seen.insert(key).second) return;
+    if (!g->seen.insert(unit_key(1, key)).second) return;
     Pending p;
     p.key = key;
     p.entry = entry;
+    p.unit = 1;
     p.code.assign(code, code + kCodeSize);
+    g->pending.push_back(std::move(p));
+    g->wake.notify_one();
+}
+
+void unknown_vu0(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code) {
+    if (!g || !g->worker) return;
+    std::lock_guard lock(g->mutex);
+    if (!g->seen.insert(unit_key(0, key)).second) return;
+    Pending p;
+    p.key = key;
+    p.entry = entry;
+    p.unit = 0;
+    p.code.assign(code, code + kVu0CodeSize);
     g->pending.push_back(std::move(p));
     g->wake.notify_one();
 }
@@ -355,6 +401,15 @@ std::vector<Program> take() {
     std::lock_guard lock(g->mutex);
     out.swap(g->done);
     g_ready.store(false, std::memory_order_release);
+    return out;
+}
+
+std::vector<Program> take_vu0() {
+    std::vector<Program> out;
+    if (!g) return out;
+    std::lock_guard lock(g->mutex);
+    out.swap(g->done_vu0);
+    g_ready_vu0.store(false, std::memory_order_release);
     return out;
 }
 

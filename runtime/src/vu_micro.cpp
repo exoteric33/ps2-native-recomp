@@ -40,6 +40,8 @@ static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &comp
 namespace {
 
 std::uint32_t vu0_wait_mask = 0;
+ProgramFn g_vu0_running_fn = nullptr;
+ProgramFn g_vu0_wait_fn = nullptr;
 
 struct Unit {
     Vu0Regs *regs;
@@ -584,14 +586,14 @@ void xgkick(Unit &u, std::uint32_t address) {
 // delay it. PCSX2 calls this the branch VI delay.
 struct BranchView {
     struct Step {
-        std::uint16_t before[16] = {};
+        std::uint16_t before = 0;  // value of `def` before the instruction ran (only `before[def]` is ever read in arm())
         std::uint8_t def = 0;
     };
     // A ring of four: at(0) is the instruction before the one about to run, at(3) the oldest. A new step takes the
     // place of the oldest, so nothing is shifted per instruction.
     Step ring[4] = {};
     unsigned head = 0;
-    std::uint16_t view[16] = {};
+    std::uint16_t view[16];  // populated only when arm() actually overrides a delayed VI register
     const Step &at(unsigned age) const { return ring[(head + age) & 3u]; }
 
     // Before an instruction runs: what its branch, if it is one, reads.
@@ -607,16 +609,14 @@ struct BranchView {
             else break;
         }
         std::memcpy(view, r.vi, sizeof view);
-        view[reg] = at(j).before[reg];
+        view[reg] = at(j).before;
         u.branch_vi = view;
     }
-    // Keep the registers as they are before this instruction for the next one.
-    void snapshot(const Vu0Regs &r, std::uint16_t (&now)[16]) const { std::memcpy(now, r.vi, sizeof now); }
-    void commit(const std::uint16_t (&was)[16], std::uint32_t lo, std::uint32_t hi) {
+    // Capture only the single VI register this instruction will write (if any), avoiding a 32-byte copy per step.
+    void commit(unsigned reg, std::uint16_t before, std::uint32_t lo) {
         head = (head - 1u) & 3u;
         Step &s = ring[head];
-        std::memcpy(s.before, was, sizeof s.before);
-        const unsigned reg = vi_written_reg(lo, hi);
+        s.before = before;
         s.def = static_cast<std::uint8_t>(reg == 0 ? 0 : branch_delay_exempt(lo) ? (0x80u | reg) : reg);
     }
 };
@@ -832,7 +832,14 @@ void set_tops(std::uint32_t top, std::uint32_t itop) {
 }
 
 bool vu0_polling() { return vu0_wait_mask != 0; }
-void cancel_vu0_poll() { vu0_wait_mask = 0; }
+void cancel_vu0_poll() {
+    vu0_wait_mask = 0;
+    g_vu0_wait_fn = nullptr;
+}
+void vu0_yield(std::uint32_t mask) {
+    vu0_wait_mask = mask;
+    g_vu0_wait_fn = g_vu0_running_fn;
+}
 
 void run_fast(int n, std::uint32_t address);
 
@@ -908,6 +915,7 @@ ProgramFn lookup_vu0(std::uint32_t address) {
     }
     const auto it = g_vu0_programs.find(e.key);
     e.function = it == g_vu0_programs.end() || g_vu0_rejected.count(e.key) ? nullptr : it->second;
+    if (!e.function) live::unknown_vu0(e.key, address, g_vu0_code);
     static const std::string record = ps2::os::env("PS2_VU0_RECORD");
     // Each program is looked for on disk once per run: a window run records by default, and a game that uploads its VU0 code often
     // (Silent Hill 2) asked the file system on every upload, about 14 % of the emulation thread on Windows. A known
@@ -957,12 +965,27 @@ bool same_vu0_regs(const Vu0Regs &a, const Vu0Regs &b) {
 
 bool stopped() { return ps2::halted(); }
 
+void install_live_vu0() {
+    for (const Program &p : live::take_vu0()) g_vu0_programs.emplace(p.key, p.function);
+    for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
+}
+
 bool run_compiled_vu0(std::uint32_t address) {
-    const ProgramFn fn = lookup_vu0(address);
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
-    if (!fn || interpret_only) return false;
+    if (!interpret_only && live::ready_vu0()) install_live_vu0();
+    const ProgramFn fn = lookup_vu0(address);
+    if (!fn || interpret_only) {
+        if (!fn && !interpret_only && live::active()) live::note_call(g_vu0_entries[(address & 4095u) >> 3].key, 0);
+        return false;
+    }
     static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
-    if (!verify) { fn(g_cpu.vu0, g_vu0_mem); return true; }
+    if (!verify) {
+        g_cpu.vu0.tpc = address & 4095u;
+        g_vu0_running_fn = fn;
+        fn(g_cpu.vu0, g_vu0_mem);
+        if (!vu0_wait_mask) g_vu0_running_fn = nullptr;
+        return true;
+    }
     // Both executions start from identical state. Retain the exact result on a
     // mismatch and blacklist the program, so verification never installs bad state.
     const Vu0Regs before = g_cpu.vu0;
@@ -1451,7 +1474,11 @@ void run_fast(int n, std::uint32_t address) {
     pipe.start(r);
     u.pipe = &pipe;
     u.start = address & u.code_mask;
-    std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
+    std::uint32_t vf_ready[32][4], vi_ready[16];
+    if (clock) {
+        std::memset(vf_ready, 0, sizeof vf_ready);
+        std::memset(vi_ready, 0, sizeof vi_ready);
+    }
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
     UpperOut out;
@@ -1460,6 +1487,7 @@ void run_fast(int n, std::uint32_t address) {
     static const bool record_jumps = !ps2::os::env("PS2_VU_RECORD").empty() || static_cast<bool>(g_options.on_vu_program);
     if (count && ++calls % 20000 == 0) std::fprintf(stderr, "[vu1] %llu calls, %llu instructions\n", (unsigned long long)calls, (unsigned long long)total);
     BranchView view;
+    std::uint32_t last_poll = ~0u, last_poll_step = 0;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
@@ -1482,8 +1510,8 @@ void run_fast(int n, std::uint32_t address) {
         }
         read_q(u, pipe, r, current, hi);
         fast_upper(r, d, out);
-        std::uint16_t was[16];
-        view.snapshot(r, was);
+        const unsigned vi_reg = vi_written_reg(lo, hi);
+        const std::uint16_t vi_before = vi_reg ? r.vi[vi_reg] : 0;
         view.arm(u, r);
         if (hi & 0x80000000u) {
             r.i = lo;
@@ -1492,10 +1520,30 @@ void run_fast(int n, std::uint32_t address) {
             std::uint32_t target = npc;
             lower(u, lo, current, target, branch);
             if (branch) npc = target;
+            if (branch && n == 0 && pc == ((current + 8u) & u.code_mask) && !ending) {
+                const bool self_poll = target == current;
+                const bool back3_poll = target == ((current - 16u) & u.code_mask);
+                if (self_poll || back3_poll) {
+                    const std::uint32_t expected_stride = self_poll ? 2u : 4u;
+                    if (current == last_poll && steps - last_poll_step == expected_stride) {
+                        const std::uint32_t loop_pc = target;
+                        const unsigned mask = vu0_poll_mask(u.code, loop_pc);
+                        if (mask) {
+                            pipe.flush_q(r);
+                            r.tpc = loop_pc;
+                            vu0_wait_mask = mask;
+                            return;
+                        }
+                    }
+                    last_poll = current;
+                    last_poll_step = steps;
+                }
+            }
+            if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
             if (branch && record_jumps && n == 1 && ((lo >> 25) == 0x24u || (lo >> 25) == 0x25u)) lookup(target);
         }
         u.branch_vi = nullptr;
-        view.commit(was, lo, hi);
+        view.commit(vi_reg, vi_before, lo);
         if (out.target > 0) {
             Reg128 &dst = out.target == kAcc ? r.acc : r.vf[out.target];
             for (int i = 0; i < 4; ++i)
@@ -1544,7 +1592,16 @@ void run_fast(int n, std::uint32_t address) {
 void vu0_vi_written(unsigned reg) {
     if (!(vu0_wait_mask & (1u << reg))) return;
     vu0_wait_mask = 0;
-    run_reference(0, g_cpu.vu0.tpc);
+    if (ProgramFn fn = g_vu0_wait_fn) {
+        g_vu0_wait_fn = nullptr;
+        g_vu0_running_fn = fn;
+        fn(g_cpu.vu0, g_vu0_mem);
+        if (!vu0_wait_mask) g_vu0_running_fn = nullptr;
+        return;
+    }
+    static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr || std::getenv("PS2_VU0_LOG") != nullptr;
+    if (!exact) interpret(0, g_cpu.vu0.tpc);
+    else run_reference(0, g_cpu.vu0.tpc);
 }
 
 void run(int n, std::uint32_t address) {
@@ -1565,6 +1622,10 @@ void run(int n, std::uint32_t address) {
         if (stats && (g_vu0_compiled + g_vu0_interpreted) % 1000000 == 0)
             std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu\n", static_cast<unsigned long long>(g_vu0_compiled), static_cast<unsigned long long>(g_vu0_interpreted));
         if (compiled) return;
+        static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr || std::getenv("PS2_VU0_LOG") != nullptr;
+        if (!exact) interpret(0, address);
+        else run_reference(0, address);
+        return;
     }
     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
     if (n == 1 && !exact) { interpret(n, address); return; }
@@ -1588,7 +1649,11 @@ void run_reference(int n, std::uint32_t address) {
     pipe.start(r);
     u.pipe = &pipe;
     u.start = address & u.code_mask;
-    std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
+    std::uint32_t vf_ready[32][4], vi_ready[16];
+    if (clock) {
+        std::memset(vf_ready, 0, sizeof vf_ready);
+        std::memset(vi_ready, 0, sizeof vi_ready);
+    }
     Decoded *cache = g_decoded[n];
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
@@ -1614,8 +1679,8 @@ void run_reference(int n, std::uint32_t address) {
         read_q(u, pipe, r, current, hi);
         UpperOut out = upper(r, hi);
         bool branch = false;
-        std::uint16_t was[16];
-        view.snapshot(r, was);
+        const unsigned vi_reg = vi_written_reg(lo, hi);
+        const std::uint16_t vi_before = vi_reg ? r.vi[vi_reg] : 0;
         view.arm(u, r);
         if (hi & 0x80000000u) {
             r.i = lo;
@@ -1623,24 +1688,30 @@ void run_reference(int n, std::uint32_t address) {
             std::uint32_t target = npc;
             lower(u, lo, current, target, branch);
             if (branch) npc = target;
-            if (branch && n == 0 && target == current && pc == ((current + 8u) & u.code_mask) && !ending) {
-                // See the branch taken twice, past any delayed VI write entering the loop.
-                if (current == last_poll && steps - last_poll_step == 2) {
-                    const unsigned mask = vu0_poll_mask(u.code, current);
-                    if (mask) {
-                        pipe.flush_q(r);
-                        r.tpc = current;
-                        vu0_wait_mask = mask;
-                        return;
+            if (branch && n == 0 && pc == ((current + 8u) & u.code_mask) && !ending) {
+                const bool self_poll = target == current;
+                const bool back3_poll = target == ((current - 16u) & u.code_mask);
+                if (self_poll || back3_poll) {
+                    // See the back-edge taken twice, past any delayed VI write entering the loop.
+                    const std::uint32_t expected_stride = self_poll ? 2u : 4u;
+                    if (current == last_poll && steps - last_poll_step == expected_stride) {
+                        const std::uint32_t loop_pc = target;
+                        const unsigned mask = vu0_poll_mask(u.code, loop_pc);
+                        if (mask) {
+                            pipe.flush_q(r);
+                            r.tpc = loop_pc;
+                            vu0_wait_mask = mask;
+                            return;
+                        }
                     }
+                    last_poll = current;
+                    last_poll_step = steps;
                 }
-                last_poll = current;
-                last_poll_step = steps;
             }
             if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
         }
         u.branch_vi = nullptr;
-        view.commit(was, lo, hi);
+        view.commit(vi_reg, vi_before, lo);
         commit(r, out);
         if (out.target >= 0 && out.flags) pipe.set_mac(r.mac, r.status);
         if (u.fsset >= 0) {

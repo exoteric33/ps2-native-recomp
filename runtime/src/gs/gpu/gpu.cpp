@@ -522,6 +522,7 @@ struct SetupCache {
     std::uint32_t flags = 0;
     std::uint64_t key = 0;
     Range tex;
+    Range mip_levels[7] = {};  // per-level byte ranges (0 = base, 1..mip_top = mip levels) so disjoint mip levels do not falsely span across fb/z
     int route = 0;  // hw::live_route of this setup: 0 painter, 1 card, 2 either
     int look = -1;  // hw::live_look of this setup
     bool waits = false;  // routed to the painter only because a pipeline was still being made: ask again when one finishes
@@ -2729,7 +2730,7 @@ void plan_decodes(std::uint32_t prims) {
 // drawing over does), only the rectangle of pages those textures cover is copied, row by row (`run` words of every `stride`); else the one range
 // from the first to the last word that both touch (follows upstream 883d903).
 std::uint32_t mip_top_of(const std::uint32_t *mip);
-Range mip_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top);
+Range mip_level_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t level);
 
 // `shared_depth`: the batch's frame and depth buffer share memory (flush_batch); the copy then also covers the words both can reach, which the
 // draw program reads the depth test's first value from (depth_at in gs.wgsl).
@@ -2768,13 +2769,30 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
             read_rect(rec, setup, u0, v0, u1, v1);
         }
         const Range rectangle = region(setup[12], setup[13], setup[14], u0, v0, u1, v1);  // the whole texture when read_rect cannot say
+        if (top) {
+            // Test each mip level's byte range individually rather than unioning disjoint levels into
+            // one convex-hull interval, which would falsely span across the frame or depth buffer.
+            bool any_hit = false;
+            for (std::uint32_t n = 0; n <= top; ++n) {
+                const Range lvl = n == 0 ? rectangle : mip_level_range(setup, mip, n);
+                if (b.zwrite && lvl.overlaps(z.lo, z.hi)) {
+                    shared.add(std::max(lvl.lo, z.lo), std::min(lvl.hi, z.hi));
+                    rect = false;
+                    reads_z = true;
+                    any_hit = true;
+                }
+                if (lvl.overlaps(fb.lo, fb.hi)) {
+                    shared.add(std::max(lvl.lo, fb.lo), std::min(lvl.hi, fb.hi));
+                    rect = false;
+                    any_hit = true;
+                }
+            }
+            (void)any_hit;
+            continue;
+        }
         const bool repeat = (rec[1] & kKindMask) == 1 && region_repeat(setup);
         const bool listed = repeat && g_exact.state == 1 && g_exact.reads_ok;  // the word sets know what such sprites read (exact_reads)
-        Range t = top ? rectangle : listed ? g_exact.reads : repeat ? repeat_range(rec, setup, rectangle) : rectangle;
-        if (top) {
-            const Range levels = mip_range(setup, mip, top);
-            t.add(levels.lo, levels.hi);
-        }
+        const Range t = listed ? g_exact.reads : repeat ? repeat_range(rec, setup, rectangle) : rectangle;
         if (b.zwrite && t.overlaps(z.lo, z.hi)) {
             shared.add(std::max(t.lo, z.lo), std::min(t.hi, z.hi));
             rect = false;
@@ -4482,17 +4500,12 @@ std::uint32_t make_mip(const State &st, std::uint64_t attr, std::uint32_t *m) {
     return mip_top_of(m);
 }
 
-// The bytes the mip levels 1 to `top` of a setup span (the base texture is cache.tex, the region of setup words 12 to 14).
-Range mip_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top) {
-    Range r;
+// The bytes a single mip level (1..6) of a setup spans (level 0 is the base texture in setup words 12 to 14).
+Range mip_level_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t n) {
     const std::uint32_t tw = setup[15] & 0xFFu, th = setup[15] >> 8;
-    for (std::uint32_t n = 1; n <= top; ++n) {
-        const std::uint32_t lw = tw > n ? tw - n : 0u, lh = th > n ? th - n : 0u;
-        const int w = std::max(1 << lw, static_cast<int>((setup[18] >> 16) >> n) + 1), h = std::max(1 << lh, static_cast<int>((setup[19] >> 16) >> n) + 1);
-        const Range level = region(mip[n] & 0x3FFFu, (mip[n] >> 14) & 0x3Fu, setup[14], 0, 0, w - 1, h - 1);
-        r.add(level.lo, level.hi);
-    }
-    return r;
+    const std::uint32_t lw = tw > n ? tw - n : 0u, lh = th > n ? th - n : 0u;
+    const int w = std::max(1 << lw, static_cast<int>((setup[18] >> 16) >> n) + 1), h = std::max(1 << lh, static_cast<int>((setup[19] >> 16) >> n) + 1);
+    return region(mip[n] & 0x3FFFu, (mip[n] >> 14) & 0x3Fu, setup[14], 0, 0, w - 1, h - 1);
 }
 
 // The smallest and largest texel position (u0, v0, u1, v1, in texels, before any wrap mode) that the corners of a shape name; false when they cannot be said.
@@ -5230,10 +5243,11 @@ void draw(const State &st, const Vertex *v, int count) {
             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
             const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
             cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
-            if (cache.mip_top) {  // the other levels are read too: uploads, palette loads and the cuts below must see their memory as well
-                const Range levels = mip_range(w, cache.mip, cache.mip_top);
-                cache.tex.add(levels.lo, levels.hi);
-            }
+            cache.mip_levels[0] = cache.tex;
+            // Store each mip level's range separately so disjoint levels (e.g. base below fb/z and mip
+            // levels above fb/z in Ratchet: Deadlocked) do not form a convex hull spanning fb/z.
+            for (std::uint32_t n = 1; n <= cache.mip_top; ++n)
+                cache.mip_levels[n] = mip_level_range(w, cache.mip, n);
         }
     }
     const std::uint32_t *setup = cache.setup;
@@ -5357,11 +5371,18 @@ void draw(const State &st, const Vertex *v, int count) {
             const auto note = [&](Why why) {
                 if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
             };
-            if (written(tex) && cache.mip_top) {
+            if (cache.mip_top) {
+                // Check each mip level individually so disjoint levels do not falsely overlap fb/z.
                 // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
-                g_why = kWhyTexel;
-                note(kWhyTexel);
-                emit_all();
+                bool mip_hit = false;
+                for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
+                    if (written(cache.mip_levels[n])) { mip_hit = true; break; }
+                }
+                if (mip_hit) {
+                    g_why = kWhyTexel;
+                    note(kWhyTexel);
+                    emit_all();
+                }
             } else if (written(tex)) {
                 // The tests below are page and box tests. A sprite that reads the memory of the frame in another layout (indices of 8 bits read as the pixels of 32 bits, a
                 // texture window with wrap mode 3) is cut off by them although it often touches no word that an earlier shape wrote: exact_clear looks at the words.
@@ -5425,6 +5446,7 @@ void draw(const State &st, const Vertex *v, int count) {
     b.zwrite = b.zwrite || (zte && !(flags & 32u));
     const std::size_t setups = b.setups.size() / kSetupWords;
     std::uint32_t setup_index;
+    bool new_setup = false;
     if (setups && b.setup_serial == cache.serial) {
         // the setup words did not change since the shape that wrote the last entry (the cache is only rebuilt in the block at the top)
         setup_index = static_cast<std::uint32_t>(setups - 1);
@@ -5434,6 +5456,7 @@ void draw(const State &st, const Vertex *v, int count) {
             setup_index = static_cast<std::uint32_t>(setups - 1);
         } else {
             setup_index = static_cast<std::uint32_t>(setups);
+            new_setup = true;
             b.setups.insert(b.setups.end(), setup, setup + kSetupWords);
             b.mips.insert(b.mips.end(), cache.mip, cache.mip + kMipWords);
             if (cache.mip[0]) {
@@ -5444,11 +5467,14 @@ void draw(const State &st, const Vertex *v, int count) {
         b.setup_serial = cache.serial;
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
-    if (flags & 2u) {
-        if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
-            bool known = false;
-            for (const Range &t : g_batch_reads) known = known || (t.lo <= tex.lo && tex.hi <= t.hi);
-            if (!known) g_batch_reads.push_back(tex);
+    if (new_setup && (flags & 2u)) {
+        for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
+            const Range &lvl = cache.mip_levels[n];
+            if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
+                bool known = false;
+                for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
+                if (!known) g_batch_reads.push_back(lvl);
+            }
         }
     }
     // Upscaled, a bilinear texture the GS drew itself (a copy of the picture for an effect) holds SCALE x SCALE samples per texel: the

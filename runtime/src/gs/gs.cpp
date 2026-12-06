@@ -234,7 +234,28 @@ struct CachedDownload {
     std::vector<std::uint8_t> data;
     std::uint64_t used;
     std::uint64_t frame = 0;  // the frame the game last asked for this rectangle (frames_run)
+    std::uint32_t vram_lo = 0, vram_hi = 0;  // source VRAM byte range [lo, hi) for invalidation on host->local/local->local writes
 };
+
+// Conservative byte range [lo, hi) in GS VRAM touched by a transfer rectangle (source when src=true, destination when src=false).
+std::pair<std::uint32_t, std::uint32_t> transfer_vram_range(std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, bool src) {
+    const std::uint32_t shift = src ? 0u : 32u;
+    const std::uint32_t bp = static_cast<std::uint32_t>(buf >> shift) & 0x3FFFu;
+    const std::uint32_t bw = static_cast<std::uint32_t>(buf >> (shift + 16u)) & 0x3Fu;
+    const std::uint32_t psm = static_cast<std::uint32_t>(buf >> (shift + 24u)) & 0x3Fu;
+    const std::uint32_t x = static_cast<std::uint32_t>(pos >> shift) & 0x7FFu;
+    const std::uint32_t y = static_cast<std::uint32_t>(pos >> (shift + 16u)) & 0x7FFu;
+    const std::uint32_t w = static_cast<std::uint32_t>(reg) & 0xFFFu;
+    const std::uint32_t h = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    if (!w || !h) return {0, kMemorySize};
+    const bool half = bits_per_pixel(psm) == 16;
+    const std::uint32_t pw = psm == PSMT8 || psm == PSMT4 ? 128 : 64;
+    const std::uint32_t ph = psm == PSMT4 ? 128 : psm == PSMT8 || half ? 64 : 32;
+    const std::uint32_t lo = page_address(bp, bw, x, y, pw, ph);
+    const std::uint32_t hi = page_address(bp, bw, x + w - 1, y + h - 1, pw, ph) + 8192;
+    if (lo >= hi || hi > kMemorySize) return {0, kMemorySize};
+    return {lo, hi};
+}
 
 // A cached download stands in for a fresh one only while the game reads the same rectangle every frame or so (the case the cache is
 // for: the answer is then one frame old). A read of a rectangle last asked for longer ago than this waits for the real contents:
@@ -243,6 +264,7 @@ constexpr std::uint64_t kCacheFrames = 2;
 
 std::mutex g_cache_mutex;
 std::vector<CachedDownload> g_download_cache;
+std::atomic<std::uint32_t> g_download_cache_count{0};
 std::uint64_t g_cache_clock = 0;
 DownloadKey g_shadow{};
 // The GS-to-memory download the last TRXDIR seen by the emulation thread started, latched at that write as the GS does (the game may
@@ -265,14 +287,29 @@ void remember(const DownloadKey &key, const std::uint8_t *data, std::size_t byte
                                                     [](const CachedDownload &a, const CachedDownload &b) { return a.used < b.used; }));
         it = g_download_cache.insert(g_download_cache.end(), CachedDownload{key, {}, 0});
     }
+    const auto [lo, hi] = transfer_vram_range(key.buf, key.pos, key.reg, true);
     it->data.assign(data, data + bytes);
     it->used = ++g_cache_clock;
     it->frame = frames_run();
+    it->vram_lo = lo;
+    it->vram_hi = hi;
+    g_download_cache_count.store(static_cast<std::uint32_t>(g_download_cache.size()), std::memory_order_relaxed);
 }
 
 void forget(const DownloadKey &key) {
     std::lock_guard lock(g_cache_mutex);
     std::erase_if(g_download_cache, [&](const CachedDownload &c) { return c.key == key; });
+    g_download_cache_count.store(static_cast<std::uint32_t>(g_download_cache.size()), std::memory_order_relaxed);
+}
+
+// Evict any cached GS->host download whose source VRAM range is overwritten by a host->local or local->local transfer.
+// Games like Ratchet: Deadlocked use the GS as a hardware texture swizzler by repeatedly uploading textures into the
+// same scratch VRAM slot and downloading them back; without invalidation, the cache returns the previous texture's pixels.
+void invalidate_download_cache(std::uint32_t lo, std::uint32_t hi) {
+    if (!g_download_cache_count.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(g_cache_mutex);
+    std::erase_if(g_download_cache, [&](const CachedDownload &c) { return c.vram_lo < hi && lo < c.vram_hi; });
+    g_download_cache_count.store(static_cast<std::uint32_t>(g_download_cache.size()), std::memory_order_relaxed);
 }
 
 #ifdef PS2_GPU
@@ -605,6 +642,7 @@ void reset() {
     {
         std::lock_guard lock(g_cache_mutex);
         g_download_cache.clear();
+        g_download_cache_count.store(0, std::memory_order_relaxed);
     }
     g_csr = 0x551B4000ull;
     g_imr = 0x7F00ull;
@@ -1627,7 +1665,8 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     if (!depth) {
         std::lock_guard lock(g_cache_mutex);
         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
-        if (it != g_download_cache.end() && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames) {
+        const std::uint64_t age = it != g_download_cache.end() ? frames_run() - it->frame : 0;
+        if (it != g_download_cache.end() && it->data.size() == bytes && age >= 1 && age <= kCacheFrames) {
             std::memcpy(data, it->data.data(), bytes);
             it->used = ++g_cache_clock;
             it->frame = frames_run();
@@ -1656,7 +1695,12 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
                          static_cast<unsigned long long>(frames_run()));
         g_shadow.offset = 0;
         d = ShadowDownload{};
-        if ((value & 3u) == 1u && g_shadow.reg) {
+        const std::uint32_t xdir = static_cast<std::uint32_t>(value & 3u);
+        if (xdir == 0u || xdir == 2u) {
+            // Host->local upload or local->local copy overwrites destination VRAM; invalidate any overlapping cached download.
+            const auto [lo, hi] = transfer_vram_range(g_shadow.buf, g_shadow.pos, g_shadow.reg, false);
+            invalidate_download_cache(lo, hi);
+        } else if (xdir == 1u && g_shadow.reg) {
             d.active = true;
             d.w = g_shadow.reg & 0xFFFu;
             d.h = (g_shadow.reg >> 32) & 0xFFFu;
@@ -2193,6 +2237,7 @@ void render_state(ps2::state::Stream &s) {
         {
             std::lock_guard lock(g_cache_mutex);
             g_download_cache.clear();
+        g_download_cache_count.store(0, std::memory_order_relaxed);
         }
 #ifdef PS2_GPU
         g_seen_ranges.clear();

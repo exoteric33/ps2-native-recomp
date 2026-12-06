@@ -413,7 +413,7 @@ struct Lower {
     bool reads_flags = false, reads_status = false;
     // FSAND with a mask inside the low four bits: reads only the flags of one result, which FlagPipeV keeps (status_low()).
     bool reads_status_low = false;
-    bool branch = false, jump = false;
+    bool branch = false, jump = false, kick = false;
     std::uint32_t target = 0;
     bool supported = true;
     // Registers and lanes whose bits the instruction reads as they are (see Upper::raw_reads).
@@ -527,7 +527,12 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         // VIF0; the no-argument helpers expose VU1's latched values.
         case 0x68: c = std::format("set_vi(r, {}, {}); ", it, unit0 ? "0u" : "vu::top()"); break;
         case 0x69: c = std::format("set_vi(r, {}, {}); ", it, unit0 ? "vu::itop(0)" : "vu::itop()"); break;
-        case 0x6C: c = std::format("vu::kick(1, r.vi[{}]); ", is); break;
+        // XGKICK has a 1-instruction delay before the GIF reads VU1 memory, so a store in the
+        // immediately following instruction (e.g. SQI in the [E]-bit delay slot) completes first.
+        case 0x6C:
+            l.kick = true;
+            c = std::format("pendk = true; kaddr = r.vi[{}]; ", is);
+            break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
             reads(fs, 0xFu);
             c = std::format("efu(r, {}u, {}u, {}u); ", index, fs, fsf);
@@ -677,7 +682,7 @@ bool vu0_calls(const Program &p, const std::vector<std::uint32_t> &own, const st
         if (ps2::vu::q_unit_latency(lo, hi) || ps2::vu::waits_q(lo, hi)) return false;
         if (!has_lower) return true;
         const Lower l = lower(lo, pc, m, true);
-        return l.supported && l.code.find("vu::kick(") == std::string::npos && !ps2::vu::branch_in_delay_slot(img.data(), m, pc);
+        return l.supported && !l.kick && !ps2::vu::branch_in_delay_slot(img.data(), m, pc);
     };
     bool calls = false;
     for (std::uint32_t pc : own) {
@@ -770,7 +775,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         any_status_low = any_status_low || l.reads_status_low;
         any_flags = any_flags || l.reads_flags;
         any_q = any_q || l.code.find("fl.end_q(") != std::string::npos;
-        if (p.unit == 0 && (!l.supported || (l.jump && !dyn) || l.code.find("vu::kick(") != std::string::npos)) return {};
+        if (p.unit == 0 && (!l.supported || (l.jump && !dyn) || l.kick)) return {};
         lowers[pc] = l;
     }
     std::map<std::uint32_t, bool> live_in;
@@ -1003,8 +1008,21 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (lanes[reg]) text += std::format("{}({}, {}); ", daz ? "vflushd" : "vflush", raw(reg), lane_mask(lanes[reg]));
         return text;
     };
+    bool any_kick = false;
+    std::set<std::uint32_t> kick_next;
+    for (std::uint32_t pc : pcs) {
+        if (lowers[pc].kick) {
+            any_kick = true;
+            for (std::int64_t s : successors(pc))
+                if (s >= 0 && in.count(static_cast<std::uint32_t>(s))) kick_next.insert(static_cast<std::uint32_t>(s));
+        }
+    }
     // What has to be flushed where a pair leaves for the interpreter or ends the program, and on the way from one pair to another.
-    const auto leave = [&](std::uint32_t pc) { return lazy ? flush(a_out[pc], pc) : std::string(); };
+    const auto leave = [&](std::uint32_t pc) {
+        std::string text = lazy ? flush(a_out[pc], pc) : std::string();
+        if (any_kick) text += "if (pendk) { pendk = false; vu::kick(1, kaddr); } ";
+        return text;
+    };
     const auto meet = [&](std::uint32_t from, std::uint32_t to) {
         if (!lazy || !in.count(to)) return std::string();
         Lanes lanes{};
@@ -1057,6 +1075,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     bool any_back = false;
     for (std::uint32_t pc : pcs) any_back = any_back || back(pc);
     if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
+    if (any_kick) o += "    bool pendk = false;\n    std::uint32_t kaddr = 0;\n    (void)pendk;\n    (void)kaddr;\n";
     // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
     std::vector<std::string> give_up_flush;
     if (any_back && lazy) o += "    unsigned site = 0;\n    (void)site;\n";
@@ -1109,13 +1128,18 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
         else if (!l.supported) body += "vu::interpret(1, " + addr(pc) + "); return; ";
         else {
-            if (lazy && any_arith && !daz_in[pc]) replace_all(lcode, "vu::kick(1, ", "vkick_last(daz, 1, ");
+            if (kick_next.count(pc) && l.kick) body += "const bool k_now = pendk; const std::uint32_t k_a = kaddr; if (k_now) pendk = false; ";
             body += lcode;
         }
         if (keep_bk.count(pc)) body += "bk = next_bk; ";
         if (set_bi.count(pc)) body += std::format("bi = {}u; ", std::max(def[pc], 0));
         body += u.post;
         if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
+        if (kick_next.count(pc)) {
+            const char *kc = (lazy && any_arith && !daz_in[pc]) ? "vkick_last(daz, 1, " : "vu::kick(1, ";
+            if (!(hi & 0x80000000u) && l.supported && l.kick) body += std::format("if (k_now) {{ {}k_a); }} ", kc);
+            else body += std::format("if (pendk) {{ pendk = false; {}kaddr); }} ", kc);
+        }
         std::string stop;
         if (p.unit == 0) {
             stop = std::format("if (steps >= 1000000u) {{ std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\"); return; }} ", p.entry);
@@ -1279,7 +1303,8 @@ namespace ps2::vurecomp {
 // 21: VU0 flag sites nothing reads keep only their sticky status bits; live ones work the flags out from the vector.
 // 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
 // 23: adds, subtracts and multiplies round toward zero as the console does (#128).
-const char *const kGeneratorVersion = "vurecomp 23";
+// 24: XGKICK executes after a 1-instruction delay so a store in its delay slot completes first.
+const char *const kGeneratorVersion = "vurecomp 24";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

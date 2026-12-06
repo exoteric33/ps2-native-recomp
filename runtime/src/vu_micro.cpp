@@ -59,6 +59,11 @@ struct Unit {
     std::int32_t fsset = -1;
     // where this run of the interpreter started: a read of Q is decided from the pairs it can reach (q_read_kind)
     std::uint32_t start = 0;
+    // XGKICK starts reading VU1 memory after a 1-instruction delay (2 cycles on real PS2 hardware),
+    // so a store in the immediately following instruction (e.g. SQI in the [E]-bit delay slot, as in
+    // PaRappa the Rapper 2) completes before the GIF reads the packet.
+    bool xgkick_pending = false;
+    std::uint32_t xgkick_addr = 0;
 };
 
 Vu0Regs g_vu1;
@@ -729,8 +734,12 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         case 0x68: store_vi(r, it, u.code == g_vu1_code ? g_top : 0u); break;
         case 0x69: store_vi(r, it, u.code == g_vu1_code ? g_itop : vif::itop(0)); break;
         case 0x6C:
-            if (g_check_kicks) g_check_kicks->push_back(r.vi[is]);
-            xgkick(u, r.vi[is]);
+            if (u.xgkick_pending) {
+                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
+                xgkick(u, u.xgkick_addr);
+            }
+            u.xgkick_pending = true;
+            u.xgkick_addr = r.vi[is];
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
             vuops::efu(r, index, fs, fsf);
@@ -1485,6 +1494,9 @@ void run_fast(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
+        const bool kick_now = u.xgkick_pending;
+        const std::uint32_t kick_addr = u.xgkick_addr;
+        if (kick_now) u.xgkick_pending = false;
         if (hi & 0x80000000u) {
             r.i = lo;
         } else {
@@ -1493,6 +1505,10 @@ void run_fast(int n, std::uint32_t address) {
             lower(u, lo, current, target, branch);
             if (branch) npc = target;
             if (branch && record_jumps && n == 1 && ((lo >> 25) == 0x24u || (lo >> 25) == 0x25u)) lookup(target);
+        }
+        if (kick_now) {
+            if (g_check_kicks) g_check_kicks->push_back(kick_addr);
+            xgkick(u, kick_addr);
         }
         u.branch_vi = nullptr;
         view.commit(was, lo, hi);
@@ -1519,6 +1535,11 @@ void run_fast(int n, std::uint32_t address) {
         r.vf[0].w[3] = fp::kOne;
         r.vi[0] = 0;
         if (ending) {
+            if (u.xgkick_pending) {
+                u.xgkick_pending = false;
+                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
+                xgkick(u, u.xgkick_addr);
+            }
             pipe.flush_q(r);
             r.tpc = pc;
             return;
@@ -1617,6 +1638,9 @@ void run_reference(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
+        const bool kick_now = u.xgkick_pending;
+        const std::uint32_t kick_addr = u.xgkick_addr;
+        if (kick_now) u.xgkick_pending = false;
         if (hi & 0x80000000u) {
             r.i = lo;
         } else {
@@ -1639,6 +1663,10 @@ void run_reference(int n, std::uint32_t address) {
             }
             if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
         }
+        if (kick_now) {
+            if (g_check_kicks) g_check_kicks->push_back(kick_addr);
+            xgkick(u, kick_addr);
+        }
         u.branch_vi = nullptr;
         view.commit(was, lo, hi);
         commit(r, out);
@@ -1657,6 +1685,11 @@ void run_reference(int n, std::uint32_t address) {
         r.vf[0].w[3] = fp::kOne;
         r.vi[0] = 0;
         if (ending) {
+            if (u.xgkick_pending) {
+                u.xgkick_pending = false;
+                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
+                xgkick(u, u.xgkick_addr);
+            }
             if (log_calls && n == 0) log_state("vu0ret");
             pipe.flush_q(r);
             r.tpc = pc;

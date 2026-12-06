@@ -397,16 +397,19 @@ struct Shapes {
     std::size_t begin = 0;  // the first word of the open batch
     std::vector<std::unique_ptr<std::uint32_t[]>> retired;
 
-    void append(const std::uint32_t *from, std::size_t count) {
-        if (words.used + count > words.capacity) {
-            std::size_t next = std::max<std::size_t>(words.capacity * 2, 1u << 20);
-            while (next < words.used + count) next *= 2;
-            auto bigger = std::make_unique_for_overwrite<std::uint32_t[]>(next);
-            if (words.used) std::memcpy(bigger.get(), words.words.get(), words.used * 4);
-            if (tiles::backlog()) retired.push_back(std::move(words.words));  // a job may still read the old block: keep it until submit
-            words.words = std::move(bigger);
-            words.capacity = next;
-        }
+    // Cold growth path kept out-of-line so append() inlines cleanly into draw().
+    [[gnu::noinline]] void grow(std::size_t count) {
+        std::size_t next = std::max<std::size_t>(words.capacity * 2, 1u << 20);
+        while (next < words.used + count) next *= 2;
+        auto bigger = std::make_unique_for_overwrite<std::uint32_t[]>(next);
+        if (words.used) std::memcpy(bigger.get(), words.words.get(), words.used * 4);
+        if (tiles::backlog()) retired.push_back(std::move(words.words));  // a job may still read the old block: keep it until submit
+        words.words = std::move(bigger);
+        words.capacity = next;
+    }
+
+    [[gnu::always_inline]] void append(const std::uint32_t *from, std::size_t count) {
+        if (words.used + count > words.capacity) [[unlikely]] grow(count);
         std::memcpy(words.words.get() + words.used, from, count * 4);
         words.used += count;
     }
@@ -509,6 +512,7 @@ struct Batch {
     bool zte = false, zwrite = false;
     int route = 0;  // 1 when the card path draws this batch, else the painter
     std::uint32_t texflushes = 0;
+    std::uint32_t shape_count = 0;  // shapes in the open batch (avoids a 64-bit modulo by 28 * kStreamStep on every shape)
     int rx0 = 0, ry0 = 0, rx1 = -2, ry1 = -2;
     Range fb_range, z_range;
 } g_batch;
@@ -5246,7 +5250,8 @@ void draw(const State &st, const Vertex *v, int count) {
     const auto sy = [&](const Vertex &p) { return (static_cast<float>(p.y) - static_cast<float>(ofy)) / 16.0f; };
     const float samples = static_cast<float>(g_scale);
 
-    std::uint32_t rec[kPrimWords] = {};
+    // Triangles write all kPrimWords (28) words; only non-triangle primitives (sprites, lines, points) need zero-fill for unused words.
+    std::uint32_t rec[kPrimWords];
     int minx, miny, maxx, maxy;
     switch (prim) {
     case 3: case 4: case 5: {
@@ -5258,14 +5263,17 @@ void draw(const State &st, const Vertex *v, int count) {
         miny = box[1];
         maxx = box[2];
         maxy = box[3];
+        if (minx > maxx || miny > maxy) return;
         break;
     }
     case 6: {
+        std::memset(rec, 0, sizeof rec);
         const float x0 = sx(v[0]), y0 = sy(v[0]), x1 = sx(v[1]), y1 = sy(v[1]);
-        minx = std::max(scax0, static_cast<int>(std::ceil(std::min(x0, x1))));
-        maxx = std::min(scax1, static_cast<int>(std::ceil(std::max(x0, x1))) - 1);
-        miny = std::max(scay0, static_cast<int>(std::ceil(std::min(y0, y1))));
-        maxy = std::min(scay1, static_cast<int>(std::ceil(std::max(y0, y1))) - 1);
+        minx = std::max(0, std::max(scax0, static_cast<int>(std::ceil(std::min(x0, x1)))));
+        maxx = std::min(2047, std::min(scax1, static_cast<int>(std::ceil(std::max(x0, x1))) - 1));
+        miny = std::max(0, std::max(scay0, static_cast<int>(std::ceil(std::min(y0, y1)))));
+        maxy = std::min(2047, std::min(scay1, static_cast<int>(std::ceil(std::max(y0, y1))) - 1));
+        if (minx > maxx || miny > maxy) return;
         rec[1] = 1;
         rec[4] = f2u(x0);
         rec[5] = f2u(y0);
@@ -5277,12 +5285,14 @@ void draw(const State &st, const Vertex *v, int count) {
         break;
     }
     case 1: case 2: {
+        std::memset(rec, 0, sizeof rec);
         const float x0 = sx(v[0]), y0 = sy(v[0]), x1 = sx(v[1]), y1 = sy(v[1]);
         const int steps = static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0)));
-        minx = std::max(scax0, static_cast<int>(std::floor(std::min(x0, x1))) - 1);
-        maxx = std::min(scax1, static_cast<int>(std::ceil(std::max(x0, x1))) + 1);
-        miny = std::max(scay0, static_cast<int>(std::floor(std::min(y0, y1))) - 1);
-        maxy = std::min(scay1, static_cast<int>(std::ceil(std::max(y0, y1))) + 1);
+        minx = std::max(0, std::max(scax0, static_cast<int>(std::floor(std::min(x0, x1))) - 1));
+        maxx = std::min(2047, std::min(scax1, static_cast<int>(std::ceil(std::max(x0, x1))) + 1));
+        miny = std::max(0, std::max(scay0, static_cast<int>(std::floor(std::min(y0, y1))) - 1));
+        maxy = std::min(2047, std::min(scay1, static_cast<int>(std::ceil(std::max(y0, y1))) + 1));
+        if (minx > maxx || miny > maxy) return;
         rec[1] = 2;
         rec[4] = f2u(x0);
         rec[5] = f2u(y0);
@@ -5296,10 +5306,16 @@ void draw(const State &st, const Vertex *v, int count) {
         break;
     }
     case 0: {
+        std::memset(rec, 0, sizeof rec);
         const int x = static_cast<int>(sx(v[0])), y = static_cast<int>(sy(v[0]));
         minx = maxx = x;
         miny = maxy = y;
         if (x < scax0 || x > scax1 || y < scay0 || y > scay1) return;
+        minx = std::max(minx, 0);
+        miny = std::max(miny, 0);
+        maxx = std::min(maxx, 2047);
+        maxy = std::min(maxy, 2047);
+        if (minx > maxx || miny > maxy) return;
         rec[1] = 3;
         rec[4] = static_cast<std::uint32_t>(x);
         rec[5] = static_cast<std::uint32_t>(y);
@@ -5310,13 +5326,8 @@ void draw(const State &st, const Vertex *v, int count) {
     default:
         return;
     }
-    minx = std::max(minx, 0);
-    miny = std::max(miny, 0);
-    maxx = std::min(maxx, 2047);
-    maxy = std::min(maxy, 2047);
-    if (minx > maxx || miny > maxy) return;
-    if (stat::g_on) stat::shape(st, attr, v, count, flags, minx, miny, maxx, maxy, cache.tex.lo, cache.tex.hi);
-    if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {  // PS2_BATCH_LOG=<frame>: every shape of that frame, for working out how the batches could be cut differently offline
+    if (stat::g_on) [[unlikely]] stat::shape(st, attr, v, count, flags, minx, miny, maxx, maxy, cache.tex.lo, cache.tex.hi);
+    if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) [[unlikely]] {  // PS2_BATCH_LOG=<frame>: every shape of that frame, for working out how the batches could be cut differently offline
         int r[4] = {0, 0, 0, 0};
         const bool ok = (flags & 2u) && texel_rect(setup, v, count, prim, fst, r);
         std::fprintf(stderr, "[shape] box %d %d %d %d tex %d ok %d rect %d %d %d %d tbp %u tpsm %u fbp %u fpsm %u zbp %u zte %d zmsk %d key %llu\n", minx, miny, maxx, maxy, (flags & 2u) ? 1 : 0, ok, r[0], r[1], r[2], r[3], setup[12], setup[14],
@@ -5410,6 +5421,7 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     if (b.prims.empty()) {
         b.texflushes = g_texflushes;
+        b.shape_count = 0;
         b.key = key;
         b.fbp = setup[1];
         b.fbw = setup[2];
@@ -5468,19 +5480,20 @@ void draw(const State &st, const Vertex *v, int count) {
     rec[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
     const bool fresh_batch = b.prims.empty();
     b.prims.append(rec, kPrimWords);
+    const std::uint32_t shapes = ++b.shape_count;
     // Stream big painter batches in kStreamStep chunks so their lists are mostly built at flush. A card batch only needs lists if it falls back there.
-    if (const std::size_t words = b.prims.size(); words % (kPrimWords * tiles::kStreamStep) == 0) {
-        const std::uint32_t shapes = static_cast<std::uint32_t>(words / kPrimWords);
+    static_assert((tiles::kStreamStep & (tiles::kStreamStep - 1)) == 0);
+    if ((shapes & (tiles::kStreamStep - 1)) == 0) [[unlikely]] {
         if (g_stream) tiles::feed(g_stream, b.prims.data(), shapes);
         else if (b.route != 1 && tiles_to_helper() && tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
     }
-    if (g_exact.pending_valid || g_exact.state == 1) exact_follow(rec, setup);  // it does nothing else (most shapes: a call saved)
-    if (g_live && b.route == 1) hw::live_shape(cache.look, setup, rec, fresh_batch);  // the card's checks start now
+    if (g_exact.pending_valid || g_exact.state == 1) [[unlikely]] exact_follow(rec, setup);  // it does nothing else (most shapes: a call saved)
+    if (g_live && b.route == 1) [[unlikely]] hw::live_shape(cache.look, setup, rec, fresh_batch);  // the card's checks start now
     b.minx = std::min(b.minx, minx);
     b.miny = std::min(b.miny, miny);
     b.maxx = std::max(b.maxx, maxx);
     b.maxy = std::max(b.maxy, maxy);
-    if (b.prims.size() >= kPrimWords * 65536) {
+    if (shapes >= 65536) [[unlikely]] {
         g_why = kWhySize;
         emit_all();
     }

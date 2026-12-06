@@ -223,7 +223,7 @@ std::uint32_t run_guest(Cpu &c, std::uint32_t address, std::uint32_t a0, std::ui
         c.pc &= ~kUnwind;
         if (c.pc == kHandlerReturn) break;
         if (c.budget <= 0) set_budget(c, 20000);
-        dispatch(c, 0, 0);
+        enter(c);
     }
     g_guest_calls.pop_back();
     const std::uint32_t result = c.r[2].w[0];

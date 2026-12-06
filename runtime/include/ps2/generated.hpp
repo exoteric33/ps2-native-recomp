@@ -43,6 +43,8 @@ void add_modules(const ModuleInfo *modules, std::uint32_t count);
 bool window_module_in_place(std::uint32_t pc);
 
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
+// The runtime enters translated code here (with PS2_PIN it also loads and stores the pinned registers, ps2/pin.hpp).
+void enter(Cpu &c);
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(Cpu &c, std::uint32_t unit_base);
 bool preempt(Cpu &c);

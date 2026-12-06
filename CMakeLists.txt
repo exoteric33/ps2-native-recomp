@@ -130,6 +130,16 @@ if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT NINTENDO_SWITCH)
     target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
 endif()
 target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+# Guest registers pinned in host registers (ps2/pin.hpp, scripts/pin_units.py): the game's generated units must be rewritten by the script.
+# PS2_PIN_MEMORY keeps them in plain globals: a PC build that checks the synchronisation points.
+option(PS2_PIN "Translated code keeps the hottest guest registers in host registers (units rewritten by scripts/pin_units.py)" OFF)
+option(PS2_PIN_MEMORY "With PS2_PIN: plain globals instead of registers (PC check)" OFF)
+if(PS2_PIN)
+    target_compile_definitions(ps2runtime ${PS2_API} PS2_PIN=1)
+    if(PS2_PIN_MEMORY)
+        target_compile_definitions(ps2runtime ${PS2_API} PS2_PIN_MEMORY=1)
+    endif()
+endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # clang's vector builtins for GCC (the Switch build): see the top of this file
     target_compile_options(ps2runtime ${PS2_API} "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/ps2/gcc_compat.hpp")
@@ -632,6 +642,11 @@ if(PS2_GENERATED)
     target_include_directories(ps2game PRIVATE "${PS2_GENERATED}")
     target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
+    set(PS2_GAME_OPT "" CACHE STRING "extra compile options for the translated game units (e.g. -Os)")
+    if(PS2_GAME_OPT)
+        separate_arguments(_game_opt NATIVE_COMMAND "${PS2_GAME_OPT}")
+        target_compile_options(ps2game PRIVATE ${_game_opt})
+    endif()
 
     if(EMSCRIPTEN)
         set(PS2_WEB_ELF "" CACHE FILEPATH "Game executable preloaded as /game/core.elf")

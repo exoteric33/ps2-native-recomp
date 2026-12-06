@@ -256,6 +256,27 @@ struct RingHold {
     }
 };
 
+// While the current packet is copied out, the next tag and the start of its data are already on their way from memory: the packets of a
+// display list are scattered, and every one starts with cache misses that nothing else overlaps (a prefetch hint only, no effect on the transfer).
+void prefetch_next(std::uint32_t tadr) {
+    {
+        const std::uint8_t *np = g_ram + (tadr & (kRamSize - 16));
+        std::uint64_t tag;
+        std::memcpy(&tag, np, 8);
+        const std::uint32_t id = static_cast<std::uint32_t>(tag >> 28) & 7u;
+        const std::uint32_t qwc = static_cast<std::uint32_t>(tag) & 0xFFFFu;
+        if (!qwc) return;
+        const bool by_address = id == 0 || id == 3 || id == 4;
+        const std::uint32_t at = by_address ? static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u : tadr + 16;
+        if (by_address && (static_cast<std::uint32_t>(tag >> 63) || (at & 0x80000000u))) return;
+        const std::uint8_t *d = g_ram + (at & (kRamSize - 16));
+        __builtin_prefetch(d);
+        if (qwc > 4) __builtin_prefetch(d + 64);
+        if (qwc > 8) __builtin_prefetch(d + 128);
+        if (qwc > 12) __builtin_prefetch(d + 192);
+    }
+}
+
 void run_chain(int ch) {
     const RingHold batch(ch);
     Channel &c = g_ch[ch];
@@ -353,6 +374,7 @@ void run_chain(int ch) {
                 std::memcpy(w, f, 16);
                 std::fprintf(stderr, "[dma1-data] %08X: %08X %08X %08X %08X | %g %g %g %g\n", data + i * 16, w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]);
             }
+        if (!mfifo && !end && !(c.tadr & 0x80000000u)) prefetch_next(c.tadr);
         if (mfifo && (id == 1 || id == 7)) {
             deliver_ring(ch, data, qwc);
             c.madr = ring(data + qwc * 16);

@@ -1,5 +1,8 @@
 #include "ps2/part.hpp"
 #include "ipu.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "idct.hpp"
 #include "tables.hpp"
@@ -511,12 +514,68 @@ void convert_block_avx2(const std::uint8_t *raw, std::uint8_t *dst) {
 }
 #endif
 
+#if defined(__aarch64__)
+// The same integer conversion four pixels at a time on NEON (PS2_IPU_CHECK=1 compares each block with convert_block).
+template <bool Rgb16>
+void convert_block_neon(const std::uint8_t *raw, std::uint8_t *dst) {
+    const int32x4_t th0 = vdupq_n_s32(g_th0), th1 = vdupq_n_s32(g_th1);
+    const int32x4_t zero = vdupq_n_s32(0), c255 = vdupq_n_s32(255), c128 = vdupq_n_s32(128), sixty4 = vdupq_n_s32(64), c16 = vdupq_n_s32(16);
+    const uint32x4_t a_full = vdupq_n_u32(0x80), a_half = vdupq_n_u32(0x40);
+    const auto four = [&](int32x4_t lum, int32x4_t cb, int32x4_t cr, std::uint8_t *out) {
+        const int32x4_t add_r = vaddq_s32(vmulq_n_s32(cr, 204), sixty4);
+        const int32x4_t add_g = vaddq_s32(vaddq_s32(vmulq_n_s32(cb, -50), vmulq_n_s32(cr, -104)), sixty4);
+        const int32x4_t add_b = vaddq_s32(vmulq_n_s32(cb, 258), sixty4);
+        const int32x4_t r = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_r), 7), zero), c255);
+        const int32x4_t g = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_g), 7), zero), c255);
+        const int32x4_t b = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_b), 7), zero), c255);
+        const uint32x4_t below0 = vandq_u32(vandq_u32(vcltq_s32(r, th0), vcltq_s32(g, th0)), vcltq_s32(b, th0));
+        const uint32x4_t below1 = vandq_u32(vandq_u32(vcltq_s32(r, th1), vcltq_s32(g, th1)), vcltq_s32(b, th1));
+        const uint32x4_t a = vbicq_u32(vbslq_u32(below1, a_half, a_full), below0);
+        const uint32x4_t ur = vreinterpretq_u32_s32(r), ug = vreinterpretq_u32_s32(g), ub = vreinterpretq_u32_s32(b);
+        if constexpr (Rgb16) {
+            const uint32x4_t p = vorrq_u32(vorrq_u32(vshrq_n_u32(ur, 3), vshlq_n_u32(vshrq_n_u32(ug, 3), 5)),
+                                           vorrq_u32(vshlq_n_u32(vshrq_n_u32(ub, 3), 10), vshlq_n_u32(vandq_u32(a, a_full), 8)));
+            vst1_u16(reinterpret_cast<std::uint16_t *>(out), vmovn_u32(p));
+        } else {
+            vst1q_u32(reinterpret_cast<std::uint32_t *>(out), vorrq_u32(vorrq_u32(ur, vshlq_n_u32(ug, 8)), vorrq_u32(vshlq_n_u32(ub, 16), vshlq_n_u32(a, 24))));
+        }
+    };
+    constexpr int kBytes = Rgb16 ? 2 : 4;
+    for (int y = 0; y < 16; ++y) {
+        const std::uint8_t *luma = raw + y * 16;
+        const uint16x8_t cb16 = vmovl_u8(vld1_u8(raw + 256 + (y / 2) * 8)), cr16 = vmovl_u8(vld1_u8(raw + 320 + (y / 2) * 8));
+        const uint16x8_t y16 = vmovl_u8(vld1_u8(luma)), y16b = vmovl_u8(vld1_u8(luma + 8));
+        const auto lumv = [&](uint16x4_t v) { return vmulq_n_s32(vmaxq_s32(vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(v)), c16), zero), 149); };
+        const int32x4_t cb_lo = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(cb16))), c128), cb_hi = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(cb16))), c128);
+        const int32x4_t cr_lo = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(cr16))), c128), cr_hi = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(cr16))), c128);
+        four(lumv(vget_low_u16(y16)), vzip1q_s32(cb_lo, cb_lo), vzip1q_s32(cr_lo, cr_lo), dst);
+        four(lumv(vget_high_u16(y16)), vzip2q_s32(cb_lo, cb_lo), vzip2q_s32(cr_lo, cr_lo), dst + 4 * kBytes);
+        four(lumv(vget_low_u16(y16b)), vzip1q_s32(cb_hi, cb_hi), vzip1q_s32(cr_hi, cr_hi), dst + 8 * kBytes);
+        four(lumv(vget_high_u16(y16b)), vzip2q_s32(cb_hi, cb_hi), vzip2q_s32(cr_hi, cr_hi), dst + 12 * kBytes);
+        dst += 16 * kBytes;
+    }
+}
+#endif
+
 void convert(const std::uint8_t *raw, bool rgb16) {
     const std::size_t at = g_out.size();
     g_out.resize(at + (rgb16 ? 512 : 1024));
 #if defined(__AVX2__)
     if (rgb16) convert_block_avx2<true>(raw, g_out.data() + at);
     else convert_block_avx2<false>(raw, g_out.data() + at);
+#elif defined(__aarch64__)
+    if (rgb16) convert_block_neon<true>(raw, g_out.data() + at);
+    else convert_block_neon<false>(raw, g_out.data() + at);
+    static const bool check = std::getenv("PS2_IPU_CHECK") != nullptr;
+    if (check) {
+        static unsigned long calls = 0, bad = 0;
+        std::uint8_t ref[1024];
+        if (rgb16) convert_block<true>(raw, ref);
+        else convert_block<false>(raw, ref);
+        ++calls;
+        if (std::memcmp(ref, g_out.data() + at, rgb16 ? 512 : 1024) && ++bad <= 5) std::fprintf(stderr, "[ipu check] convert differs (call %lu, rgb16 %d)\n", calls, rgb16 ? 1 : 0);
+        if ((calls & 0xFFFFF) == 0) std::fprintf(stderr, "[ipu check] convert: %lu calls, %lu differ\n", calls, bad);
+    }
 #else
     if (rgb16) convert_block<true>(raw, g_out.data() + at);
     else convert_block<false>(raw, g_out.data() + at);

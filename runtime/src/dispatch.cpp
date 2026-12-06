@@ -284,6 +284,10 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
     u->function(c, id, depth);
 }
 
+#ifndef PS2_PIN
+void enter(Cpu &c) { dispatch(c, 0, 0); }
+#endif
+
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth) {
     c.pc = target;
     if (depth >= kMaxDepth) return;

@@ -78,3 +78,81 @@ streaks on characters reported with patched uam.
 | v27–v28 | `PS2_LOOK=0`, `PS2_NO_DEINTERLACE=1`, AArch64 `PS2_FAST_VU_FLOAT` NEON (`vftoi`/`vmin`/`vmax`/`flags`/`vhand_skin`) | 47.8–51.8 | 16.85 ms (blit 18 → 1.5 ms) | 16.5 ms (`vu::run` 20.6 → 11.0 ms) | 19.3 ms |
 | v31 | `PS2_FAST_EE_FLOAT`, NEON top-2 VU0 mat4×4, `vif` dry/NOP fast-path, `SplitTimer` gate, fresh 296-file PGO + `-fomit-frame-pointer -fno-math-errno -fno-trapping-math` | 54.5–57.6 | ~14–15 ms (`DEKO_TIME=0`) | 15.7 ms | 17.4–18.3 ms |
 | v34–v35c | Constant `kRamSize` stores (removed 100k+ `g_store_ram_end` reloads), `dmac::run_chain` `RingHold`, SPU2 `kBatch=128` + `pthread` worker (`PS2_SPU_CORE=0` default; Core 3 tested at 46.5–52.9 fps due to OS preemption) | **57.0–59.3** | ~14–15 ms | 14.2–14.8 ms | 16.8–17.3 ms |
+
+## 2026-12-02 hardware baseline (deployed Tekken-5.nro = v35c build, sha256 7f690d74..., Arcade stage 1, handheld, `D:\ps2\hwlogromswitch_204000_base\ps2run.log`)
+
+Whole run: menus and intro 60 fps; in the fight 47-57 fps (mostly 50-53), same as the v35c run `01_233900_v35c_core0` (48-52 in its fight);
+picture verified by screenshot. In the fight the emulation thread waits 0.15 ms per frame for the window thread, the vector unit thread
+is idle only 3-19 ms a second (saturated: the limiter), the window thread is ~50 % idle. Compare fights only against fights.
+Direction from Ash (2026-12-02): both Tekken 5 and Tekken Tag at 60 fps, no major glitches, via universal PS2 speedups, not per-game hacks.
+
+## 2026-12-02 session: what the console showed (Tekken 5, handheld, same OC; logs in `D:\ps2\hwlog\fromswitch\02_*`)
+
+Scene for all numbers: Story Battle stage 1 (Raven v Bryan, waterfall), idle fighters, ~60 s. Menus and intro run 60 fps in every build.
+
+| Build / change | Fight fps | Limiter seen |
+|---|---|---|
+| v35c NRO on the SD card (no source kept) | not run in this scene | |
+| tree base (HEAD shaders re-made with patched uam, `fs_fast`) | 41-43 | GPU: `hw_vs + hw_fs` 17.0 ms of a 23.4 ms list; render thread 73 % waiting on the GPU (sampler) |
+| + fragment variants `hw_fs_opaque` / `hw_fs_untex` (no discard, no texture code; chosen per primitive in `gpu.cpp`) | 47-49 | draw passes ~9.9 ms, list 15.7 ms; vector thread saturated (0 ms idle) |
+| + 3 microprograms the build had no compiled version of (recorded on the console with `PS2_VU_RECORD`, compiled by `vurecomp`) | 52-54 | vector thread 19 % idle; emulation thread asleep/yielding 31 % + waiting 10 % of samples: nothing saturated, frame hand-over latency is next to look at |
+| vector ring 1 MiB instead of 32 MiB (`PS2_VU_RING_KB=1024`) | 43-45 (worse) | producer stalls 1540 a second; default stays |
+
+Vector thread profile in that fight before the microprograms (sampler, share of non-idle samples): `vu::run_fast` (the VU1 *interpreter*)
+23.7 %, VIF command execute + unpack 20.5 %, `memmove` in `Ring::put` 12.7 %, compiled programs 14 %, queue pop/mutex ~8 %. The interpreter
+share was the three unknown programs.
+
+Sampler (`host/switch_crash.cpp`): `PS2_VU_SAMPLE=1` (vector thread), `PS2_RENDER_SAMPLE=1` (window thread), `PS2_EE_SAMPLE=1` (emulation
+thread); every 5000 samples it prints the 60 most frequent places (`[sample] n offset`) and the top 80 (place, caller) pairs
+(`[samplelr]`), offsets from `crash_marker`; name them with `aarch64-none-elf-nm -n -C` on the build's `.elf` (script `D:\ps2\sample_sym.py`).
+Only one thread per run. Keep each hardware build's `.elf` next to its NRO (`D:\ps2\builds\t5_*.elf`).
+
+What broke pictures: the shader table in the tree had a `hw_full_vs` compiled differently from the committed shaders' one and every
+textured draw was black on the console; the committed table itself was built with the unpatched uam (first GPU submission faults).
+The table in the tree now is made with the patched uam from the current `hw.wgsl`, with `hw_full_vs` taken from the committed-shader
+build (hand edit, noted at the top of `dksh_table.cpp`). The uncommitted texture decode cache in `gpu.cpp` (`g_uploaded`, palette hashes,
+persistent `g_hw_decoded`) breaks pictures even on PC and is NOT in the tree any more (saved: `D:\ps2\backup\uncommitted_gpu_2026-12-02.patch`).
+
+## 2026-12-03: Tekken Tag on the ps22switch runtime, and the next GPU item
+
+Tekken Tag built from the ps22switch tree (`D:\ps2\ttt_ps22_build.sh`, generated code from `D:\ps2\ttt-switch\generated`, no profile data):
+intro movie, character select and fights render correctly on the console; the earlier ttt-switch build did 17-18 fps in a fight, this one
+37-47 fps (beach stage ~46; temple stage with `PS2_GS_HW_SLOTS=4` 37-43). No new microprograms were recorded (coverage was complete).
+Limiter in Tekken Tag fights: the GPU list (~19-21 ms: `hw_writeback` 2-4 ms over 10 passes, `hw_load_depth` up to 5.7 ms, upload 3-5 ms,
+draws 5-9 ms); emulation thread 34 % waiting for the window thread.
+
+Emulation thread breakdown, Tekken 5 story fight, 52-54 fps (`PS2_PARTS=1`): game code 70 %, IOP and sound 10 %, VIF 14 %, GIF 5 %.
+No gain (+-2 fps) from: `PS2_PRESENT_DEPTH=3`, 8 MiB vector ring, write prefetch in `Ring::put` (before and look-ahead), hidden-visibility
+`g_ram`/`g_spr` (removes a GOT load per access). `-fno-pic` for the game units does not link (read-only segment has dynamic relocations).
+
+Next GPU item (general): the single colour/depth image pair is written back to PS2 memory and reloaded at every change of target;
+`PS2_GS_HW_SLOTS=4` removes ~45 % of that on PC but loses the floor shadows. PC repro in 3 minutes: `D:\ps2\fourcore\pc_pic3.sh <tag>` with
+`PCENV="PS2_GS_HW=1 PS2_GS_HW_SLOTS=4"` against `SLOTS=1` (13 frames, 7 differ from frame 2100; frames in `games/Tekken-5/pcpic/fight_s1`, `fight_s4`).
+
+### Shadow loss with several image pairs: where it stands (2026-12-03)
+
+PC repro (`D:\ps2\fourcore\pc_pic3.sh`, `PS2_GS_HW=1`): 1 slot vs 2, 3 or 4 slots: 7 of 13 fight frames differ from frame 2100, only in the floor
+shadow region (pixels 238-532 x 378-447). Two slots are enough (frame + the 256x256 target at block 11200 that the shadow passes render
+into and that a full-width quad then samples). Batch order is the same for every slot count (`PS2_GS_HW_LOG=<frame>` prints the batches):
+256x256 target (515 prims) -> frame quad (3 prims, reads the target) -> target again -> frame quad. Write-backs before the sampling are
+done (checked with a temporary log of `hw_touch`). Not the cause: whole-channel frame masks (tried as colour write masks, no change).
+With 1 slot the shadow is a checkerboard (z-fighting of the shadow quad on the floor), with 2+ slots it is nearly gone. Best explanation so
+far: depth. The shadow quad lies in the floor's plane and is drawn with a >= test; the GS compares integer z, the renderer a float depth, and
+a write-back/reload quantises the floor's depth to Z24 (so the quad passes mostly), while a retained image keeps the exact float (the quad
+passes only by chance). Tried and ruled out: a depth bias of 64 units on >= and > tests (PC, 2 slots: shadow still gone). Bisect result (PC, 2 slots, `PS2_GS_HW_SLOTS_FLUSH=1` write all back but keep: still differs, `=2` write back and drop: identical; new
+`PS2_GS_HW_RELOAD_D=1` reloads only the depth of a pair that is still good: 1 of 13 frames differ instead of 7; depth bias of +-64/1024 units on
+>= and > tests: no change). So the fault is the depth image: a retained pair keeps float depth, a reload brings back what memory holds
+(Z24, written back quantised/clamped). The shadow draws depend on that. Open: which property of the round trip (quantising, clamping,
+the 0..1 range, equal-depth ties), and then make the retained image equal to it without a reload (e.g. in the shader that writes depth).
+
+Console check (2026-12-03): `PS2_GS_HW_RELOAD_D=1` with `PS2_GS_HW_SLOTS=4` on the Switch (Tekken 5 story fight) tears the picture (fence and
+fighters sliced into strips), although the PC frames are 12 of 13 equal to 1 slot: the depth-only reload path is not usable on the console as
+it is (the reload of depth after a write-back while the colour image stays). Keep it off on the console; it is a PC bisect aid. The shadow
+loss with several pairs stays open. Tekken 5 hardware launch.txt uses `PS2_GS_HW_SLOTS=4` (shadows lost), Tekken Tag `SLOTS=1`.
+
+Blocky ground, Tekken 5 story stage 1 (rectangular patches of wrong or different texture on the ground and a few sky holes): console only. PC with the
+console's settings is clean. Not caused by: 4 image pairs (1 pair has it too), the decode path (`PS2_HW_DECODE=1` has it), the barrier after
+compute dispatches (a Full barrier instead of Primitives: unchanged, and it also shows with `PS2_DEKO_SYNC=1`). Open: a console-only difference in
+how fragment shaders read video memory (uam codegen of the address maths, or the GPU's read cache after compute writes).
+Also not the cause: the shader compiler's emulated integer division (`page_addr` by shifts, upload kernel by float division): PC frames identical,
+console ground unchanged; reverted.

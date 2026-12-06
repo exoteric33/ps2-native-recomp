@@ -86,3 +86,22 @@ B still does the memory writes, so the gain is below the 1.4x ceiling of a perfe
 NEON unpack and AArch64 flush-to-zero in compiled VU1 programs: 0 mismatches in `PS2_VU_CHECK`, no speed gain. Moving VU1 to the GPU
 through a per-run round trip: ruled out (35 us x ~780 starts a frame). Plan step 10 (vertex shaders per program) is a different
 approach and still open.
+
+## Dead register-file stores (2026-12-02, plan step 11 side road): FAIL, reverted
+
+Generator change: drop the store of an upper-instruction result to `r.vf[]` when every path overwrites the lane (or nothing reads it)
+before the program is left, using the existing `raw_live` analysis. Dropped 2170 of 14234 instruction pairs (hot `A6D41E2C5599B80E`:
+66 -> 44 stores, `ED4F33CA1F6698C8`: 186 -> 105). Correct: `PS2_VU_CHECK` 0 mismatches in 373,900 calls, 39/39 PC frames identical to the
+baseline. No gain: devkitA64 g++ -O3 already removed most of them (hot program 1649 -> 1622 assembly lines, -1.6 %), so the change was
+reverted. The register file is not the cost; look elsewhere in vector unit time.
+
+## Vector thread, fight, console, 2026-12-06 (t5_mk3, `PS2_VU_SAMPLE`, 6 reports of 5000 samples)
+Shares of the vector thread: compiled VU1 programs about 45 % (the biggest: `6860730821E82213` 9.1 %, `A6D41E2C5599B80E` 6.3 %, `ED4F33CA1F6698C8` 5.3 %, the rest of the top ten 2-3 % each; `run_fast` 9.9 % is small programs inlined into it), `vif::unpack` + `unpack_fast` about 16 %, waiting 7 %, `memmove` 4.3 % (the packet copy of an XGKICK), VIF parse about 4 %, `Ring::pop` 1.5 %.
+Per source line the profile is flat: no line above 3.6 % (that one is the entry of `unpack_fast`); the register-file load/store/select helpers (`vload`, `vstore`, `vsel`, vu_ops.hpp:608-637) add up to about 14 % spread over every program. The arithmetic is already plain NEON (`PS2_FAST_VU_FLOAT`: FMLA, FPCR.FZ). Hot program `A6D41E2C...` compiles to about 20 instructions per instruction pair; the overhead is the flag ring (`fn++ & 7`, `fts[]`, `fv[]` stores on every pushing site), the 10-bit address masks (`ubfiz`) and shadow `mov`s, not the float work.
+In the 53-55 fps dips the vector thread is idle 0 ms a second while the window thread has about 500 ms "no work" and the emulation thread waits 13-20 % in `post_present`.
+Possible next steps (none done): resolve the flag-ring slots at generation time where the cycle counts are static (est. a few % of the thread, a generator change plus regeneration plus `PS2_VU_CHECK`); take the packet copy off the vector thread; a second thread for VIF unpack (the parked `PS2_VU_PIPE`).
+
+## Flag ring and GIF copy, assessed (2026-12-06, no change made)
+
+- Flag-ring slot resolution at generation time: in Tekken 5's 94 compiled VU1 programs 728 sites push, 4217 only stick, 81 push_last, and 80 `fl.mac()` reads sit in about 10 programs. Hot `A6D41E2C5599B80E`: 16 pushes, 3 reads, 26 sticks in about 2,500 instructions, straight line with static cycle counts, so a resolved read would save about 5 % of that program (a push is `fn++ & 7`, a `fts` store, the vector store; a read a loop over the ring). Estimated under 1 % of the vector thread. The dead register-store change (above) showed the compiler already removes much of such overhead. Not done; cost (generator, regeneration, `PS2_VU_CHECK`, 40-minute profile cycle) is higher than the gain.
+- GIF packet copy (`gif.cpp out()` -> `queue::post`): one memcpy of the packet from VU1 memory or the DMA source into the ring. VU1 memory changes on the next run, so the copy cannot be shared without a snapshot; no cheaper path found.

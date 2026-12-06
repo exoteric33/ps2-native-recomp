@@ -22,3 +22,15 @@ Ash's plan of 2026-11-30, steps in priority order. Verdict: PASS, FAIL or MEASUR
 | 16 | Speckle and wedge artifacts | unassigned | OPEN |
 | 17 | Other deko3d recompilation ports | unassigned | OPEN |
 | 18 | Go / no-go budget table | performance | OPEN, last |
+
+## Update 2026-12-02 (hardware numbers, Tekken 5 story-mode fight)
+
+Steps 1-5: done by the logging work (hardware boots, fights run; GPU fault root cause was uam, see switch-hardware-testing.md).
+Step 6 (clamps/FZ): small on PC; hardware builds already use `PS2_FAST_VU_FLOAT` (NEON). Step 7: renut-nx PGO in use; LTO no gain.
+Step 8: EE thread is not the limiter in the fight (profile 2026-12-02: ~50 % asleep or waiting). Step 9/10/11: compiled-program share is
+14 % of the vector thread in the fight; hand NEON gave nothing on hardware. Step 12: hazard study stands.
+**New, general, measured on hardware:** (a) cheaper fragment variants: GPU draw 17 -> ~10 ms (+6 fps); (b) microprogram coverage: any
+program without a compiled version runs in the interpreter (24 % of the vector thread in the fight): record on the console and compile
+(+5 fps); (c) smaller vector ring: worse. Verdicts: 14 (wgpu layer) OPEN, 16 (white wedges / blocky ground in this scene) OPEN.
+Go/no-go table (step 18) at 52-54 fps in this fight: GPU list 15.7 ms, vector thread ~81 % of a 18.5 ms frame, window thread 45 %, EE
+thread ~50 %; the gap to 60 is hand-over latency between threads, not any one thread's work.

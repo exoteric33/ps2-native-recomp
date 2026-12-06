@@ -227,3 +227,8 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
+
+@fragment
+fn fs_fast(in: VertexOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(clamp(scene(in.uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

@@ -294,6 +294,7 @@ void report_load() {
                  static_cast<unsigned long long>(last_frame), static_cast<unsigned long long>(g_frames), ms(cost::kSync), calls(cost::kSync), ms(cost::kIopRun), ms(cost::kIopExec),
                  static_cast<double>(cost::g_exec_cycles - last_cycles) / 1000.0 / frames, ms(cost::kIopJobs), ms(cost::kSpuTick), calls(cost::kSpuTick), ms(cost::kSifPump), ms(cost::kDisc),
                  calls(cost::kDisc), static_cast<double>(cost::g_disc_bytes - last_bytes) / 1024.0 / frames);
+    iop::report_hle();
     for (int p = 0; p < cost::kParts; ++p) {
         last_ns[p] = cost::g_ns[p];
         last_count[p] = cost::g_count[p];
@@ -945,7 +946,7 @@ int run() {
             continue;
         }
         if (c.budget <= 0) refill(c);
-        dispatch(c, 0, 0);
+        enter(c);
     }
     quick::finish();  // a quick save or a report that is still being written to the disk
     kernel::dump();
@@ -991,7 +992,10 @@ bool present_frame() { return gs::present(); }
 void init_graphics() { gs::init(); }
 void start_render_thread() { gs::start_thread(); }
 void start_vu_thread() {
-    gs::queue::vu().start(32u << 20);
+    // PS2_VU_RING_KB=<n>: size of the vector thread's hand-over ring in KiB (default 32 MiB; rounded down to a power of two)
+    std::size_t vu_ring = 32u << 20;
+    if (const std::string kb = os::env("PS2_VU_RING_KB"); !kb.empty()) vu_ring = std::max<std::size_t>(64u << 10, static_cast<std::size_t>(std::strtoull(kb.c_str(), nullptr, 10)) << 10);
+    gs::queue::vu().start(vu_ring);
     if (os::env("PS2_VU_PIPE") == "1") {
         vif::g_pipe = true;
         gs::queue::exec().start(16u << 20);
@@ -1057,7 +1061,20 @@ static void run_vif_parser() {
 
 void run_vu_thread() {
     gs::queue::role() = gs::queue::Role::Vu;
-    if (vif::g_pipe) std::thread(run_vif_parser).detach();
+    if (vif::g_pipe) {
+#ifdef __SWITCH__
+        // a std::thread there has libnx's small default stack; the parser unpacks and builds packets on it, as the vector thread does on its 8 MB
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u << 20);
+        pthread_t parser;
+        if (pthread_create(&parser, &attr, [](void *) -> void * { run_vif_parser(); return nullptr; }, nullptr) == 0) pthread_detach(parser);
+        else std::fprintf(stderr, "[vu pipe] cannot start the parsing thread\n");
+        pthread_attr_destroy(&attr);
+#else
+        std::thread(run_vif_parser).detach();
+#endif
+    }
     gs::queue::Ring &in = vif::g_pipe ? gs::queue::exec() : gs::queue::vu();
     crash::enter_thread(crash::Thread::VectorUnit);
     thread_tune(Who::Vu);
@@ -1159,7 +1176,12 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
     }
     core_sample(Who::Render);
     crash::test_poll(crash::Thread::Gpu);
-    return gs::render_pending([&](const gs::DisplayRegs &regs) {
+    // One pointer in the lambda, so that the std::function stays in its own buffer: a lambda holding the three references allocated on every call.
+    struct Ctx { bool surface; const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> &copy; const std::function<void()> &before_present; } ctx{surface, copy, before_present};
+    return gs::render_pending([c = &ctx](const gs::DisplayRegs &regs) {
+        const bool surface = c->surface;
+        const auto &copy = c->copy;
+        const auto &before_present = c->before_present;
         quick::on_present(regs);  // the picture for an F9 report is taken here, on the thread that may read the GPU
         if (before_present) before_present();
         if (surface) {

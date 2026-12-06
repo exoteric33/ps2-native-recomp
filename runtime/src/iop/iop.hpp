@@ -67,6 +67,7 @@ std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleF
 void call_hle(Cpu &c, std::uint32_t id);
 
 void reset();
+void report_hle();  // PS2_IOP_LOAD: the HLE functions that cost most since the last call
 // The IOP starts again with only its own (native) modules, as after SIF command 0x80000003 with no image: every module, thread,
 // semaphore, timer, interrupt handler, file and RPC server of the game is gone and the SIF state is new. The clock goes on.
 void soft_reset();

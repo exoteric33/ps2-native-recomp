@@ -6,6 +6,12 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#endif
 
 namespace ps2::ipu {
 
@@ -123,6 +129,76 @@ void idct(const int *in, std::int16_t *out) {
         }
         finish(lo0, hi0, out + y * 8);
         finish(lo1, hi1, out + y * 8 + 8);
+    }
+}
+
+#elif defined(__aarch64__)
+
+// The same arithmetic as idct_plain on the Switch's NEON: double multiplications and additions in the same order, started from +0.0, a
+// multiplication and then a separate addition (the build uses -ffp-contract=off), so every sum is the same double and the pixels are the
+// same. PS2_IPU_CHECK=1 compares every block with idct_plain and reports differences in the log.
+namespace {
+void idct_neon(const int *in, std::int16_t *out) {
+    const Cosines &t = tables();
+    alignas(16) double rows[8][8];
+    int live[8], live_rows = 0;
+    for (int v = 0; v < 8; ++v) {
+        const int *row = in + v * 8;
+        unsigned mask = 0;
+        for (int u = 0; u < 8; ++u) mask |= static_cast<unsigned>(row[u] != 0) << u;
+        if (!mask) continue;
+        live[live_rows++] = v;
+        float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+        do {
+            const int u = __builtin_ctz(mask);
+            mask &= mask - 1;
+            const float64x2_t w = vdupq_n_f64(static_cast<double>(row[u]));
+            const double *ct = t.cosines_t[u];
+            a0 = vaddq_f64(a0, vmulq_f64(vld1q_f64(ct), w));
+            a1 = vaddq_f64(a1, vmulq_f64(vld1q_f64(ct + 2), w));
+            a2 = vaddq_f64(a2, vmulq_f64(vld1q_f64(ct + 4), w));
+            a3 = vaddq_f64(a3, vmulq_f64(vld1q_f64(ct + 6), w));
+        } while (mask);
+        vst1q_f64(rows[v], a0);
+        vst1q_f64(rows[v] + 2, a1);
+        vst1q_f64(rows[v] + 4, a2);
+        vst1q_f64(rows[v] + 6, a3);
+    }
+    if (!live_rows) {
+        std::fill(out, out + 64, std::int16_t{0});
+        return;
+    }
+    const float64x2_t half = vdupq_n_f64(0.5), low = vdupq_n_f64(-256.0), high = vdupq_n_f64(255.0);
+    const auto narrow = [&](float64x2_t a) { return vmovn_s64(vcvtq_s64_f64(vminq_f64(vmaxq_f64(vrndmq_f64(vaddq_f64(a, half)), low), high))); };
+    for (int y = 0; y < 8; ++y) {
+        float64x2_t a0 = vdupq_n_f64(0.0), a1 = a0, a2 = a0, a3 = a0;
+        for (int k = 0; k < live_rows; ++k) {
+            const int v = live[k];
+            const float64x2_t c = vdupq_n_f64(t.cosines[y][v]);
+            const double *r = rows[v];
+            a0 = vaddq_f64(a0, vmulq_f64(c, vld1q_f64(r)));
+            a1 = vaddq_f64(a1, vmulq_f64(c, vld1q_f64(r + 2)));
+            a2 = vaddq_f64(a2, vmulq_f64(c, vld1q_f64(r + 4)));
+            a3 = vaddq_f64(a3, vmulq_f64(c, vld1q_f64(r + 6)));
+        }
+        const int32x4_t lo = vcombine_s32(narrow(a0), narrow(a1)), hi = vcombine_s32(narrow(a2), narrow(a3));
+        vst1q_s16(out + y * 8, vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)));
+    }
+}
+}  // namespace
+
+void idct(const int *in, std::int16_t *out) {
+    static const bool check = std::getenv("PS2_IPU_CHECK") != nullptr;
+    idct_neon(in, out);
+    if (check) {
+        static unsigned long calls = 0, bad = 0;
+        std::int16_t ref[64];
+        idct_plain(in, ref);
+        ++calls;
+        if (std::memcmp(ref, out, sizeof ref)) {
+            if (++bad <= 5) std::fprintf(stderr, "[ipu check] idct differs (call %lu)\n", calls);
+        }
+        if ((calls & 0xFFFFF) == 0) std::fprintf(stderr, "[ipu check] idct: %lu calls, %lu differ\n", calls, bad);
     }
 }
 

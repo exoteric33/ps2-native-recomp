@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -68,8 +69,11 @@ namespace {
 Handle g_sampled = 0;
 Thread g_sampler;
 
+// PS2_SAMPLE_LINES=<n>: how many places each report lists (default 60; game code is spread over thousands of addresses)
+std::size_t kSampleLines = [] { const char *v = std::getenv("PS2_SAMPLE_LINES"); return v ? static_cast<std::size_t>(std::atoi(v)) : std::size_t{60}; }();
 void sampler(void *) {
     static std::unordered_map<std::uint64_t, std::uint32_t> seen;
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> seen_lr;  // (pc, caller) for leaf functions such as memmove
     std::uint32_t total = 0;
     const std::uint64_t base = reinterpret_cast<std::uint64_t>(&crash_marker);
     for (;;) {
@@ -80,14 +84,23 @@ void sampler(void *) {
         svcSetThreadActivity(g_sampled, ThreadActivity_Runnable);
         if (R_FAILED(got)) continue;
         ++seen[context.pc.x - base];
+        ++seen_lr[{context.pc.x - base, context.lr - base}];
         if (++total < 5000) continue;
         std::vector<std::pair<std::uint32_t, std::uint64_t>> top;
         top.reserve(seen.size());
         for (const auto &[where, n] : seen) top.emplace_back(n, where);
         std::sort(top.rbegin(), top.rend());
-        for (std::size_t i = 0; i < top.size() && i < 60; ++i)
+        for (std::size_t i = 0; i < top.size() && i < kSampleLines; ++i)
             std::fprintf(stderr, "[sample] %u %lld\n", top[i].first, static_cast<long long>(top[i].second));
         std::fprintf(stderr, "[sample] end of %u samples, %zu places\n", total, top.size());
+        {
+            std::vector<std::pair<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>> lr;
+            for (const auto &[where, n] : seen_lr) lr.emplace_back(n, where);
+            std::sort(lr.rbegin(), lr.rend());
+            for (std::size_t i = 0; i < lr.size() && i < 80; ++i)
+                std::fprintf(stderr, "[samplelr] %u %lld %lld\n", lr[i].first, static_cast<long long>(lr[i].second.first), static_cast<long long>(lr[i].second.second));
+            seen_lr.clear();
+        }
         seen.clear();
         total = 0;
     }
@@ -162,4 +175,51 @@ void switch_crash_report() {
 // main() still installs it first thing: on the Switch the report is the exception handler above, and there is nothing else to install.
 void crash::install(crash::After) {}
 
+
+#ifdef PS2_MALLOC_STATS
+// Diagnostic build (link with -Wl,--wrap=malloc,--wrap=_Znwm,--wrap=_Znam): counts allocations by caller address and prints the top
+// callers every ten seconds as offsets from crash_marker.
+#include <atomic>
+extern "C" void *__real_malloc(std::size_t);
+extern "C" void *__real__Znwm(std::size_t);
+extern "C" void *__real__Znam(std::size_t);
+namespace {
+constexpr std::size_t kSlots = 8192;
+std::atomic<std::uint64_t> g_site[kSlots];
+std::atomic<std::uint32_t> g_count[kSlots];
+std::atomic<std::uint64_t> g_total{0};
+inline void note_alloc(void *from) {
+    g_total.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t key = reinterpret_cast<std::uint64_t>(from);
+    std::size_t i = (key >> 2) * 0x9E3779B1u % kSlots;
+    for (std::size_t n = 0; n < kSlots; ++n, i = (i + 1) % kSlots) {
+        std::uint64_t seen = g_site[i].load(std::memory_order_relaxed);
+        if (!seen && g_site[i].compare_exchange_strong(seen, key)) seen = key;
+        if (seen == key) {
+            g_count[i].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+Thread g_mstats;
+void mstats(void *) {
+    const std::uint64_t base = reinterpret_cast<std::uint64_t>(&crash_marker);
+    for (;;) {
+        svcSleepThread(10'000'000'000ll);
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> top;
+        for (std::size_t i = 0; i < kSlots; ++i)
+            if (g_site[i].load()) top.emplace_back(g_count[i].load(), g_site[i].load() - base);
+        std::sort(top.rbegin(), top.rend());
+        std::fprintf(stderr, "[malloc] %llu allocations so far\n", static_cast<unsigned long long>(g_total.load()));
+        for (std::size_t i = 0; i < top.size() && i < 24; ++i) std::fprintf(stderr, "[mallocsite] %u %lld\n", top[i].first, static_cast<long long>(top[i].second));
+    }
+}
+}  // namespace
+extern "C" void *__wrap_malloc(std::size_t n) { note_alloc(__builtin_return_address(0)); return __real_malloc(n); }
+extern "C" void *__wrap__Znwm(std::size_t n) { note_alloc(__builtin_return_address(0)); return __real__Znwm(n); }
+extern "C" void *__wrap__Znam(std::size_t n) { note_alloc(__builtin_return_address(0)); return __real__Znam(n); }
+extern "C" void ps2_switch_malloc_stats() {
+    if (R_SUCCEEDED(threadCreate(&g_mstats, mstats, nullptr, nullptr, 0x10000, 0x2B, 0))) threadStart(&g_mstats);
+}
+#endif
 #endif

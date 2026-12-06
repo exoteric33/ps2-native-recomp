@@ -41,6 +41,7 @@ struct QStats {
     std::uint64_t last_print = 0;
 };
 QStats g_qs[2];
+std::atomic<std::uint64_t> g_tbytes[2][32], g_tposts[2][32];   // PS2_QUEUE_STATS: bytes and posts by message type
 bool g_qs_on = false;
 bool g_qmax_on = false;
 bool qs_on() { return g_qs_on; }
@@ -136,7 +137,7 @@ void Ring::start(std::size_t capacity) {
 void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
     if (sizeof(Header) + align16(bytes) > spill_above_) [[unlikely]] post_spilled(type, arg0, arg1, data, bytes);
     else put(Header{type, bytes, arg0, arg1}, data, bytes);
-    if (qs_on()) { QStats &q = g_qs[this == &g_render ? 0 : 1]; q.posts.fetch_add(1, std::memory_order_relaxed); q.bytes.fetch_add(sizeof(Header) + align16(bytes), std::memory_order_relaxed); }
+    if (qs_on()) { QStats &q = g_qs[this == &g_render ? 0 : 1]; q.posts.fetch_add(1, std::memory_order_relaxed); q.bytes.fetch_add(sizeof(Header) + align16(bytes), std::memory_order_relaxed); const int r = this == &g_render ? 0 : 1; g_tbytes[r][type & 31].fetch_add(align16(bytes), std::memory_order_relaxed); g_tposts[r][type & 31].fetch_add(1, std::memory_order_relaxed); }
     if (qmax_on()) [[unlikely]] note_size(this == &g_render ? 0 : 1, type, bytes);
 }
 
@@ -320,6 +321,11 @@ void Ring::wait_for_work(int timeout_ms) {
         if (t1 - q.last_print > 2000000) {
             if (q.last_print) std::fprintf(stderr, "[queue %s] per second: posts %llu (published %llu times), MB %.1f, consumer sleeps %llu (%.0f ms asleep), wakes sent %llu, producer stalls %llu (%.0f ms)\n", this == &g_render ? "render" : "vu",
                 (unsigned long long)(q.posts.exchange(0) / 2), (unsigned long long)(q.publishes.exchange(0) / 2), q.bytes.exchange(0) / 2.0 / 1048576.0, (unsigned long long)(q.sleeps.exchange(0) / 2), q.sleep_us.exchange(0) / 2000.0, (unsigned long long)(q.notifies.exchange(0) / 2), (unsigned long long)(q.full_waits.exchange(0) / 2), q.full_us.exchange(0) / 2000.0);
+            for (int k = 0; k < 32; ++k) {
+                const int r = this == &g_render ? 0 : 1;
+                const std::uint64_t by = g_tbytes[r][k].exchange(0), po = g_tposts[r][k].exchange(0);
+                if (by > 65536) std::fprintf(stderr, "[queue %s]   type %d: %.2f MB/s in %llu posts/s\n", r ? "vu" : "render", k, by / 2.0 / 1048576.0, (unsigned long long)(po / 2));
+            }
             q.last_print = t1;
         }
     } else {

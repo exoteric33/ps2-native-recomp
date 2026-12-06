@@ -1319,13 +1319,18 @@ ProgramFn lookup(std::uint32_t address) {
     g_last_key = 0;
     if (e.generation == g_generation[1]) return e.function;
     e.generation = g_generation[1];
-    for (const Candidate &c : e.candidates)
+    // A game that loads many different programs at one entry (Tekken 5 puts dozens at 0x2800) would miss a cache of eight again and again and
+    // walk the code each time (reachable, program_key and about twenty allocations); 64 are kept here, and the one that matched moves to the front.
+    for (std::size_t i = 0; i < e.candidates.size(); ++i) {
+        const Candidate &c = e.candidates[i];
         if (candidate_matches(c, g_vu1_code)) {
             e.function = c.function;
             e.jit = c.jit;
             e.key = c.key;
+            if (i) std::swap(e.candidates[i], e.candidates[0]);
             return e.function;
         }
+    }
     const std::vector<std::uint32_t> pcs = reachable(g_vu1_code, 16383u, address);
     const std::uint64_t key = program_key(g_vu1_code, pcs, address & 16383u);
     g_last_key = key;
@@ -1340,8 +1345,8 @@ ProgramFn lookup(std::uint32_t address) {
     c.key = key;
     c.function = e.function;
     c.jit = e.jit;
-    if (e.candidates.size() < 8) e.candidates.push_back(std::move(c));
-    else e.candidates[e.next++ % 8] = std::move(c);
+    if (e.candidates.size() < 64) e.candidates.push_back(std::move(c));
+    else e.candidates[e.next++ % 64] = std::move(c);
     if (!e.function) live::unknown(key, address & 16383u, g_vu1_code);
     static const std::string record = ps2::os::env("PS2_VU_RECORD");
     if (!e.function && (!record.empty() || g_options.on_vu_program)) {

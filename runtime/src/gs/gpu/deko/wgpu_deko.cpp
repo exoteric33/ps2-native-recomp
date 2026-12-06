@@ -497,7 +497,7 @@ WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter, WGPUDeviceDescriptor const *des
     d->queue = std::make_unique<WGPUQueueImpl>();
     d->queue->device = d;
     // Every shader module made on this device goes into this one block: 256 KiB of code is far more than the renderer's programs.
-    d->code_memory = d->gpu.allocate(256 * 1024, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+    d->code_memory = d->gpu.allocate(512 * 1024, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
     if (!d->code_memory) {
         delete d;
         if (info.callback) info.callback(WGPURequestDeviceStatus_Error, nullptr, text("no memory for shader code"), info.userdata1, info.userdata2);
@@ -765,6 +765,7 @@ bool load_program(WGPUDeviceImpl *d, const std::string &entry, DkShader &shader)
     }
     trace("  %s: block %p + %u, %u bytes of code", entry.c_str(), static_cast<void *>(d->code_memory->cpu), d->code_used, code_size);
     std::memcpy(d->code_memory->cpu + d->code_used, reinterpret_cast<const std::uint8_t *>(words) + control_size, code_size);
+    d->gpu.note_cpu_write();
     trace("  %s: copied", entry.c_str());
     DkShaderMaker maker;
     dkShaderMakerDefaults(&maker, d->code_memory->block, d->code_used);

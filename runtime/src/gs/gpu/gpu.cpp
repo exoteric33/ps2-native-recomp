@@ -66,7 +66,7 @@ namespace ps2::gs::gpu {
 
 bool hw_init();
 WGPURenderPipeline hw_pipeline(std::uint32_t key);
-WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write_color, bool depth_write, WGPUCompareFunction compare, const WGPUBlendState *blend);
+WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write_color, bool depth_write, WGPUCompareFunction compare, const WGPUBlendState *blend, std::uint32_t channels = 15u);
 
 namespace {
 
@@ -2336,6 +2336,9 @@ void hw_touch(const Range &r, bool write, std::uint8_t planes = 3u) {
         const bool c_drawn = h.dirty && (cp & planes) && region(h.fbp, h.fbw, h.fpsm, h.dx0, h.dy0, h.dx1, h.dy1).overlaps(r.lo, r.hi);
         const bool z_drawn = h.zdirty && (zp & planes) && region(h.zbp, h.fbw, h.zpsm, h.dx0, h.dy0, h.dx1, h.dy1).overlaps(r.lo, r.hi);
         if (c_drawn || z_drawn) {
+            static const unsigned long long tl = std::getenv("PS2_GS_HW_LOG") ? std::strtoull(std::getenv("PS2_GS_HW_LOG"), nullptr, 10) : 0ull;
+            if (tl && frame_count() >= tl && frame_count() < tl + 3)
+                std::fprintf(stderr, "[hwlog] touch %s slot %d range %X-%X (c %d z %d)\n", write ? "write" : "read", i, static_cast<unsigned>(r.lo), static_cast<unsigned>(r.hi), static_cast<int>(c_drawn), static_cast<int>(z_drawn));
             ++g_hw_why.by_touch;
             hw_write_back(i);
         }
@@ -2343,6 +2346,11 @@ void hw_touch(const Range &r, bool write, std::uint8_t planes = 3u) {
             const bool c_valid = (cp & planes) && region(h.fbp, h.fbw, h.fpsm, h.rx0, h.ry0, h.rx1, h.ry1).overlaps(r.lo, r.hi);
             const bool z_valid = h.zloaded && (zp & planes) && region(h.zbp, h.fbw, h.zpsm, h.rx0, h.ry0, h.rx1, h.ry1).overlaps(r.lo, r.hi);
             if (c_valid || z_valid) {
+            {
+                static const unsigned long long tl2 = std::getenv("PS2_GS_HW_LOG") ? std::strtoull(std::getenv("PS2_GS_HW_LOG"), nullptr, 10) : 0ull;
+                if (tl2 && frame_count() >= tl2 && frame_count() < tl2 + 3)
+                    std::fprintf(stderr, "[hwlog] invalidate slot %d by write %X-%X (c %d z %d)\n", i, static_cast<unsigned>(r.lo), static_cast<unsigned>(r.hi), static_cast<int>(c_valid), static_cast<int>(z_valid));
+            }
                 if (g_hw_slots > 1) hw_write_back(i);  // what it drew elsewhere in the box must not go with it
                 h.valid = false;
             }
@@ -2367,6 +2375,10 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     const int x0 = std::clamp(b.minx, 0, static_cast<int>(kHwSize) - 1), y0 = std::clamp(b.miny, 0, static_cast<int>(kHwSize) - 1);
     const int x1 = std::clamp(b.maxx, 0, static_cast<int>(kHwSize) - 1), y1 = std::clamp(b.maxy, 0, static_cast<int>(kHwSize) - 1);
     if (x0 > x1 || y0 > y1 || !prims) return;
+    // PS2_GS_HW_LOG=<frame>: one line per hardware batch of that frame (slot and buffers), for comparing slot counts
+    static const unsigned long long hw_log = std::getenv("PS2_GS_HW_LOG") ? std::strtoull(std::getenv("PS2_GS_HW_LOG"), nullptr, 10) : 0ull;
+    if (hw_log && frame_count() >= hw_log && frame_count() < hw_log + 3)
+        std::fprintf(stderr, "[hwlog] fb %u w %u psm %u z %u zpsm %u mask %08X prims %u box %d,%d-%d,%d reads %zu\n", b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, b.setups.size() > 4 ? b.setups[4] : 0u, prims, x0, y0, x1, y1, g_batch_reads.size());
     // textures of this batch drawn into the images: to video memory first, the fragment shader reads them there
     for (std::size_t i = 0; i < g_batch_reads.size(); ++i) hw_touch(g_batch_reads[i], false, g_batch_read_planes[i]);
     hw_plan_decodes(b, setup_offset, prims);
@@ -2394,7 +2406,9 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
     // bits, the image has bits that never reach memory, and the console's picture is the one in memory: write back and load again.
     if (g_hw_slots > 1 && g_hw_current != slot) {
         HwImages &left = g_hw_slot[g_hw_current];
-        if (left.valid && (left.masked || left.fpsm != 0u)) {
+        // PS2_GS_HW_KEEP24=1: a 24-bit frame stays good too (its write-back keeps memory's top byte, and a write there drops the image)
+        static const bool keep24 = std::getenv("PS2_GS_HW_KEEP24") != nullptr;
+        if (left.valid && (left.masked || (left.fpsm != 0u && !(keep24 && left.fpsm == 1u)))) {
             hw_write_back(g_hw_current);
             left.valid = false;
         }
@@ -2410,7 +2424,15 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         const std::uint32_t *v = b.setups.data() + static_cast<std::size_t>(b.prims[static_cast<std::size_t>(i) * kPrimWords]) * kSetupWords;
         need_z = (v[0] & 512u) && (((v[7] >> 8) & 3u) >= 2u || !(v[0] & 32u));  // a test that compares, or a write
     }
-    const bool inside = h.valid && x0 >= h.rx0 && y0 >= h.ry0 && x1 <= h.rx1 && y1 <= h.ry1 && (!need_z || h.zloaded);
+    bool inside = h.valid && x0 >= h.rx0 && y0 >= h.ry0 && x1 <= h.rx1 && y1 <= h.ry1 && (!need_z || h.zloaded);
+    // PS2_GS_HW_RELOAD_D=1 (bisecting the several-pair picture fault): a pair that is still good reloads its depth, and only its depth, from memory
+    static const bool reload_d = std::getenv("PS2_GS_HW_RELOAD_D") != nullptr;
+    bool depth_only = false;
+    if (reload_d && inside && need_z && g_hw_slots > 1) {
+        hw_write_back(slot);
+        inside = false;
+        depth_only = true;
+    }
     const std::uint32_t fbmsk = b.setups.size() > 4 ? b.setups[4] : 0u;
     std::uint32_t load = 0;
     static const bool stats = std::getenv("PS2_GS_HW_STATS") != nullptr;
@@ -2420,6 +2442,11 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
                      static_cast<unsigned long long>(g_hw_why.first), static_cast<unsigned long long>(g_hw_why.back_colour), static_cast<unsigned long long>(g_hw_why.back_depth),
                      static_cast<unsigned long long>(g_hw_why.by_touch));
     if (!inside) {
+        {
+            static const unsigned long long tl3 = std::getenv("PS2_GS_HW_LOG") ? std::strtoull(std::getenv("PS2_GS_HW_LOG"), nullptr, 10) : 0ull;
+            if (tl3 && frame_count() >= tl3 && frame_count() < tl3 + 3)
+                std::fprintf(stderr, "[hwlog]   LOAD slot %d (valid %d same %d need_z %d)\n", slot, static_cast<int>(h.valid), static_cast<int>(same), static_cast<int>(need_z));
+        }
         ++(h.valid ? g_hw_why.grown : same ? g_hw_why.first : g_hw_why.switched);
         if (stats) {  // which buffers, and whether any shape of this batch tests or writes depth
             bool depth = false;
@@ -2480,7 +2507,7 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         Command fill{kRaster, static_cast<std::uint32_t>(lx1 - lx0 + 8) / 8, static_cast<std::uint32_t>(ly1 - ly0 + 8) / 8, load};
         fill.hw = 1;
         fill.slot = static_cast<std::uint32_t>(slot);
-        g_commands.push_back(fill);
+        if (!depth_only) g_commands.push_back(fill);
         h.valid = true;
         h.zloaded = need_z;
         h.masked = false;
@@ -2501,6 +2528,12 @@ void hw_emit(const Batch &b, std::uint32_t prim_offset, std::uint32_t setup_offs
         std::uint32_t key = 0;
         if (s[0] & 512u) key = 1 + ((s[7] >> 8) & 3u) + ((s[0] & 32u) ? 0u : 4u);
         if (s[0] & 8u) key |= (1u + ((s[7] >> 12) & 0xFFu)) << 4;
+        const bool can_discard = (s[0] & 64u) && (s[7] & 7u) != 1u && (((s[7] >> 4) & 3u) == 0u || ((s[7] >> 4) & 3u) == 2u);
+        std::uint32_t variant = 0u;
+        if (can_discard) variant = 1u;
+        else if (!(s[0] & 2u)) variant = 2u;
+        else if (g_arena.data()[setup_offset + static_cast<std::size_t>(rec[0]) * kSetupWords + 24] != 0xFFFFFFFFu) variant = 3u;
+        key |= variant << 13;
         // FIX only matters (and only splits runs) when the blend uses it as C
         const std::uint32_t fix = (s[0] & 8u) && ((s[7] >> 16) & 3u) == 2u ? s[9] : 0u;
         if (!pass.runs.empty() && pass.runs.back().key == key && pass.runs.back().fix == fix) ++pass.runs.back().count;
@@ -4966,17 +4999,17 @@ bool hw_init() {
     g_hw_load_depth = hw_render_pipeline("hw_full_vs", "hw_load_depth", false, true, WGPUCompareFunction_Always, nullptr);
     if (!g_hw_load_depth) return false;
     if (!g_dual_source) std::fprintf(stderr, "[gpu] no dual-source blending on this device: the hardware path blends with a constant factor\n");
-    return hw_pipeline(0) != nullptr;
+    return hw_pipeline(0) != nullptr && hw_pipeline(1u << 13) != nullptr && hw_pipeline(2u << 13) != nullptr && hw_pipeline(3u << 13) != nullptr;
 }
 
-WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write_color, bool depth_write, WGPUCompareFunction compare, const WGPUBlendState *blend) {
+WGPURenderPipeline hw_render_pipeline(const char *vs, const char *fs, bool write_color, bool depth_write, WGPUCompareFunction compare, const WGPUBlendState *blend, std::uint32_t channels) {
         WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
         ds.format = WGPUTextureFormat_Depth32Float;
         ds.depthWriteEnabled = depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
         ds.depthCompare = compare;
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
         target.format = WGPUTextureFormat_RGBA8Unorm;
-        target.writeMask = write_color ? WGPUColorWriteMask_All : WGPUColorWriteMask_None;
+        target.writeMask = write_color ? static_cast<WGPUColorWriteMask>(channels & 15u) : WGPUColorWriteMask_None;  // R, G, B, A = 1, 2, 4, 8
         target.blend = blend;
         WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
         fragment.module = g_hw_module;
@@ -5029,12 +5062,17 @@ WGPUBlendState hw_blend(std::uint32_t alpha) {
 WGPURenderPipeline hw_pipeline(std::uint32_t key) {
     if (const auto it = g_hw_draw.find(key); it != g_hw_draw.end()) return it->second;
     static const WGPUCompareFunction tests[4] = {WGPUCompareFunction_Never, WGPUCompareFunction_Always, WGPUCompareFunction_GreaterEqual, WGPUCompareFunction_Greater};
-    const std::uint32_t depth = key & 15u, blend = key >> 4;
+    const std::uint32_t variant = (key >> 13) & 3u, channels = 15u;
+    const std::uint32_t depth = key & 15u, blend = (key >> 4) & 0x1FFu;
     const bool test = depth != 0;
     WGPUBlendState state;
     if (blend) state = hw_blend(blend - 1);
-    WGPURenderPipeline p = hw_render_pipeline("hw_vs", g_dual_source ? "hw_fs" : "hw_fs_single", true, test && depth >= 5,
-                                              test ? tests[(depth - 1) & 3u] : WGPUCompareFunction_Always, blend ? &state : nullptr);
+    static const char *const kDualFs[4] = {"hw_fs_opaque", "hw_fs", "hw_fs_untex", "hw_fs_dec_opaque"};
+    const char *fs = g_dual_source
+        ? kDualFs[variant]
+        : (variant == 1u ? "hw_fs_single" : "hw_fs_single_opaque");
+    WGPURenderPipeline p = hw_render_pipeline("hw_vs", fs, true, test && depth >= 5,
+                                              test ? tests[(depth - 1) & 3u] : WGPUCompareFunction_Always, blend ? &state : nullptr, channels);
     if (!p) std::fprintf(stderr, "[gpu] hardware path: no pipeline for key %X\n", key);
     g_hw_draw[key] = p;
     return p;
@@ -5669,9 +5707,10 @@ void load_clut_now(std::uint64_t tex0, std::uint64_t texclut) {
 
 void flush_pending_cluts() {
     if (g_pending_cluts.empty()) return;
-    std::vector<PendingClut> todo;
+    static std::vector<PendingClut> todo;  // kept between calls: a fresh vector every time grew by reallocation on every picture
     todo.swap(g_pending_cluts);
     for (const PendingClut &p : todo) load_clut_now(p.tex0, p.texclut);
+    todo.clear();
 }
 
 void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
@@ -6047,7 +6086,7 @@ bool attach_surface(const SurfaceTarget &target) {
     color.format = g_surface_format;
     WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
     fragment.module = module;
-    fragment.entryPoint = view("fs");
+    fragment.entryPoint = view((g_scale == 1 && os::env("PS2_LOOK") == "0") ? "fs_fast" : "fs");
     fragment.targetCount = 1;
     fragment.targets = &color;
     WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
@@ -6349,7 +6388,7 @@ bool make_overlay_pipeline() {
     color.blend = &blend;
     WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
     fragment.module = module;
-    fragment.entryPoint = view("fs");
+    fragment.entryPoint = view((g_scale == 1 && os::env("PS2_LOOK") == "0") ? "fs_fast" : "fs");
     fragment.targetCount = 1;
     fragment.targets = &color;
     WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;

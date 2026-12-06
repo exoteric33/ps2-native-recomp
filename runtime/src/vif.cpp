@@ -586,6 +586,16 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
         return raw;
     };
     const vu::SplitTimer timed{vu::g_unpack_ns};
+    if (unit == 1) {
+        static std::uint64_t st_calls, st_q[5];
+        static const bool st_on = std::getenv("PS2_VIF_STATS") != nullptr;
+        if (st_on) {
+            const int kind = (!masked && !(wl > cl) && !(vn == 3 && vl == 3)) ? 0 : masked ? 1 : (wl > cl) ? 2 : 3;
+            st_q[kind] += num;
+            st_q[4] += wl > cl;
+            if (++st_calls % 100000 == 0) std::fprintf(stderr, "[unpackstat] calls %llu quadwords: fast %llu masked %llu fill %llu 5551 %llu (wl>cl calls %llu)\n", (unsigned long long)st_calls, (unsigned long long)st_q[0], (unsigned long long)st_q[1], (unsigned long long)st_q[2], (unsigned long long)st_q[3], (unsigned long long)st_q[4]);
+        }
+    }
     std::uint32_t cycle = 0;
     std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
     const std::uint32_t wrap = vu_qwords(unit);
@@ -600,6 +610,104 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
         u.num = 0;
         return;
     }
+    const bool fast_ok = !(vn == 3 && vl == 3) && !piping(unit);
+    auto run_fast = [&](std::uint32_t addr, std::uint32_t cycle) {
+        // Masked and fill writes without the per-element decoding: the elements are unpacked in one go (as the fast path does, mode 0),
+        // then each quadword is merged into memory under the lane masks of its row (m: 0 data, 1 ROW, 2 COL, 3 keep what is there).
+        static std::uint8_t packed[1024 * 16];
+        const bool wide = wl > cl;
+        std::uint32_t nd = 0;   // quadwords that take data (the fill ones of a short write cycle do not)
+        for (std::uint32_t n = 0, cy = 0; n < num; ++n) {
+            nd += !(wide && cy >= cl);
+            ++cy;
+            if (cy >= wl) cy = 0;
+        }
+        if (nd) kFastUnpack[0][vl][vn][usn ? 1 : 0](packed, 1023, 0, 1, 0, reinterpret_cast<const std::uint8_t *>(data), nd, u.row);
+        std::uint32_t di = 0;
+        std::uint32_t dm[5][4], rm[5][4], cm[5][4], km[5][4];   // rows 0..3, and 4 = the fill rows (the data lanes of a masked row are ROW then)
+        for (int r = 0; r < 4; ++r)
+            for (int j = 0; j < 4; ++j) {
+                const std::uint32_t m = masked ? (u.mask >> ((r * 4 + j) * 2)) & 3u : 0u;
+                dm[r][j] = m == 0 ? ~0u : 0u;
+                rm[r][j] = m == 1 ? ~0u : 0u;
+                cm[r][j] = m == 2 ? ~0u : 0u;
+                km[r][j] = m == 3 ? ~0u : 0u;
+            }
+        const std::uint32_t mode = u.mode;
+#if defined(__ARM_NEON)
+        uint32x4_t D[4], R[4], C[4], K[4], RF[4];
+        bool any_keep[4];
+        for (int r = 0; r < 4; ++r) {
+            D[r] = vld1q_u32(dm[r]);
+            R[r] = vld1q_u32(rm[r]);
+            RF[r] = vorrq_u32(D[r], R[r]);   // in a fill row the data lanes show ROW
+            C[r] = vandq_u32(vld1q_u32(cm[r]), vdupq_n_u32(u.col[r]));
+            K[r] = vld1q_u32(km[r]);
+            any_keep[r] = (km[r][0] | km[r][1] | km[r][2] | km[r][3]) != 0;
+        }
+        uint32x4_t rowv = vld1q_u32(u.row);
+        const uint32x4_t zero = vdupq_n_u32(0);
+        const std::uint32_t amask = wrap - 1;   // 256 or 1024 quadwords
+        for (std::uint32_t n = 0; n < num; ++n) {
+            const bool fill = wide && cycle >= cl;
+            const std::uint32_t mrow = cycle < 3u ? cycle : 3u;
+            const uint32x4_t d = fill ? zero : D[mrow];
+            const uint32x4_t v = fill ? zero : vld1q_u32(reinterpret_cast<const std::uint32_t *>(packed + di++ * 16));
+            const uint32x4_t val = (mode == 1 || mode == 2) ? vaddq_u32(v, rowv) : v;
+            uint32x4_t out = vorrq_u32(vorrq_u32(vandq_u32(d, val), vandq_u32(fill ? RF[mrow] : R[mrow], rowv)), C[mrow]);
+            std::uint8_t *q = mem + (addr & amask) * 16;
+            if (any_keep[mrow]) out = vbslq_u32(K[mrow], vld1q_u32(reinterpret_cast<const std::uint32_t *>(q)), out);
+            vst1q_u32(reinterpret_cast<std::uint32_t *>(q), out);
+            if (mode >= 2) rowv = vbslq_u32(d, val, rowv);
+            ++addr;
+            ++cycle;
+            if (cl >= wl) {
+                if (cycle >= wl) {
+                    addr += cl - wl;
+                    cycle = 0;
+                }
+            } else if (cycle >= wl) {
+                cycle = 0;
+            }
+        }
+        vst1q_u32(u.row, rowv);
+#else
+        for (std::uint32_t n = 0; n < num; ++n) {
+            const bool fill = wide && cycle >= cl;
+            const std::uint32_t mrow = std::min<std::uint32_t>(cycle, 3u);
+            std::uint32_t d[4], r_[4], cmask[4], kmask[4];
+            for (int j = 0; j < 4; ++j) {
+                d[j] = fill ? 0u : dm[mrow][j];
+                r_[j] = fill ? (dm[mrow][j] | rm[mrow][j]) : rm[mrow][j];
+                cmask[j] = cm[mrow][j];
+                kmask[j] = km[mrow][j];
+            }
+            const std::uint32_t *v = reinterpret_cast<const std::uint32_t *>(packed + (fill ? 0 : di++) * 16);
+            std::uint8_t *q = mem + (addr % wrap) * 16;
+            std::uint32_t old[4], out[4];
+            std::memcpy(old, q, 16);
+            for (int j = 0; j < 4; ++j) {
+                const std::uint32_t val = mode == 0 || mode == 3 ? v[j] : v[j] + u.row[j];
+                out[j] = (d[j] & val) | (r_[j] & u.row[j]) | (cmask[j] & u.col[mrow]);
+                out[j] = (kmask[j] & old[j]) | (~kmask[j] & out[j]);
+            }
+            if (mode >= 2)
+                for (int j = 0; j < 4; ++j) u.row[j] = (d[j] & (mode == 2 ? v[j] + u.row[j] : v[j])) | (~d[j] & u.row[j]);
+            std::memcpy(q, out, 16);
+            ++addr;
+            ++cycle;
+            if (cl >= wl) {
+                if (cycle >= wl) {
+                    addr += cl - wl;
+                    cycle = 0;
+                }
+            } else if (cycle >= wl) {
+                cycle = 0;
+            }
+        }
+#endif
+    };
+    auto run_generic = [&](std::uint32_t addr, std::uint32_t cycle) {
     std::uint32_t lane_count = 0;
     for (std::uint32_t n = 0; n < num; ++n) {
         const bool fill = wl > cl && cycle >= cl;
@@ -653,6 +761,32 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
         } else if (cycle >= wl) {
             cycle = 0;
         }
+    }
+    };
+    if (fast_ok) {
+        static const bool check = std::getenv("PS2_UNPACK_CHECK") != nullptr;   // runs both ways on the same input and reports a difference
+        if (!check) {
+            run_fast(addr, cycle);
+        } else {
+            static std::uint64_t calls, wrong;
+            const std::size_t bytes = static_cast<std::size_t>(wrap) * 16;
+            std::vector<std::uint8_t> before(mem, mem + bytes), fast_mem;
+            std::uint32_t row0[4], row_fast[4];
+            std::memcpy(row0, u.row, 16);
+            run_fast(addr, cycle);
+            fast_mem.assign(mem, mem + bytes);
+            std::memcpy(row_fast, u.row, 16);
+            std::memcpy(mem, before.data(), bytes);
+            std::memcpy(u.row, row0, 16);
+            run_generic(addr, cycle);
+            ++calls;
+            if (std::memcmp(mem, fast_mem.data(), bytes) != 0 || std::memcmp(u.row, row_fast, 16) != 0) {
+                if (++wrong <= 20) std::fprintf(stderr, "[unpackcheck] DIFFERENT: cmd 0x%08X mask 0x%08X mode %u wl %u cl %u num %u (call %llu)\n", cmd, u.mask, u.mode, wl, cl, num, static_cast<unsigned long long>(calls));
+            }
+            if (calls % 100000 == 0) std::fprintf(stderr, "[unpackcheck] %llu calls, %llu different\n", static_cast<unsigned long long>(calls), static_cast<unsigned long long>(wrong));
+        }
+    } else {
+        run_generic(addr, cycle);
     }
     u.num = 0;
 }

@@ -59,6 +59,7 @@ struct Interrupt {
 };
 
 std::vector<HleEntry> g_hle;
+std::vector<std::uint64_t> g_hle_ns, g_hle_calls;  // PS2_IOP_LOAD
 std::map<std::pair<std::string, std::uint32_t>, std::uint32_t> g_hle_ids;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_hle_stubs;
 std::map<std::uint32_t, std::uint32_t> g_replaced;  // a loaded state's word at each stub place, before relink_hle_imports wrote the stub there
@@ -629,7 +630,34 @@ void call_hle(Cpu &c, std::uint32_t id) {
         kernel::fault("bad HLE id");
         return;
     }
+    // PS2_IOP_LOAD=1: which HLE functions the IOP code calls, and how long they take (printed with the load report, report_hle())
+    if (cost::g_on) {
+        const auto t0 = std::chrono::steady_clock::now();
+        kernel::g_hle[id].function(c);
+        kernel::g_hle_ns.resize(kernel::g_hle.size());
+        kernel::g_hle_calls.resize(kernel::g_hle.size());
+        kernel::g_hle_ns[id] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        ++kernel::g_hle_calls[id];
+        return;
+    }
     kernel::g_hle[id].function(c);
+}
+
+void report_hle() {
+    static std::vector<std::uint64_t> last_ns, last_calls;
+    last_ns.resize(kernel::g_hle.size());
+    last_calls.resize(kernel::g_hle.size());
+    kernel::g_hle_ns.resize(kernel::g_hle.size());
+    kernel::g_hle_calls.resize(kernel::g_hle.size());
+    std::vector<std::pair<std::uint64_t, std::size_t>> top;
+    for (std::size_t i = 0; i < kernel::g_hle.size(); ++i) top.emplace_back(kernel::g_hle_ns[i] - last_ns[i], i);
+    std::sort(top.rbegin(), top.rend());
+    for (std::size_t k = 0; k < top.size() && k < 6 && top[k].first; ++k) {
+        const std::size_t i = top[k].second;
+        std::fprintf(stderr, "[hle] %s#%u: %.3f ms, %llu calls in the last 100 frames\n", kernel::g_hle[i].library.c_str(), kernel::g_hle[i].index, static_cast<double>(top[k].first) / 1e6, static_cast<unsigned long long>(kernel::g_hle_calls[i] - last_calls[i]));
+    }
+    last_ns = kernel::g_hle_ns;
+    last_calls = kernel::g_hle_calls;
 }
 
 void reset() {

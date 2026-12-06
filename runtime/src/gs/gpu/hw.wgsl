@@ -419,6 +419,27 @@ fn sample(t: Tex, uin: f32, vin: f32) -> vec4<i32> {
     return vec4<i32>(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
 }
 
+fn fetch_dec(t: Tex, xi: i32, yi: i32) -> u32 {
+    let x = u32(wrap_coord(xi, 1 << t.tw, mode(t, 24u, 2u), t.minu, t.maxu));
+    let y = u32(wrap_coord(yi, 1 << t.th, mode(t, 26u, 2u), t.minv, t.maxv));
+    return decoded[t.dec + (y << t.tw) + x];
+}
+
+fn sample_dec(t: Tex, uin: f32, vin: f32) -> vec4<i32> {
+    if (!has(t, F_BILINEAR)) {
+        return vec4<i32>(rgba(fetch_dec(t, i32(floor(uin)), i32(floor(vin)))));
+    }
+    let u = uin - 0.5;
+    let v = vin - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    let fx = u - f32(x0);
+    let fy = v - f32(y0);
+    let top = mix(rgba(fetch_dec(t, x0, y0)), rgba(fetch_dec(t, x0 + 1, y0)), fx);
+    let bottom = mix(rgba(fetch_dec(t, x0, y0 + 1)), rgba(fetch_dec(t, x0 + 1, y0 + 1)), fx);
+    return vec4<i32>(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+}
+
 // --- drawing ----------------------------------------------------------------------------------------------------------------------
 // params: 0 first shape (word offset in data), 1 setups (word offset), 2 target width, 3 target height
 
@@ -548,6 +569,137 @@ fn hw_fs(in: DrawOut) -> BlendOut {
 @fragment
 fn hw_fs_single(in: DrawOut) -> @location(0) vec4<f32> {
     return shade(in).color;
+}
+
+// Opaque / non-discarding variants: no `discard` instruction -> enables Maxwell hardware Early-Z / Hi-Z
+@fragment
+fn hw_fs_opaque(in: DrawOut) -> BlendOut {
+    let s = shade_opaque(in);
+    var out: BlendOut;
+    out.color = s.color;
+    out.factor = vec4<f32>(s.factor);
+    return out;
+}
+
+@fragment
+fn hw_fs_single_opaque(in: DrawOut) -> @location(0) vec4<f32> {
+    return shade_opaque(in).color;
+}
+
+@fragment
+fn hw_fs_dec_opaque(in: DrawOut) -> BlendOut {
+    let t = unpack_tex(in);
+    var c = vec4<i32>(in.color);
+    var u: f32;
+    var v: f32;
+    if (has(t, 16u)) {
+        u = in.stqf.x / 16.0;
+        v = in.stqf.y / 16.0;
+    } else {
+        var q = in.stqf.z;
+        if (q == 0.0) {
+            q = 1.0;
+        }
+        u = in.stqf.x / q * f32(1u << t.tw);
+        v = in.stqf.y / q * f32(1u << t.th);
+    }
+    let x = sample_dec(t, u, v);
+    let tcc = has(t, F_TCC);
+    switch mode(t, 20u, 2u) {
+        case 0u {
+            c = vec4<i32>(clamp((x.xyz * c.xyz) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp((x.w * c.w) >> 7u, 0, 255), tcc));
+        }
+        case 1u {
+            c = vec4<i32>(x.xyz, select(c.w, x.w, tcc));
+        }
+        case 2u {
+            c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp(x.w + c.w, 0, 255), tcc));
+        }
+        default {
+            c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, x.w, tcc));
+        }
+    }
+    if (has(t, F_FGE)) {
+        let fo = i32(in.stqf.w);
+        let fc = vec3<i32>(i32(t.fogcol & 0xFFu), i32((t.fogcol >> 8u) & 0xFFu), i32((t.fogcol >> 16u) & 0xFFu));
+        c = vec4<i32>((fo * c.xyz + (255 - fo) * fc) >> vec3<u32>(8u), c.w);
+    }
+    var a = u32(c.w) & 0xFFu;
+    if (has(t, F_FBA)) {
+        a = a | 0x80u;
+    }
+    var out: BlendOut;
+    out.color = vec4<f32>(vec3<f32>(clamp(c.xyz, vec3<i32>(0), vec3<i32>(255))), f32(a)) / 255.0;
+    out.factor = vec4<f32>(f32(c.w & 0xFF) / 128.0);
+    return out;
+}
+
+@fragment
+fn hw_fs_untex(in: DrawOut) -> BlendOut {
+    let t = unpack_tex(in);
+    var c = vec4<i32>(in.color);
+    if (has(t, F_FGE)) {
+        let fo = i32(in.stqf.w);
+        let fc = vec3<i32>(i32(t.fogcol & 0xFFu), i32((t.fogcol >> 8u) & 0xFFu), i32((t.fogcol >> 16u) & 0xFFu));
+        c = vec4<i32>((fo * c.xyz + (255 - fo) * fc) >> vec3<u32>(8u), c.w);
+    }
+    var a = u32(c.w) & 0xFFu;
+    if (has(t, F_FBA)) {
+        a = a | 0x80u;
+    }
+    var out: BlendOut;
+    out.color = vec4<f32>(vec3<f32>(clamp(c.xyz, vec3<i32>(0), vec3<i32>(255))), f32(a)) / 255.0;
+    out.factor = vec4<f32>(f32(c.w & 0xFF) / 128.0);
+    return out;
+}
+
+fn shade_opaque(in: DrawOut) -> Shaded {
+    let t = unpack_tex(in);
+    var c = vec4<i32>(in.color);
+    if (has(t, F_TME)) {
+        var u: f32;
+        var v: f32;
+        if (has(t, 16u)) {
+            u = in.stqf.x / 16.0;
+            v = in.stqf.y / 16.0;
+        } else {
+            var q = in.stqf.z;
+            if (q == 0.0) {
+                q = 1.0;
+            }
+            u = in.stqf.x / q * f32(1u << t.tw);
+            v = in.stqf.y / q * f32(1u << t.th);
+        }
+        let x = sample(t, u, v);
+        let tcc = has(t, F_TCC);
+        switch mode(t, 20u, 2u) {
+            case 0u {
+                c = vec4<i32>(clamp((x.xyz * c.xyz) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp((x.w * c.w) >> 7u, 0, 255), tcc));
+            }
+            case 1u {
+                c = vec4<i32>(x.xyz, select(c.w, x.w, tcc));
+            }
+            case 2u {
+                c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp(x.w + c.w, 0, 255), tcc));
+            }
+            default {
+                c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, x.w, tcc));
+            }
+        }
+    }
+    if (has(t, F_FGE)) {
+        let fo = i32(in.stqf.w);
+        let fc = vec3<i32>(i32(t.fogcol & 0xFFu), i32((t.fogcol >> 8u) & 0xFFu), i32((t.fogcol >> 16u) & 0xFFu));
+        c = vec4<i32>((fo * c.xyz + (255 - fo) * fc) >> vec3<u32>(8u), c.w);
+    }
+    var a = u32(c.w) & 0xFFu;
+    if (has(t, F_FBA)) {
+        a = a | 0x80u;
+    }
+    var out: Shaded;
+    out.color = vec4<f32>(vec3<f32>(clamp(c.xyz, vec3<i32>(0), vec3<i32>(255))), f32(a)) / 255.0;
+    out.factor = f32(c.w & 0xFF) / 128.0;
+    return out;
 }
 
 fn shade(in: DrawOut) -> Shaded {

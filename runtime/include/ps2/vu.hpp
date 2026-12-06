@@ -383,6 +383,10 @@ PS2_VU4 u32x4 lanes(unsigned dest) {
 PS2_VU4 unsigned tops(u32x4 m) {
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
     return static_cast<unsigned>(__builtin_ia32_movmskps((f32x4)m));
+#elif defined(__aarch64__)
+    // three instructions: top bit of each lane, shifted to its own bit, added across (the bits are distinct, so the sum is the or)
+    static const uint32x4_t k_shift = {0u, 1u, 2u, 3u};
+    return vaddvq_u32(vshlq_u32(vshrq_n_u32((uint32x4_t)m, 31), vreinterpretq_s32_u32(k_shift)));
 #else
     // the extra parentheses keep the braces' commas inside one argument where gcc_compat.hpp makes this a macro
     return __builtin_reduce_or(((m >> 31) << u32x4{0u, 1u, 2u, 3u}));
@@ -433,38 +437,34 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
 }
 
 #if defined(__aarch64__)
+// A NaN or an infinity among the operands always gives a NaN or an infinity in the product and in the sum (IEEE: inf * x is inf or NaN,
+// inf + x is inf or NaN), so only the results need the check for them; the operands do not.
+PS2_VU4 u32x4 nonfinite(u32x4 x) { return (u32x4)((x & 0x7F800000u) == 0x7F800000u); }
 PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 fa = flush(a), fb = flush(b);
-    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)fa, (float32x4_t)fb);
-    bad |= (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)flush(a), (float32x4_t)flush(b));
+    bad |= nonfinite(r);
     return flush(r);
 }
 PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 fa = flush(a), fb = flush(b);
-    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)fa, (float32x4_t)fb);
-    bad |= (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)flush(a), (float32x4_t)flush(b));
+    bad |= nonfinite(r);
     return flush(r);
 }
 PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 fa = flush(a), fb = flush(b);
-    const u32x4 r = (u32x4)vmulq_f32((float32x4_t)fa, (float32x4_t)fb);
-    bad |= (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    const u32x4 r = (u32x4)vmulq_f32((float32x4_t)flush(a), (float32x4_t)flush(b));
+    bad |= nonfinite(r);
     return flush(r);
 }
 PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 fc = flush(acc), fa = flush(a), fb = flush(b);
-    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)fa, (float32x4_t)fb));
-    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)fc, (float32x4_t)p);
-    bad |= (u32x4)((fc & 0x7F800000u) == 0x7F800000u) | (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) |
-           (u32x4)((p & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)flush(a), (float32x4_t)flush(b)));
+    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)flush(acc), (float32x4_t)p);
+    bad |= nonfinite(p) | nonfinite(r);
     return flush(r);
 }
 PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) {
-    const u32x4 fc = flush(acc), fa = flush(a), fb = flush(b);
-    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)fa, (float32x4_t)fb));
-    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)fc, (float32x4_t)p);
-    bad |= (u32x4)((fc & 0x7F800000u) == 0x7F800000u) | (u32x4)((fa & 0x7F800000u) == 0x7F800000u) | (u32x4)((fb & 0x7F800000u) == 0x7F800000u) |
-           (u32x4)((p & 0x7F800000u) == 0x7F800000u) | (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    const u32x4 p = flush((u32x4)vmulq_f32((float32x4_t)flush(a), (float32x4_t)flush(b)));
+    const u32x4 r = (u32x4)vsubq_f32((float32x4_t)flush(acc), (float32x4_t)p);
+    bad |= nonfinite(p) | nonfinite(r);
     return flush(r);
 }
 #else
@@ -499,8 +499,26 @@ PS2_VU4 u32x4 min(u32x4 a, u32x4 b) {
 // the sticky bits are added: the instruction that follows sets the MAC register and the low status bits anew.
 template <bool F>
 PS2_VU4 void flags(Vu0Regs &v, u32x4 r, unsigned dest) {
+#if defined(__aarch64__)
+    if constexpr (!F) {
+        // only "any zero lane" and "any sign lane" among the dest lanes are wanted: a lane mask and two max-across-lanes, no bit gathering
+        const uint32x4_t m = (uint32x4_t)lanes(dest);
+        const uint32x4_t zero_lanes = (uint32x4_t)((r & 0x7F800000u) == 0u);
+        const uint32x4_t sign_lanes = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32((uint32x4_t)r), 31));
+        v.status |= (vmaxvq_u32(vandq_u32(zero_lanes, m)) ? 0x40u : 0u) | (vmaxvq_u32(vandq_u32(sign_lanes, m)) ? 0x80u : 0u);
+        return;
+    }
+#endif
     const unsigned d = kRev[dest & 15u];
+#if defined(__aarch64__)
+    // one across-lanes add for both masks: zero lanes in bits 0-3, sign bits in bits 4-7
+    static const uint32x4_t k_lo = {0u, 1u, 2u, 3u}, k_hi = {4u, 5u, 6u, 7u};
+    const uint32x4_t zero_lanes = (uint32x4_t)((r & 0x7F800000u) == 0u);
+    const unsigned both = vaddvq_u32(vorrq_u32(vshlq_u32(vshrq_n_u32(zero_lanes, 31), vreinterpretq_s32_u32(k_lo)), vshlq_u32(vshrq_n_u32((uint32x4_t)r, 31), vreinterpretq_s32_u32(k_hi))));
+    const unsigned z = both & 15u & d, s = (both >> 4) & d;
+#else
     const unsigned z = tops((u32x4)((r & 0x7F800000u) == 0u)) & d, s = tops(r) & d;
+#endif
     if (F) {
         v.mac = static_cast<std::uint32_t>(kRev[z]) | (static_cast<std::uint32_t>(kRev[s]) << 4);
         const std::uint32_t status = (v.status & 0xFF0u) | (z ? 1u : 0u) | (s ? 2u : 0u);
@@ -515,7 +533,11 @@ PS2_VU4 void flags(Vu0Regs &v, u32x4 r, unsigned dest) {
 template <bool F, typename Slow>
 PS2_VU4 void put(Vu0Regs &v, unsigned dest, Reg128 &to, bool store, u32x4 r, u32x4 bad, Slow slow) {
     const u32x4 m = lanes(dest);
+#if defined(__aarch64__)
+    if (__builtin_expect(vmaxvq_u32((uint32x4_t)(bad & m)) != 0u, 0)) {  // bad lanes are all ones
+#else
     if (__builtin_expect(tops(bad & m) != 0u, 0)) {
+#endif
         slow();
         return;
     }

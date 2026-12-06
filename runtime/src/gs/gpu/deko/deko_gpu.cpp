@@ -123,7 +123,7 @@ DkCmdBuf Gpu::begin() {
     m_commands.clear();
     if (m_cpu_wrote) {
         // What the CPU wrote is in memory but the GPU's L2 may still hold the lines from before: drop them before it reads.
-        dkCmdBufBarrier(m_commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(m_commands, DkBarrier_Full, DkInvalidateFlags_L2Cache | DkInvalidateFlags_Shader);
         m_cpu_wrote = false;
     }
     return m_commands;

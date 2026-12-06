@@ -1,3 +1,9 @@
+#ifdef __SWITCH__
+#ifdef PS2_MALLOC_STATS
+extern "C" void ps2_switch_malloc_stats();
+#endif
+extern "C" void ps2_switch_sample_me();  // host/switch_crash.cpp
+#endif
 #include "crash.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
@@ -1051,6 +1057,10 @@ int main(int argc, char **argv) {
         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
     if (window && !open_window(fullscreen)) return 1;
     if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
+#ifdef __SWITCH__
+    // PS2_RENDER_SAMPLE=1: the on-console sampling profiler (host/switch_crash.cpp) watches this thread instead of the vector thread
+    if (window && std::getenv("PS2_RENDER_SAMPLE")) ps2_switch_sample_me();
+#endif
 #endif
     // Vector programs the build does not know are compiled in the background while the game runs (docs/vu-live.md). On in a window,
     // off in headless runs unless PS2_VU_LIVE asks: PS2_VU_LIVE=1 (or a folder for the compiled libraries), PS2_VU_LIVE=0 switches it off.
@@ -1086,6 +1096,12 @@ int main(int argc, char **argv) {
     }
     const auto emulate = [&]() -> int {
         ps2::crash::enter_thread(ps2::crash::Thread::Game);  // the emulation thread (named again in ps2::run, the same name)
+#ifdef __SWITCH__
+#ifdef PS2_MALLOC_STATS
+        ps2_switch_malloc_stats();
+#endif
+        if (std::getenv("PS2_EE_SAMPLE")) ps2_switch_sample_me();  // sample the emulation thread (host/switch_crash.cpp)
+#endif
         ps2::crash::test_here("emu");
         std::uint32_t entry = 0;
         const bool loaded = from_disc ? ps2::load_elf(disc_elf, entry) : ps2::load_elf(program, entry);

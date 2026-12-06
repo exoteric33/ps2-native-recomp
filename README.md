@@ -1,8 +1,8 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 55 games work as far as they
-have been tested, 35 of them out of the box, with zero game-specific code. God of War II has been played from start to
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 62 games work as far as they
+have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
 **How it works, from the disc to the picture: [read the explanation](#how-it-works).**
@@ -11,7 +11,7 @@ Built on [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nu
 
 https://github.com/user-attachments/assets/32487cfd-b222-4e72-9c46-1fe71fafbd08
 
-**35 games ran out of the box, with zero game-specific code:** God of War, Gran Turismo 4, Tekken 4, The King of Fighters XI, God Hand, Ecco the
+**35 games ran out of the box, with no game-specific code in the runtime:** God of War, Gran Turismo 4, Tekken 4, The King of Fighters XI, God Hand, Ecco the
 Dolphin: Defender of the Future, The Super Dimension Fortress Macross, Armored Trooper VOTOMS, Ben 10: Alien Force, Samurai
 Western, Thunder Force VI, Raiden III, Heavenly Guardian, Shin Megami Tensei: Nocturne, Persona 4, Tales of the Abyss, Digimon World Data Squad, Football Kingdom, College Basketball 2K5, Castlevania: Lament of Innocence, Auto Modellista, Viewtiful Joe, Hudson Selection Vol. 4: Takahashi Meijin no Boukenjima, Robot Alchemic Drive, Altered Beast, Mister Moskeeto, Twisted Metal: Head-On, Quake III Revolution, Sonic Heroes, Return to Castle Wolfenstein: Operation Resurrection, SpongeBob SquarePants: Battle for Bikini Bottom, Tony Hawk's Pro Skater 3, Peter Jackson's King Kong, No One Lives Forever and Red Faction. *Out of the box* means nobody changed anything for these games: the
 tool recompiled the disc as it is, and the game played (as far as it has been played, see [*What runs*](#what-runs)). Gran Turismo 4 needs one small build step that
@@ -20,7 +20,7 @@ unpacks its program; the runtime has no code for it.
 **The goal is a universal tool:** any PS2 game, recompiled the same way, with no work for each game. When a game doesn't run
 yet, the fix goes into the tool, so it helps every game.
 
-**Don't expect every game to work on the first try.** Only a few games have been tried so far, and each game uses the
+**Don't expect every game to work on the first try.** Only about 60 games have been tried so far, and each game uses the
 console a little differently, so many still stop at a black screen, crash, or play with missing sound or wrong pictures.
 When a game doesn't work, please send me a report (see [*Playtesters wanted*](#playtesters-wanted)): every report shows
 me what to fix next, and one fix often helps several games at once.
@@ -32,13 +32,14 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 - **Turns your disc into a PC game:** in the app, choose the disc image, press *Build*, then *Play*. You get a program of
   its own with a desktop shortcut. The app downloads its own build tools, so nothing has to be installed.
 - **Windows and Linux**, drawing through Direct3D 12 or Vulkan.
-- **Keyboard and mouse or a game controller**, with a key card (F1) and keys you can change.
+- **Keyboard and mouse or a game controller**, with a quick menu (F1) and keys you can change.
 - **Saving:** quick saves (F5 and F8) and the game's own memory card saves.
 - **A clearer picture:** sharper text and HUD, smoother edges, picture styles to switch between (F2), and twice the
   resolution on a strong graphics card.
 - **Widescreen and other patches** from PCSX2's community, picked in the app.
 - **Smooth sound** when a game runs below full speed: it is stretched instead of chopped.
 - **Nothing left out:** game code the first build did not see is translated while you play and kept for the next start.
+- **One file to take along:** *Make one file* packs your built game and its disc into one file for another PC.
 
 ## How far it is
 
@@ -77,8 +78,7 @@ in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [Ho
 
 Not promises, just where this can go:
 
-- **An in-game menu** for resolution, picture look and 16:9.
-- **A folder you can move:** the game program and your disc image together, to take to another PC.
+- **More in the quick menu (F1):** resolution, picture look and 16:9.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
 - **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
@@ -92,7 +92,7 @@ translated cache is complete or correct; the offline build and cache validation 
 
 ## What runs
 
-Tried with real discs (mine are US releases), as far as each was played; known problems are named in the row:
+Tried with real discs (mine are mostly US releases), as far as each was played; known problems are named in the row:
 
 | Game | How far | Tested by |
 |---|---|---|
@@ -168,7 +168,7 @@ Known not to work yet (reported by playtesters, on my list to fix):
 54 of the 55 programs of the free [ps2autotests](https://github.com/unknownbrackets/ps2autotests) suite print exactly
 what the console prints (`python scripts/autotests.py`).
 
-Not checked yet: any other game from start to end, macOS since my changes, Windows 10, and every other game.
+Not checked yet: most games from start to end, and most PS2 games in general.
 
 ## Playtesters wanted
 
@@ -178,7 +178,8 @@ don't have, from weak laptops to big graphics cards.
 
 1. Build a game you own (see *Get started* below) and play it.
 2. When something looks, sounds or behaves wrong, press **F9** right there. It notes the spot, and the game goes on.
-3. Open a [playtest report](https://github.com/exoteric33/ps2-native-recomp/issues/new?template=playtest.yml): the game,
+3. In the app press **Send a report**, add a note and press *Send*. Or open a
+   [playtest report](https://github.com/exoteric33/ps2-native-recomp/issues/new?template=playtest.yml): the game,
    your PC, how far you got, what went wrong, and the text of `log.txt` and `info.txt` from the newest folder in
    `reports\`. If you'd rather not use GitHub, write to me at exoteric54@gmail.com.
 
@@ -212,7 +213,8 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 
 ## Playing
 
-- **F1** shows all keys. They can be changed in `keys.ini` (the F1 card has a button for it).
+- **F1** opens the quick menu (or hold Select, then Start on a controller): keys, quick save and load, full screen. Keys can be
+  changed there or in `keys.ini`.
 - Keyboard and mouse: **W A S D** is the left stick, the mouse buttons, **Space**, **E**, **Q**, **F** and **Shift** are the
   game's buttons (the F1 card shows which is which), **Esc** is Start.
 - A game controller works too (any controller SDL knows).

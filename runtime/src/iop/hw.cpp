@@ -256,23 +256,34 @@ void ohci_write(std::uint32_t a, std::uint32_t v) {
 
 // The i.LINK (IEEE 1394) link chip at 0x1F808400, as it answers with no cable plugged in. Register names and bits from ps2sdk's
 // iLinkman (iop/iLink/iLinkman/src/include/iLink_internal.h, iLink_internal.c, iLink_PHY.c; AFL-2.0). A driver switches the link
-// on by writing LPSEn (bit 1) to ctrl2 (+0x10) and then waits for SOK (bit 3, "the clock is stable"); it resets the transmitter and
-// receiver through ctrl0 (+0x08) bits 24 and 25 and waits for them to clear; it reads a PHY register by writing its number and
-// RdPhy (bit 31) to PHYAccess (+0x14), waits for PhyRRx (bit 30) in intr0 (+0x20) and takes the byte from PHYAccess bits 0 to 7.
-// The interrupt registers intr0/1/2 (+0x20/+0x28/+0x30) clear the bits written as 1. Every other register keeps what was written.
-// Unreal Tournament's PSX2ILI module waited for SOK for ever when it started, so the game stayed on its first picture (public issue 91).
+// on by writing LPSEn (bit 1) to ctrl2 (+0x10) and then waits for SOK (bit 3, "the clock is stable") and NodeID (+0x00) iDValid
+// (bit 0, local bus 0x3FF, node 0); it resets the transmitter and receiver through ctrl0 (+0x08) bits 24 and 25 and waits for
+// them to clear; it reads a PHY register by writing its number and RdPhy (bit 31) to PHYAccess (+0x14), waits for PhyRRx (bit 30)
+// in intr0 (+0x20) -- either by polling or via IOP IRQ 24 when enabled in intr0Mask (+0x24) -- and takes the byte from PHYAccess
+// bits 0 to 7. The interrupt registers intr0/1/2 (+0x20/+0x28/+0x30) clear the bits written as 1. Every other register keeps what
+// was written. Unreal Tournament's PSX2ILI/ILINK waited for SOK, IRQ 24 on PHY reads, and NodeID iDValid (public issue 91).
 constexpr std::uint32_t kIlink = 0x1F808400u, kIlinkEnd = 0x1F808600u;
-constexpr std::uint32_t kIlinkCtrl0 = kIlink + 0x08u, kIlinkCtrl2 = kIlink + 0x10u, kIlinkPhy = kIlink + 0x14u, kIlinkIntr0 = kIlink + 0x20u;
-constexpr std::uint32_t kCtrl0Resets = 0x03000000u, kCtrl2LpsEn = 0x2u, kCtrl2Sok = 0x8u, kPhyRead = 0x80000000u, kPhyWrite = 0x40000000u,
-                        kIntr0PhyRRx = 0x40000000u;
+constexpr std::uint32_t kIlinkNodeId = kIlink + 0x00u, kIlinkCtrl0 = kIlink + 0x08u, kIlinkCtrl2 = kIlink + 0x10u, kIlinkPhy = kIlink + 0x14u,
+                        kIlinkIntr0 = kIlink + 0x20u, kIlinkIntr0Mask = kIlink + 0x24u, kIlinkIntr1 = kIlink + 0x28u,
+                        kIlinkIntr1Mask = kIlink + 0x2Cu, kIlinkIntr2 = kIlink + 0x30u, kIlinkIntr2Mask = kIlink + 0x34u;
+constexpr std::uint32_t kNodeIdValid = 0x1u, kNodeIdLocalBus = 0xFFC00000u, kCtrl0Resets = 0x03000000u, kCtrl2LpsEn = 0x2u, kCtrl2Sok = 0x8u,
+                        kPhyRead = 0x80000000u, kPhyWrite = 0x40000000u, kIntr0PhyRRx = 0x40000000u;
+constexpr unsigned kIlinkIrq = 24u;
 
 std::uint32_t ilink_reg(std::uint32_t a) {
     const auto it = g_regs.find(a);
     return it == g_regs.end() ? 0u : it->second;
 }
 
+void ilink_check_irq() {
+    if ((ilink_reg(kIlinkIntr0) & ilink_reg(kIlinkIntr0Mask)) || (ilink_reg(kIlinkIntr1) & ilink_reg(kIlinkIntr1Mask)) ||
+        (ilink_reg(kIlinkIntr2) & ilink_reg(kIlinkIntr2Mask)))
+        raise_interrupt(kIlinkIrq);
+}
+
 std::uint32_t ilink_read(std::uint32_t a) {
     const std::uint32_t v = ilink_reg(a);
+    if (a == kIlinkNodeId) return (ilink_reg(kIlinkCtrl2) & kCtrl2LpsEn) ? ((v ? v : kNodeIdLocalBus) | kNodeIdValid) : v;
     if (a == kIlinkCtrl0) return v & ~kCtrl0Resets;
     if (a == kIlinkCtrl2) return (v & kCtrl2LpsEn) ? (v | kCtrl2Sok) : v;
     if (a == kIlinkPhy) return v & ~(kPhyRead | kPhyWrite);
@@ -280,13 +291,14 @@ std::uint32_t ilink_read(std::uint32_t a) {
 }
 
 void ilink_write(std::uint32_t a, std::uint32_t v) {
-    if (a == kIlinkIntr0 || a == kIlink + 0x28u || a == kIlink + 0x30u) {
+    if (a == kIlinkIntr0 || a == kIlinkIntr1 || a == kIlinkIntr2) {
         g_regs[a] = ilink_reg(a) & ~v;
         return;
     }
     if (a == kIlinkPhy && (v & kPhyRead)) {
         g_regs[a] = ((v >> 24) & 0xFu) << 8;  // the register number comes back in bits 8 to 11, its value (0: nothing attached) in 0 to 7
         g_regs[kIlinkIntr0] = ilink_reg(kIlinkIntr0) | kIntr0PhyRRx;
+        ilink_check_irq();
         return;
     }
     if (a == kIlinkPhy) {
@@ -294,6 +306,7 @@ void ilink_write(std::uint32_t a, std::uint32_t v) {
         return;
     }
     g_regs[a] = v;
+    if (a == kIlinkIntr0Mask || a == kIlinkIntr1Mask || a == kIlinkIntr2Mask) ilink_check_irq();
 }
 
 std::uint32_t read(std::uint32_t a, unsigned size) {

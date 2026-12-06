@@ -27,10 +27,9 @@ namespace iop = ps2::iop;
 namespace ikernel = ps2::iop::kernel;
 namespace kernel = ps2::kernel;
 
-int failed = 0, checks = 0;
+int failed = 0;
 bool g_verbose = false;
 void check(bool ok, const char *message) {
-    ++checks;
     if (!ok) {
         ++failed;
         std::fprintf(stderr, "FAIL: %s\n", message);
@@ -41,7 +40,6 @@ void show(const char *title, const std::string &text) {
     if (g_verbose) std::printf("--- %s\n%s%s", title, text.c_str(), text.empty() || text.back() == '\n' ? "" : "\n");
 }
 void check_has(const std::string &text, const char *part, const char *message) {
-    ++checks;
     if (!has(text, part)) {
         ++failed;
         std::fprintf(stderr, "FAIL: %s (wanted \"%s\" in:\n%s)\n", message, part, text.c_str());
@@ -93,6 +91,18 @@ void ee_part() {
     show("EE, main sleeps", kernel::thread_summary() + "\n" + kernel::thread_report());
     check_has(kernel::thread_summary(), "every EE thread waits: main thread asleep", "EE: a sleeping thread is said to sleep");
     check_has(kernel::thread_report(), "asleep (SleepThread", "EE: the thread line says it sleeps");
+
+    // StartThread: a small 0x800-byte stack starts at (stack + size) - 0x10, without subtracting kContextReserve (0x2A0).
+    const std::uint32_t tp = 0x1200u, stack = 0x200000u, size = 0x800u;
+    std::memset(ps2::g_ram + tp, 0, 40);
+    ps2::store(ps2::g_ram + tp + 4, 0x00102000u);  // entry
+    ps2::store(ps2::g_ram + tp + 8, stack);
+    ps2::store(ps2::g_ram + tp + 12, size);
+    ps2::store(ps2::g_ram + tp + 20, 1u);          // priority 1 (runs immediately since main is asleep)
+    const std::int32_t tid = syscall_with(0x20, tp);  // CreateThread
+    check(tid > 1, "EE: CreateThread creates a worker thread");
+    syscall_with(0x22, static_cast<std::uint32_t>(tid), 0);  // StartThread
+    check(c.r[29].w[0] == stack + size - 0x10u, "EE: StartThread keeps full small stack (no 0x2A0 reserve subtracted)");
 }
 
 // ---- IOP -----------------------------------------------------------------------------------------------------------------

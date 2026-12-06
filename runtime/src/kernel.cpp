@@ -527,7 +527,11 @@ void reset_thread(Thread &t, std::uint32_t argument) {
     t.context.pc = t.entry;
     t.context.r[4].sd[0] = static_cast<std::int32_t>(argument);
     t.context.r[28].sd[0] = static_cast<std::int32_t>(t.gp);
-    t.context.r[29].sd[0] = static_cast<std::int32_t>(t.stack + t.stack_size - kContextReserve);
+    // StartThread begins at the top of the thread's stack (16-byte aligned, minus a 16-byte ABI arg-save frame).
+    // Because Thread::context is saved in host memory rather than on the guest stack, subtracting kContextReserve (0x2A0)
+    // permanently shrinks small stacks (e.g. PaRappa the Rapper 2's 0x800-byte thread stack, issue #196).
+    const std::uint32_t top = (t.stack + t.stack_size) & ~0xFu;
+    t.context.r[29].sd[0] = static_cast<std::int32_t>(t.stack_size >= 0x10u ? top - 0x10u : top);
     t.context.r[31].sd[0] = static_cast<std::int32_t>(kIdle);
     t.priority = t.init_priority;
     t.wakeups = 0;

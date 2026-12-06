@@ -104,6 +104,22 @@ int main() {
     ps2::vu::kick(1, 0x40);
     ps2::gif::stats();
 
+    // After a PATH3 transfer, GIF_STAT reports OPH (bit 9) and APATH=3 (bits 10..11) for two reads, then idle.
+    std::uint8_t p3[32]{};
+    const std::uint64_t p3_lo = tag(1, true, 1), p3_hi = 0xE;
+    std::memcpy(p3, &p3_lo, 8);
+    std::memcpy(p3 + 8, &p3_hi, 8);
+    ps2::gif::transfer(3, p3, 2);
+    const std::uint32_t s1 = ps2::gif::read(0x10003020u);
+    const std::uint32_t s2 = ps2::gif::read(0x10003020u);
+    const std::uint32_t s3 = ps2::gif::read(0x10003020u);
+    check((s1 & 0xE00u) == 0xE00u, "first GIF_STAT read after PATH3 transfer reports OPH=1 and APATH=3");
+    check((s2 & 0xE00u) == 0xE00u, "second GIF_STAT read after PATH3 transfer reports OPH=1 and APATH=3");
+    check((s3 & 0xE00u) == 0u, "third GIF_STAT read after PATH3 transfer reports idle");
+    ps2::gif::transfer(3, p3, 2);
+    ps2::gif::reset();
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0u, "gif::reset clears pending PATH3 active reads");
+
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::puts("gif runaway: all checks passed");
     return 0;

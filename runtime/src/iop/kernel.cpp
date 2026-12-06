@@ -879,12 +879,20 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
     }
     set_ram32(argv_at + 4u * static_cast<std::uint32_t>(argv.size()), 0);
 
-    const int tid = create_thread(entry, 0x4000u, kDefaultModulePriority, gp, 0x02000000u, 0);
+    // Real IOP LOADCORE runs module _start on a small temporary stack (4 KiB); keeping it at 4 KiB
+    // avoids overflowing tight IOP heap reservations (e.g. Ratchet: Deadlocked reserving top IOP RAM).
+    const int tid = create_thread(entry, 0x1000u, kDefaultModulePriority, gp, 0x02000000u, 0);
     Thread *t = thread(tid);
     t->on_exit = [id, tid, argv_at, done]() {
         const std::uint32_t result = thread(tid)->context.r[2];
         if (done) done(id, static_cast<int>(result));
         free(argv_at);
+        // Free the temporary module-start thread stack once _start returns so loading multiple
+        // modules does not leak IOP RAM (e.g. Ratchet: Deadlocked reserving top IOP RAM).
+        if (Thread *mt = thread(tid); mt && mt->stack) {
+            free(mt->stack);
+            mt->stack = 0;
+        }
         if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
         if ((result & 3u) == 1u) {
             const Module &m = g_modules[id];

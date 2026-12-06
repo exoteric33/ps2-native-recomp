@@ -39,7 +39,7 @@ struct BundleSpan {
     bool packed = false;
 };
 
-// PS2_PACK_STATS=1: what reading a compressed pack cost, printed every 100 blocks loaded (docs/pack-zip.md).
+// PS2_PACK_STATS=1: what reading a compressed pack cost, printed every 20 blocks loaded.
 bool pack_stats_on() {
     static const bool on = !os::env("PS2_PACK_STATS").empty();
     return on;
@@ -164,7 +164,7 @@ struct LoadedBundle {
                 ++stats.inflated;
             }
             stats.in_bytes += b.stored;
-            if ((stats.stored + stats.inflated) % 100 == 0)
+            if ((stats.stored + stats.inflated) % 20 == 0)
                 std::fprintf(stderr, "[disc-bundle] blocks: %llu loaded (%llu stored, %llu inflated), %llu cache hits, read %.1f ms, inflate %.1f ms, %.1f MB from the file\n",
                              static_cast<unsigned long long>(stats.stored + stats.inflated), static_cast<unsigned long long>(stats.stored),
                              static_cast<unsigned long long>(stats.inflated), static_cast<unsigned long long>(stats.hits), stats.read_ns / 1e6,

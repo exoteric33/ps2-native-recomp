@@ -472,6 +472,19 @@ $UpdateDir = Join-Path $Root 'tools\update'
 $CheckLimitSec = 10
 $CheckCompareLimitSec = 40
 $UpdateKeep = @('games', 'tools', 'build', 'generated', 'isos', 'third_party', 'wt', 'logs', 'downloads', '.git')
+# Subdirectories under tools\ that belong to the player's local install (downloaded compilers/python and the updater's own
+# staging area). Any other entry shipped inside tools\ (such as tools\ps2_disc_toolkit) is repo-tracked and updated normally.
+$UpdateToolsKeep = @('portable', 'update')
+
+function Test-UpdateKept([string]$rel) {
+    $norm = $rel.Replace('/', '\').ToLower()
+    if ($UpdateKeep -contains $norm) { return $true }
+    if ($norm -like 'tools\*') {
+        $sub = $norm.Substring(6).Split('\')[0]
+        if ($UpdateToolsKeep -contains $sub) { return $true }
+    }
+    $false
+}
 
 function Get-InstalledVersion {
     $file = Join-Path $UpdateDir 'installed.txt'
@@ -582,7 +595,9 @@ try {
         $sh.Sha = $newest
         $installed = ''
         try { $installed = (Get-Content -LiteralPath (Join-Path $dir 'installed.txt') -Raw).Trim() } catch { }
-        if ($installed -eq $newest) { $sh.Result = 'current'; return }
+        # Earlier versions of the updater skipped tools\ completely, leaving installs upgraded from v0.0.5 without
+        # tools\ps2_disc_toolkit even when installed.txt matched main. Fall through to the tree check if it is missing.
+        if ($installed -eq $newest -and (Test-Path -LiteralPath (Join-Path $root 'tools\ps2_disc_toolkit\cli.py') -PathType Leaf)) { $sh.Result = 'current'; return }
         # Not the version this app recorded (or none): are the files the same as the newest version's anyway?
         $tree = (Get-Text "$api/git/trees/${newest}?recursive=1" 'application/vnd.github+json') | ConvertFrom-Json
         $sh.Phase = 'compare'   # the network part is over; hashing the own files is not held to the short limit
@@ -674,7 +689,7 @@ try {
         }
         $f.LastWriteTimeUtc = $when
     }
-    foreach ($must in 'app\app.ps1', 'app\ui.cs', 'app\report.ps1', 'app\report-send.ps1', 'Start.cmd', 'scripts\port.sh', 'scripts\setup.sh', 'CMakeLists.txt') {
+    foreach ($must in 'app\app.ps1', 'app\ui.cs', 'app\report.ps1', 'app\report-send.ps1', 'Start.cmd', 'scripts\port.sh', 'scripts\setup.sh', 'CMakeLists.txt', 'tools\ps2_disc_toolkit\cli.py') {
         if (-not (Test-Path -LiteralPath (Join-Path $new $must))) { throw "invalid: $must is missing" }
     }
     $sh.Result = 'ready'
@@ -726,10 +741,19 @@ function Install-Update([string]$sha) {
     if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $old | Out-Null
     $newNames = @(Get-ChildItem -LiteralPath $new -Force | ForEach-Object { $_.Name } | Where-Object { $UpdateKeep -notcontains $_.ToLower() })
+    # tools\ is kept at the top level so tools\portable and tools\update stay untouched, while repo-tracked entries
+    # inside tools\ (e.g. tools\ps2_disc_toolkit) are installed and replaced individually.
+    $newTools = Join-Path $new 'tools'
+    if (Test-Path -LiteralPath $newTools -PathType Container) {
+        $newNames += @(Get-ChildItem -LiteralPath $newTools -Force | Where-Object { $UpdateToolsKeep -notcontains $_.Name.ToLower() } | ForEach-Object { "tools\$($_.Name)" })
+    }
     $manifest = Join-Path $UpdateDir 'files.txt'
     $oldNames = @()
     try { if (Test-Path -LiteralPath $manifest) { $oldNames = @(Get-Content -LiteralPath $manifest | Where-Object { $_ }) } } catch { }
-    $gone = @($oldNames | Where-Object { ($newNames -notcontains $_) -and ($UpdateKeep -notcontains $_.ToLower()) -and (Test-Path -LiteralPath (Join-Path $Root $_)) })
+    $gone = @($oldNames | Where-Object { ($newNames -notcontains $_) -and (-not (Test-UpdateKept $_)) -and (Test-Path -LiteralPath (Join-Path $Root $_)) })
+    if (@($newNames + $gone | Where-Object { $_ -like 'tools\*' }).Count -gt 0) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Root 'tools'), (Join-Path $old 'tools') | Out-Null
+    }
     $undo = New-Object 'Collections.Generic.List[object]'
     try {
         foreach ($name in $gone) {

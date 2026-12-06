@@ -42,27 +42,37 @@ struct Geometry {
     int scale = 1, tile = 8, per_row = 128;  // resolution scale, tile size in pixels, tiles along one row of the screen
     int strips = 0;                           // strips per tile (tile / 2) when the lists are kept per strip, else 0
     double strip_ratio = 4.0;                 // a batch gets lists per strip when they hold at most this many times the entries of its lists per tile
+    // Precomputed constants derived from scale / tile / per_row so add_spans() and finish() avoid divisions per shape or span.
+    bool tile_pow2 = true;
+    int tile_shift = 3;
+    bool row_pow2 = true;
+    std::uint32_t row_mask = 127;
+    std::uint32_t row_shift = 7;
+    double span = 8.0;
+    double span_inverse = 0.125;
+    bool span_pow2 = true;
 };
 Geometry g_geo;
 bool g_configured = false;
 
-constexpr int kStripSlots = 4;           // counts kept per tile with strips (the most strips a tile has: 8 pixels / 2)
-constexpr std::uint16_t kRowBits = 0x0FFFu;  // with strips the span's `ty` carries the tile row in its low 12 bits (at most 2048 * 3 / 4 = 1536 rows) and the
-                                             // strips the shape's box reaches in that row in its top 4 bits; without strips the top bits are 0
+constexpr int kStripSlots = 4;               // counts kept per tile with strips (the most strips a tile has: 8 pixels / 2)
+constexpr std::uint32_t kTileBits = 0x0FFFFFFFu;  // low 28 bits hold tile index (ty * per_row + tx0, at most 2048^2 = 4M < 2^22);
+                                                  // with strips the top 4 bits carry the strips the shape's box reaches in that row; without strips they are 0
 
 struct Span {
-    std::int16_t ty, tx0, tx1;
+    std::uint32_t tile;  // ty * per_row + tx0 (plus strip mask in bits 28..31 when strips != 0)
+    std::uint16_t len;   // number of tiles in this row span (tx1 - tx0 + 1)
     std::uint16_t prim;  // index of the shape in the batch (a batch has at most 65536 shapes)
 };
 
-// With strips: which strips of tile row `ty` the box rows [y0, y1] (in pixels, unscaled) reach, in the top 4 bits of a span's `ty` (see kRowBits).
+// With strips: which strips of tile row `ty` the box rows [y0, y1] (in pixels, unscaled) reach, shifted into bits 28..31 of `Span::tile`.
 // A strip is two rows of upscaled pixels; the raster program's box test compares the unscaled row of each of them.
-inline std::int16_t row_with_strips(int ty, int y0, int y1) {
-    if (!g_geo.strips) return static_cast<std::int16_t>(ty);
-    const int sc = g_geo.scale, top = ty * g_geo.tile;
-    const int first = std::max(0, (y0 * sc - top) / 2), last = std::min(g_geo.strips - 1, (y1 * sc + sc - 1 - top) / 2);
-    const unsigned mask = ((2u << last) - 1u) & ~((1u << first) - 1u);
-    return static_cast<std::int16_t>(static_cast<std::uint16_t>(ty | (mask << 12)));
+inline std::uint32_t strip_mask_hi(int ty, int y0, int y1, int sc, int tile, int strips) {
+    if (!strips) return 0u;
+    const int top = ty * tile;
+    const int first = std::max(0, (y0 * sc - top) / 2), last = std::min(strips - 1, (y1 * sc + sc - 1 - top) / 2);
+    const std::uint32_t mask = ((2u << last) - 1u) & ~((1u << first) - 1u);
+    return mask << 28;
 }
 
 // The spans of a batch's shapes, in order (add_spans). Filled by hand: the capacity is made sure of once per shape, not checked at every push.
@@ -91,6 +101,7 @@ struct Builder {
     std::vector<std::uint32_t> strip_count, strip_fill;  // with strips: kStripSlots counts and places per tile
     SpanBuf spans;
     std::uint32_t touched_n = 0;  // tiles in `touched`
+    std::uint32_t total = 0;      // sum of count[t] across all touched tiles (avoids a recount pass in finish())
     std::size_t counted = 0;      // spans already counted
 
     void prepare() {
@@ -104,13 +115,14 @@ struct Builder {
         strip_fill.assign(slots, 0);
     }
     Lists finish_strips(Room room, void *context);
-    void add_spans(const std::uint32_t *rec, std::uint32_t lo, std::uint32_t hi, std::uint16_t prim);
+    void add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int tx1, int ty1, int by0, int by1, std::uint16_t prim, const Geometry &geo);
     // A batch in steps: begin, add its shapes in order (all at once, or a part whenever more are drawn: the spans and counts come out the same,
     // since they are made shape by shape and span by span in the same order either way), finish for the table and the lists.
     void begin() {
         prepare();
         spans.clear();
         touched_n = 0;
+        total = 0;
         counted = 0;
     }
     void add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t to);
@@ -129,19 +141,15 @@ struct Builder {
     }
 };
 
-void Builder::add_spans(const std::uint32_t *rec, std::uint32_t lo, std::uint32_t hi, std::uint16_t prim) {
-    const int sc = g_geo.scale, tile = g_geo.tile;
-    const int tx0 = static_cast<int>(lo & 0xFFFFu) * sc / tile, ty0 = static_cast<int>(lo >> 16) * sc / tile;
-    const int tx1 = (static_cast<int>(hi & 0xFFFFu) * sc + sc - 1) / tile, ty1 = (static_cast<int>(hi >> 16) * sc + sc - 1) / tile;
-    spans.ensure(static_cast<std::size_t>(std::max(ty1 - ty0 + 1, 0)));  // at most one span per tile row
-    const int by0 = static_cast<int>(lo >> 16), by1 = static_cast<int>(hi >> 16);  // the box's rows (for the strips, row_with_strips)
+void Builder::add_slanted_spans(const std::uint32_t *rec, int tx0, int ty0, int tx1, int ty1, int by0, int by1, std::uint16_t prim, const Geometry &geo) {
+    const std::uint32_t per_row = static_cast<std::uint32_t>(geo.per_row);
+    const int sc = geo.scale, tile = geo.tile, strips = geo.strips;
     const auto whole = [&] {
-        for (int ty = ty0; ty <= ty1; ++ty) spans.push_back({row_with_strips(ty, by0, by1), static_cast<std::int16_t>(tx0), static_cast<std::int16_t>(tx1), prim});
+        const std::uint16_t len = static_cast<std::uint16_t>(tx1 - tx0 + 1);
+        std::uint32_t row_base = static_cast<std::uint32_t>(ty0) * per_row + static_cast<std::uint32_t>(tx0);
+        for (int ty = ty0; ty <= ty1; ++ty, row_base += per_row)
+            spans.push_back({row_base | strip_mask_hi(ty, by0, by1, sc, tile, strips), len, prim});
     };
-    if ((rec[1] & kKindMask) != 0 || tx1 - tx0 < 2) {
-        whole();
-        return;
-    }
     // The three edges of the triangle are the lanes of a vector (lane 3 repeats lane 0 and is not used). Every lane does the same double
     // operations, in the same order and without fused multiply-add, as the scalar loop of the earlier versions did, so the spans are the same.
     typedef double V4 __attribute__((vector_size(32)));
@@ -162,11 +170,11 @@ void Builder::add_spans(const std::uint32_t *rec, std::uint32_t lo, std::uint32_
     const V4 vm = (V4)(((M4)divided_m & slanted) | ((M4)cb & ~slanted)), vq = (V4)(((M4)divided_q & slanted) | ((M4)cc & ~slanted));
     const M4 kind_v = negative - positive;  // +1 for an edge that bounds the triangle on the left, -1 on the right, 0 for a vertical one
     const int kind[3] = {static_cast<int>(kind_v[0]), static_cast<int>(kind_v[1]), static_cast<int>(kind_v[2])};
-    const double span = static_cast<double>(tile) / static_cast<double>(sc);
-    // x / span is exactly x * (1 / span) when span is a power of two (4, 8, 2, 16 ...: every scale but 3), and a multiplication is cheaper than a division
-    const bool span_pow2 = tile % sc == 0 && ((tile / sc) & (tile / sc - 1)) == 0;
-    const double span_inverse = 1.0 / span;
-    for (int ty = ty0; ty <= ty1; ++ty) {
+    const double span = geo.span;
+    const bool span_pow2 = geo.span_pow2;
+    const double span_inverse = geo.span_inverse;
+    std::uint32_t row_base = static_cast<std::uint32_t>(ty0) * per_row;
+    for (int ty = ty0; ty <= ty1; ++ty, row_base += per_row) {
         const double y0 = ty * span - 1.0, y1 = (ty + 1) * span + 1.0;
         const V4 a0 = vm * y0, a1 = vm * y1;
         // std::min(a0, a1) is (a1 < a0 ? a1 : a0), std::max(a0, a1) is (a0 < a1 ? a1 : a0)
@@ -185,7 +193,10 @@ void Builder::add_spans(const std::uint32_t *rec, std::uint32_t lo, std::uint32_
         const double lo_x = std::max(left, -1.0), hi_x = std::min(right, 4096.0);
         const int rx0 = std::max(tx0, static_cast<int>(std::floor(span_pow2 ? lo_x * span_inverse : lo_x / span)));
         const int rx1 = std::min(tx1, static_cast<int>(std::floor(span_pow2 ? hi_x * span_inverse : hi_x / span)));
-        if (rx0 <= rx1) spans.push_back({row_with_strips(ty, by0, by1), static_cast<std::int16_t>(rx0), static_cast<std::int16_t>(rx1), prim});
+        if (rx0 <= rx1) {
+            const std::uint32_t t = (row_base + static_cast<std::uint32_t>(rx0)) | strip_mask_hi(ty, by0, by1, sc, tile, strips);
+            spans.push_back({t, static_cast<std::uint16_t>(rx1 - rx0 + 1), prim});
+        }
     }
 }
 
@@ -194,23 +205,54 @@ void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t 
     // touch: on the God of War ship fight (1.6 million shapes, 4.2 million spans, 41 % of them one tile long) it took 13 ms where the form unrolled
     // four wide with a running touched count (no branch per tile) took 20: that count chained every tile to the one before it. The same for the
     // lists below (10 ms against 11).
+    const Geometry geo = g_geo;
+    const int sc = geo.scale, tile = geo.tile, strips = geo.strips;
+    const bool tile_pow2 = geo.tile_pow2;
+    const int tile_shift = geo.tile_shift;
+    const std::uint32_t per_row = static_cast<std::uint32_t>(geo.per_row);
+    for (std::uint32_t i = from; i < to; ++i) {
+        const std::uint32_t *const rec = prims + static_cast<std::size_t>(i) * kPrimWords;
+        const std::uint32_t lo = rec[2], hi = rec[3];
+        const int bx0 = static_cast<int>(lo & 0xFFFFu), by0 = static_cast<int>(lo >> 16);
+        const int bx1 = static_cast<int>(hi & 0xFFFFu), by1 = static_cast<int>(hi >> 16);
+        const int sx0 = bx0 * sc, sy0 = by0 * sc, sx1 = bx1 * sc + sc - 1, sy1 = by1 * sc + sc - 1;
+        const int tx0 = tile_pow2 ? (sx0 >> tile_shift) : (sx0 / tile);
+        const int ty0 = tile_pow2 ? (sy0 >> tile_shift) : (sy0 / tile);
+        const int tx1 = tile_pow2 ? (sx1 >> tile_shift) : (sx1 / tile);
+        const int ty1 = tile_pow2 ? (sy1 >> tile_shift) : (sy1 / tile);
+        const int rows = ty1 - ty0 + 1;
+        if (rows <= 0) continue;
+        spans.ensure(static_cast<std::size_t>(rows));  // at most one span per tile row
+        const std::uint16_t prim = static_cast<std::uint16_t>(i);
+        if ((rec[1] & kKindMask) != 0 || tx1 - tx0 < 2) {
+            const std::uint16_t len = static_cast<std::uint16_t>(tx1 - tx0 + 1);
+            std::uint32_t row_base = static_cast<std::uint32_t>(ty0) * per_row + static_cast<std::uint32_t>(tx0);
+            if (!strips) {
+                for (int ty = ty0; ty <= ty1; ++ty, row_base += per_row) spans.push_back({row_base, len, prim});
+            } else {
+                for (int ty = ty0; ty <= ty1; ++ty, row_base += per_row)
+                    spans.push_back({row_base | strip_mask_hi(ty, by0, by1, sc, tile, strips), len, prim});
+            }
+        } else {
+            add_slanted_spans(rec, tx0, ty0, tx1, ty1, by0, by1, prim, geo);
+        }
+    }
+    // One loop over all the new spans (not one per shape): its exits are easy to predict.
     std::uint32_t *const count = this->count.data();
     std::uint32_t *const touched = this->touched.data();
     std::uint32_t touched_n = this->touched_n;
-    const std::int32_t tiles_per_row = g_geo.per_row;
-    for (std::uint32_t i = from; i < to; ++i) add_spans(prims + i * kPrimWords, prims[i * kPrimWords + 2], prims[i * kPrimWords + 3], static_cast<std::uint16_t>(i));
-    // One loop over all the new spans (not one per shape): its exits are easy to predict.
+    std::uint32_t total = this->total;
     const Span *const span_list = spans.spans.get();
     const std::size_t span_count = spans.size();
-    if (g_geo.strips) {
-        // The same, and per strip: one count for each strip the span's row reaches (its bits in the top of `ty`), without a branch per strip.
+    if (strips) {
+        // The same, and per strip: one count for each strip the span's row reaches (its bits in the top of `tile`), without a branch per strip.
         std::uint32_t *const strip_count = this->strip_count.data();
         for (std::size_t k = counted; k < span_count; ++k) {
             const Span sp = span_list[k];
-            const std::uint32_t row = static_cast<std::uint16_t>(sp.ty) & kRowBits, mask = static_cast<std::uint16_t>(sp.ty) >> 12;
-            const std::uint32_t t = row * static_cast<std::uint32_t>(tiles_per_row) + static_cast<std::uint32_t>(sp.tx0);
-            const std::int32_t len = sp.tx1 - sp.tx0 + 1;
-            for (std::int32_t j = 0; j < len; ++j) {
+            const std::uint32_t t = sp.tile & kTileBits, mask = sp.tile >> 28;
+            const std::uint32_t len = sp.len;
+            total += len;
+            for (std::uint32_t j = 0; j < len; ++j) {
                 const std::uint32_t c = count[t + j];
                 if (c == 0) touched[touched_n++] = t + j;
                 count[t + j] = c + 1;
@@ -223,13 +265,15 @@ void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t 
         }
         counted = span_count;
         this->touched_n = touched_n;
+        this->total = total;
         return;
     }
     for (std::size_t k = counted; k < span_count; ++k) {
         const Span sp = span_list[k];
-        const std::uint32_t t = static_cast<std::uint32_t>(sp.ty * tiles_per_row + sp.tx0);
-        const std::int32_t len = sp.tx1 - sp.tx0 + 1;
-        for (std::int32_t j = 0; j < len; ++j) {
+        const std::uint32_t t = sp.tile;
+        const std::uint32_t len = sp.len;
+        total += len;
+        for (std::uint32_t j = 0; j < len; ++j) {
             const std::uint32_t c = count[t + j];
             if (c == 0) touched[touched_n++] = t + j;
             count[t + j] = c + 1;
@@ -237,14 +281,15 @@ void Builder::add(const std::uint32_t *prims, std::uint32_t from, std::uint32_t 
     }
     counted = span_count;
     this->touched_n = touched_n;
+    this->total = total;
 }
 
 Lists Builder::finish(Room room, void *context) {
+    const Geometry geo = g_geo;
     std::uint32_t *const count = this->count.data();
     const std::uint32_t *const touched = this->touched.data();
-    std::uint32_t total = 0;
-    for (std::uint32_t n = 0; n < touched_n; ++n) total += count[touched[n]];
-    if (g_geo.strips) {
+    const std::uint32_t total = this->total;
+    if (geo.strips) {
         // Lists per strip only when the shapes are small next to a tile: the strips' entries are then well under `strips` times the tile's. A batch
         // of big shapes (full-screen passes, a film's pictures) would walk nearly the same lists in `strips` times as many workgroups.
         std::uint64_t strip_total = 0;
@@ -253,10 +298,9 @@ Lists Builder::finish(Room room, void *context) {
             strip_total += s[0] + s[1] + s[2] + s[3];
         }
         // (ratio 0 keeps every batch per tile, an empty one too)
-        if (g_geo.strip_ratio > 0.0 && static_cast<double>(strip_total) <= g_geo.strip_ratio * static_cast<double>(total)) return finish_strips(room, context);
+        if (geo.strip_ratio > 0.0 && static_cast<double>(strip_total) <= geo.strip_ratio * static_cast<double>(total)) return finish_strips(room, context);
         for (std::uint32_t n = 0; n < touched_n; ++n) std::memset(strip_count.data() + static_cast<std::size_t>(touched[n]) * kStripSlots, 0, kStripSlots * 4);
     }
-    const std::int32_t tiles_per_row = g_geo.per_row;
     const Span *const span_list = spans.spans.get();
     const std::size_t span_count = spans.size();
     const std::uint32_t tiles = touched_n;
@@ -266,33 +310,57 @@ Lists Builder::finish(Room room, void *context) {
     if (list_words) grown[words - 1] = 0;
     std::uint32_t cursor = 0;
     std::uint32_t *const fill = this->fill.data();
-    const std::uint32_t row_width = static_cast<std::uint32_t>(tiles_per_row);
-    const bool row_pow2 = (row_width & (row_width - 1)) == 0;
-    const std::uint32_t row_mask = row_width - 1, row_shift = static_cast<std::uint32_t>(__builtin_ctz(row_width));
-    for (std::uint32_t i = 0; i < tiles; ++i) {
-        const std::uint32_t t = touched[i];
-        const std::uint32_t tx = row_pow2 ? (t & row_mask) : (t % row_width), ty = row_pow2 ? (t >> row_shift) : (t / row_width);
-        grown[i * 2] = tx | (ty << 16);
-        grown[i * 2 + 1] = cursor;
-        fill[t] = cursor;
-        cursor += count[t];
+    // Zero count[t] in the same pass as prefix-summing it: count[t] is never read again after this loop, saving a full random-access pass over count[].
+    if (geo.row_pow2) {
+        const std::uint32_t row_mask = geo.row_mask, row_shift = geo.row_shift;
+        for (std::uint32_t i = 0; i < tiles; ++i) {
+            const std::uint32_t t = touched[i];
+            grown[i * 2] = (t & row_mask) | ((t >> row_shift) << 16);
+            grown[i * 2 + 1] = cursor;
+            fill[t] = cursor;
+            cursor += count[t];
+            count[t] = 0;
+        }
+    } else {
+        const std::uint32_t row_width = static_cast<std::uint32_t>(geo.per_row);
+        for (std::uint32_t i = 0; i < tiles; ++i) {
+            const std::uint32_t t = touched[i];
+            grown[i * 2] = (t % row_width) | ((t / row_width) << 16);
+            grown[i * 2 + 1] = cursor;
+            fill[t] = cursor;
+            cursor += count[t];
+            count[t] = 0;
+        }
     }
     grown[tiles * 2] = 0;
     grown[tiles * 2 + 1] = cursor;
     auto *halves = reinterpret_cast<unsigned char *>(grown + tiles * 2 + 2);
-    for (std::size_t k = 0; k < span_count; ++k) {
-        const Span sp = span_list[k];
-        const std::uint16_t index = sp.prim;
-        const std::uint32_t t = (static_cast<std::uint32_t>(static_cast<std::uint16_t>(sp.ty)) & kRowBits) * row_width + static_cast<std::uint32_t>(sp.tx0);  // (the strip bits off)
-        const std::int32_t len = sp.tx1 - sp.tx0 + 1;
-        for (std::int32_t j = 0; j < len; ++j) {
-            const std::uint32_t f = fill[t + j]++;
-            std::memcpy(halves + 2u * f, &index, 2);
+    if (!geo.strips) {
+        for (std::size_t k = 0; k < span_count; ++k) {
+            const Span sp = span_list[k];
+            const std::uint16_t index = sp.prim;
+            std::uint32_t *const fptr = fill + sp.tile;
+            const std::uint32_t len = sp.len;
+            for (std::uint32_t j = 0; j < len; ++j) {
+                const std::uint32_t f = fptr[j]++;
+                std::memcpy(halves + 2u * f, &index, 2);
+            }
+        }
+    } else {
+        for (std::size_t k = 0; k < span_count; ++k) {
+            const Span sp = span_list[k];
+            const std::uint16_t index = sp.prim;
+            std::uint32_t *const fptr = fill + (sp.tile & kTileBits);  // (the strip bits off)
+            const std::uint32_t len = sp.len;
+            for (std::uint32_t j = 0; j < len; ++j) {
+                const std::uint32_t f = fptr[j]++;
+                std::memcpy(halves + 2u * f, &index, 2);
+            }
         }
     }
-    for (std::uint32_t n = 0; n < touched_n; ++n) count[touched[n]] = 0;
     spans.clear();
     this->touched_n = 0;
+    this->total = 0;
     counted = 0;
     Lists lists;
     lists.tiles = tiles;
@@ -305,12 +373,12 @@ Lists Builder::finish(Room room, void *context) {
 // finish with strips: the tiles in the same order, each with one list per strip (configure in tiles.hpp). A strip's list is its tile's list without the
 // shapes whose box misses the strip's rows, in the same order.
 Lists Builder::finish_strips(Room room, void *context) {
+    const Geometry geo = g_geo;
     std::uint32_t *const count = this->count.data();
     std::uint32_t *const strip_count = this->strip_count.data();
     std::uint32_t *const strip_fill = this->strip_fill.data();
     const std::uint32_t *const touched = this->touched.data();
-    const std::int32_t tiles_per_row = g_geo.per_row;
-    const std::uint32_t strips = static_cast<std::uint32_t>(g_geo.strips), entry = strips + 2;
+    const std::uint32_t strips = static_cast<std::uint32_t>(geo.strips), entry = strips + 2;
     const Span *const span_list = spans.spans.get();
     const std::size_t span_count = spans.size();
     std::uint32_t total = 0;
@@ -325,19 +393,23 @@ Lists Builder::finish_strips(Room room, void *context) {
     std::uint32_t *const grown = room(context, words);
     if (list_words) grown[words - 1] = 0;
     std::uint32_t cursor = 0;
-    const std::uint32_t row_width = static_cast<std::uint32_t>(tiles_per_row);
+    const std::uint32_t row_width = static_cast<std::uint32_t>(geo.per_row);
+    const bool row_pow2 = geo.row_pow2;
+    const std::uint32_t row_mask = geo.row_mask, row_shift = geo.row_shift;
     for (std::uint32_t i = 0; i < tiles; ++i) {
         const std::uint32_t t = touched[i];
         std::uint32_t *const out = grown + static_cast<std::size_t>(i) * entry;
-        out[0] = (t % row_width) | ((t / row_width) << 16);
-        const std::uint32_t *const s = strip_count + static_cast<std::size_t>(t) * kStripSlots;
+        out[0] = row_pow2 ? ((t & row_mask) | ((t >> row_shift) << 16)) : ((t % row_width) | ((t / row_width) << 16));
+        std::uint32_t *const s = strip_count + static_cast<std::size_t>(t) * kStripSlots;
         std::uint32_t *const f = strip_fill + static_cast<std::size_t>(t) * kStripSlots;
         for (std::uint32_t g = 0; g < strips; ++g) {
             out[1 + g] = cursor;
             f[g] = cursor;
             cursor += s[g];
+            s[g] = 0;
         }
         out[1 + strips] = cursor;
+        count[t] = 0;
     }
     grown[tiles * entry] = 0;
     grown[tiles * entry + 1] = cursor;
@@ -345,10 +417,9 @@ Lists Builder::finish_strips(Room room, void *context) {
     for (std::size_t k = 0; k < span_count; ++k) {
         const Span sp = span_list[k];
         const std::uint16_t index = sp.prim;
-        const std::uint32_t row = static_cast<std::uint16_t>(sp.ty) & kRowBits, mask = static_cast<std::uint16_t>(sp.ty) >> 12;
-        const std::uint32_t t = row * row_width + static_cast<std::uint32_t>(sp.tx0);
-        const std::int32_t len = sp.tx1 - sp.tx0 + 1;
-        for (std::int32_t j = 0; j < len; ++j) {
+        const std::uint32_t t = sp.tile & kTileBits, mask = sp.tile >> 28;
+        const std::uint32_t len = sp.len;
+        for (std::uint32_t j = 0; j < len; ++j) {
             std::uint32_t *const f = strip_fill + static_cast<std::size_t>(t + j) * kStripSlots;
             for (std::uint32_t m = mask; m; m &= m - 1) {
                 const std::uint32_t at = f[__builtin_ctz(m)]++;
@@ -356,12 +427,9 @@ Lists Builder::finish_strips(Room room, void *context) {
             }
         }
     }
-    for (std::uint32_t n = 0; n < touched_n; ++n) {
-        count[touched[n]] = 0;
-        std::memset(strip_count + static_cast<std::size_t>(touched[n]) * kStripSlots, 0, kStripSlots * 4);
-    }
     spans.clear();
     this->touched_n = 0;
+    this->total = 0;
     counted = 0;
     Lists lists;
     lists.tiles = tiles;
@@ -628,6 +696,15 @@ void configure(int scale, int tile, bool strips, double strip_ratio) {
     g_geo.per_row = (2048 * scale + tile - 1) / tile;
     g_geo.strips = strips && (tile == 4 || tile == 8) ? tile / 2 : 0;
     g_geo.strip_ratio = strip_ratio;
+    g_geo.tile_pow2 = tile > 0 && (tile & (tile - 1)) == 0;
+    g_geo.tile_shift = g_geo.tile_pow2 ? __builtin_ctz(static_cast<unsigned>(tile)) : 0;
+    const std::uint32_t rw = static_cast<std::uint32_t>(g_geo.per_row);
+    g_geo.row_pow2 = rw > 0 && (rw & (rw - 1)) == 0;
+    g_geo.row_mask = rw - 1;
+    g_geo.row_shift = g_geo.row_pow2 ? static_cast<std::uint32_t>(__builtin_ctz(rw)) : 0;
+    g_geo.span = static_cast<double>(tile) / static_cast<double>(scale);
+    g_geo.span_pow2 = tile % scale == 0 && ((tile / scale) & (tile / scale - 1)) == 0;
+    g_geo.span_inverse = 1.0 / g_geo.span;
     g_own = Builder();
     g_configured = true;
 }

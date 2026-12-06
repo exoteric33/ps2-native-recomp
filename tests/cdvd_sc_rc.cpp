@@ -35,9 +35,9 @@ std::vector<std::uint8_t> module() {
     put(0x84, 0x80u); put(0x8C, 0xA0u);                                     // entry +0x80, text size
     put(0x100, 0x41E00000u); put(0x108, 0x101u);
     std::memcpy(elf.data() + 0x10C, "cdvdman", 7);
-    const std::uint32_t indexes[] = {8, 24, 50, 51};
-    for (int i = 0; i < 4; ++i) { put(0x114 + 8 * i, 0x03E00008u); put(0x118 + 8 * i, 0x24000000u | indexes[i]); }
-    put(0x134, 0u); put(0x138, 0u);
+    const std::uint32_t indexes[] = {8, 14, 24, 50, 51};
+    for (int i = 0; i < 5; ++i) { put(0x114 + 8 * i, 0x03E00008u); put(0x118 + 8 * i, 0x24000000u | indexes[i]); }
+    put(0x13C, 0u); put(0x140, 0u);
     put(0x180, 0x03E00008u);                                                 // module start (+0x80): jr ra; nop
     return elf;
 }
@@ -52,9 +52,10 @@ std::uint32_t call(std::uint32_t offset, std::uint32_t a0, std::uint32_t a1 = 0)
     return c.r[2];
 }
 std::uint32_t get_error() { return call(0x14, 0); }
-std::uint32_t read_clock(std::uint32_t at) { return call(0x1C, at); }
-std::uint32_t cd_sc(std::uint32_t code, std::uint32_t param = 0) { return call(0x24, code, param); }
-std::uint32_t cd_rc(std::uint32_t at) { return call(0x2C, at); }
+std::uint32_t tray_req(std::uint32_t param, std::uint32_t at) { return call(0x1C, param, at); }
+std::uint32_t read_clock(std::uint32_t at) { return call(0x24, at); }
+std::uint32_t cd_sc(std::uint32_t code, std::uint32_t param = 0) { return call(0x2C, code, param); }
+std::uint32_t cd_rc(std::uint32_t at) { return call(0x34, at); }
 
 std::uint8_t byte(std::uint32_t at) { return *iop::ram_ptr(at); }
 bool bcd_in(std::uint8_t v, unsigned lo, unsigned hi) {
@@ -124,6 +125,12 @@ int main() {
     // 5. a code that cdvdman does not know gives 0, and the pointer stays untouched
     iop::set_ram32(kParam, 0x1234);
     check(cd_sc(0xFFFFFF00u, kParam) == 0 && iop::ram32(kParam) == 0x1234, "an unknown code gives 0 and leaves *param");
+
+    // 6. sceCdTrayReq(SCECdTrayCheck=2): reports 1 once after boot/reset so modules detect the initial disc, then 0
+    iop::set_ram32(kParam, 0x9999);
+    check(tray_req(2, kParam) == 1 && iop::ram32(kParam) == 1, "first SCECdTrayCheck reports traycnt = 1");
+    check(tray_req(2, kParam) == 1 && iop::ram32(kParam) == 0, "second SCECdTrayCheck reports traycnt = 0");
+    check(tray_req(0, kParam) == 1 && iop::ram32(kParam) == 0, "SCECdTrayOpen reports 0");
 
     if (failed) { std::fprintf(stderr, "%d check(s) failed\n", failed); return 1; }
     std::puts("cdvd sceCdSC and sceCdRC: ok");

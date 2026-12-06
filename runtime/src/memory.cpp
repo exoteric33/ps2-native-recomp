@@ -256,10 +256,13 @@ void write_slow(std::uint32_t a, T v) {
     if (t.region == Region::Io) {
         if constexpr (sizeof(T) == 8) hw::write64(t.address, v);
         else if constexpr (sizeof(T) == 4) hw::write32(t.address, v);
-        else {
-            // Sub-word I/O writes (e.g. sb to 0x10009001 clearing D1_CHCR.STR in Final Fantasy XII)
+        else if (const std::uint32_t aligned = t.address & ~3u; !(aligned >= 0x10008000u && aligned < 0x1000E000u)) {
+            // Registers where a write acts on bits (write 1 to clear or to toggle: INTC_STAT, INTC_MASK, D_STAT, timer flags) take the
+            // value as before; a read-modify-write would clear or toggle the bits of the lanes the store did not name.
+            hw::write32(t.address, static_cast<std::uint32_t>(v));
+        } else {
+            // Sub-word writes to a DMA channel's registers (e.g. sb to 0x10009001 clearing D1_CHCR.STR in Final Fantasy XII)
             // modify only their byte/halfword lane within the aligned 32-bit register.
-            const std::uint32_t aligned = t.address & ~3u;
             const std::uint32_t shift = (t.address & 3u) * 8u;
             const std::uint32_t mask = (sizeof(T) == 1 ? 0xFFu : 0xFFFFu) << shift;
             const std::uint32_t word = (hw::read32(aligned) & ~mask) | ((static_cast<std::uint32_t>(v) << shift) & mask);

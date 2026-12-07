@@ -615,6 +615,7 @@ def run_once(args, scene, backend, scale, label):
         sampler = gpu_counter = None
         wall_a = wall_b = 0.0
         next_check = 0.0
+        next_threads, last_reading = 0.0, None  # --frames runs end by themselves: keep the last reading taken while the game still lives
         while proc.poll() is None:
             now = time.time() - t0
             if args.frames and now > args.seconds + 600:
@@ -643,11 +644,19 @@ def run_once(args, scene, backend, scale, label):
                 if args.sample:
                     sampler = Sampler(proc.pid)
                     sampler.start()
+            if args.frames and warm_done and now >= next_threads:
+                next_threads = now + 1.0
+                reading = (thread_cpu(proc.pid), system_times(), time.time())
+                if reading[0]:
+                    last_reading = reading
             if warm_done and not mid_done and now >= args.warmup + args.seconds * 0.6:
                 mid_done = True
                 result["clocks"] = cpu_clocks()
             time.sleep(0.2)
         thread_b, sys_b, wall_b = thread_cpu(proc.pid), system_times(), time.time()
+        if not thread_b and last_reading is not None:  # the run closed by itself (--frames): the process is gone, use the last reading from while it ran
+            thread_b, sys_b, wall_b = last_reading
+            result["threads_note"] = f"last reading {time.time() - wall_b:.1f} s before the run closed"
         if sampler is not None:
             sampler.stop()
         if gpu_counter is not None:

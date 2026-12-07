@@ -689,7 +689,7 @@ try {
         }
         $f.LastWriteTimeUtc = $when
     }
-    foreach ($must in 'app\app.ps1', 'app\ui.cs', 'app\report.ps1', 'app\report-send.ps1', 'Start.cmd', 'scripts\port.sh', 'scripts\setup.sh', 'CMakeLists.txt', 'tools\ps2_disc_toolkit\cli.py') {
+    foreach ($must in 'app\app.ps1', 'app\ui.cs', 'app\report.ps1', 'app\report-send.ps1', 'Start.cmd', 'scripts\port.sh', 'scripts\setup.sh', 'CMakeLists.txt') {
         if (-not (Test-Path -LiteralPath (Join-Path $new $must))) { throw "invalid: $must is missing" }
     }
     $sh.Result = 'ready'

@@ -1078,7 +1078,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (any_kick) o += "    bool pendk = false;\n    std::uint32_t kaddr = 0;\n    (void)pendk;\n    (void)kaddr;\n";
     // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
     std::vector<std::string> give_up_flush;
-    if (any_back && lazy) o += "    unsigned site = 0;\n    (void)site;\n";
+    if (any_back && (lazy || any_kick)) o += "    unsigned site = 0;\n    (void)site;\n";
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.

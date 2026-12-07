@@ -129,7 +129,7 @@ else()
             set(live_hdr "${CMAKE_BINARY_DIR}/live_hdr_${hdr}.cpp")
             add_custom_command(OUTPUT "${live_hdr}"
                 COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/include/ps2/${hdr}.hpp -DOUT=${live_hdr} -DNAME=kLiveHdr${sym} -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-                DEPENDS runtime/include/ps2/${hdr}.hpp cmake/embed.cmake)
+                DEPENDS runtime/include/ps2/${hdr}.hpp cmake/embed.cmake VERBATIM)
             target_sources(ps2runtime PRIVATE "${live_hdr}")
         endforeach()
         # the compiler this runner was built with is the last place vu_live.cpp looks for one
@@ -254,11 +254,11 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-        DEPENDS runtime/src/gs/gpu/gs.wgsl cmake/embed.cmake)
+        DEPENDS runtime/src/gs/gpu/gs.wgsl cmake/embed.cmake VERBATIM)
     set(PS2_BLIT_WGSL "${CMAKE_BINARY_DIR}/blit_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-        DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
+        DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake VERBATIM)
     # The experimental hardware drawing path (hwdraw*, hwcache*, hwstat*): off unless PS2_GPU_HW=1 is set. The browser build
     # compiles the three files as empty stubs and embeds none of its shaders.
     set(PS2_HW_SOURCES runtime/src/gs/gpu/hwdraw.cpp runtime/src/gs/gpu/hwstat.cpp runtime/src/gs/gpu/hwcache.cpp)
@@ -266,15 +266,15 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         set(PS2_HW_WGSL "${CMAKE_BINARY_DIR}/hw_wgsl.cpp")
         add_custom_command(OUTPUT "${PS2_HW_WGSL}"
             COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/hwdraw.wgsl -DOUT=${PS2_HW_WGSL} -DNAME=kHwShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-            DEPENDS runtime/src/gs/gpu/hwdraw.wgsl cmake/embed.cmake)
+            DEPENDS runtime/src/gs/gpu/hwdraw.wgsl cmake/embed.cmake VERBATIM)
         set(PS2_CACHE_WGSL "${CMAKE_BINARY_DIR}/cache_wgsl.cpp")
         add_custom_command(OUTPUT "${PS2_CACHE_WGSL}"
             COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/hwcache.wgsl -DOUT=${PS2_CACHE_WGSL} -DNAME=kCacheShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-            DEPENDS runtime/src/gs/gpu/hwcache.wgsl cmake/embed.cmake)
+            DEPENDS runtime/src/gs/gpu/hwcache.wgsl cmake/embed.cmake VERBATIM)
         set(PS2_HW_SYNC_WGSL "${CMAKE_BINARY_DIR}/hw_sync_wgsl.cpp")
         add_custom_command(OUTPUT "${PS2_HW_SYNC_WGSL}"
             COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/hwdraw_sync.wgsl -DOUT=${PS2_HW_SYNC_WGSL} -DNAME=kHwSyncShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-            DEPENDS runtime/src/gs/gpu/hwdraw_sync.wgsl cmake/embed.cmake)
+            DEPENDS runtime/src/gs/gpu/hwdraw_sync.wgsl cmake/embed.cmake VERBATIM)
         list(APPEND PS2_HW_SOURCES "${PS2_HW_WGSL}" "${PS2_HW_SYNC_WGSL}" "${PS2_CACHE_WGSL}")
     endif()
     if(NOT PS2_PREBUILT)
@@ -801,7 +801,7 @@ if(PS2_GENERATED)
         else()
             target_link_libraries(ps2run PRIVATE SDL2::SDL2)
             if(WIN32)
-                add_custom_command(TARGET ps2run POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:ps2run>)
+                add_custom_command(TARGET ps2run POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:ps2run> VERBATIM)
             endif()
         endif()
         if(WIN32)
@@ -809,7 +809,7 @@ if(PS2_GENERATED)
             # FXC otherwise. Not shipped with the source: each PC downloads it.
             foreach(dxc_dll dxcompiler.dll dxil.dll)
                 if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/dxc/${dxc_dll}")
-                    add_custom_command(TARGET ps2run POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/third_party/dxc/${dxc_dll}" $<TARGET_FILE_DIR:ps2run>)
+                    add_custom_command(TARGET ps2run POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/third_party/dxc/${dxc_dll}" $<TARGET_FILE_DIR:ps2run> VERBATIM)
                 endif()
             endforeach()
             # A window (GUI) program, so a double-click or a shortcut opens no console window (-mwindows; SDL2_NO_MWINDOWS above

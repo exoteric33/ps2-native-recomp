@@ -282,6 +282,13 @@ function Get-InstallProblem {
     if ($Root.Length -gt 90) {
         return "The path of this folder is too long for the build tools (Windows stops at 260 characters):`n$Root`nPlease move the whole app folder to a short path such as C:\PS2Native, then start it again."
     }
+    # The build runs in Git Bash and CMake/Ninja. An apostrophe, &, ( ), $, a backtick, a comma, a space and any
+    # letters work in the folder name (tests/odd_path.py). These do not: a ; (it splits the PATH, and bash.exe cannot even start), a %
+    # (cmd.exe expands it in every link command), and [ ] (CMake finds no compiler id when it is started from bash in such a folder).
+    $bad = @(foreach ($ch in ';', '%', '[', ']') { if ($Root.Contains($ch)) { $ch } })
+    if ($bad.Count -gt 0) {
+        return "The name of this folder has a character the build tools cannot handle ($($bad -join ' ')):`n$Root`nPlease move the whole app folder to a folder whose path has none of them, such as C:\PS2Native, then start it again."
+    }
     $null
 }
 

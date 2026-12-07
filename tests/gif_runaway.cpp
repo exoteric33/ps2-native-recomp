@@ -4,6 +4,7 @@
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
 #include "hw.hpp"
+#include "ps2/system.hpp"
 #include "ps2/vu_ops.hpp"
 #include "vu_micro.hpp"
 
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 int failed = 0;
@@ -104,21 +106,35 @@ int main() {
     ps2::vu::kick(1, 0x40);
     ps2::gif::stats();
 
-    // After a PATH3 transfer, GIF_STAT reports OPH (bit 9) and APATH=3 (bits 10..11) for two reads, then idle.
+    // After a PATH3 transfer, GIF_STAT reports OPH (bit 9) and APATH=3 (bits 10..11) until the transfer's
+    // bus time (2 cycles/qword, minimum 64 cycles) has elapsed, regardless of how many times GIF_STAT is read.
     std::uint8_t p3[32]{};
     const std::uint64_t p3_lo = tag(1, true, 1), p3_hi = 0xE;
     std::memcpy(p3, &p3_lo, 8);
     std::memcpy(p3 + 8, &p3_hi, 8);
     ps2::gif::transfer(3, p3, 2);
-    const std::uint32_t s1 = ps2::gif::read(0x10003020u);
-    const std::uint32_t s2 = ps2::gif::read(0x10003020u);
-    const std::uint32_t s3 = ps2::gif::read(0x10003020u);
-    check((s1 & 0xE00u) == 0xE00u, "first GIF_STAT read after PATH3 transfer reports OPH=1 and APATH=3");
-    check((s2 & 0xE00u) == 0xE00u, "second GIF_STAT read after PATH3 transfer reports OPH=1 and APATH=3");
-    check((s3 & 0xE00u) == 0u, "third GIF_STAT read after PATH3 transfer reports idle");
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0xE00u, "first GIF_STAT read right after PATH3 transfer reports OPH=1 and APATH=3");
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0xE00u, "second GIF_STAT read at same cycle still reports OPH=1 and APATH=3");
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0xE00u, "third GIF_STAT read within busy window still reports OPH=1 and APATH=3");
+    // Advancing past the 64-cycle minimum clears OPH/APATH even without any intermediate reads (GTA Vice City case).
+    ps2::g_cpu.budget -= 64;
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0u, "GIF_STAT reports idle once the PATH3 busy window elapses");
+
+    // A larger transfer (200 qwords = 400 cycles) stays busy past 64 cycles and clears once 400 cycles elapse.
+    std::vector<std::uint8_t> big_p3(200 * 16, 0);
+    const std::uint64_t big_lo = tag(199, true, 1), big_hi = 0xF;  // NOPs
+    std::memcpy(big_p3.data(), &big_lo, 8);
+    std::memcpy(big_p3.data() + 8, &big_hi, 8);
+    ps2::gif::transfer(3, big_p3.data(), 200);
+    ps2::g_cpu.budget -= 200;
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0xE00u, "large PATH3 transfer is still busy halfway through its 2 cycles/qword window");
+    ps2::g_cpu.budget -= 200;
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0u, "large PATH3 transfer reports idle after 2 cycles/qword");
+
+    // gif::reset clears any active PATH3 busy window immediately.
     ps2::gif::transfer(3, p3, 2);
     ps2::gif::reset();
-    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0u, "gif::reset clears pending PATH3 active reads");
+    check((ps2::gif::read(0x10003020u) & 0xE00u) == 0u, "gif::reset clears pending PATH3 busy window");
 
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::puts("gif runaway: all checks passed");

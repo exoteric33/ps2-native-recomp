@@ -615,7 +615,7 @@ def run_once(args, scene, backend, scale, label):
         sampler = gpu_counter = None
         wall_a = wall_b = 0.0
         next_check = 0.0
-        next_threads, last_reading = 0.0, None  # --frames runs end by themselves: keep the last reading taken while the game still lives
+        next_threads, last_reading, merged_threads = 0.0, None, {}  # --frames runs end by themselves: keep the last reading taken while the game still lives
         while proc.poll() is None:
             now = time.time() - t0
             if args.frames and now > args.seconds + 600:
@@ -645,10 +645,11 @@ def run_once(args, scene, backend, scale, label):
                     sampler = Sampler(proc.pid)
                     sampler.start()
             if args.frames and warm_done and now >= next_threads:
-                next_threads = now + 1.0
-                reading = (thread_cpu(proc.pid), system_times(), time.time())
-                if reading[0]:
-                    last_reading = reading
+                next_threads = now + 0.5
+                reading = thread_cpu(proc.pid)
+                if reading:  # a thread that ended before the process (the emulation thread at the frame limit) keeps its last value
+                    merged_threads.update(reading)
+                    last_reading = (dict(merged_threads), system_times(), time.time())
             if warm_done and not mid_done and now >= args.warmup + args.seconds * 0.6:
                 mid_done = True
                 result["clocks"] = cpu_clocks()

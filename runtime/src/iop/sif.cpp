@@ -782,11 +782,12 @@ void reboot(std::uint32_t src) {
     // the new handshake. The EE's view (its receive address, the two flag registers) stays; the boot-end, command and SIF bits of SMFLAG
     // go down and come back when the IOP's boot time is over (begin_boot).
     const std::size_t modules = iop::kernel::modules().size(), threads = iop::kernel::thread_ids().size();
-    const std::uint32_t mainaddr = g_mainaddr, msflag = g_msflag, ee_recv = g_ee_recv;
+    const std::uint32_t mainaddr = g_mainaddr, msflag = g_msflag, ee_recv = g_ee_recv, ee_dma_id = g_ee_dma_id;
     iop::soft_reset();
     g_mainaddr = mainaddr;
     g_msflag = msflag;
     g_ee_recv = ee_recv;
+    g_ee_dma_id = ee_dma_id;  // the EE kernel keeps its DMA id counter over an IOP reboot
     if (path.find("IOPRP") != std::string::npos) g_fileio_async = true;
     if (const auto space = path.find(' '); space != std::string::npos) read_reboot_image(path.substr(space + 1));
     begin_boot();

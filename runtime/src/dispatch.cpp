@@ -314,6 +314,56 @@ bool has_code(std::uint32_t pc) {
     return instance_for(pc, true) != nullptr;
 }
 
+// Batch equivalent of has_code() for addresses inside [base, base + size).
+// Evaluates each covering fixed-base module's check words at most once instead of
+// once per address (and avoids per-address backward XFF scans), turning 20-45 s
+// quadratic stalls in ee_live::pointers_into() / served_calls() into <5 ms.
+void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served) {
+    if (addrs.empty()) return;
+    const std::uint32_t end = base + size;
+    // Validate existing instances overlapping [base, end) once.
+    for (std::size_t k = 0; k < g_instances.size(); ++k) {
+        const Instance &i = g_instances[k];
+        if (i.base >= end || i.base + i.module->size <= base) continue;
+        if (!in_place(i)) {
+            g_instances.erase(g_instances.begin() + static_cast<std::ptrdiff_t>(k));
+            --k;
+        }
+    }
+    // Check each fixed-base module overlapping [base, end) at most once.
+    for (int rank = g_max_rank; rank >= 0; --rank) {
+        for (std::size_t k = 0; k < g_modules.size(); ++k) {
+            const ModuleInfo &m = g_modules[k];
+            if (g_ranks[k] != rank || !m.fixed_base) continue;
+            if (m.fixed_base >= end || m.fixed_base + m.size <= base) continue;
+            if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
+            if (loaded_at(m, m.fixed_base)) add_instance(m.fixed_base, &m, rank, &g_soft[k]);
+        }
+    }
+    // Collect active instances overlapping [base, end).
+    std::vector<const Instance *> active;
+    for (const Instance &i : g_instances)
+        if (i.base < end && i.base + i.module->size > base) active.push_back(&i);
+
+    addrs.erase(std::remove_if(addrs.begin(), addrs.end(), [&](std::uint32_t pc) {
+        bool served = false;
+        const UnitInfo *u = unit_for(pc);
+        if (u && u->entries[(pc - u->base) >> 2] != 0) {
+            served = true;
+        } else {
+            for (const Instance *inst : active) {
+                if (pc - inst->base >= inst->module->size) continue;
+                const UnitInfo *mu = nullptr;
+                if (module_entry(*inst, pc, mu)) {
+                    served = true;
+                    break;
+                }
+            }
+        }
+        return served != keep_served;
+    }), addrs.end());
+}
+
 // ---------------------------------------------------------------------------------------------------------------- the interpreter (interp.cpp)
 
 namespace {

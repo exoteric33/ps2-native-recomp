@@ -115,6 +115,7 @@ std::uint64_t scheduled_at(int event);
 bool preempt(Cpu &c);
 
 bool has_code(std::uint32_t pc);
+void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served);
 void raise_intc(unsigned cause);
 void request_reschedule();
 void request_iop_sync();

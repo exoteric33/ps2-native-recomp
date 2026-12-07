@@ -6,10 +6,14 @@
 #     downloading, when its SHA-256 is the expected one.
 
 # SHA-256 of a file: sha256sum on Linux, Git Bash and BusyBox, shasum on macOS, Python as the last resort.
+# The hash runs inside the file's folder with the plain file name: Git Bash does not turn a path that holds an apostrophe
+# ("D:/Sam's Games/...") into a Windows path for a program that is not a bash one, so BusyBox's sha256sum could not open it
+# (a player's build stopped at "wrong SHA-256").
 fetch_sha256() {
-  if command -v sha256sum > /dev/null; then sha256sum "$1" | cut -d' ' -f1
-  elif command -v shasum > /dev/null; then shasum -a 256 "$1" | cut -d' ' -f1
-  else python -I -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; fi
+  fs_dir=$(dirname "$1"); fs_name=$(basename "$1")
+  if command -v sha256sum > /dev/null; then (cd "$fs_dir" && sha256sum "$fs_name") | cut -d' ' -f1
+  elif command -v shasum > /dev/null; then (cd "$fs_dir" && shasum -a 256 "$fs_name") | cut -d' ' -f1
+  else (cd "$fs_dir" && python -I -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$fs_name"); fi
 }
 
 # fetch_download <label> <folder> <file name to write there> <url> <expected sha256>

@@ -9,7 +9,9 @@
 cxx_flags=()
 cxx_stamp=
 cxx_cache="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/build/cxx_flags"
-cxx_stat() { stat -c '%s %Y' "$1" 2> /dev/null || stat -f '%z %m' "$1" 2> /dev/null; }
+# Run inside the file's folder with the plain name: a folder name with an apostrophe ("Sam's Games") makes Git Bash pass the
+# path to BusyBox's stat unconverted, and stat cannot open it.
+cxx_stat() { (cd "$(dirname "$1")" && { stat -c '%s %Y' "$(basename "$1")" 2> /dev/null || stat -f '%z %m' "$(basename "$1")" 2> /dev/null; }); }
 cached_env=; cached_cxx=; cached_stamp=; cached_stdlib=; cached_probe=
 [ ! -f "$cxx_cache" ] || { IFS= read -r cached_env; IFS= read -r cached_cxx; IFS= read -r cached_stamp; IFS= read -r cached_stdlib; IFS= read -r cached_probe; } < "$cxx_cache" || true
 # the fifth line names the probe; a file the older probe wrote (it also took g++) means probing again
@@ -40,6 +42,9 @@ PROBE
       if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" 2> /dev/null; then
         cxx=$(command -v "$cxx")
         [ -f "$cxx.exe" ] && cxx="$cxx.exe"
+        # Git Bash: CMake gets a Windows path (C:/dir/clang++.exe) when the folder name holds an apostrophe ("Sam's Games"): Git Bash
+        # converts a /c/dir path itself, but not one with an apostrophe in it, so CMake would not find the compiler.
+        case "$cxx" in *"'"*) case "$(uname -s)" in MINGW*|MSYS*) cxx=$(cd "$(dirname "$cxx")" && pwd -W)/$(basename "$cxx") ;; esac ;; esac
         cxx_flags=(-DCMAKE_CXX_COMPILER="$cxx")
         cxx_bin=$cxx
         cxx_stdlib=$stdlib

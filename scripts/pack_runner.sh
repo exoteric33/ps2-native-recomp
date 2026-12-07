@@ -6,6 +6,10 @@
 # Used by the app's "Make one file" button; by hand:  bash scripts/pack_runner.sh <name>
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Git Bash turns a /c/dir path into C:/dir for a Windows program (cmake, ninja, clang, python), but not when the path holds an
+# apostrophe ("D:\Sam's Games"): the program then gets /c/dir and cannot find it. So such a path is handed over as C:/dir from the
+# start.
+case "$ROOT" in *"'"*) case "$(uname -s)" in MINGW*|MSYS*) ROOT=$(cd "$ROOT" && pwd -W) ;; esac ;; esac
 here="$ROOT/scripts"
 [ $# -eq 1 ] || { echo "usage: pack_runner.sh <game name>" >&2; exit 2; }
 name="$1"

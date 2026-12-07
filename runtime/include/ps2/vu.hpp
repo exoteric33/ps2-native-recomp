@@ -174,16 +174,35 @@ inline void clip(Vu0Regs &v, unsigned fs, unsigned ft) {
     v.clip = ((v.clip << 6) | flags) & 0xFFFFFFu;
 }
 
-inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
-    const fp::Result r = fp::div(s, t);
-    v.q = r.value;
-    v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
+// VU status register Q-unit bits: bit 4 = I (invalid: 0/0, sqrt/rsqrt of negative),
+// bit 5 = D (divide by zero: non-zero / 0), and bits 10/11 = sticky IS/DS (flag << 6).
+// Every DIV/SQRT/RSQRT clears I and D, sets any new exception bit, and ORs it into IS/DS.
+inline void div_status(Vu0Regs &v, std::uint32_t flag) {
+    v.status = (v.status & ~0x30u) | flag | (flag << 6);
 }
-inline void sqrt(Vu0Regs &v, std::uint32_t t) { v.q = fp::sqrt(t); }
-inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
-    const fp::Result r = fp::rsqrt(s, t);
+inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+    const std::uint32_t a = fp::flush(s), b = fp::flush(t);
+    const fp::Result r = fp::div(a, b);
     v.q = r.value;
-    v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
+    const std::uint32_t flag = !(b & fp::kAbs) ? ((a & fp::kAbs) ? 0x20u : 0x10u) : 0u;
+    div_status(v, flag);
+}
+inline void sqrt(Vu0Regs &v, std::uint32_t t) {
+    const std::uint32_t b = fp::flush(t);
+    v.q = fp::sqrt(b);
+    // Negative non-zero operand sets I/IS (e.g., Ratchet: Deadlocked tests STATUS.I
+    // via CFC2 vi16 after VSQRT to detect degenerate light-aligned capsule shadows).
+    const std::uint32_t flag = ((b & fp::kSign) && (b & fp::kAbs)) ? 0x10u : 0u;
+    div_status(v, flag);
+}
+inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+    const std::uint32_t a = fp::flush(s), b = fp::flush(t);
+    const fp::Result r = fp::rsqrt(a, b);
+    v.q = r.value;
+    std::uint32_t flag = 0u;
+    if (!(b & fp::kAbs)) flag = (a & fp::kAbs) ? 0x20u : 0x10u;
+    else if (b & fp::kSign) flag = 0x10u;
+    div_status(v, flag);
 }
 
 inline void mfir(Vu0Regs &v, unsigned dest, unsigned ft, unsigned is) {

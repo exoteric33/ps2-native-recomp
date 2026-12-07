@@ -12,7 +12,13 @@ namespace ps2 {
 
 using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
 
+#ifdef __OPTIMIZE__
 inline constexpr std::uint32_t kMaxDepth = 192;
+#else
+// Unoptimized (-O0) ee-live quick builds do not reuse stack slots across blocks,
+// so large units can use tens of KiB per frame; cap call depth to avoid stack overflow.
+inline constexpr std::uint32_t kMaxDepth = 16;
+#endif
 
 struct UnitInfo {
     std::uint32_t base;

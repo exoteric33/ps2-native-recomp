@@ -130,6 +130,7 @@ struct State {
     std::vector<std::string> quick_flags; // for the first translation of a window, which the game waits for: fast to compile, slower code
     bool two_step = false;                // quick_flags differ from flags: such a library is followed by one made with flags, in the background
     std::set<std::string> fast;           // window images whose whole library is a quick one, still to be made again (marker files)
+    std::set<std::string> reused_upgrades;  // rank-0 source modules already queued for a background -O1 upgrade on reuse
     std::atomic<int> priority_work{0};    // stops and background builds the game may wait for: the builds that only improve code hold back meanwhile
     std::size_t jobs = 4;                 // compiler processes at a time for a background build
     std::size_t jobs_now = 4;             // for a build the game waits for: every processor thread there is
@@ -1153,7 +1154,8 @@ bool has_entry(const ps2::ModuleInfo &m, std::uint32_t pc) {
 
 // A miss at pc: when a module translated earlier (this run, or a library of the cache) has pc and its code there is word for word what memory
 // holds, a view of it serves pc and the game goes on with no translation. `where` names the image for the log line.
-bool reuse_for_miss(std::uint32_t pc, const std::string &where) {
+// If `reused_rank` / `reused_source` are non-null, writes the rank (0 = quick -O0, 1 = optimized -O1) and source module name.
+bool reuse_for_miss(std::uint32_t pc, const std::string &where, int *reused_rank = nullptr, std::string *reused_source = nullptr) {
     if (!g->reuse || pc & 3u || g->views.size() >= kMaxViews) return false;
     const auto began = Clock::now();
     std::size_t tried = 0;
@@ -1170,6 +1172,8 @@ bool reuse_for_miss(std::uint32_t pc, const std::string &where) {
         if (plan.switches) std::snprintf(switches, sizeof switches, ", %zu of its %zu switches bounded by their code", plan.bounded, plan.switches);
         const std::string source = c.module->name;
         if (!add_view(*c.module, c.rank, std::move(plan), source) || !ps2::has_code(pc)) return false;
+        if (reused_rank) *reused_rank = c.rank;
+        if (reused_source) *reused_source = source;
         say("no translated code at 0x%08X (%s): the code there is word for word what %s was translated from, its translation is used again (%zu of its %zu entries, %zu words checked%s, %.1f ms): the game goes on", pc, where.c_str(), source.c_str(), entries, of, words,
             switches, lb::seconds_since(began) * 1e3);
         return true;
@@ -1327,12 +1331,11 @@ void enqueue(const std::shared_ptr<BgJob> &job) {
     {
         std::lock_guard lock(g->mutex);
         // A build the game may wait for goes in front of the ones that only improve code.
-        if (job->upgrade) g->queue.push_back(job);
-        else {
-            auto at = g->queue.begin();
-            while (at != g->queue.end() && !(*at)->upgrade) ++at;
-            g->queue.insert(at, job);
-        }
+        // Among upgrades, newest goes first (LIFO) so the currently active level overlay
+        // upgrades to -O1 immediately instead of waiting behind old boot/menu overlays.
+        auto at = g->queue.begin();
+        while (at != g->queue.end() && !(*at)->upgrade) ++at;
+        g->queue.insert(at, job);
         if (!g->worker_started) {
             g->worker_started = true;
             std::thread(worker_main).detach();
@@ -1877,8 +1880,9 @@ std::vector<std::uint32_t> pointers_into(std::uint32_t base, std::uint32_t size)
     found.erase(std::remove_if(found.begin(), found.end(), [&](std::uint32_t target) {
         std::uint32_t word;
         std::memcpy(&word, g_ram + target, 4);
-        return word == 0 || ps2::has_code(target);
+        return word == 0;
     }), found.end());
+    ps2::filter_served_addrs(found, base, size, false);
     return found;
 }
 
@@ -1930,7 +1934,7 @@ std::vector<std::uint32_t> served_calls(const std::vector<std::uint8_t> &image, 
     }
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-    targets.erase(std::remove_if(targets.begin(), targets.end(), [](std::uint32_t t) { return !ps2::has_code(t); }), targets.end());
+    ps2::filter_served_addrs(targets, base, static_cast<std::uint32_t>(image.size()), true);
     return targets;
 }
 
@@ -2060,7 +2064,24 @@ bool translate_missing(std::uint32_t pc) {
 
     // The same code as an image translated before, under another name (the game changed data in the window, or loaded the same file over
     // other leftovers): its translation serves again, nothing is translated.
-    if (reuse_for_miss(pc, std::string(region ? "program code at 0x" : flat ? "loaded code at 0x" : "window 0x") + lb::hex(base, 8) + ", image " + name)) return true;
+    // If the reused module is still an unoptimized quick (-O0, rank 0) library loaded from an earlier session whose background upgrade
+    // never finished, queue one background -O1 upgrade per source module so the game does not stay permanently stuck on -O0 code.
+    int reused_rank = 1;
+    std::string reused_source;
+    if (reuse_for_miss(pc, std::string(region ? "program code at 0x" : flat ? "loaded code at 0x" : "window 0x") + lb::hex(base, 8) + ", image " + name, &reused_rank, &reused_source)) {
+        if (reused_rank == 0 && g->two_step && g->background && !region && g->reused_upgrades.insert(reused_source).second) {
+            recomp::LiveRequest up;
+            up.base = base;
+            up.image = image;
+            up.name = name;
+            up.entries.push_back(pc);
+            std::size_t sc = 0, ke = 0;
+            add_window_entries(up, sc, ke);
+            g->fast.insert(name);
+            queue_upgrade(base, name, std::move(image), false, pointers_into(base, size), std::move(up.entries), {}, false);
+        }
+        return true;
+    }
 
     // The window settled a while ago and its translation is under way in the background: wait for the rest of it.
     if (!region && !flat && use_background(pc, base, name)) {
@@ -2088,7 +2109,10 @@ bool translate_missing(std::uint32_t pc) {
     request.image = image;
     request.name = name;
     request.focused = region || whole_done || partly || force_focus;
-    request.sparse_checks = flat;
+    // Use dense checks (checks_for_window) for flat loaded-code regions so reuse_for_miss()
+    // / plan_view() can strip mutated heap/data entries in ~45 ms and reuse all unchanged
+    // functions (>16 insns) instead of re-translating the 4 MiB overlay on every miss.
+    request.sparse_checks = false;
     if (region) limit_to_new_code(request, {pc});
     if (partly) request.served = served_calls(request.image, base);
     const auto pointers_began = Clock::now();
@@ -2146,7 +2170,10 @@ bool translate_missing(std::uint32_t pc) {
         write_marker(name, quick);
     }
     if (!flat) remember(name, base, image, {pc}, region);   // a loaded program is not an overlay of the build: eerecomp checks those word for word
-    if (quick) queue_upgrade(base, name, std::move(image), flat, std::move(request.candidates), std::move(request.entries), std::move(built.generated.accepted), request.focused);
+    if (quick) {
+        g->reused_upgrades.insert(name);
+        queue_upgrade(base, name, std::move(image), false, std::move(request.candidates), std::move(request.entries), std::move(built.generated.accepted), request.focused);
+    }
     return true;
 }
 

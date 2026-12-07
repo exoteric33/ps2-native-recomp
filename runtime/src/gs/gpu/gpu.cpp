@@ -1048,14 +1048,16 @@ bool reads_own_word(const std::uint32_t *rec, const std::uint32_t *setup) {
 }
 
 // The rectangle of texels (u0..u1, v0..v1, inclusive) that a sprite or triangle can read, with spare texels on each side for the filter
-// (and float rounding for triangles). Whole texture when it cannot be said: lines/points, region repeat, mixed/zero Q, or non-finite/huge coords.
+// (and float rounding for triangles). Whole texture when it cannot be said: lines/points, region repeat, mixed/zero Q, non-finite/huge coords,
+// or upscaled triangles (at g_scale > 1, clamped sub-pixel samples on upright rectangle halves can evaluate slightly outside the triangle's
+// three corners, which on a minified large texture can exceed the fixed 2-texel margin).
 bool read_rect(const std::uint32_t *rec, const std::uint32_t *setup, int &u0, int &v0, int &u1, int &v1) {
-    const std::uint32_t kind = rec[1] & kKindMask;
-    if (kind == 0u) return triangle_read_rect(rec, setup, u0, v0, u1, v1);
     const int tw = std::max(1 << (setup[15] & 0xFFu), static_cast<int>(setup[18] >> 16) + 1), th = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1);
     u0 = v0 = 0;
     u1 = tw - 1;
     v1 = th - 1;
+    const std::uint32_t kind = rec[1] & kKindMask;
+    if (kind == 0u) return g_scale == 1u && triangle_read_rect(rec, setup, u0, v0, u1, v1);
     if (kind != 1u || !(setup[0] & 16u)) return false;
     // Wrap mode 3 (region repeat) reads (u & MINU) | MAXU, which need not lie between the corners of the sprite: no rectangle (repeat_range works out its words instead).
     if (region_repeat(setup)) return false;

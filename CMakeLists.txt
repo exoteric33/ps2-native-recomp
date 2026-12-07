@@ -801,7 +801,7 @@ if(PS2_GENERATED)
         else()
             target_link_libraries(ps2run PRIVATE SDL2::SDL2)
             if(WIN32)
-                add_custom_command(TARGET ps2run POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:ps2run> VERBATIM)
+                list(APPEND PS2_DLL_COPIES COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:ps2run>)
             endif()
         endif()
         if(WIN32)
@@ -809,9 +809,16 @@ if(PS2_GENERATED)
             # FXC otherwise. Not shipped with the source: each PC downloads it.
             foreach(dxc_dll dxcompiler.dll dxil.dll)
                 if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/dxc/${dxc_dll}")
-                    add_custom_command(TARGET ps2run POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/third_party/dxc/${dxc_dll}" $<TARGET_FILE_DIR:ps2run> VERBATIM)
+                    list(APPEND PS2_DLL_COPIES COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/third_party/dxc/${dxc_dll}" $<TARGET_FILE_DIR:ps2run>)
                 endif()
             endforeach()
+            # The DLLs go next to ps2run.exe from a target of their own, not from a POST_BUILD step of ps2run: CMake joins post-build
+            # commands into the link command as a nested cmd.exe /C "..." line, and a folder name with & ( or ) in it breaks that
+            # nesting (the unquoted part reaches cmd.exe). A target of its own is one plain command line.
+            if(PS2_DLL_COPIES)
+                add_custom_target(ps2run_dlls ALL ${PS2_DLL_COPIES} VERBATIM)
+                add_dependencies(ps2run ps2run_dlls)
+            endif()
             # A window (GUI) program, so a double-click or a shortcut opens no console window (-mwindows; SDL2_NO_MWINDOWS above
             # keeps SDL's own package from adding it). The entry point still reaches main() in host/main.cpp, which gives stdout
             # and stderr back: a pipe or file of the parent as it is, else the console of the parent, else NUL.

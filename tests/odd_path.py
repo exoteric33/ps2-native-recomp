@@ -37,16 +37,22 @@ def main():
     if not os.path.isfile(os.path.join(tools, "mingit", "usr", "bin", "bash.exe")):
         print("odd path: skipped (run scripts\\portable.ps1 first)")
         return 0
-    # the app's PATH: only the portable tools and Windows (tools\portable\env.ps1)
+    # the app's PATH: only the portable tools and Windows (tools\portable\env.ps1). The tools are reached through a junction inside the
+    # odd folder, as in the app, where they live in the app's folder: so the compiler's path holds the apostrophe too.
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-    path = ";".join(os.path.join(tools, p) for p in
-                    ["llvm-mingw\\bin", "cmake\\bin", "ninja", "python", "mingit\\cmd", "mingit\\usr\\bin", "busybox"]) + ";" + os.path.join(sysroot, "System32")
     env = {k: v for k, v in os.environ.items() if k in ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
-    env["PATH"] = path
-    bash = os.path.join(tools, "mingit", "usr", "bin", "bash.exe")
 
     base = tempfile.mkdtemp(prefix="oddpath-")
     root = os.path.join(base, ODD, "PS2Native")
+    link = os.path.join(root, "tools", "portable")
+    os.makedirs(os.path.join(root, "tools"))
+    if subprocess.run(["cmd", "/c", "mklink", "/J", link, tools], capture_output=True).returncode != 0:
+        shutil.rmtree(base, ignore_errors=True)
+        print("odd path: skipped (cannot make a junction)")
+        return 0
+    env["PATH"] = ";".join(os.path.join(link, p) for p in
+                           ["llvm-mingw\\bin", "cmake\\bin", "ninja", "python", "mingit\\cmd", "mingit\\usr\\bin", "busybox"]) + ";" + os.path.join(sysroot, "System32")
+    bash = os.path.join(link, "mingit", "usr", "bin", "bash.exe")
     try:
         os.makedirs(os.path.join(root, "scripts"))
         os.makedirs(os.path.join(root, "src"))
@@ -102,6 +108,10 @@ def main():
         check("compiler path for CMake is a Windows path", out.get("CXX", "").startswith("-DCMAKE_CXX_COMPILER=") and out.get("CXX", "")[len("-DCMAKE_CXX_COMPILER="):][1:3] == ":/", repr(out.get("CXX")))
         check("CMake built a program with a custom command", "odd.exe" in out.get("BUILT", ""), (r.stderr or "")[-300:])
     finally:
+        try:
+            os.rmdir(link)  # a junction: removes the link, not the tools
+        except OSError:
+            pass
         shutil.rmtree(base, ignore_errors=True)
     print("odd path: %d failed" % failed)
     return 1 if failed else 0

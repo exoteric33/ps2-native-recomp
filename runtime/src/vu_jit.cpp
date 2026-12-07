@@ -915,20 +915,62 @@ private:
         c_.store8(kOffQPending);
     }
 
-    void divide_status(std::uint32_t divisor) {
+    // Updates STATUS.I/D (bits 4/5) and sticky IS/DS (bits 10/11) for Q-unit ops,
+    // matching vu::div / vu::sqrt / vu::rsqrt in vu.hpp.
+    void write_q_status(auto emit_flag) {
         c_.get(kR);
         c_.get(kR);
         c_.load(kOffStatus);
         c_.i32c(~0x30u);
         c_.op(kOpAnd);
-        c_.i32c(0);
-        c_.i32c(0x20u);
-        c_.get(divisor);
-        c_.i32c(0x7F800000u);
-        c_.op(kOpAnd);
-        c_.op(kOpSelect);
+        emit_flag();
         c_.op(kOpOr);
         c_.store(kOffStatus);
+    }
+
+    void divide_status(std::uint32_t numerator, std::uint32_t divisor, bool check_neg) {
+        write_q_status([&] {
+            // When divisor is non-zero (exp != 0): check_neg ? (sign ? I|IS : 0) : 0.
+            if (check_neg) {
+                c_.i32c(0x410u);
+                c_.i32c(0);
+                c_.get(divisor);
+                c_.i32c(0x80000000u);
+                c_.op(kOpAnd);
+                c_.op(kOpSelect);
+            } else {
+                c_.i32c(0);
+            }
+            // When divisor is zero (exp == 0): (numerator exp != 0) ? D|DS : I|IS.
+            c_.i32c(0x820u);
+            c_.i32c(0x410u);
+            c_.get(numerator);
+            c_.i32c(0x7F800000u);
+            c_.op(kOpAnd);
+            c_.op(kOpSelect);
+            // Pick based on divisor exponent != 0.
+            c_.get(divisor);
+            c_.i32c(0x7F800000u);
+            c_.op(kOpAnd);
+            c_.op(kOpSelect);
+        });
+    }
+
+    void sqrt_status(std::uint32_t operand) {
+        write_q_status([&] {
+            // Negative non-zero operand (sign bit set and exponent != 0) sets I|IS.
+            c_.i32c(0x410u);
+            c_.i32c(0);
+            c_.get(operand);
+            c_.i32c(0x80000000u);
+            c_.op(kOpAnd);
+            c_.op(kOpSelect);
+            c_.i32c(0);
+            c_.get(operand);
+            c_.i32c(0x7F800000u);
+            c_.op(kOpAnd);
+            c_.op(kOpSelect);
+        });
     }
 
     void clip_value(const Up &u);
@@ -1331,10 +1373,11 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                     c_.op(kOpSelect);
                 },
                 7);
-            divide_status(kTmp2);
+            divide_status(kTmp, kTmp2, false);
             break;
         case 0x39:
             mem_lane(ft, ftf);
+            c_.tee(kTmp);
             c_.i32c(0x7FFFFFFFu);
             c_.op(kOpAnd);
             c_.set(kTmp2);
@@ -1345,11 +1388,15 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                     from_double();
                 },
                 7);
+            sqrt_status(kTmp);
             break;
         case 0x3A:
             mem_lane(fs, fsf);
             c_.set(kTmp);
             mem_lane(ft, ftf);
+            c_.set(kTmp2);
+            divide_status(kTmp, kTmp2, true);
+            c_.get(kTmp2);
             c_.i32c(0x7FFFFFFFu);
             c_.op(kOpAnd);
             c_.set(kTmp2);
@@ -1371,7 +1418,6 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                     c_.op(kOpSelect);
                 },
                 13);
-            divide_status(kTmp2);
             break;
         case 0x3B: flush_q(); break;
         case 0x3C: set_vi(it, [&] { mem_lane(fs, fsf); }); break;

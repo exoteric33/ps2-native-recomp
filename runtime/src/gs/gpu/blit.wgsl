@@ -31,12 +31,6 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
     return o;
 }
 
-fn texel(base: u32, x: i32, y: i32) -> vec4<f32> {
-    let cx = u32(clamp(x, 0, i32(blit.width) - 1));
-    let cy = u32(clamp(y, 0, i32(blit.height) - 1));
-    return unpack4x8unorm(pixels[base + cy * blit.width + cx]);
-}
-
 // Three ways to enlarge the picture to the window (bit 2 below). Sharp (the default of bit 1 = 0): every PS2 pixel stays a hard square and only
 // its border blends, the way an emulator shows it. Soft (bit 1): a plain smooth blend between neighbouring pixels everywhere,
 // which is closest to what a TV did to the picture. Sharp (bit 2): see sharp_scene.
@@ -56,8 +50,15 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    let top = mix(texel(base, x, y), texel(base, x + 1, y), f.x);
-    let bottom = mix(texel(base, x, y + 1), texel(base, x + 1, y + 1), f.x);
+    // Precompute the two clamped columns and two clamped row bases once instead of repeating them per tap.
+    let max_x = i32(blit.width) - 1;
+    let max_y = i32(blit.height) - 1;
+    let x0 = u32(clamp(x, 0, max_x));
+    let x1 = u32(clamp(x + 1, 0, max_x));
+    let r0 = base + u32(clamp(y, 0, max_y)) * blit.width;
+    let r1 = base + u32(clamp(y + 1, 0, max_y)) * blit.width;
+    let top = mix(unpack4x8unorm(pixels[r0 + x0]), unpack4x8unorm(pixels[r0 + x1]), f.x);
+    let bottom = mix(unpack4x8unorm(pixels[r1 + x0]), unpack4x8unorm(pixels[r1 + x1]), f.x);
     return mix(top, bottom, f.y);
 }
 
@@ -104,22 +105,55 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    let t00 = scene_texel(x + -1, y + -1);
-    let t01 = scene_texel(x + 0, y + -1);
-    let t02 = scene_texel(x + 1, y + -1);
-    let t03 = scene_texel(x + 2, y + -1);
-    let t10 = scene_texel(x + -1, y + 0);
-    let t11 = scene_texel(x + 0, y + 0);
-    let t12 = scene_texel(x + 1, y + 0);
-    let t13 = scene_texel(x + 2, y + 0);
-    let t20 = scene_texel(x + -1, y + 1);
-    let t21 = scene_texel(x + 0, y + 1);
-    let t22 = scene_texel(x + 1, y + 1);
-    let t23 = scene_texel(x + 2, y + 1);
-    let t30 = scene_texel(x + -1, y + 2);
-    let t31 = scene_texel(x + 0, y + 2);
-    let t32 = scene_texel(x + 1, y + 2);
-    let t33 = scene_texel(x + 2, y + 2);
+    // Precompute the 4 clamped X indices and 4 clamped Y row bases once instead of 16 times, and hoist the
+    // interlace blend branch out of the 16 reads so non-interlaced frames skip 16 uniform branches and
+    // interlaced frames coalesce reads per field buffer.
+    let max_x = i32(blit.width) - 1;
+    let max_y = i32(blit.height) - 1;
+    let x0 = u32(clamp(x - 1, 0, max_x));
+    let x1 = u32(clamp(x, 0, max_x));
+    let x2 = u32(clamp(x + 1, 0, max_x));
+    let x3 = u32(clamp(x + 2, 0, max_x));
+    let y0 = u32(clamp(y - 1, 0, max_y)) * blit.width;
+    let y1 = u32(clamp(y, 0, max_y)) * blit.width;
+    let y2 = u32(clamp(y + 1, 0, max_y)) * blit.width;
+    let y3 = u32(clamp(y + 2, 0, max_y)) * blit.width;
+    let cur = blit.current;
+    var t00 = unpack4x8unorm(pixels[cur + y0 + x0]).rgb;
+    var t01 = unpack4x8unorm(pixels[cur + y0 + x1]).rgb;
+    var t02 = unpack4x8unorm(pixels[cur + y0 + x2]).rgb;
+    var t03 = unpack4x8unorm(pixels[cur + y0 + x3]).rgb;
+    var t10 = unpack4x8unorm(pixels[cur + y1 + x0]).rgb;
+    var t11 = unpack4x8unorm(pixels[cur + y1 + x1]).rgb;
+    var t12 = unpack4x8unorm(pixels[cur + y1 + x2]).rgb;
+    var t13 = unpack4x8unorm(pixels[cur + y1 + x3]).rgb;
+    var t20 = unpack4x8unorm(pixels[cur + y2 + x0]).rgb;
+    var t21 = unpack4x8unorm(pixels[cur + y2 + x1]).rgb;
+    var t22 = unpack4x8unorm(pixels[cur + y2 + x2]).rgb;
+    var t23 = unpack4x8unorm(pixels[cur + y2 + x3]).rgb;
+    var t30 = unpack4x8unorm(pixels[cur + y3 + x0]).rgb;
+    var t31 = unpack4x8unorm(pixels[cur + y3 + x1]).rgb;
+    var t32 = unpack4x8unorm(pixels[cur + y3 + x2]).rgb;
+    var t33 = unpack4x8unorm(pixels[cur + y3 + x3]).rgb;
+    if (blit.blend != 0u) {
+        let prev = blit.previous;
+        t00 = (t00 + unpack4x8unorm(pixels[prev + y0 + x0]).rgb) * 0.5;
+        t01 = (t01 + unpack4x8unorm(pixels[prev + y0 + x1]).rgb) * 0.5;
+        t02 = (t02 + unpack4x8unorm(pixels[prev + y0 + x2]).rgb) * 0.5;
+        t03 = (t03 + unpack4x8unorm(pixels[prev + y0 + x3]).rgb) * 0.5;
+        t10 = (t10 + unpack4x8unorm(pixels[prev + y1 + x0]).rgb) * 0.5;
+        t11 = (t11 + unpack4x8unorm(pixels[prev + y1 + x1]).rgb) * 0.5;
+        t12 = (t12 + unpack4x8unorm(pixels[prev + y1 + x2]).rgb) * 0.5;
+        t13 = (t13 + unpack4x8unorm(pixels[prev + y1 + x3]).rgb) * 0.5;
+        t20 = (t20 + unpack4x8unorm(pixels[prev + y2 + x0]).rgb) * 0.5;
+        t21 = (t21 + unpack4x8unorm(pixels[prev + y2 + x1]).rgb) * 0.5;
+        t22 = (t22 + unpack4x8unorm(pixels[prev + y2 + x2]).rgb) * 0.5;
+        t23 = (t23 + unpack4x8unorm(pixels[prev + y2 + x3]).rgb) * 0.5;
+        t30 = (t30 + unpack4x8unorm(pixels[prev + y3 + x0]).rgb) * 0.5;
+        t31 = (t31 + unpack4x8unorm(pixels[prev + y3 + x1]).rgb) * 0.5;
+        t32 = (t32 + unpack4x8unorm(pixels[prev + y3 + x2]).rgb) * 0.5;
+        t33 = (t33 + unpack4x8unorm(pixels[prev + y3 + x3]).rgb) * 0.5;
+    }
     // one screen pixel in source pixels (at most one source pixel, so the neighbours stay inside the 4x4 block)
     let d = clamp(size / vec2<f32>(f32(blit.out_width), f32(blit.out_height)), vec2<f32>(0.0), vec2<f32>(0.99));
     let cx = catmull_rom(f.x);
@@ -131,8 +165,13 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let wyn = linear_weights(f.y - d.y);
     let wys = linear_weights(f.y + d.y);
     let c = row4(t00, t01, t02, t03, cx) * cy.x + row4(t10, t11, t12, t13, cx) * cy.y + row4(t20, t21, t22, t23, cx) * cy.z + row4(t30, t31, t32, t33, cx) * cy.w;
-    let n = row4(t00, t01, t02, t03, lx) * wyn.x + row4(t10, t11, t12, t13, lx) * wyn.y + row4(t20, t21, t22, t23, lx) * wyn.z + row4(t30, t31, t32, t33, lx) * wyn.w;
-    let s = row4(t00, t01, t02, t03, lx) * wys.x + row4(t10, t11, t12, t13, lx) * wys.y + row4(t20, t21, t22, t23, lx) * wys.z + row4(t30, t31, t32, t33, lx) * wys.w;
+    // Share the four horizontal linear blends between the north and south neighbours (identical arithmetic, half the row4s).
+    let r0_lx = row4(t00, t01, t02, t03, lx);
+    let r1_lx = row4(t10, t11, t12, t13, lx);
+    let r2_lx = row4(t20, t21, t22, t23, lx);
+    let r3_lx = row4(t30, t31, t32, t33, lx);
+    let n = r0_lx * wyn.x + r1_lx * wyn.y + r2_lx * wyn.z + r3_lx * wyn.w;
+    let s = r0_lx * wys.x + r1_lx * wys.y + r2_lx * wys.z + r3_lx * wys.w;
     let w = row4(t00, t01, t02, t03, wxm) * ly.x + row4(t10, t11, t12, t13, wxm) * ly.y + row4(t20, t21, t22, t23, wxm) * ly.z + row4(t30, t31, t32, t33, wxm) * ly.w;
     let e = row4(t00, t01, t02, t03, wxp) * ly.x + row4(t10, t11, t12, t13, wxp) * ly.y + row4(t20, t21, t22, t23, wxp) * ly.z + row4(t30, t31, t32, t33, wxp) * ly.w;
     let mn = min(min(min(n, s), min(w, e)), c);
@@ -161,24 +200,40 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
 
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
 
-// The colour of one source pixel (no blending between pixels): the cheap read the edge test uses.
-fn scene_texel(x: i32, y: i32) -> vec3<f32> {
-    var c = texel(blit.current, x, y).rgb;
-    if (blit.blend != 0u) { c = (c + texel(blit.previous, x, y).rgb) * 0.5; }
-    return c;
-}
-
 fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
     // Fast approximate edge AA, evaluated in image space. Flat regions return
     // unchanged, while edge direction controls subpixel reconstruction.
     // The edge test reads the five source pixels around this one (one read each, instead of a smooth
     // blend per neighbour): most of the picture is flat and stops here, so this is what the picture costs.
     let c = vec2<i32>(floor(uv * vec2<f32>(f32(blit.width), f32(blit.height))));
-    let nw = luma(scene_texel(c.x - 1, c.y - 1));
-    let ne = luma(scene_texel(c.x + 1, c.y - 1));
-    let sw = luma(scene_texel(c.x - 1, c.y + 1));
-    let se = luma(scene_texel(c.x + 1, c.y + 1));
-    let m = luma(scene_texel(c.x, c.y));
+    // Precompute the 3 clamped columns and 3 clamped row bases once, and hoist blit.blend out of the 5 reads.
+    let max_x = i32(blit.width) - 1;
+    let max_y = i32(blit.height) - 1;
+    let xm = u32(clamp(c.x - 1, 0, max_x));
+    let x0 = u32(clamp(c.x, 0, max_x));
+    let xp = u32(clamp(c.x + 1, 0, max_x));
+    let ym = u32(clamp(c.y - 1, 0, max_y)) * blit.width;
+    let y0 = u32(clamp(c.y, 0, max_y)) * blit.width;
+    let yp = u32(clamp(c.y + 1, 0, max_y)) * blit.width;
+    let cur = blit.current;
+    var cnw = unpack4x8unorm(pixels[cur + ym + xm]).rgb;
+    var cne = unpack4x8unorm(pixels[cur + ym + xp]).rgb;
+    var csw = unpack4x8unorm(pixels[cur + yp + xm]).rgb;
+    var cse = unpack4x8unorm(pixels[cur + yp + xp]).rgb;
+    var cm = unpack4x8unorm(pixels[cur + y0 + x0]).rgb;
+    if (blit.blend != 0u) {
+        let prev = blit.previous;
+        cnw = (cnw + unpack4x8unorm(pixels[prev + ym + xm]).rgb) * 0.5;
+        cne = (cne + unpack4x8unorm(pixels[prev + ym + xp]).rgb) * 0.5;
+        csw = (csw + unpack4x8unorm(pixels[prev + yp + xm]).rgb) * 0.5;
+        cse = (cse + unpack4x8unorm(pixels[prev + yp + xp]).rgb) * 0.5;
+        cm = (cm + unpack4x8unorm(pixels[prev + y0 + x0]).rgb) * 0.5;
+    }
+    let nw = luma(cnw);
+    let ne = luma(cne);
+    let sw = luma(csw);
+    let se = luma(cse);
+    let m = luma(cm);
     return edge_tail(uv, center, nw, ne, sw, se, m);
 }
 
@@ -214,8 +269,27 @@ fn smooth_at(p: vec2<f32>) -> vec3<f32> {
     let f = p - origin;
     let x = i32(origin.x);
     let y = i32(origin.y);
-    let top = mix(scene_texel(x, y), scene_texel(x + 1, y), f.x);
-    let bottom = mix(scene_texel(x, y + 1), scene_texel(x + 1, y + 1), f.x);
+    // Precompute the two clamped columns and two clamped row bases once, and hoist blit.blend out of the 4 reads.
+    let max_x = i32(blit.width) - 1;
+    let max_y = i32(blit.height) - 1;
+    let x0 = u32(clamp(x, 0, max_x));
+    let x1 = u32(clamp(x + 1, 0, max_x));
+    let y0 = u32(clamp(y, 0, max_y)) * blit.width;
+    let y1 = u32(clamp(y + 1, 0, max_y)) * blit.width;
+    let cur = blit.current;
+    var s00 = unpack4x8unorm(pixels[cur + y0 + x0]).rgb;
+    var s01 = unpack4x8unorm(pixels[cur + y0 + x1]).rgb;
+    var s10 = unpack4x8unorm(pixels[cur + y1 + x0]).rgb;
+    var s11 = unpack4x8unorm(pixels[cur + y1 + x1]).rgb;
+    if (blit.blend != 0u) {
+        let prev = blit.previous;
+        s00 = (s00 + unpack4x8unorm(pixels[prev + y0 + x0]).rgb) * 0.5;
+        s01 = (s01 + unpack4x8unorm(pixels[prev + y0 + x1]).rgb) * 0.5;
+        s10 = (s10 + unpack4x8unorm(pixels[prev + y1 + x0]).rgb) * 0.5;
+        s11 = (s11 + unpack4x8unorm(pixels[prev + y1 + x1]).rgb) * 0.5;
+    }
+    let top = mix(s00, s01, f.x);
+    let bottom = mix(s10, s11, f.x);
     return mix(top, bottom, f.y);
 }
 

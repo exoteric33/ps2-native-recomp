@@ -45,6 +45,17 @@ bool g_mfifo_waiting = false;
 constexpr std::uint32_t kHold = 0x10000u;
 std::uint32_t g_start_pending = 0;
 
+// Deferred to-VIF1 (ch1) transfer: on real PS2 hardware, VIF1 DMA + VU1 execution runs asynchronously
+// while the EE continues and may kick concurrent GIF PATH3 (ch2) transfers before calling sceGsSyncPath
+// or polling D1_CHCR / VIF1_STAT. Executing ch1 synchronously inside the CHCR write causes PATH1 to finish
+// before PATH3 even starts, inverting register-state ordering (e.g. PaRappa the Rapper 2 kicks VU1 to render
+// into the Z-buffer with XYOFFSET_1=0,0 while kicking PATH3 to set XYOFFSET_1=1728,1936 and draw the
+// background, then syncs with sceGsSyncPath and clears the Z-buffer expecting XYOFFSET_1=0,0).
+// Narrowed to polled ch1 transfers (D_STAT.CIM1 clear, no MFIFO/stall/MSKPATH3) so games that rely on
+// ch1 DMA completion interrupts (e.g. God of War II) keep identical interrupt timing.
+bool g_vif1_deferred = false;
+constexpr std::uint64_t kVif1DeferCycles = 16'000;
+
 // MFIFO: with D_CTRL.MFD set to 2 (VIF1) or 3 (GIF), fromSPR fills a ring buffer in main
 // memory (D_RBOR, D_RBSR) and the chosen drain channel runs a chain out of it, stalling
 // while its tag address has caught up with fromSPR's write address.
@@ -544,6 +555,42 @@ void run_chain(int ch) {
     finish(ch);
 }
 
+bool words_mask_path3(const std::uint8_t *p, std::uint32_t words) {
+    for (std::uint32_t i = 0; i < words; ++i) {
+        std::uint32_t w;
+        std::memcpy(&w, p + i * 4, 4);
+        if (((w >> 24) & 0x7Fu) == 0x06u && (w & 0x8000u)) return true;
+    }
+    return false;
+}
+
+// A ch1 transfer that starts with VIF1 MSKPATH3(1) intends to block concurrent PATH3 (ch2) traffic
+// immediately, so it must not be deferred past a subsequent ch2 start.
+bool vif1_starts_with_mskpath3(const Channel &c) {
+    if (chain_mode(c)) {
+        if (c.qwc) {
+            const std::uint32_t n = std::min<std::uint32_t>(c.qwc * 4, 16u);
+            return words_mask_path3(source(c.madr), n);
+        }
+        const std::uint8_t *tagp = source(c.tadr);
+        if ((c.chcr & 0x40u) && words_mask_path3(tagp + 8, 2)) return true;
+        std::uint64_t tag;
+        std::memcpy(&tag, tagp, 8);
+        const std::uint32_t qwc = static_cast<std::uint32_t>(tag) & 0xFFFFu;
+        const std::uint32_t id = static_cast<std::uint32_t>(tag >> 28) & 7u;
+        std::uint32_t data = c.tadr + 16;
+        if (id == 0 || id == 3 || id == 4) data = (static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u) | (static_cast<std::uint32_t>(tag >> 63) << 31);
+        if (qwc) {
+            const std::uint32_t n = std::min<std::uint32_t>(qwc * 4, 16u);
+            return words_mask_path3(source(data), n);
+        }
+        return false;
+    }
+    if (!c.qwc) return false;
+    const std::uint32_t n = std::min<std::uint32_t>(c.qwc * 4, 16u);
+    return words_mask_path3(source(c.madr), n);
+}
+
 void start(int ch) {
     Channel &c = g_ch[ch];
     c.paused = false;
@@ -561,6 +608,14 @@ void start(int ch) {
         else ipu::dma_started(ch);
         return;
     }
+    if (ch == 1 && (c.chcr & 1u) && !g_vif1_deferred && mfifo_channel() != 1
+        && (!(g_ctrl & 0xF0u) || stall_drain() != 1)
+        && !(hw::read32(0x1000E010u) & (1u << 17))  // do not delay games waiting on ch1 DMA completion IRQ (D_STAT.CIM1)
+        && !gif::path3_masked() && !vif1_starts_with_mskpath3(c)) {
+        g_vif1_deferred = true;
+        schedule(hw::kEventVif1Read, now() + kVif1DeferCycles, finish_vif1_read);
+        return;
+    }
     if (chain_mode(c) && ch == 8) run_from_spr_chain();
     else if (chain_mode(c)) run_chain(ch);
     else run_normal(ch);
@@ -568,7 +623,22 @@ void start(int ch) {
 
 }
 
+void flush_vif1() {
+    if (!g_vif1_deferred) return;
+    g_vif1_deferred = false;
+    if (scheduled_at(hw::kEventVif1Read) != UINT64_MAX)
+        schedule(hw::kEventVif1Read, UINT64_MAX, [] {});
+    Channel &c = g_ch[1];
+    if (!(c.chcr & 0x100u)) return;
+    if (chain_mode(c)) run_chain(1);
+    else run_normal(1);
+}
+
 void finish_vif1_read() {
+    if (g_vif1_deferred) {
+        flush_vif1();
+        return;
+    }
     if (!(g_ch[1].chcr & 0x100u)) return;
     if (vif_stalled(1)) pause(1, true);
     else finish(1);
@@ -681,6 +751,7 @@ void reset() {
     for (Channel &c : g_ch) c = Channel{};
     g_ctrl = g_pcr = g_sqwc = g_rbsr = g_rbor = g_stadr = g_enable = 0;
     g_start_pending = 0;
+    g_vif1_deferred = false;
     g_mfifo_waiting = false;
 }
 
@@ -694,11 +765,13 @@ void stats() {
 // D_PCR.CPC has its D_STAT.CIS bit set (so it is true for an empty selection).
 bool cpcond0() {
     const std::uint32_t cpc = g_pcr & 0x3FFu;
+    if (g_vif1_deferred && (cpc & (1u << 1))) flush_vif1();
     return (hw::read32(0x1000E010u) & cpc) == cpc;
 }
 
 // A write to D_ENABLEW (0x1000F590). Ending the hold (bit 16 back to 0) begins the channels that were started during it, lowest first.
 void enable_write(std::uint32_t v) {
+    if (g_vif1_deferred && (v & kHold)) flush_vif1();
     const bool was_held = g_enable & kHold;
     g_enable = v;
     if (!was_held || (v & kHold)) return;
@@ -723,6 +796,7 @@ std::uint32_t read(std::uint32_t a) {
     }
     for (int ch = 0; ch < 10; ++ch) {
         if (a < kBase[ch] || a >= kBase[ch] + 0x100u) continue;
+        if (ch == 1 && g_vif1_deferred) flush_vif1();
         const Channel &c = g_ch[ch];
         static const bool trace = std::getenv("PS2_TRACE_DMA") != nullptr;
         if (trace && ch == 4)
@@ -744,6 +818,7 @@ std::uint32_t read(std::uint32_t a) {
 void write(std::uint32_t a, std::uint32_t v) {
     switch (a) {
     case 0x1000E000u: {
+        if (g_vif1_deferred && ((g_ctrl ^ v) & 0xFCu)) flush_vif1();
         const std::uint32_t was = g_ctrl;
         g_ctrl = v;
         if ((was ^ v) & 0xF0u) [[unlikely]] stall_ctrl_changed(was);
@@ -762,6 +837,7 @@ void write(std::uint32_t a, std::uint32_t v) {
     for (int ch = 0; ch < 10; ++ch) {
         if (a < kBase[ch] || a >= kBase[ch] + 0x100u) continue;
         Channel &c = g_ch[ch];
+        if (ch == 1 && g_vif1_deferred && (a - kBase[ch] != 0x00u || (v & 0x100u))) flush_vif1();
         switch (a - kBase[ch]) {
         case 0x00: {
             const bool was = c.chcr & 0x100u;
@@ -777,8 +853,11 @@ void write(std::uint32_t a, std::uint32_t v) {
                 c.paused = false;
                 g_start_pending &= ~(1u << ch);
                 if (ch == mfifo_channel()) g_mfifo_waiting = false;
-                if (ch == 1 && scheduled_at(hw::kEventVif1Read) != UINT64_MAX)
-                    schedule(hw::kEventVif1Read, UINT64_MAX, [] {});
+                if (ch == 1) {
+                    g_vif1_deferred = false;
+                    if (scheduled_at(hw::kEventVif1Read) != UINT64_MAX)
+                        schedule(hw::kEventVif1Read, UINT64_MAX, [] {});
+                }
             }
             if (!was && (v & 0x100u)) {
                 if (g_enable & kHold) g_start_pending |= 1u << ch;
@@ -804,6 +883,8 @@ void write(std::uint32_t a, std::uint32_t v) {
 namespace ps2::dmac {
 
 void state(ps2::state::Stream &s) {
+    if (!s.loading() && g_vif1_deferred) flush_vif1();
+    if (s.loading()) g_vif1_deferred = false;
     s.tag("dmac");
     s.pod(g_ch);
     s.pod(g_ctrl);

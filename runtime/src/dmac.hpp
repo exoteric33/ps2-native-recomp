@@ -19,6 +19,8 @@ void enable_write(std::uint32_t v);
 std::uint32_t read(std::uint32_t a);
 void write(std::uint32_t a, std::uint32_t v);
 void finish_vif1_read();
+// Runs a deferred to-VIF1 (ch1) transfer immediately so any register poll, VIF1/VU1 access, or sync observes its completion.
+void flush_vif1();
 void resume(int ch);
 bool ipu_pull(std::uint8_t *qword);
 bool ipu_push(const std::uint8_t *qword);

@@ -146,6 +146,7 @@ void run_normal(int ch);
 // and a drain reading the scratchpad or a vector unit's memory is not held either. Nothing of this is in the save state: a waiting drain
 // is a running channel with quadwords left whose next read is at D_STADR, found again from its registers. PS2_DMA_STALL=0 turns it off
 // (the old way: the drain reads everything at once).
+// With STS = 0 (no source named) nothing but the program's own writes moves D_STADR: the game moves it itself, and the drain waits for that.
 const char *const kStallSourceName[4] = {"none", "SIF0", "fromSPR", "fromIPU"};
 const char *const kStallDrainName[4] = {"none", "VIF1", "GIF", "SIF1"};
 

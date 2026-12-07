@@ -372,6 +372,7 @@ void cdvd_state(ps2::state::Stream &s) {
     s.pod(g_cd.callback);
     s.pod(g_cd.error);
     s.vec(g_cd.sync_waiters);
+    if (s.loading()) g_cd.tray_check = 0;  // a state is made after the boot's first tray check
     if (s.version() >= 6) s.pod(g_st);
 }
 

@@ -224,6 +224,9 @@ if(NOT EMSCRIPTEN)
     # which graphics chips get the draw program without wgpu's run-time checks by default (no game, no graphics): ninja ps2trustedtest
     add_executable(ps2trustedtest EXCLUDE_FROM_ALL tests/trusted_shader.cpp)
     target_include_directories(ps2trustedtest PRIVATE runtime/src)
+    # triangle texel read bounds (runtime/src/gs/gpu/texel_bounds.hpp) against random UV and STQ triangles sampled like gs.wgsl: ninja ps2triangletexeltest
+    add_executable(ps2triangletexeltest EXCLUDE_FROM_ALL tests/triangle_texel_bounds.cpp)
+    target_include_directories(ps2triangletexeltest PRIVATE runtime/src)
     # the home folder shown as ~ in logs and reports (runtime/include/ps2/hide_home.hpp), no game and no runtime: ninja ps2hidehometest
     add_executable(ps2hidehometest EXCLUDE_FROM_ALL tests/hide_home.cpp)
     target_include_directories(ps2hidehometest PRIVATE runtime/include)

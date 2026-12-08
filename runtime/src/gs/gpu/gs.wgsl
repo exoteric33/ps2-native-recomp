@@ -1761,7 +1761,8 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let s = load_setup(prm(0u));
     let x = i & ((1u << s.tw) - 1u);
-    let y = i >> s.tw;
+    // prm(3u) is the starting texel row (0 for full/cached decodes; >= 0 for partial-row picture decodes).
+    let y = prm(3u) + (i >> s.tw);
     decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, x, y), 0u));
 }
 

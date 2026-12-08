@@ -129,7 +129,14 @@ void install_cdvdfsv() {
         }
         case 0x03: set_ee32(ret, 0x14); break;
         case 0x04: set_ee32(ret, 0); break;
-        case 0x05: set_ee32(ret, 1); set_ee32(ret + 4, 0); break;
+        // sceCdTrayReq(mode, &traychk): EE sends `mode` at args+0 (SCECdTrayCheck = 2) and receives {result, traychk}.
+        // Share cdvdman's tray_check flag so whichever side checks first after boot/reset observes 1 once, then 0.
+        case 0x05: {
+            const std::uint32_t traycnt = cd_tray_req(ee32(args));
+            set_ee32(ret, 1);
+            if (ret_size >= 8) set_ee32(ret + 4, traycnt);
+            break;
+        }
         case 0x0C: set_ee32(ret, cd_status()); break;
         case 0x16: set_ee32(ret, 1); break;
         case 0x22: set_ee32(ret, 1); break;
@@ -143,7 +150,6 @@ void install_cdvdfsv() {
             set_ee32(ret, 1);
             break;
         }
-        (void)args;
         return true;
     });
     sif::register_hle_server(0x80000595u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {

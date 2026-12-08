@@ -187,11 +187,8 @@ void install_cdvd() {
     def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = 0x14; });
     def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = 2; });
     def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) {
-        std::uint32_t traycnt = 0;
-        if (arg(c, 0) == 2) {  // SCECdTrayCheck
-            traycnt = g_cd.tray_check;
-            g_cd.tray_check = 0;
-        }
+        // Share the tray-check flag with cdvdfsv's EE S-command 5 via cd_tray_req().
+        const std::uint32_t traycnt = cd_tray_req(arg(c, 0));
         if (arg(c, 1)) write32(arg(c, 1), traycnt);
         c.r[2] = 1;
     });
@@ -350,6 +347,15 @@ std::uint32_t cd_status() {
     const auto method = sif::held_method(0x80000595u);
     const bool reading = g_cd.busy || method == 0x01 || method == 0x09 || method == 0x0D;
     return reading ? 0x06u : 0x0Au;  // SCECdStatRead / SCECdStatPause
+}
+
+std::uint32_t cd_tray_req(std::uint32_t mode) {
+    // Only SCECdTrayCheck (2) reads and clears the one-shot post-boot/reset tray-change counter;
+    // SCECdTrayOpen (0) and SCECdTrayClose (1) leave it untouched and report 0.
+    if (mode != 2) return 0;
+    const std::uint32_t traycnt = g_cd.tray_check;
+    g_cd.tray_check = 0;
+    return traycnt;
 }
 
 }

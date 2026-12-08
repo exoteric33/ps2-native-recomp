@@ -130,6 +130,7 @@ void install_sif();
 void install_cdvdfsv();
 void install_cdvd();
 std::uint32_t cd_status();
+std::uint32_t cd_tray_req(std::uint32_t mode);
 void install_io();
 void install_io_stubs();  // after every other install_*: see io.cpp
 

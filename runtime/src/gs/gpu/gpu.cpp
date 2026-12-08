@@ -2644,17 +2644,24 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
 }
 
 struct Decode {
-    std::uint32_t setup, offset, words;
+    // offset is the destination start in g_decoded for row v0; raster indexes with w[24] = offset - (v0 << tw).
+    std::uint32_t setup, offset, words, v0, v1;
+};
+struct SetupRowRange {
+    int v0 = 0, v1 = -1;
+    bool full = false;
 };
 std::vector<Decode> g_decodes;   // the decodes this batch dispatches
 std::vector<Decode> g_assigned;  // every decoded texture a setup of this batch reads, dispatched or kept, for setups that share it
 std::vector<double> g_setup_taps;  // per setup of the batch: pixels in the boxes of its shapes (plan_decodes, filled when first asked)
+std::vector<SetupRowRange> g_setup_rows;  // per setup of the batch: union of texel row bounds [v0, v1] from read_rect (filled lazily for picture decodes)
 
 void plan_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
     g_decodes.clear();
     g_assigned.clear();
     g_setup_taps.clear();
+    g_setup_rows.clear();
     const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     const auto ensure_setup_taps = [&] {
         if (g_setup_taps.empty()) {
@@ -2664,6 +2671,43 @@ void plan_decodes(std::uint32_t prims) {
                 if (rec[0] < setups)
                     g_setup_taps[rec[0]] += static_cast<double>((rec[3] & 0xFFFFu) - (rec[2] & 0xFFFFu) + 1) * static_cast<double>((rec[3] >> 16) - (rec[2] >> 16) + 1);
             }
+        }
+    };
+    const auto ensure_setup_rows = [&] {
+        if (g_setup_rows.empty()) {
+            g_setup_rows.assign(setups, SetupRowRange{});
+            for (std::uint32_t q = 0; q < prims; ++q) {
+                const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
+                const std::uint32_t si = rec[0];
+                if (si >= setups || g_setup_rows[si].full) continue;
+                const std::uint32_t *sw = b.setups.data() + si * kSetupWords;
+                if (!(sw[0] & 2u)) continue;
+                int u0, v0, u1, v1;
+                const int tex_h = 1 << (sw[15] >> 8);
+                if (!read_rect(rec, sw, u0, v0, u1, v1) || v0 < 0 || v1 >= tex_h || v0 > v1) {
+                    g_setup_rows[si].full = true;
+                    continue;
+                }
+                if (g_setup_rows[si].v1 < g_setup_rows[si].v0) {
+                    g_setup_rows[si].v0 = v0;
+                    g_setup_rows[si].v1 = v1;
+                } else {
+                    g_setup_rows[si].v0 = std::min(g_setup_rows[si].v0, v0);
+                    g_setup_rows[si].v1 = std::max(g_setup_rows[si].v1, v1);
+                }
+            }
+        }
+    };
+    const auto rows_of = [&](std::uint32_t idx, std::uint32_t th, std::uint32_t &out_v0, std::uint32_t &out_v1) {
+        ensure_setup_rows();
+        const std::uint32_t full_v1 = (1u << th) - 1u;
+        const SetupRowRange &rr = g_setup_rows[idx];
+        if (rr.full || rr.v1 < rr.v0) {
+            out_v0 = 0;
+            out_v1 = full_v1;
+        } else {
+            out_v0 = static_cast<std::uint32_t>(rr.v0);
+            out_v1 = static_cast<std::uint32_t>(rr.v1);
         }
     };
     if (g_tex_dump_enabled || g_tex_overrides_enabled) {
@@ -2702,13 +2746,27 @@ void plan_decodes(std::uint32_t prims) {
         const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
         // every set-up checks its own clamp or repeat region against the texture, also one that would share a decode (it reads past it otherwise)
         if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
+        const std::uint32_t full_v1 = (1u << th) - 1u;
+        const auto same_key = [&](const std::uint32_t *a, const std::uint32_t *c) {
+            bool same = (a[0] & 32768u) == (c[0] & 32768u);
+            for (int k : kKey) same = same && a[k] == c[k];
+            return same;
+        };
         bool shared = false;
         for (const Decode &d : g_assigned) {
             const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
-            bool same = (o[0] & 32768u) == (w[0] & 32768u);
-            for (int k : kKey) same = same && o[k] == w[k];
-            if (same) {
+            if (!same_key(o, w)) continue;
+            // Full decodes (cached or full-height pictures) cover every row; partial picture decodes
+            // can only be shared when they cover this setup's required row range [req_v0, req_v1].
+            if (d.v0 == 0 && d.v1 == full_v1) {
                 w[24] = d.offset;
+                shared = true;
+                break;
+            }
+            std::uint32_t req_v0 = 0, req_v1 = full_v1;
+            rows_of(i, th, req_v0, req_v1);
+            if (d.v0 <= req_v0 && req_v1 <= d.v1) {
+                w[24] = d.offset - (d.v0 << tw);
                 shared = true;
                 break;
             }
@@ -2719,10 +2777,10 @@ void plan_decodes(std::uint32_t prims) {
         // A texture whose shapes cover few pixels is read in place, as a small batch's are (the same texels either way): Silent Hill 2 draws
         // its 512 x 512 palette pages with a few pixels per set-up and many palettes, and decoded 6 to 8 million texels a frame for that.
         // The pixels are the shapes' boxes (more than they cover), four taps each when filtered, and decoding wins from an eighth of the texels on.
-        const auto worth = [&] {
+        const auto worth_words = [&](std::uint32_t decode_words) {
             ensure_setup_taps();
             const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0) * g_scale * g_scale;
-            return taps * 8.0 >= static_cast<double>(words);
+            return taps * 8.0 >= static_cast<double>(decode_words);
         };
         if (cache && tw <= 10 && th <= 10) {
             std::uint64_t ident;
@@ -2742,11 +2800,11 @@ void plan_decodes(std::uint32_t prims) {
                     found->used = g_serial;
                     found->batch = g_dec_batch;
                     w[24] = found->offset;
-                    g_assigned.push_back({i, found->offset, words});
+                    g_assigned.push_back({i, found->offset, words, 0, full_v1});
                     continue;
                 }
                 if (!big) continue;
-                if (!worth()) {
+                if (!worth_words(words)) {
                     ++g_dec_count.in_place;
                     continue;
                 }
@@ -2767,27 +2825,46 @@ void plan_decodes(std::uint32_t prims) {
                     ++g_dec_count.decoded;
                     g_dec_count.decoded_words += words;
                     w[24] = offset;
-                    g_decodes.push_back({i, offset, words});
-                    g_assigned.push_back({i, offset, words});
+                    g_decodes.push_back({i, offset, words, 0, full_v1});
+                    g_assigned.push_back({i, offset, words, 0, full_v1});
                     continue;
                 }
                 ++g_dec_count.refused;
             }
         }
         if (!big) continue;
-        // a picture (or no room): decoded for this submit only, after the kept part
-        if (!worth()) {
+        // a picture (or no room): decoded for this submit only, after the kept part.
+        // Shrink the decode to the texel rows [pv0, pv1] that this setup (and any later setup in this batch
+        // sharing the same texture key) actually reads via read_rect(), so partial-height render targets
+        // (e.g. 512x448 inside a 512x512 texture) do not decode untouched rows.
+        std::uint32_t pv0 = 0, pv1 = full_v1;
+        rows_of(i, th, pv0, pv1);
+        for (std::uint32_t j = i + 1; j < setups && (pv0 > 0 || pv1 < full_v1); ++j) {
+            const std::uint32_t *wj = b.setups.data() + j * kSetupWords;
+            if (!(wj[0] & 2u) || wj[24] != 0xFFFFFFFFu) continue;
+            const std::uint32_t jmu = (wj[7] >> 24) & 3u, jmv = (wj[7] >> 26) & 3u;
+            if (!inside(jmu, wj[18], tw) || !inside(jmv, wj[19], th)) continue;
+            if (!same_key(wj, w)) continue;
+            std::uint32_t jv0 = 0, jv1 = full_v1;
+            rows_of(j, th, jv0, jv1);
+            pv0 = std::min(pv0, jv0);
+            pv1 = std::max(pv1, jv1);
+        }
+        const std::uint32_t alloc_off = kCachedWords + g_decoded_used;
+        if (alloc_off < (pv0 << tw)) pv0 = 0;  // keep w[24] = alloc_off - (pv0 << tw) non-negative
+        const std::uint32_t pic_words = (pv1 - pv0 + 1u) << tw;
+        if (!worth_words(words)) {
             ++g_dec_count.in_place;
             continue;
         }
-        if (g_decoded_used + words > kDecodedWords) continue;
+        if (g_decoded_used + pic_words > kDecodedWords) continue;
         if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
         ++g_dec_count.pictures;
-        g_dec_count.picture_words += words;
-        w[24] = kCachedWords + g_decoded_used;
-        g_decodes.push_back({i, w[24], words});
-        g_assigned.push_back({i, w[24], words});
-        g_decoded_used += words;
+        g_dec_count.picture_words += pic_words;
+        w[24] = alloc_off - (pv0 << tw);
+        g_decodes.push_back({i, alloc_off, pic_words, pv0, pv1});
+        g_assigned.push_back({i, alloc_off, pic_words, pv0, pv1});
+        g_decoded_used += pic_words;
     }
 }
 
@@ -3067,7 +3144,7 @@ void flush_batch() {
     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
     // The mipmap table only when a setup of the batch has one (the draw program then reads it for every setup; prm 9 is ~0 otherwise)
     const std::uint32_t mip_offset = b.any_mip && b.mips.size() / kMipWords == b.setups.size() / kSetupWords ? arena_append(b.mips.data(), b.mips.size() * 4) : 0xFFFFFFFFu;
-    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+    for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words, d.v0}));
     std::uint32_t tile_offset = 0;
     tiles::Lists lists;
     if (!job) {

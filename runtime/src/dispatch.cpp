@@ -321,6 +321,8 @@ bool has_code(std::uint32_t pc) {
 void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served) {
     if (addrs.empty()) return;
     const std::uint32_t end = base + size;
+    // Some module has no fixed base: such a module is only found by the header before it (see instance_for()).
+    const bool relocatable = std::any_of(g_modules.begin(), g_modules.end(), [](const ModuleInfo &m) { return !m.fixed_base; });
     // Validate existing instances overlapping [base, end) once.
     for (std::size_t k = 0; k < g_instances.size(); ++k) {
         const Instance &i = g_instances[k];
@@ -359,6 +361,9 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
                     break;
                 }
             }
+            // A module without a fixed base (relocatable SNR2 / xff2) is only found by its header: ask has_code() for those, so the
+            // answer stays the per-address one. Games with code windows alone never get here (relocatable is false).
+            if (!served && relocatable) served = instance_for(pc, true) != nullptr;
         }
         return served != keep_served;
     }), addrs.end());

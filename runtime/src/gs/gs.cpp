@@ -341,14 +341,18 @@ void download_source(const State &s) {
         return;
     }
     const std::pair<std::uint32_t, std::uint32_t> range{first, end - first};
-    if (queue::active() && std::find(g_seen_ranges.begin(), g_seen_ranges.end(), range) != g_seen_ranges.end()) {
-        gpu::download_async(g_memory, first, end - first, g_transfer_serial);
+    const bool seen = std::find(g_seen_ranges.begin(), g_seen_ranges.end(), range) != g_seen_ranges.end();
+    // A download started ahead lands before the game's next read of the cache (read_image); when none can be started (every slot waits) the
+    // rectangle is read now: ignoring that left the emulation's copy of it as it was, and the cached answer with it (issue #135, the bottom
+    // half of Code: Veronica X's blurred picture stayed at the effect's first frame).
+    if (queue::active() && seen && gpu::download_async(g_memory, first, end - first, g_transfer_serial)) {
         g_transfer_stale = true;
         g_stale_first = first;
         g_stale_bytes = end - first;
         return;
     }
     gpu::download(g_memory, first, end - first);
+    if (seen) return;
     g_seen_ranges.push_back(range);
     if (g_seen_ranges.size() > 8) g_seen_ranges.erase(g_seen_ranges.begin());
 }

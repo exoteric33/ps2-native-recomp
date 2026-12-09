@@ -5887,29 +5887,55 @@ void wait_idle() {
     wait_until(done);
 }
 
+// Downloads started ahead (download_async) whose bytes land in the emulation's copy of graphics memory later. Several can wait at once: a game
+// that reads two rectangles back every frame (Resident Evil Code: Veronica X reads its picture in two halves for its blur, issue #135) found
+// the one slot still busy with the first half, so the second was never read again and the bottom half of the screen stayed at the first frame
+// of the effect. They land in the order they were started, so a newer read of the same bytes is never overwritten by an older one.
 struct PendingDownload {
     WGPUBuffer buffer = nullptr;
     std::uint64_t capacity = 0;
     std::uint8_t *memory = nullptr;
     std::uint32_t offset = 0, bytes = 0, serial = 0;
+    std::uint64_t order = 0;  // when it was started (g_pending_order)
     bool busy = false, ready = false;
-} g_pending;
+};
+constexpr int kPendingDownloads = 4;
+PendingDownload g_pending[kPendingDownloads];
+std::uint64_t g_pending_order = 0;
 
+// The oldest download still waiting, or null.
+PendingDownload *oldest_pending() {
+    PendingDownload *oldest = nullptr;
+    for (PendingDownload &p : g_pending)
+        if (p.busy && (!oldest || p.order < oldest->order)) oldest = &p;
+    return oldest;
+}
+
+// Lands every finished download, oldest first, up to the first that is not finished yet.
 void collect_download() {
-    if (!g_pending.busy || !g_pending.ready) return;
-    const void *mapped = wgpuBufferGetConstMappedRange(g_pending.buffer, 0, g_pending.bytes);
-    if (mapped) std::memcpy(g_pending.memory + g_pending.offset, mapped, g_pending.bytes);
-    wgpuBufferUnmap(g_pending.buffer);
-    g_pending.busy = g_pending.ready = false;
+    while (PendingDownload *p = oldest_pending()) {
+        if (!p->ready) return;
+        const void *mapped = wgpuBufferGetConstMappedRange(p->buffer, 0, p->bytes);
+        if (mapped) std::memcpy(p->memory + p->offset, mapped, p->bytes);
+        wgpuBufferUnmap(p->buffer);
+        p->busy = p->ready = false;
+    }
 }
 
 bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial) {
     collect_download();
-    if (g_pending.busy) return false;
-    if (g_pending.capacity < bytes) {
-        if (g_pending.buffer) wgpuBufferRelease(g_pending.buffer);
-        g_pending.capacity = bytes;
-        g_pending.buffer = make_buffer(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+    PendingDownload *slot = nullptr;
+    for (PendingDownload &p : g_pending)
+        if (!p.busy) {
+            slot = &p;
+            break;
+        }
+    if (!slot) return false;
+    PendingDownload &pd = *slot;
+    if (pd.capacity < bytes) {
+        if (pd.buffer) wgpuBufferRelease(pd.buffer);
+        pd.capacity = bytes;
+        pd.buffer = make_buffer(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
     flush_all();
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
@@ -5918,38 +5944,57 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
     post::drain();
     wt::Scope s(wt::kCopy);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    wgpuCommandEncoderCopyBufferToBuffer(enc, g_scale == 1 ? g_vram : g_scratch, offset, g_pending.buffer, 0, bytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_scale == 1 ? g_vram : g_scratch, offset, pd.buffer, 0, bytes);
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
-    g_pending.memory = memory;
-    g_pending.offset = offset;
-    g_pending.bytes = bytes;
-    g_pending.serial = serial;
-    g_pending.busy = true;
+    pd.memory = memory;
+    pd.offset = offset;
+    pd.bytes = bytes;
+    pd.serial = serial;
+    pd.order = ++g_pending_order;
+    pd.busy = true;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
-    cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *, void *) {
-        if (status == WGPUMapAsyncStatus_Success) g_pending.ready = true;
-        else g_pending.busy = false;
+    cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *slot, void *) {
+        PendingDownload &p = *static_cast<PendingDownload *>(slot);
+        if (status == WGPUMapAsyncStatus_Success) p.ready = true;
+        else p.busy = false;
     };
-    wgpuBufferMapAsync(g_pending.buffer, WGPUMapMode_Read, 0, bytes, cb);
+    cb.userdata1 = &pd;
+    wgpuBufferMapAsync(pd.buffer, WGPUMapMode_Read, 0, bytes, cb);
     return true;
 }
 
+// Waits for the download started with `serial` (and the ones started before it) and lands them; false when no such download waits or it failed.
 bool finish_download(std::uint32_t serial) {
-    if (!g_pending.busy || g_pending.serial != serial) return false;
+    PendingDownload *target = nullptr;
+    for (PendingDownload &p : g_pending)
+        if (p.busy && p.serial == serial) target = &p;
+    if (!target) return false;
     const bool diagnose = readback_log_enabled();
     const auto started = diagnose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     wt::Scope s(wt::kWait);
-    while (g_pending.busy && !g_pending.ready) pump();
+    const auto waiting = [&] {
+        for (const PendingDownload &p : g_pending)
+            if (p.busy && !p.ready && p.order <= target->order) return true;
+        return false;
+    };
+    while (waiting()) pump();
     if (diagnose && log_slow_readback(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count())) std::fprintf(stderr, "[readback] async frame %llu serial %u bytes %u: wait %.3f ms\n",
-        static_cast<unsigned long long>(frame_count()), serial, g_pending.bytes,
+        static_cast<unsigned long long>(frame_count()), serial, target->bytes,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-    const bool done = g_pending.ready;
+    const bool done = target->busy && target->ready;
     collect_download();
     return done;
+}
+
+// Waits for every download started ahead and lands them.
+void finish_downloads() {
+    while (PendingDownload *p = oldest_pending()) {
+        if (!finish_download(p->serial)) p->busy = p->ready = false;
+    }
 }
 
 void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
@@ -6452,7 +6497,7 @@ void set_scale(std::uint32_t new_scale) {
         ps2::set_video_scale(g_scale);
         return;
     }
-    if (g_pending.busy) finish_download(g_pending.serial);
+    finish_downloads();
     std::vector<std::uint32_t> base_vram(kMemorySize / 4);
     download(reinterpret_cast<std::uint8_t *>(base_vram.data()), 0, kMemorySize);
     wait_idle();

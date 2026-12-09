@@ -1001,8 +1001,12 @@ function Add-Button($parent, [string]$name, [string]$text, [int]$x, [int]$y, [in
     $button
 }
 
-# Our own small icon (a disc on a blue tile), drawn in code.
-function New-AppIcon {
+# The project's icon (the red crab, assets\icon.ico, all sizes from 16 to 256 px). When the file is missing or cannot be read (an
+# app folder that got only part of an update), the old small icon (a disc on a blue tile) is drawn in code instead.
+function New-AppIcon([string]$file = (Join-Path $Root 'assets\icon.ico')) {
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        try { return New-Object Drawing.Icon($file) } catch { }
+    }
     $bmp = New-Object Drawing.Bitmap 32, 32
     $g = [Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = 'AntiAlias'

@@ -2689,6 +2689,17 @@ void plan_decodes(std::uint32_t prims) {
                     g_setup_rows[si].full = true;
                     continue;
                 }
+                if (((sw[7] >> 26) & 3u) == 2u) {
+                    // Region clamp: every row read is clamped into MINV..MAXV, which may lie outside the sprite's own rows (a sprite that
+                    // stretches one clamped row). Clamping is monotonic, so the rows read are exactly v0..v1 clamped the same way.
+                    const int minv = static_cast<int>(sw[19] & 0xFFFFu), maxv = static_cast<int>(sw[19] >> 16);  // as load_setup in gs.wgsl
+                    if (minv > maxv) {
+                        g_setup_rows[si].full = true;
+                        continue;
+                    }
+                    v0 = std::clamp(v0, minv, maxv);
+                    v1 = std::clamp(v1, minv, maxv);
+                }
                 if (g_setup_rows[si].v1 < g_setup_rows[si].v0) {
                     g_setup_rows[si].v0 = v0;
                     g_setup_rows[si].v1 = v1;

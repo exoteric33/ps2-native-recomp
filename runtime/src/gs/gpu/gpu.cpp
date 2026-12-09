@@ -6559,7 +6559,10 @@ void set_scale(std::uint32_t new_scale) {
 
 void apply_pending_scale() {
     const std::uint32_t wanted = std::clamp<std::uint32_t>(ps2::video_scale(), 1u, 4u);
-    if (wanted != g_scale) set_scale(wanted);
+    if (wanted == g_scale) return;
+    // the calling thread (the window's) waits for it either way; with while_busy it takes the window's messages meanwhile (system.hpp)
+    if (g_options.while_busy) g_options.while_busy([wanted] { set_scale(wanted); });
+    else set_scale(wanted);
 }
 
 // A picture the game has not changed since the last present (nothing drawn, uploaded or copied, the same read circuits, the same

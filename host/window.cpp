@@ -2082,7 +2082,17 @@ void watchdog() {
 #endif
 
 int run_window(const std::function<int()> &emulate) {
+#ifdef _WIN32
+    // The graphics start compiles the shaders: about 4 s with DXC on the test laptop (7 s without an answer from the window), 37 s with FXC
+    // on a weak PC (Tekken 5's log). Windows marks a window "not responding" after 5 s, so it runs as the cache loading does
+    // (while_window_answers). The live resolution switch, the same kind of work, gets the same through while_busy (system.hpp). wgpu's
+    // device, queue and pipelines may be made on any thread; the surface is made and set up below (attach_gpu), on this thread as before.
+    // Only on Windows: the other systems keep their path as it was.
+    while_window_answers([] { ps2::init_graphics(); });
+    ps2::g_options.while_busy = while_window_answers;
+#else
     ps2::init_graphics();
+#endif
     g_gpu_present = attach_gpu();
     std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
     if (!g_gpu_present && !create_renderer()) return 1;

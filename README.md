@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="180" alt="ps2-native-recomp logo: a red low-poly crab"></p>
+
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's

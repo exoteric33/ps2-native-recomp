@@ -2,9 +2,10 @@
 
 Builds tests/depth_trip.cpp against the newest native runtime in build/ (made by any port.sh build), runs it with PS2_DEPTH_TRIP=0
 (every depth download waits: the exact path) and =1, and wants the same line for every case; with =1 the trip log must show uploads
-put back from the copy. It also runs it with no PS2_DEPTH_TRIP set (the default: on on Windows, where the page guards exist, off
-elsewhere) and wants the =1 log on Windows and no trip elsewhere; and on Windows a build with host/crash.cpp that faults on purpose while a
-trip is armed (`crash`): the crash report must still be written. Then measures the trip case on both paths (--timing). Prints
+put back from the copy. It also runs it with no PS2_DEPTH_TRIP set (the default: on on Windows, off elsewhere, also on Linux where
+the page guards exist but are not on by default yet) and wants the =1 log on Windows and no trip elsewhere; and on Windows and Linux a
+build with host/crash.cpp that faults on purpose while a trip is armed (`crash`): the crash report must still be written. Then
+measures the trip case on both paths (--timing). Prints
 "depth trip: 0 failed" when all is well.
 
     python tests/depth_trip.py [--runtime build/runtime-native-.../libps2runtime.a] [--timing ROUNDS] [--scale N]
@@ -58,31 +59,37 @@ def notes_of(log):
     return [l for l in log if l.startswith('[depth-trip]')]
 
 
-# A real crash while a trip is armed must reach host/crash.cpp's report (the guard's vectored handler passes on what is not a trip).
+# A real crash while a trip is armed must reach host/crash.cpp's report (the guard handler passes on what is not a trip: the vectored
+# handler on Windows, the SIGSEGV action that chains to the one before it on Linux).
 def crash_check(runtime, scale):
-    exe = os.path.join(ROOT, 'build', 'depth-trip-crash-test.exe')
+    windows = os.name == 'nt'
+    exe = os.path.join(ROOT, 'build', 'depth-trip-crash-test' + ('.exe' if windows else ''))
     build(runtime, exe, crash=True)
     failed = 0
     reads = {}
-    for trip in (0, None):
+    on = None if windows else 1  # the trip's run: the default on Windows, the switch on Linux (off by default there for now)
+    for trip in (0, on):
         code, out, err = run(exe, trip, ['crash'], scale=scale)
         reads[trip] = [l for l in out if l.startswith('crash: the guarded buffer read')]
         report = [l for l in err if l.startswith('[crash] ')]
         hook = any(l.startswith("[test] the crash report's after hook ran (crashed 1)") for l in err)
         stops = notes_of(err)
-        ok = (code & 0xFFFFFFFF) == 0xC0000005 and report and 'access violation writing address 0x10' in report[0] and hook and \
+        # Windows: the access violation's exception code; Linux: ended by SIGSEGV, as crash.cpp raises it again after the report
+        ended = (code & 0xFFFFFFFF) == 0xC0000005 if windows else code == -11
+        ok = ended and report and 'access violation writing address 0x10' in report[0] and hook and \
             not any('swallowed' in l for l in out) and 'a trip is armed' in ' '.join(out)
-        if trip is None:  # the default: the trip ran, the read stopped in the guard
+        if trip == on:  # the trip ran, the read stopped in the guard
             ok = ok and stops and ' 0 guard stops' not in stops[-1]
         failed += not ok
-        print(('same  ' if ok else 'DIFF  ') + 'crash (PS2_DEPTH_TRIP=%s): exit 0x%08X, %s%s' % (
-            'default' if trip is None else trip, code & 0xFFFFFFFF, report[0] if report else 'no crash report',
-            '' if trip is not None else ', ' + (stops[-1].split(': ', 1)[-1] if stops else 'no trip')))
+        print(('same  ' if ok else 'DIFF  ') + 'crash (PS2_DEPTH_TRIP=%s): exit %s, %s%s' % (
+            'default' if trip is None else trip, ('0x%08X' % (code & 0xFFFFFFFF)) if windows else str(code),
+            report[0] if report else 'no crash report',
+            '' if trip != on else ', ' + (stops[-1].split(': ', 1)[-1] if stops else 'no trip')))
         if not ok:
             for l in (out + err)[-12:]:
                 print('      ' + l)
-    if reads[0] != reads[None] or not reads[0]:
-        print('DIFF  crash: the guarded buffer read %s with the trip, %s without' % (reads[None], reads[0]))
+    if reads[0] != reads[on] or not reads[0]:
+        print('DIFF  crash: the guarded buffer read %s with the trip, %s without' % (reads[on], reads[0]))
         failed += 1
     return failed
 
@@ -148,7 +155,7 @@ def main():
     if vcode0 or vcode1 or not vtrip or len(vexact) != len(vtrip):
         print('the vif run failed: exit %d / %d, %d / %d lines' % (vcode0, vcode1, len(vexact), len(vtrip)))
         failed += 1
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform.startswith('linux'):
         failed += crash_check(runtime, o.scale)
     if o.timing:
         for trip in (0, 1):

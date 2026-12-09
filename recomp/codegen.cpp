@@ -2,6 +2,7 @@
 
 #include "ps2/os.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -73,6 +74,7 @@ struct UnitRow {
     std::uint32_t size;
     std::string function;
     std::string table;
+    std::vector<std::string> callees;  // direct calls: the functions of this unit that other units call by name
 };
 
 constexpr unsigned kMaxNesting = 8;
@@ -86,11 +88,15 @@ public:
     std::vector<UnitRow> run() {
         add_required_entries();
         assign_ids();
+        if (direct_) find_callees();
         std::vector<UnitRow> rows;
         for (std::uint32_t u = 0; u < layout_.count(); ++u)
             if (has_code_[u]) {
                 write_unit(u);
-                rows.push_back({layout_.base_of(u), layout_.size(), unit_name(u), table_name(u)});
+                UnitRow row{layout_.base_of(u), layout_.size(), unit_name(u), table_name(u), {}};
+                for (const std::uint32_t a : callees_)
+                    if (layout_.unit_of(a) == u) row.callees.push_back(fn_name(a));
+                rows.push_back(std::move(row));
             }
         if (unserved_ && !options_.quiet)
             std::fprintf(stderr, "eerecomp: note: %zu branch targets of %s had no label in their unit and leave through the dispatcher\n", unserved_,
@@ -100,6 +106,39 @@ public:
 
 private:
     std::string unit_name(std::uint32_t u) const { return std::format("{}unit_{:04X}", prefix_, u); }
+    std::string fn_name(std::uint32_t a) const { return std::format("{}f_{:08X}", prefix_, a); }
+
+    // Direct calls (default; PS2_RECOMP_NO_DIRECT=1 writes the old layout): a unit is cut into C++ functions, one starting at every
+    // address a jal (or bltzal/bgezal) goes to, so such a call is a plain `bl` to its function instead of a call of the unit with an
+    // entry number that one shared jump table turns into a goto. A goto that would cross into another function becomes a tail call to
+    // a function starting at its target (find_starts). Other entries (return addresses, jump targets of other units, the runner's
+    // dispatch) still go through the unit function, which passes them on to the function holding them; that function's own
+    // `switch (entry)` sits behind a test that a direct call (entry 0) does not take.
+    void find_callees() {
+        for (std::uint32_t a = p_.base; a < p_.end; a += 4) {
+            if (!p_.is_code(a) || dynamic_jump(a)) continue;
+            const Insn i = at(a);
+            if (i.op != Jal && i.op != Bltzal && i.op != Bgezal && i.op != Bltzall && i.op != Bgezall) continue;
+            const std::uint32_t t = i.branch_target_of();
+            if (p_.is_code(t) && ids_[layout_.unit_of(t)].count(t)) callees_.insert(t);
+        }
+    }
+
+    std::uint32_t start_of(std::uint32_t a) const { return *(std::upper_bound(starts_.begin(), starts_.end(), a) - 1); }
+    bool is_start(std::uint32_t a) const { return std::binary_search(starts_.begin(), starts_.end(), a); }
+
+    // A goto from the instruction being written (cur_) to the label t of this unit, or the tail call that replaces it.
+    std::string go_to(std::uint32_t t) {
+        if (!direct_) return "goto " + label(t) + ";";
+        if (dry_) edges_.emplace_back(cur_, t);
+        if (dry_ || start_of(t) == start_of(cur_)) return "goto " + label(t) + ";";
+        if (!is_start(t)) throw std::runtime_error(std::format("direct calls: {:08X} is not the start of a function", t));
+        return std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(t));
+    }
+
+    std::string to_entry_dispatch() const {
+        return direct_ ? std::format("{}[[clang::musttail]] return {}(c, entry, depth);", rebase(), unit_name(layout_.unit_of(base_))) : "goto dispatch_entry;";
+    }
     std::string table_name(std::uint32_t u) const { return std::format("{}entries_{:04X}", prefix_, u); }
     std::string pc(std::uint32_t a) const { return relocatable_ ? std::format("(B + {})", hex(a)) : hex(a); }
     std::string rebase() const { return relocatable_ ? "c.base = B; " : ""; }
@@ -222,15 +261,69 @@ private:
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
         for (std::size_t k = 0; k < dense.size(); ++k) out_ << (k % 32 ? " " : "\n    ") << dense[k] << ",";
         out_ << "\n};\n\n";
-        out_ << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
-        if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
-        out_ << "dispatch_entry:\n    switch (entry) {\n";
-        for (const auto &[a, id] : ids_[u]) out_ << "    case " << id << "u: goto " << label(a) << ";\n";
-        out_ << "    default: bad_entry(c, " << pc(base_) << "); return;\n    }\n";
+        if (!direct_) {
+            out_ << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+            if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
+            out_ << "dispatch_entry:\n    switch (entry) {\n";
+            for (const auto &[a, id] : ids_[u]) out_ << "    case " << id << "u: goto " << label(a) << ";\n";
+            out_ << "    default: bad_entry(c, " << pc(base_) << "); return;\n    }\n";
+            write_body(end);
+            out_ << "}\n\n}\n";
+        } else {
+            find_starts(end);
+            for (const std::uint32_t s : starts_)
+                if (!callees_.count(s)) out_ << "static void " << fn_name(s) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+            out_ << "\nvoid " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+            out_ << "    switch (entry) {\n";
+            for (const auto &[a, id] : ids_[u])
+                out_ << "    case " << id << "u: [[clang::musttail]] return " << fn_name(start_of(a)) << "(c, " << (is_start(a) ? 0u : id) << "u, depth);\n";
+            out_ << "    default: bad_entry(c, " << pc(base_) << "); return;\n    }\n}\n";
+            write_body(end);
+            out_ << "}\n\n}\n";
+        }
+        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), out_.str());
+    }
 
+    // The function starts of this unit (direct calls): the first instruction, every callee, and then, until nothing changes, every
+    // label that a goto from another function would reach (a dry run of write_body collects the gotos).
+    void find_starts(std::uint32_t end) {
+        starts_.clear();
+        for (std::uint32_t a = base_; a < end; a += 4)
+            if (p_.is_code(a) && (starts_.empty() || callees_.count(a))) starts_.push_back(a);
+        for (const std::uint32_t s : starts_) labels_.insert(s);
+        edges_.clear();
+        std::ostringstream real;
+        real.swap(out_);
+        dry_ = true;
+        write_body(end);
+        dry_ = false;
+        real.swap(out_);
+        for (bool added = true; added;) {
+            added = false;
+            for (const auto &[from, to] : edges_)
+                if (start_of(from) != start_of(to) && !is_start(to)) {
+                    starts_.insert(std::upper_bound(starts_.begin(), starts_.end(), to), to);
+                    added = true;
+                }
+        }
+    }
+
+    void open_function(std::uint32_t s, std::uint32_t end) {
+        out_ << "\n" << (callees_.count(s) ? "" : "static ") << "void " << fn_name(s) << "(Cpu &c, [[maybe_unused]] std::uint32_t entry, std::uint32_t depth) {\n";
+        if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
+        const auto next = std::upper_bound(starts_.begin(), starts_.end(), s);
+        const std::uint32_t stop = next == starts_.end() ? end : *next;
+        std::string cases;
+        for (const auto &[a, id] : ids_[layout_.unit_of(base_)])
+            if (a > s && a < stop) cases += std::format("    case {}u: goto {};\n", id, label(a));
+        if (!cases.empty()) out_ << "    if (entry) [[unlikely]] switch (entry) {\n" << cases << "    default: bad_entry(c, " << pc(s) << "); return;\n    }\n";
+    }
+
+    void write_body(std::uint32_t end) {
         pending_ = 0;
-        bool falls = false, skip = false;
+        bool falls = false, skip = false, open = false;
         for (std::uint32_t a = base_; a < end; a += 4) {
+            cur_ = a;
             if (!p_.is_code(a)) {
                 if (falls) exit_to(a);
                 falls = skip = false;
@@ -242,6 +335,15 @@ private:
                 continue;
             }
             skip = false;
+            if (direct_ && !dry_ && is_start(a)) {
+                flush();
+                if (open) {
+                    if (falls) line(std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(a)));
+                    out_ << "}\n";
+                }
+                open_function(a, end);
+                open = true;
+            }
             if (labelled) {
                 flush();
                 out_ << label(a) << ":\n";
@@ -273,7 +375,7 @@ private:
                 falls = !complex_slot(ds) && fl != Flow::Jump && fl != Flow::JumpRegister;
                 skip = true;
                 if (falls && (labels_.count(a + 4) || !in_unit(a + 4))) {
-                    if (in_unit(a + 8) && p_.is_code(a + 8) && have_label(a + 8)) line("goto " + label(a + 8) + ";");
+                    if (in_unit(a + 8) && p_.is_code(a + 8) && have_label(a + 8)) line(go_to(a + 8));
                     else if (in_unit(a + 8) && p_.is_code(a + 8)) leave_by_dispatch(a + 8);
                     else exit_to(a + 8);
                     falls = false;
@@ -281,8 +383,6 @@ private:
             }
         }
         if (falls) exit_to(end);
-        out_ << "}\n\n}\n";
-        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), out_.str());
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
@@ -329,7 +429,9 @@ private:
 
     void exit_to(std::uint32_t a) {
         flush();
-        if (p_.is_code(a)) {
+        if (p_.is_code(a) && direct_ && callees_.count(a)) {
+            line(std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(a)));
+        } else if (p_.is_code(a)) {
             line(std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(a)), id_of(a)));
         } else {
             line(std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(a)));
@@ -342,7 +444,7 @@ private:
     bool have_label(std::uint32_t a) const { return labels_.count(a) != 0; }
 
     std::string unserved(std::uint32_t t) {
-        ++unserved_;
+        if (!dry_) ++unserved_;
         return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
     }
 
@@ -351,12 +453,149 @@ private:
         line(unserved(t));
     }
 
+    // A leaf function that only moves one word of memory by an affine step, x -> a*x + b (mod 2^32): one lw, then sll, addu, subu,
+    // addiu and lui on that value and constants, one sw of the result to the same address, jr ra. Tekken Tag's frame wait calls one
+    // every turn (a random number, seed = seed*5 + 1). Every register it writes is computed again on each call. Returns the step,
+    // the base register and offset of the word, and the registers it writes.
+    struct AffineLeaf { std::uint32_t base, offset, a, b, writes; };
+    std::optional<AffineLeaf> affine_leaf(std::uint32_t f) const {
+        struct V { bool known; std::uint32_t a, b; };  // a register's value: a*x + b, x the word as loaded
+        V v[32]{};
+        v[0] = {true, 0, 0};
+        std::uint32_t base = 0, offset = 0, writes = 0, end = 0;
+        bool loaded = false;
+        std::optional<V> step;
+        auto set = [&](std::uint32_t r, V x) { if (r) v[r] = x, writes |= 1u << r; };
+        for (std::uint32_t p = f; p < f + 16u * 4u; p += 4u) {
+            if (!image_.word(p)) return std::nullopt;
+            const Insn x = at(p);
+            switch (x.op) {
+            case Lw:
+                if (loaded || x.rs() == 0 || (writes >> x.rs() & 1u)) return std::nullopt;
+                loaded = true, base = x.rs(), offset = static_cast<std::uint32_t>(x.simm());
+                set(x.rt(), {true, 1, 0});
+                break;
+            case Sw:
+                if (!loaded || step || !v[x.rt()].known || x.rs() != base || static_cast<std::uint32_t>(x.simm()) != offset) return std::nullopt;
+                step = v[x.rt()];
+                break;
+            case Addiu:
+                if (!v[x.rs()].known) return std::nullopt;
+                set(x.rt(), {true, v[x.rs()].a, v[x.rs()].b + static_cast<std::uint32_t>(x.simm())});
+                break;
+            case Lui: set(x.rt(), {true, 0, x.uimm() << 16}); break;
+            case Sll:
+                if (!v[x.rt()].known) return std::nullopt;
+                set(x.rd(), {true, v[x.rt()].a << x.sa(), v[x.rt()].b << x.sa()});
+                break;
+            case Addu: case Subu: {
+                const V s = v[x.rs()], t = v[x.rt()];
+                if (!s.known || !t.known) return std::nullopt;
+                set(x.rd(), x.op == Addu ? V{true, s.a + t.a, s.b + t.b} : V{true, s.a - t.a, s.b - t.b});
+                break;
+            }
+            case Daddu: case Or:  // a move (rd = rs + 0, rs | 0): every known value here is a sign-extended 32-bit result
+                if (x.rt() != 0 || !v[x.rs()].known) return std::nullopt;
+                set(x.rd(), v[x.rs()]);
+                break;
+            case Jr:
+                if (x.rs() != 31 || end) return std::nullopt;
+                end = p + 4u;
+                break;
+            default:
+                return std::nullopt;
+            }
+            if (end && p == end) {
+                if (!step || (writes >> base & 1u) || (writes >> 31 & 1u)) return std::nullopt;
+                return AffineLeaf{base, offset, step->a, step->b, writes};
+            }
+        }
+        return std::nullopt;
+    }
+
+    // A short backward branch whose loop (target to delay slot) only loads and computes: no store, call, system call or coprocessor,
+    // and every register it reads is either one it never writes or one this turn wrote before (so no counter). Such a loop does the
+    // same every turn until memory changes; the taken branch then calls spin_ram (runtime/src/system.cpp), which skips whole turns up
+    // to the next event when the address is main memory. Returns that call, or nothing. The address is the loop's first load.
+    // One exception to "no call": a call of a leaf that moves one word by an affine step (affine_leaf above). The loop then calls
+    // spin_ram_affine, which also moves that word by as many steps as it skipped turns.
+    std::string pure_spin(const Insn &br, std::uint32_t t) {
+        const std::uint32_t a = br.pc;
+        if (t > a || a - t > 6u * 4u || !in_unit(t)) return {};
+        std::uint32_t written = 0, now = 0;  // registers the loop writes; written so far this turn
+        std::string addr;
+        std::uint32_t base = 0, leaf_at = 0;
+        std::optional<AffineLeaf> leaf;
+        bool ok = true;
+        auto read = [&](std::uint32_t r) { if (r && (written >> r & 1u) && !(now >> r & 1u)) ok = false; };
+        auto write = [&](std::uint32_t r) { if (r) now |= 1u << r; };
+        auto scan = [&](const Insn &x) {
+            switch (x.op) {
+            case Lb: case Lbu: case Lh: case Lhu: case Lw: case Lwu: case Ld:
+                read(x.rs());
+                if (addr.empty()) addr = std::format("{} + {}u", w(x.rs()), static_cast<std::uint32_t>(x.simm())), base = x.rs();
+                write(x.rt());
+                break;
+            case Addiu: case Daddiu: case Slti: case Sltiu: case Andi: case Ori: case Xori:
+                read(x.rs());
+                write(x.rt());
+                break;
+            case Lui: write(x.rt()); break;
+            case Jal: {  // a call of a leaf that moves one word by an affine step (affine_leaf): skipped turns move it as many steps
+                const auto l = affine_leaf(x.jump_target());
+                if (!l || (leaf && leaf_at != x.pc)) { ok = false; break; }
+                leaf = l, leaf_at = x.pc;
+                read(l->base);
+                write(31);
+                for (std::uint32_t r = 1; r < 32; ++r)
+                    if (l->writes >> r & 1u) write(r);
+                break;
+            }
+            case Addu: case Subu: case Daddu: case And: case Or: case Xor: case Nor: case Slt: case Sltu:
+                read(x.rs());
+                read(x.rt());
+                write(x.rd());
+                break;
+            case Sll: case Srl: case Sra:
+                read(x.rt());
+                write(x.rd());
+                break;
+            default:
+                if (x.pc == a) {  // the branch itself: reads its operands
+                    read(x.rs());
+                    if (x.op == Beq || x.op == Bne || x.op == Beql || x.op == Bnel) read(x.rt());
+                } else {
+                    ok = false;
+                }
+            }
+        };
+        switch (br.op) {
+        case Beq: case Bne: case Blez: case Bgtz: case Bltz: case Bgez: case Beql: case Bnel: case Blezl: case Bgtzl: case Bltzl: case Bgezl: break;
+        default: return {};
+        }
+        // first pass: which registers the loop writes; second pass: every read of one of them comes after its write in the turn
+        for (int pass = 0; pass < 2 && ok; ++pass) {
+            now = 0;
+            for (std::uint32_t p = t; p <= a + 4u && ok; p += 4u) scan(at(p));
+            if (pass == 0) written = now;
+        }
+        // the address is taken at the branch: its base register must hold the same value there as at the load
+        if (!ok || addr.empty() || (written >> base & 1u)) return {};
+        if (leaf) {
+            if (written >> leaf->base & 1u) return {};
+            return std::format("spin_ram_affine(c, {}, {}, {} + {}u, {}u, {}u); ", pc(a), addr, w(leaf->base), leaf->offset, leaf->a, leaf->b);
+        }
+        return std::format("spin_ram(c, {}, {}); ", pc(a), addr);
+    }
+
     std::string jump(std::uint32_t t, std::uint32_t from) {
         std::string check = t <= from ? std::format("if (c.budget < 0 && preempt(c)) {{ c.pc = {} | kUnwind; return; }} ", pc(t)) : "";
         if (in_unit(t) && p_.is_code(t)) {
-            if (have_label(t)) return check + "goto " + label(t) + ";";
+            if (have_label(t)) return check + go_to(t);
             return check + unserved(t);
         }
+        if (p_.is_code(t) && direct_ && callees_.count(t))
+            return check + std::format("{}[[clang::musttail]] return {}(c, 0u, depth);", rebase(), fn_name(t));
         if (p_.is_code(t))
             return check + std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(t)), id_of(t));
         return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
@@ -364,7 +603,9 @@ private:
 
     std::string call_to(std::uint32_t t, std::uint32_t ret) {
         std::string invoke;
-        if (p_.is_code(t))
+        if (p_.is_code(t) && direct_ && callees_.count(t))
+            invoke = std::format("if (depth < kMaxDepth) {{ {}{}(c, 0u, depth + 1u); }} else {{ c.pc = {}; return; }}", rebase(), fn_name(t), pc(t));
+        else if (p_.is_code(t))
             invoke = relocatable_ ? std::format("if (depth < kMaxDepth) {{ c.base = B; {}(c, {}u, depth + 1u); }} else {{ c.pc = {}; return; }}",
                                                 unit_name(layout_.unit_of(t)), id_of(t), pc(t))
                                   : std::format("if (depth < kMaxDepth) {}(c, {}u, depth + 1u); else {{ c.pc = {}; return; }}",
@@ -446,8 +687,8 @@ private:
             line(std::format("c.pc = {}; return;", n.var));
             break;
         case Next::Indirect:
-            line(std::format("c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth);",
-                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_))));
+            line(std::format("c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) {{ {4} }} }} [[clang::musttail]] return dispatch(c, 0u, depth);",
+                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), to_entry_dispatch()));
             break;
         case Next::IndirectCall:
             line(std::format("c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return;", n.var, pc(n.ret)));
@@ -600,10 +841,10 @@ private:
         }
         switch (flow(i.op)) {
         case Flow::Branch:
-            line(std::format("{{ const bool t = {}; {} if (t) {{ {} }} }}", condition(i), slot, jump(t, a)));
+            line(std::format("{{ const bool t = {}; {} if (t) {{ {}{} }} }}", condition(i), slot, pure_spin(i, t), jump(t, a)));
             break;
         case Flow::BranchLikely:
-            line(std::format("if ({}) {{ {} {} }}", condition(i), slot, jump(t, a)));
+            line(std::format("if ({}) {{ {} {}{} }}", condition(i), slot, pure_spin(i, t), jump(t, a)));
             break;
         case Flow::Jump:
             line(std::format("{{ {} {} }}", slot, jump(t, a)));
@@ -612,8 +853,8 @@ private:
             if (i.rs() == 31) {
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; return; }}", w(31), slot));
             } else {
-                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
-                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
+                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) {{ {} }} }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
+                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_), to_entry_dispatch()));
             }
             break;
         case Flow::CallRegister: {
@@ -1119,6 +1360,12 @@ private:
     const bool known_off_ = [] { const char *e = std::getenv("PS2_VU0_KNOWN"); return e && std::string_view(e) == "0"; }();
     const bool countdown_off_ = [] { const char *e = std::getenv("PS2_EE_COUNTDOWN"); return e && std::string_view(e) == "0"; }();
     std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
+    const bool direct_ = [] { const char *e = std::getenv("PS2_RECOMP_NO_DIRECT"); return !e || std::string_view(e) != "1"; }();
+    std::set<std::uint32_t> callees_;                            // direct calls: the targets of static calls (find_callees)
+    std::vector<std::uint32_t> starts_;                          // direct calls: the function starts of the unit being written, sorted
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> edges_;  // direct calls: the gotos of the dry run, {from, to}
+    std::uint32_t cur_{};                                        // the instruction write_body is at
+    bool dry_{};
     std::string *capture_{};
     bool collecting_{};
     std::set<std::uint32_t> reached_, called_, resumes_;
@@ -1146,6 +1393,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
             unit_names.push_back(r.function);
             header << "void " << r.function << "(ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
             header << "extern const std::uint16_t " << r.table << "[];\n";
+            for (const std::string &f : r.callees) header << "void " << f << "(ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
         }
         table << "const ps2::UnitInfo " << (t.relocatable || t.fixed_module ? t.prefix + "units" : "kUnits") << "[] = {\n";
         for (const UnitRow &r : rows)

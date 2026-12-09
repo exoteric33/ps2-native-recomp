@@ -156,3 +156,11 @@ compute dispatches (a Full barrier instead of Primitives: unchanged, and it also
 how fragment shaders read video memory (uam codegen of the address maths, or the GPU's read cache after compute writes).
 Also not the cause: the shader compiler's emulated integer division (`page_addr` by shifts, upload kernel by float division): PC frames identical,
 console ground unchanged; reverted.
+
+## Hardware-path draws stamp the decode cache's pages (2026-12-08, gpu.cpp)
+
+`flush_batch` on the hardware path (g_hw) and `hw_write_back` used not to stamp the page ids that `PS2_HW_DECODE` uses, so a texture
+re-uploaded over memory the GPU had drawn into looked unchanged. Found with the new unchanged-upload skip (`queue_upload`,
+`PS2_UPLOAD_SKIP=0` turns it off), which gave Tekken 4's second Kazuya the wrong costume. hw draws now stamp their colour and (with
+z writes) depth pages. Checked on the PC Tekken 4 harness (22 of 22 frames equal to the run without the skip) and on the console.
+Measurements: [fps-strategy.md](fps-strategy.md), section 0 and the Tekken 4 Arena section.

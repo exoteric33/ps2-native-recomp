@@ -34,3 +34,7 @@ program without a compiled version runs in the interpreter (24 % of the vector t
 (+5 fps); (c) smaller vector ring: worse. Verdicts: 14 (wgpu layer) OPEN, 16 (white wedges / blocky ground in this scene) OPEN.
 Go/no-go table (step 18) at 52-54 fps in this fight: GPU list 15.7 ms, vector thread ~81 % of a 18.5 ms frame, window thread 45 %, EE
 thread ~50 %; the gap to 60 is hand-over latency between threads, not any one thread's work.
+
+**Status 2026-12-08:** Tekken 5 fights at 60 fps (59.8-60.1, Practice Dragon's Nest); Tekken Tag 42-51 fps depending on the stage, limited
+by the drawing thread (and on the ruins stage the vector thread too); Tekken 4 ported, 45-54 fps. Current table, all optimisation
+attempts and their verdicts: [fps-strategy.md](fps-strategy.md), section 0 and the 12-07 checklist.

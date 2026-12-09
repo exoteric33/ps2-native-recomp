@@ -31,6 +31,7 @@ DkImageFormat image_format(Format format) {
         case Format::Rgba8Uint: return DkImageFormat_RGBA8_Uint;
         case Format::R32Float: return DkImageFormat_R32_Float;
         case Format::Depth32Float: return DkImageFormat_ZF32;
+        case Format::Depth16Unorm: return DkImageFormat_Z16;
     }
     return DkImageFormat_None;
 }

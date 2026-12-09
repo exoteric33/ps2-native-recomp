@@ -19,6 +19,8 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <algorithm>
+#include <vector>
 
 namespace ps2::hw {
 
@@ -383,6 +385,17 @@ void timer_spin_watch(int n, std::uint32_t value) {
     if (off) return;
     const std::int64_t at = slice_used();
     const std::uint64_t slice = slice_number();
+    // The loop already proved itself a fixed point and now reads the next count (Tekken 4 waits `while (T0_COUNT < 1828)` every
+    // frame, ~33,000 reads a frame when each tick had to be proved again): same turn length, same registers, so it is the same loop.
+    // This read is not skipped (the new count may end the loop); the next one, if it shows the same again, skips at once.
+    if (n == w.timer && value != w.value && g_slow_seq == w.seq + 1 && slice == w.slice && at > w.at && w.streak > kSpinAfter &&
+        at - w.at == w.delta && same_registers(w.regs)) {
+        w.value = value;
+        w.seq = g_slow_seq;
+        w.at = at;
+        w.streak = kSpinAfter + 1;
+        return;
+    }
     if (n != w.timer || value != w.value || g_slow_seq != w.seq + 1 || slice != w.slice || at <= w.at) {
         w.timer = n;
         w.value = value;
@@ -432,7 +445,7 @@ void timer_spin_watch(int n, std::uint32_t value) {
     g_cpu.budget = static_cast<std::int32_t>(left - skip);
     w.skipped += static_cast<std::uint64_t>(skip);
     w.at = at + skip;
-    w.streak = 0;
+    w.streak = kSpinAfter + 1;  // stays armed: the next count only has to show the same loop once (above)
 }
 
 }  // namespace
@@ -445,8 +458,28 @@ std::uint32_t read_intc_stat() {
     return value;
 }
 
+// PS2_HW_READ_STATS=1: count read32 per address and print the most read ones every 4M reads (finds register polling loops)
+void note_read(std::uint32_t a) {
+    static const bool on = std::getenv("PS2_HW_READ_STATS") != nullptr;
+    if (!on) [[likely]] return;
+    static std::map<std::uint32_t, std::uint64_t> counts;
+    static std::uint64_t total = 0;
+    ++counts[a];
+    ++counts[0xF0000000u | (g_cpu.pc & 0x0FFFFFFFu)];  // and per pc (shown as F + pc)
+    if (++total & ((1u << 22) - 1)) return;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> top;
+    for (const auto &[addr, n] : counts) top.emplace_back(n, addr);
+    std::sort(top.rbegin(), top.rend());
+    std::fprintf(stderr, "[hwread] %llu reads:", static_cast<unsigned long long>(total));
+    for (std::size_t i = 0; i < top.size() && i < 16; ++i)
+        std::fprintf(stderr, " %08X=%llu", top[i].second, static_cast<unsigned long long>(top[i].first));
+    std::fprintf(stderr, "\n");
+    counts.clear();
+}
+
 std::uint32_t read32(std::uint32_t a) {
     part::Scope mark(part::kHw);
+    note_read(a);
     if (a == kIntcStat) return read_intc_stat();
     if (a == kIntcMask) return g_intc_mask;
     if (a == kDmacStat) return g_dmac_stat;

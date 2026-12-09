@@ -963,7 +963,22 @@ int main(int argc, char **argv) {
     if (access(envIsNso() ? "svclog" : "romfs:/svclog", F_OK) == 0) {
         consoleDebugInit(debugDevice_SVC);
         std::setvbuf(stderr, nullptr, _IOLBF, 0);
-    } else if (std::FILE *log = std::freopen("ps2run.log", "w", stderr)) std::setvbuf(log, nullptr, _IOLBF, 0);
+    } else if (std::FILE *log = std::freopen("ps2run.log", "w", stderr)) {
+        // Fully buffered, written out by a thread of its own four times a second: line by line, every line was a file system
+        // request (svcSendSyncRequest from fsFileWrite) on the thread that printed it, about 5% of Tekken Tag's drawing thread.
+        // A fault still gets its lines out (switch_crash.cpp flushes), and a normal exit flushes too.
+        static char buffer[1 << 16];
+        std::setvbuf(log, buffer, _IOFBF, sizeof buffer);
+        // a libnx thread: std::thread this early (before the crash handler) stopped the program on the console
+        static Thread flusher;
+        if (R_SUCCEEDED(threadCreate(&flusher, [](void *) {
+                for (;;) {
+                    svcSleepThread(250000000ll);
+                    std::fflush(stderr);
+                }
+            }, nullptr, nullptr, 0x4000, 0x3B, -2)))
+            threadStart(&flusher);
+    }
     // stdout too, and on descriptors 1 and 2 as well as the C streams: code that writes there directly (Mesa's shader compiler, in
     // Rust, with NAK_DEBUG) stopped the program when nothing was behind them
     if (std::FILE *out = std::freopen("ps2run.stdout.log", "w", stdout)) {

@@ -105,3 +105,11 @@ Possible next steps (none done): resolve the flag-ring slots at generation time 
 
 - Flag-ring slot resolution at generation time: in Tekken 5's 94 compiled VU1 programs 728 sites push, 4217 only stick, 81 push_last, and 80 `fl.mac()` reads sit in about 10 programs. Hot `A6D41E2C5599B80E`: 16 pushes, 3 reads, 26 sticks in about 2,500 instructions, straight line with static cycle counts, so a resolved read would save about 5 % of that program (a push is `fn++ & 7`, a `fts` store, the vector store; a read a loop over the ring). Estimated under 1 % of the vector thread. The dead register-store change (above) showed the compiler already removes much of such overhead. Not done; cost (generator, regeneration, `PS2_VU_CHECK`, 40-minute profile cycle) is higher than the gain.
 - GIF packet copy (`gif.cpp out()` -> `queue::post`): one memcpy of the packet from VU1 memory or the DMA source into the ring. VU1 memory changes on the next run, so the copy cannot be shared without a snapshot; no cheaper path found.
+
+## Tekken Tag vector thread, console, 2026-12-08 (`ttt_skip5.nro`, `PS2_VU_SAMPLE=1 PS2_VU_TIME=1`, 8 reports of 5000 samples)
+
+Hong Kong stage, 50-51.5 fps, thread idle 280-510 ms a second: vu1_E778BEE81CBF0148 2.8 ms a frame, vu1_46782C2F61B11412 0.7 ms,
+vif::unpack + unpack_fast variants ~1.6 ms, vif::execute 0.8 ms, gif::packet_length 0.65 ms, vif::run 0.55 ms, vefu 0.17 ms. On the ruins
+stage (42-44 fps) the thread had no idle time. NEON `FlagPipeV::mac_of` / `vclip_value` (vu_ops.hpp) are in this build: on Tekken 4
+Arena they raised the thread's idle time from 300-336 to 328-346 ms a second. Log: `D:/ps2/ttt_vuprof.log`. Details and the plan:
+[fps-strategy.md](fps-strategy.md).

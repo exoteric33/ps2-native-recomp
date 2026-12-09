@@ -48,6 +48,8 @@ void enter(Cpu &c);
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(Cpu &c, std::uint32_t unit_base);
 bool preempt(Cpu &c);
+void spin_ram(Cpu &c, std::uint32_t site, std::uint32_t addr);  // system.cpp: a waiting loop on memory skips whole turns
+void spin_ram_affine(Cpu &c, std::uint32_t site, std::uint32_t addr, std::uint32_t word, std::uint32_t a, std::uint32_t b);  // the same for a loop whose call moves `word` to a*word + b each turn
 
 void syscall(Cpu &c, std::uint32_t pc);
 void breakpoint(Cpu &c, std::uint32_t pc);

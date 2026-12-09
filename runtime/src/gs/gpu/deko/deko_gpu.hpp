@@ -19,7 +19,7 @@ namespace ps2::gs::gpu::deko {
 // For the log: time the CPU spent waiting for the GPU, how often it waited, and how many readbacks were asked for.
 inline std::uint64_t g_wait_us = 0, g_wait_count = 0, g_read_count = 0;
 
-enum class Format { Rgba8Unorm, Rgba8Uint, R32Float, Depth32Float };
+enum class Format { Rgba8Unorm, Rgba8Uint, R32Float, Depth32Float, Depth16Unorm };
 
 // The deko3d format of one of those, or DkImageFormat_None for a format this layer does not know.
 DkImageFormat image_format(Format format);

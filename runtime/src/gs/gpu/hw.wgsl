@@ -56,46 +56,33 @@ fn page_addr(bp: u32, bw: u32, x: u32, y: u32, pw: u32, ph: u32) -> u32 {
     return bp * 256u + ((x / pw) + (y / ph) * per_row) * 8192u;
 }
 
-// The frame and depth formats only (the texture formats come with milestone 2)
+// The frame and depth formats only (the texture formats come with milestone 2). An if chain, not a switch: the deko3d build's shader
+// compiler (uam) sent the 16-bit formats of this switch to its default case, so 16-bit frames were written back with the 32-bit layout.
 fn locate(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Loc {
     var a = 0u;
     var shift = 0u;
     var mask = 0xFFFFFFFFu;
-    switch psm {
-        case 0x30u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFFZ32 + (y & 31u) * 64u + (x & 63u)];
+    if (psm == 0x02u || psm == 0x0Au || psm == 0x32u || psm == 0x3Au) {
+        var table = T_OFF16;
+        if (psm == 0x0Au) {
+            table = T_OFF16S;
+        } else if (psm == 0x32u) {
+            table = T_OFFZ16;
+        } else if (psm == 0x3Au) {
+            table = T_OFFZ16S;
         }
-        case 0x31u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFFZ32 + (y & 31u) * 64u + (x & 63u)];
+        a = page_addr(bp, bw, x, y, 64u, 64u) + tables[table + (y & 63u) * 64u + (x & 63u)];
+        shift = (a & 2u) * 8u;
+        mask = 0xFFFFu;
+    } else {
+        var table = T_OFF32;
+        if (psm == 0x30u || psm == 0x31u) {
+            table = T_OFFZ32;
+        }
+        if (psm == 0x31u || psm == 0x01u) {
             mask = 0xFFFFFFu;
         }
-        case 0x01u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-            mask = 0xFFFFFFu;
-        }
-        case 0x02u {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFF16 + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x0Au {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFF16S + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x32u {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFFZ16 + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x3Au {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFFZ16S + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        default {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-        }
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[table + (y & 31u) * 64u + (x & 63u)];
     }
     return Loc((a & 0x3FFFFFu) >> 2u, shift, mask);
 }
@@ -118,6 +105,26 @@ fn write_masked(psm: u32, bp: u32, bw: u32, x: u32, y: u32, value: u32, keep: u3
     }
     atomicAnd(&vram[l.word], ~m);
     atomicOr(&vram[l.word], (value << l.shift) & m);
+}
+
+// write_masked for a dispatch in which this invocation is the only one writing its word: a 32-bit layout (one pixel a word) written
+// with a mask (24-bit frames, FBMSK, Z24) as a plain load and store instead of two atomic read-modify-writes, which on the Switch go to
+// the second-level cache one by one. 16-bit layouts share a word between two pixels of the same dispatch and keep the atomics.
+fn write_owned(psm: u32, bp: u32, bw: u32, x: u32, y: u32, value: u32, keep: u32) {
+    if (is16(psm)) {
+        write_masked(psm, bp, bw, x, y, value, keep);
+        return;
+    }
+    let l = locate(psm, bp, bw, x, y);
+    let m = l.mask & ~keep;
+    if (m == 0u) {
+        return;
+    }
+    var w = value;
+    if (m != 0xFFFFFFFFu) {
+        w = (atomicLoad(&vram[l.word]) & ~m) | (value & m);
+    }
+    atomicStore(&vram[l.word], w);
 }
 
 fn is16(psm: u32) -> bool {
@@ -200,7 +207,7 @@ fn hw_writeback(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (is16(psm)) {
         keep = rgba_frame(psm, keep) | select(0u, 0x8000u, (keep & 0x80000000u) != 0u);
     }
-    write_masked(psm, prm(0u), prm(1u), xy.x, xy.y, rgba_frame(psm, c), keep);
+    write_owned(psm, prm(0u), prm(1u), xy.x, xy.y, rgba_frame(psm, c), keep);
 }
 
 // The depth buffer written into video memory, as its own program: reading a depth texture is not something GLSL can express, and the
@@ -215,7 +222,7 @@ fn hw_writeback_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     let zmax = prm(7u);
     let d = textureLoad(depth_in, vec2<i32>(xy), 0);
     let z = u32(clamp(round(d * f32(zmax)), 0.0, f32(zmax)));
-    write_masked(prm(4u), prm(3u), prm(1u), xy.x, xy.y, z, 0u);
+    write_owned(prm(4u), prm(3u), prm(1u), xy.x, xy.y, z, 0u);
 }
 
 // The depth image is filled by a full-screen triangle that writes the depth (the box is the scissor rectangle)
@@ -339,55 +346,45 @@ fn expand16(c: u32, t: Tex) -> u32 {
 }
 
 fn convert(t: Tex, raw: u32) -> u32 {
-    switch t.tpsm {
-        case 0x00u, 0x30u {
-            return raw;
+    // An if chain, not a switch: uam (the deko3d build) sent some cases of such switches to the default one
+    if (t.tpsm == 0x00u || t.tpsm == 0x30u) {
+        return raw;
+    } else if (t.tpsm == 0x01u || t.tpsm == 0x31u) {
+        var a = t.ta0;
+        if (has(t, F_AEM) && (raw & 0xFFFFFFu) == 0u) {
+            a = 0u;
         }
-        case 0x01u, 0x31u {
-            var a = t.ta0;
-            if (has(t, F_AEM) && (raw & 0xFFFFFFu) == 0u) {
-                a = 0u;
-            }
-            return (raw & 0xFFFFFFu) | (a << 24u);
+        return (raw & 0xFFFFFFu) | (a << 24u);
+    } else if (t.tpsm == 0x02u || t.tpsm == 0x0Au || t.tpsm == 0x32u || t.tpsm == 0x3Au) {
+        return expand16(raw, t);
+    } else if (t.tpsm == 0x13u || t.tpsm == 0x1Bu) {
+        let e = clut[t.clut * CLUT_ENTRIES + (raw & 255u)];
+        if (t.cpsm == 0x00u || t.cpsm == 0x01u) {
+            return e;
         }
-        case 0x02u, 0x0Au, 0x32u, 0x3Au {
-            return expand16(raw, t);
+        return expand16(e, t);
+    } else if (t.tpsm == 0x14u || t.tpsm == 0x24u || t.tpsm == 0x2Cu) {
+        let e = clut[t.clut * CLUT_ENTRIES + (((t.csa & 15u) * 16u + (raw & 15u)) & 511u)];
+        if (t.cpsm == 0x00u || t.cpsm == 0x01u) {
+            return e;
         }
-        case 0x13u, 0x1Bu {
-            let e = clut[t.clut * CLUT_ENTRIES + (raw & 255u)];
-            if (t.cpsm == 0x00u || t.cpsm == 0x01u) {
-                return e;
-            }
-            return expand16(e, t);
-        }
-        case 0x14u, 0x24u, 0x2Cu {
-            let e = clut[t.clut * CLUT_ENTRIES + (((t.csa & 15u) * 16u + (raw & 15u)) & 511u)];
-            if (t.cpsm == 0x00u || t.cpsm == 0x01u) {
-                return e;
-            }
-            return expand16(e, t);
-        }
-        default {
-            return raw;
-        }
+        return expand16(e, t);
+    } else {
+        return raw;
     }
 }
 
 fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
-    switch m {
-        case 0u {
+    let sw_1 = m;
+    if (sw_1 == 0u) {
             return v & (size - 1);
-        }
-        case 1u {
+        } else if (sw_1 == 1u) {
             return clamp(v, 0, size - 1);
-        }
-        case 2u {
+        } else if (sw_1 == 2u) {
             return clamp(v, i32(mn), i32(mx));
-        }
-        default {
+        } else {
             return i32((u32(v) & mn) | mx);
         }
-    }
 }
 
 fn fetch(t: Tex, xi: i32, yi: i32) -> u32 {
@@ -441,7 +438,8 @@ fn sample_dec(t: Tex, uin: f32, vin: f32) -> vec4<i32> {
 }
 
 // --- drawing ----------------------------------------------------------------------------------------------------------------------
-// params: 0 first shape (word offset in data), 1 setups (word offset), 2 target width, 3 target height
+// params: 0 first shape (word offset in data), 1 setups (word offset), 2 target width, 3 target height,
+// 5 the drawing order (word offset in data of one record number per shape; 0 = the records' own order, gpu.cpp hw_group_shapes)
 
 // The setup's fields the fragment shader needs travel with the vertices (flat): read once per vertex instead of once per pixel
 struct DrawOut {
@@ -501,8 +499,12 @@ fn stqf(p: u32, n: u32) -> vec4<f32> {
 // Every shape is six vertices (two triangles); a triangle uses the first three and leaves the other three on one point (no area).
 @vertex
 fn hw_vs(@builtin(vertex_index) vi: u32) -> DrawOut {
-    let shape = vi / 6u;
+    var shape = vi / 6u;
     let corner = vi % 6u;
+    let order = prm(5u);
+    if (order != 0u) {
+        shape = data[order + shape];
+    }
     let p = prm(0u) + shape * PRIM_WORDS;
     let setup = prm(1u) + data[p] * SETUP_WORDS;
     let kind = data[p + 1u];
@@ -541,6 +543,11 @@ fn hw_vs(@builtin(vertex_index) vi: u32) -> DrawOut {
     }
     let w = f32(prm(2u));
     let h = f32(prm(3u));
+    // A 16-bit depth image rounds to the nearest step; the GS truncates the interpolated depth. Just under half a step lower turns the
+    // rounding into the truncation (parameter word 4, set for those images).
+    if (prm(4u) != 0u) {
+        z = z - 0.498;
+    }
     out.position = vec4<f32>((x + 0.5) / w * 2.0 - 1.0, 1.0 - (y + 0.5) / h * 2.0, clamp(z / zmax, 0.0, 1.0), 1.0);
     return out;
 }
@@ -559,6 +566,26 @@ struct BlendOut {
 @fragment
 fn hw_fs(in: DrawOut) -> BlendOut {
     let s = shade(in);
+    var out: BlendOut;
+    out.color = s.color;
+    out.factor = vec4<f32>(s.factor);
+    return out;
+}
+
+// A failed alpha test that still writes something the passing pixels write differently (FB_ONLY, ZB_ONLY or RGB_ONLY with depth or
+// alpha written): two draws, one of them only with the pixels that pass (this program; hw_pipeline says which writes what)
+@fragment
+fn hw_fs_pass(in: DrawOut) -> BlendOut {
+    let s = shade_split(in, 1u);
+    var out: BlendOut;
+    out.color = s.color;
+    out.factor = vec4<f32>(s.factor);
+    return out;
+}
+
+@fragment
+fn hw_fs_fail(in: DrawOut) -> BlendOut {
+    let s = shade_split(in, 2u);
     var out: BlendOut;
     out.color = s.color;
     out.factor = vec4<f32>(s.factor);
@@ -605,20 +632,16 @@ fn hw_fs_dec_opaque(in: DrawOut) -> BlendOut {
     }
     let x = sample_dec(t, u, v);
     let tcc = has(t, F_TCC);
-    switch mode(t, 20u, 2u) {
-        case 0u {
+    let sw_2 = mode(t, 20u, 2u);
+    if (sw_2 == 0u) {
             c = vec4<i32>(clamp((x.xyz * c.xyz) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp((x.w * c.w) >> 7u, 0, 255), tcc));
-        }
-        case 1u {
+        } else if (sw_2 == 1u) {
             c = vec4<i32>(x.xyz, select(c.w, x.w, tcc));
-        }
-        case 2u {
+        } else if (sw_2 == 2u) {
             c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp(x.w + c.w, 0, 255), tcc));
-        }
-        default {
+        } else {
             c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, x.w, tcc));
         }
-    }
     if (has(t, F_FGE)) {
         let fo = i32(in.stqf.w);
         let fc = vec3<i32>(i32(t.fogcol & 0xFFu), i32((t.fogcol >> 8u) & 0xFFu), i32((t.fogcol >> 16u) & 0xFFu));
@@ -632,6 +655,83 @@ fn hw_fs_dec_opaque(in: DrawOut) -> BlendOut {
     out.color = vec4<f32>(vec3<f32>(clamp(c.xyz, vec3<i32>(0), vec3<i32>(255))), f32(a)) / 255.0;
     out.factor = vec4<f32>(f32(c.w & 0xFF) / 128.0);
     return out;
+}
+
+// The decoded-texture colour with the alpha test of a split draw (hw_fs_dec_pass): split 1 keeps only the passing pixels
+fn shade_dec_split(in: DrawOut, split: u32) -> BlendOut {
+    let t = unpack_tex(in);
+    var c = vec4<i32>(in.color);
+    var u: f32;
+    var v: f32;
+    if (has(t, 16u)) {
+        u = in.stqf.x / 16.0;
+        v = in.stqf.y / 16.0;
+    } else {
+        var q = in.stqf.z;
+        if (q == 0.0) {
+            q = 1.0;
+        }
+        u = in.stqf.x / q * f32(1u << t.tw);
+        v = in.stqf.y / q * f32(1u << t.th);
+    }
+    let x = sample_dec(t, u, v);
+    let tcc = has(t, F_TCC);
+    let sw_2 = mode(t, 20u, 2u);
+    if (sw_2 == 0u) {
+            c = vec4<i32>(clamp((x.xyz * c.xyz) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp((x.w * c.w) >> 7u, 0, 255), tcc));
+        } else if (sw_2 == 1u) {
+            c = vec4<i32>(x.xyz, select(c.w, x.w, tcc));
+        } else if (sw_2 == 2u) {
+            c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp(x.w + c.w, 0, 255), tcc));
+        } else {
+            c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, x.w, tcc));
+        }
+    if (has(t, F_FGE)) {
+        let fo = i32(in.stqf.w);
+        let fc = vec3<i32>(i32(t.fogcol & 0xFFu), i32((t.fogcol >> 8u) & 0xFFu), i32((t.fogcol >> 16u) & 0xFFu));
+        c = vec4<i32>((fo * c.xyz + (255 - fo) * fc) >> vec3<u32>(8u), c.w);
+    }
+    if (has(t, F_ATE)) {
+        let av = u32(c.w);
+        var ok = false;
+        let sw_5 = mode(t, 0u, 3u);
+        if (sw_5 == 1u) {
+            ok = true;
+        } else if (sw_5 == 2u) {
+            ok = av < t.aref;
+        } else if (sw_5 == 3u) {
+            ok = av <= t.aref;
+        } else if (sw_5 == 4u) {
+            ok = av == t.aref;
+        } else if (sw_5 == 5u) {
+            ok = av >= t.aref;
+        } else if (sw_5 == 6u) {
+            ok = av > t.aref;
+        } else if (sw_5 == 7u) {
+            ok = av != t.aref;
+        }
+        if ((split == 1u && !ok) || (split == 2u && ok)) {
+            discard;
+        }
+    }
+    var a = u32(c.w) & 0xFFu;
+    if (has(t, F_FBA)) {
+        a = a | 0x80u;
+    }
+    var out: BlendOut;
+    out.color = vec4<f32>(vec3<f32>(clamp(c.xyz, vec3<i32>(0), vec3<i32>(255))), f32(a)) / 255.0;
+    out.factor = vec4<f32>(f32(c.w & 0xFF) / 128.0);
+    return out;
+}
+
+@fragment
+fn hw_fs_dec_pass(in: DrawOut) -> BlendOut {
+    return shade_dec_split(in, 1u);
+}
+
+@fragment
+fn hw_fs_dec_fail(in: DrawOut) -> BlendOut {
+    return shade_dec_split(in, 2u);
 }
 
 @fragment
@@ -672,20 +772,16 @@ fn shade_opaque(in: DrawOut) -> Shaded {
         }
         let x = sample(t, u, v);
         let tcc = has(t, F_TCC);
-        switch mode(t, 20u, 2u) {
-            case 0u {
+        let sw_3 = mode(t, 20u, 2u);
+        if (sw_3 == 0u) {
                 c = vec4<i32>(clamp((x.xyz * c.xyz) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp((x.w * c.w) >> 7u, 0, 255), tcc));
-            }
-            case 1u {
+            } else if (sw_3 == 1u) {
                 c = vec4<i32>(x.xyz, select(c.w, x.w, tcc));
-            }
-            case 2u {
+            } else if (sw_3 == 2u) {
                 c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp(x.w + c.w, 0, 255), tcc));
-            }
-            default {
+            } else {
                 c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, x.w, tcc));
             }
-        }
     }
     if (has(t, F_FGE)) {
         let fo = i32(in.stqf.w);
@@ -703,6 +799,11 @@ fn shade_opaque(in: DrawOut) -> Shaded {
 }
 
 fn shade(in: DrawOut) -> Shaded {
+    return shade_split(in, 0u);
+}
+
+// split 0: as the GS for KEEP and ZB_ONLY failures; 1: only the pixels that pass the alpha test; 2: only those that fail it
+fn shade_split(in: DrawOut, split: u32) -> Shaded {
     let t = unpack_tex(in);
     var c = vec4<i32>(in.color);
     if (has(t, F_TME)) {
@@ -721,20 +822,16 @@ fn shade(in: DrawOut) -> Shaded {
         }
         let x = sample(t, u, v);
         let tcc = has(t, F_TCC);
-        switch mode(t, 20u, 2u) {
-            case 0u {
+        let sw_4 = mode(t, 20u, 2u);
+        if (sw_4 == 0u) {
                 c = vec4<i32>(clamp((x.xyz * c.xyz) >> vec3<u32>(7u), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp((x.w * c.w) >> 7u, 0, 255), tcc));
-            }
-            case 1u {
+            } else if (sw_4 == 1u) {
                 c = vec4<i32>(x.xyz, select(c.w, x.w, tcc));
-            }
-            case 2u {
+            } else if (sw_4 == 2u) {
                 c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, clamp(x.w + c.w, 0, 255), tcc));
-            }
-            default {
+            } else {
                 c = vec4<i32>(clamp(((x.xyz * c.xyz) >> vec3<u32>(7u)) + vec3<i32>(c.w), vec3<i32>(0), vec3<i32>(255)), select(c.w, x.w, tcc));
             }
-        }
     }
     if (has(t, F_FGE)) {
         let fo = i32(in.stqf.w);
@@ -744,35 +841,27 @@ fn shade(in: DrawOut) -> Shaded {
     if (has(t, F_ATE)) {
         let av = u32(c.w);
         var ok = false;
-        switch mode(t, 0u, 3u) {
-            case 0u {
+        let sw_5 = mode(t, 0u, 3u);
+        if (sw_5 == 0u) {
                 ok = false;
-            }
-            case 1u {
+            } else if (sw_5 == 1u) {
                 ok = true;
-            }
-            case 2u {
+            } else if (sw_5 == 2u) {
                 ok = av < t.aref;
-            }
-            case 3u {
+            } else if (sw_5 == 3u) {
                 ok = av <= t.aref;
-            }
-            case 4u {
+            } else if (sw_5 == 4u) {
                 ok = av == t.aref;
-            }
-            case 5u {
+            } else if (sw_5 == 5u) {
                 ok = av >= t.aref;
-            }
-            case 6u {
+            } else if (sw_5 == 6u) {
                 ok = av > t.aref;
-            }
-            default {
+            } else {
                 ok = av != t.aref;
             }
-        }
         // a failed test that keeps only the frame (1) or only RGB (3) still draws here; keeping only the depth (2) or nothing (0) does not
         let fail = mode(t, 4u, 2u);
-        if (!ok && (fail == 0u || fail == 2u)) {
+        if ((split == 0u && !ok && (fail == 0u || fail == 2u)) || (split == 1u && !ok) || (split == 2u && ok)) {
             discard;
         }
     }

@@ -396,6 +396,22 @@ PS2_VU4 unsigned tops(u32x4 m) {
 // fp::flush: a denormal is a zero with its sign.
 PS2_VU4 u32x4 flush(u32x4 x) { return x & ((u32x4)((x & 0x7F800000u) != 0u) | 0x80000000u); }
 
+#if defined(__aarch64__) && !defined(PS2_VU4_EXACT)
+// The Switch: the host's own add and multiply, rounded to nearest where the PS2 cuts off (the last bit can differ). A NaN or an
+// infinity among the operands always gives one in the result, so only the result is checked. This is what the port ran before the
+// upstream merge; the exact versions below cost Tekken 5's fights about 2 ms of the emulation thread a frame (52-54 instead of
+// 60 fps, PS2_EE_SAMPLE on Practice, Dragon's Nest, 2026-12-07). PS2_VU4_EXACT builds the exact ones.
+PS2_VU4 u32x4 add_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 r = (u32x4)vaddq_f32((float32x4_t)a, (float32x4_t)b);
+    bad |= (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
+    const u32x4 r = (u32x4)vmulq_f32((float32x4_t)a, (float32x4_t)b);
+    bad |= (u32x4)((r & 0x7F800000u) == 0x7F800000u);
+    return flush(r);
+}
+#else
 // fp::add of two operands that went through flush().
 PS2_VU4 u32x4 add_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     const u32x4 swap = (u32x4)((s32x4)(b & 0x7FFFFFFFu) > (s32x4)(a & 0x7FFFFFFFu));
@@ -435,6 +451,7 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     bad |= (u32x4)((s32x4)m > 0x7F7FFFFF) | (u32x4)(m == 0x00800000u);
     return flush(r);
 }
+#endif
 
 // An operand the recompiler knows to be flushed already (K: a result of the unit's own arithmetic, which never holds a denormal;
 // recomp::vu0_known_flushed in recomp/r5900.hpp) skips flush(). PS2_VU4_CHECK_KNOWN: a build that tests every such claim and reports one
@@ -495,6 +512,10 @@ template <bool F>
 PS2_VU4 void flags(Vu0Regs &v, u32x4 r, unsigned dest) {
 #if defined(__aarch64__)
     if constexpr (!F) {
+        // Both sticky bits set already (the usual case a few instructions after the game clears them): nothing can change. Without this
+        // test every instruction read, changed and wrote v.status, one chain through memory across the whole block (Tekken 5: the
+        // two lines below were 17 % of the generated EE code's samples, PS2_EE_SAMPLE on Practice, 2026-12-07).
+        if (__builtin_expect((v.status & 0xC0u) == 0xC0u, 1)) return;
         // only "any zero lane" and "any sign lane" among the dest lanes are wanted: a lane mask and two max-across-lanes, no bit gathering
         const uint32x4_t m = (uint32x4_t)lanes(dest);
         const uint32x4_t zero_lanes = (uint32x4_t)((r & 0x7F800000u) == 0u);

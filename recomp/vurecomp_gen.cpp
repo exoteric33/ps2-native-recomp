@@ -1249,7 +1249,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     }
     o = local_vi(o);
     // Tekken 5's skinning program: a hand-written loop runs all vertices but the last ahead of the translated one (vu_ops.hpp)
-    if (sticky_split && name == "vu1_A6D41E2C5599B80E")
+    if (sticky_split && (name == "vu1_A6D41E2C5599B80E" || name == "vu1_B1257573B31222C2"))  // the old key, and the key since the upstream merge (program_key_moved)
         replace_all(o, "L_1FA0: { ", "L_1FA0:\n#if PS2_VU_DAZ\n    if constexpr (!kSticky) vhand_skin(r.vf[1], mem, i3, i4, i5);\n#endif\n    { ");
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
     replace_all(o, "vu::interpret(1, ", "vhop(hop, ");

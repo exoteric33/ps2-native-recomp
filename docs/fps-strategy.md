@@ -4,7 +4,30 @@ Written 2026-12-06 as a pause before more hardware tests. Numbers marked (measur
 (`D:\ps2\hwlog\fromswitch`, see [deko3d-notes.md](deko3d-notes.md), [ee-codegen.md](ee-codegen.md)); statements about other
 emulators are from memory and have **not** been re-checked against their sources (marked "recall"). Nothing here was run on the console.
 
-## 1. Where we are (measured)
+## 0. Current state (2026-12-08 10:20, console, merged tree)
+
+All on the merged (upstream-included) tree, handheld, CPU 1785 / GPU 921 / memory 1600 MHz, fps from `[waits]` lines in ps2run.log, frames
+checked by screenshot. Builds in `D:/ps2/builds`, logs in `D:/ps2`.
+
+| Game, scene | fps | Limiting thread | Build / log |
+|---|---|---|---|
+| Tekken 5 Practice, Dragon's Nest (Raven v Raven) | 59.8-60.1 | none (60 reached; EE ~2 ms to spare) | `t5_skip5.nro` / `t5_skip5.log` |
+| Tekken Tag Arcade, temple (Xiaoyu v Hwoarang) | 48.0-49.8 | EE/VU side (window thread 76-82 % busy) | `ttt_skip5.nro` + `ttt_launch_upsq.txt` / `ttt_skip5.log` |
+| Tekken Tag Arcade, Hong Kong (Xiaoyu v Gun Jack) | 50.0-51.5 | drawing thread (994-998 ms a second busy) | same / `ttt_vuprof.log` (VU sampler on) |
+| Tekken Tag Arcade, ruins (Xiaoyu v Jin) | 42.2-43.6 | drawing thread (993 ms/s) and VU thread (idle 0) | same / `ttt_eeprof.log` (EE sampler on) |
+| Tekken 4 Practice, hotel | 52.1-54.2 | EE thread | default `t4_launch.txt` |
+| Tekken 4 Arena (Kazuya v Kazuya) | 44.7-46.1 | GPU (list ~22 ms) | `t4_skip5.nro` / `t4_skip5.log` |
+
+Done since 12-06 (details in the sections below): upstream merge and its Tekken 5 regression fixed (VU0 macro NEON), PGO and function
+order re-recorded, direct calls, hardware decode (`PS2_HW_DECODE=1`), split alpha-test draws and D16 depth for Tekken Tag, upload squares
+on the hw path, drawing-thread trims (hw_emit, PACKED runs, reorder copy, buffered log), timer-spin skip, sound mixer off the drawing core
+for HBL launches, NEON VU flags/clip, unchanged-upload skip and the hw-draw page-stamp fix. Every item of Ash's 12-07 list has a verdict
+in the checklist table further down; open ones are marked open.
+
+Next: Tekken Tag's drawing thread (draw_tris / shape setup, write_packed_run, hw_group_shapes, memmove) and its hottest VU1 program
+(vu1_E778BEE81CBF0148, 2.8 ms a frame on Hong Kong); Tekken 4 Arena's GPU upload pass (7.6 ms).
+
+## 1. Where we were on 12-06 (measured, kept for comparison)
 
 Tekken 5 story fight (Raven v Bryan, stage 1), handheld, CPU 1785 / GPU 921 / memory 1600 MHz:
 
@@ -174,3 +197,223 @@ t5_mk8 (same tree as t5_mk7, profile recorded again on the console for it): 59.7
 ## EE-thread profile on t5_mk8 (2026-12-06, console, `PS2_EE_SAMPLE`)
 
 Only one report fell in a dip (55 fps, 4,954 samples), so the shares are rough: `memmove` 7.0 %, `iop::execute` 4.6 %, `vif::run` 2.9 %, `dmac::run_chain` 2.2 %, `instance_for` 2.0 %, the rest game code in generated EE units (unit_0008 4.6, unit_0043 4.1, unit_001B 3.2, unit_0056 3.1 ...). IPU no longer shows. No single item is above 7 %; callers of `memmove` are not known (the sampler records the PC only).
+
+## Result: PGO profile re-recorded after the upstream merge, and two story-stage VU1 programs, 2026-12-07
+- Instrumented build (`check_build_gen.sh`), PS2_PGO_FRAME=12000, Arcade fight; 302 gcda mapped from `[pgo] file N` lines (`D:\ps2\pgo_map_merge.py`, log `gen_run_merge.log`), deko build rebuilt (`builds/t5_pgo_merge.nro`).
+- Story path (Raven v Yoshimitsu, dragon stage) still interpreted ~1100 VU1 programs a second: `PS2_VU_RECORD=sdmc:/t5vu1rec` recorded 866AD08C2C36D1B7 and E13831C91A465A90, added to `games/Tekken-5/vu1`, vurecomp now 97 programs. Interpreted count 0 afterwards, fight fps unchanged (49-53 per-second values, the vector thread was not the limit).
+- Fight per-second values: t5_fastA (cave stage) 46-52, PGO build (dragon stage) 49-53. Different stages, so only a rough +1-2 fps. Picture checked by screenshot. On the SD card: `builds/t5_pgo_vu97.nro`.
+
+## Result: the Tekken 5 merge regression is the VU0 macro arithmetic, 2026-12-07 (console)
+- Scene for all numbers below: Practice, Raven v Raven, Dragon's Nest, the same button script every run (the screenshots of two runs match frame for frame); per-second `[waits]` values of the fight.
+- Before the merge (`builds/t5_good.nro`): 57.6-60.9. Merged (`t5_direct.nro`): 51-54.
+- `PS2_EE_SAMPLE=1 PS2_SAMPLE_LINES=4000` (every sampled place, not the top 60), last 3 reports (~15,000 samples each), turned into ms per frame with the run's fps (`D:\ps2\sample_cmp.py`): generated EE code 8.3 ms before the merge and 10.5 ms after. Everything else was within 0.2 ms (memmove 1.5 / 1.3, iop::execute 1.0 / 0.9, Ring::post 0.7 / 0.8, VIF 0.7 / 1.0).
+- Cause: the merge took out the aarch64 block of `vu.hpp` (`v4::add/sub/mul/madd/msub` on vaddq_f32 / vmulq_f32). Every VU0 macro instruction then went through the exact bit-level `add_flushed` / `mul_flushed`. Tekken 5's EE units call these thousands of times (maddabc4 1573 call sites, mulabc4 1251, maddbc4 1242 ...).
+- Fix: on aarch64 `add_flushed` / `mul_flushed` are the host's add and multiply again (round to nearest; the last bit can differ from the PS2 as before the merge); `PS2_VU4_EXACT` builds the exact ones. `builds/t5_vu4fast.nro`: 55-60, the last 20 s at 60 with 2 ms a frame left over waiting for the sound. Picture checked. Tekken Tag with the same change (`builds/ttt_vu4fast.nro`, snow stage): 40-43 (hand2 build 38-42 on the night stage), picture checked.
+- Still open: the merged exact `vu_ops.hpp` paths for VU1 (`vmax/vmin/vftoi/clip/vclamp`) cannot go back to the fast ones (black picture); their cost is in the vector thread, which is not Tekken 5's limit.
+
+## Result: function order from the console's samples, 2026-12-07 (console)
+- `D:\ps2\make_order.py out.ld 2 <sample log> <nm without -C>` writes a GNU ld `--section-ordering-file` (binutils 2.46 has it) with the 787 functions that had 2 or more samples, hottest first. `KEEP (*(.crt0))` must come first, or the entry point moves off address 0 and the NRO shows a black screen.
+- `D:\ps2\t5_order_build.sh` (ORDER=file) relinks only. `builds/t5_order.nro` vs `t5_vu4fast.nro`, same scene and script: first 30 per-second values 57.45 vs 57.02 mean, the end of the fight at 60 in both, sound wait the same (0.61 ms). One run each, within the noise.
+- Back-edge-only cycle checks: the generator already does this. `c.budget < 0 && preempt(c)` is only on backward branches and tail calls; forward branches only subtract the block's cycles.
+
+## Open: Tekken Tag's snow stage interprets two VU1 programs
+- Entries 0x3B98 and 0x3840, about 300 calls a second at about 1,500 instructions each (`PS2_VU_COUNT=1`); the vector thread is never idle there. Other stages had none.
+- Recording is on in TTT's launch.txt (`PS2_VU_RECORD=sdmc:/tttvu1rec`): after a run on the snow stage, add the files to `games/Tekken-Tag-Tournament/vu1`, run vurecomp, then `games/Tekken-Tag-Tournament/apply_hand_code.py`.
+- TTT's real limit in fights is the window thread (rendering about 991 ms a second) in both the pre-merge and the merged builds.
+
+## Result: the merged renderer draws work the pre-merge build dropped (12-07, 23:00)
+
+Measured on the Switch, Tekken 5 Practice on Dragon's Nest, `PS2_DEKO_TIME=1`, same inputs, frames checked by screenshot.
+
+- Pre-merge (`builds/t5_good.nro`): GPU list 13.1-14.5 ms. Its log says `no compiled module for raster`, and it skips about 3 compute dispatches a frame in the fight (`skipped (no module)`). Those batches were never drawn on the Switch.
+- Merged (`builds/t5_sticky.nro`): GPU list 16.8-18.3 ms, nothing skipped. The same batches now go through the hardware path:
+  - a full-screen effect, 140 sprite tiles of 64 x 16 over 640 x 224, each drawn twice (no blend, then alpha blend), in `hw_fs_opaque`: about +1.5 ms;
+  - untextured batches in `hw_fs_untex`: 0.37 → 1.83 ms.
+  The merged picture shows the distant scenery hazier than the pre-merge one, which fits an effect that was missing before.
+- The 280 alternating draws were not the cost. `hw_group_shapes` (gpu.cpp, `PS2_HW_GROUP=0` turns it off) moves a shape back to the last group with its pipeline when its box meets no shape it passes. That cut draws from 205 to 23 a frame with the picture unchanged, but the GPU list stayed at 17.7-18.3 ms (`builds/t5_group.nro`, log `t5_group_dekotime_run.log`).
+- So the gap to 60 fps in this scene is fill cost in the hardware fragment shaders for work that is correct to draw. Closing it means a cheaper fragment path for these batches (for example a plain sprite-copy shader for PSMCT32 textures), which is shader and deko work.
+
+## Result: Tekken 5 at 60 fps in fights with `PS2_HW_DECODE=1` (12-07, 23:05)
+
+Measured on the Switch, Tekken 5 Practice on Dragon's Nest, same inputs as above, `[waits]` lines in ps2run.log, frames checked by screenshot. The fight frame matches the pre-merge build's frame at the same moment.
+
+- `builds/t5_group.nro` (merge + VU0 NEON + sticky flags + function order + shape grouping), Tekken 5's launch.txt now with `PS2_HW_DECODE=1`: the fight holds 60.1-60.9 fps for its whole length (log `t5_dec_bench_run.log`). Without the switch the same build gave 51-56.
+- With `PS2_DEKO_TIME=1` the GPU list drops from 17.7-18.3 to 14.7 ms. `hw_fs_opaque` goes from 5.1-5.7 ms to 3.0 ms, and `hw_load_depth` from 2.8 to 1.5 ms. Decoding moves most of the effect's texture reads to `hw_fs_dec_opaque` (0.13 ms).
+- Tekken Tag already had the switch on. With grouping (`builds/ttt_group.nro`), its draws per run fell from 3.6 M to 0.66 M. The savanna stage ran at 42-47 fps; stages are random, so this is not a like-for-like comparison with the earlier 39-43.
+
+## Tekken Tag on the merged build (12-07, 23:10)
+
+Measured on the Switch, arcade fight on the city-street stage, `builds/ttt_group.nro`, `PS2_DEKO_TIME=1` (log `D:\ps2\ttt_dekotime_run.log`), frames checked:
+46-50 fps. The GPU list is 18.5 ms: `hw_load_depth` 6.9 ms in 3 passes, `upload` 4.9 ms, `hw_writeback` 2.2 ms in 8.8 passes, `hw_fs_opaque` 1.9 ms. Most of the list goes on moving the images to and from video memory, not on drawing (G1/G3 above).
+`PS2_GS_HW_SLOTS=4` on Tekken Tag (log `ttt_slots4_run.log`): menus at 60, then the fight fell to 14 fps with lists 70 ms apart, and the program ended. It is not usable as it is.
+
+## Tekken Tag depth reloads: 16-bit depth images and split alpha-test draws (12-07, 23:50, PC only)
+
+Measured on the laptop (no console use, by Ash's instruction): `/d/ps2/ttt_pc_run.sh <tag> 4800` (Tekken Tag arcade fight, a picture
+every 300 frames) and `/d/ps2/t5_pc_zcheck.sh` (Tekken 5 arcade, 3900 frames); pictures compared with `/d/ps2/tttpc/cmp.py`
+(pixels differing by more than 8) against the compute renderer (`PS2_GS_HW=0`) as reference, and looked at side by side.
+
+- `PS2_GS_HW_ZFMT=auto` (gpu.cpp `hw_zslot`): a 16-bit depth buffer (PSMZ16/Z16S) draws into a Depth16Unorm image, and hw_vs moves depth
+  0.498 lower there so the image's rounding becomes the GS's truncation. A kept image now quantises exactly like a write-back and reload,
+  so `PS2_GS_HW_SLOTS=4 PS2_GS_HW_KEEP24=1` gives pictures identical to 1 slot (Tekken Tag: 0 differing pixels at all 16 checks) while
+  loads for other buffers drop from 15132 to 3101 per 52000 batches.
+- Alpha test with AFAIL = FB_ONLY / ZB_ONLY / RGB_ONLY (gpu.cpp `hw_split_on`, `PS2_GS_HW_SPLIT=0` turns it off): drawn as two runs,
+  `hw_fs_pass` (passing pixels, everything) then `hw_fs_fail` (failing pixels, only what the failure keeps). Before, FB_ONLY wrote depth
+  for every pixel: Tekken Tag's second character shadow (receiver drawn with ZTST GREATER) failed against the first one's depth and vanished.
+- Differing pixels vs reference, Tekken Tag frames 3600/3900/4500: old 3886/5328/3894, new 678/450/936. Tekken 5 frames 2100/2700/3600:
+  old 9812/29350/52398, new 28/5834/16862 (rest: reference's own grey health bars, particle timing). 1 vs 4 slots in Tekken 5: at most 90.
+- Switch builds made, not run: `builds/t5_zsplit.nro` + `t5_launch_zsplit.txt`, `builds/ttt_zsplit.nro` + `ttt_launch_zsplit.txt`
+  (deko3d: Depth16Unorm -> DkImageFormat_Z16, new modules in dksh_table.cpp). The FPS effect is unmeasured until the console is allowed.
+- 23:55: Tekken Tag's snow stage programs `14FA83604DD13726_3840` and `8AB21D6ABE285BEF_3B98` recorded on the PC
+  (`/d/ps2/ttt_pc_stage.sh <tag> 111`: shifting the menu presses by 111 frames picks the snow stage, so it is a fixed-stage PC benchmark;
+  files now in ps2-native-recomp/games/Tekken-Tag-Tournament/vu1) and compiled in (vurecomp, then apply_hand_code.py, which now stops the
+  `#else` before the first VU1 program: vurecomp writes VU0 before VU1 now, and the old script hid every VU1 program from the aarch64
+  build, a link error). PC pictures of the snow fight identical before/after; a second recording run records nothing new.
+- `hw_writeback` / `hw_writeback_depth` (hw.wgsl `write_owned`): 24-bit frames, FBMSK and Z24 use a plain load and store per pixel instead
+  of two atomics (one invocation per word in a 32-bit layout); 16-bit layouts keep the atomics. Tekken Tag PC pictures identical (16/16).
+- Console builds with all of the above: `builds/ttt_zsplit2.nro` + `ttt_launch_zsplit.txt`, `builds/t5_zsplit2.nro` + `t5_launch_zsplit.txt`.
+- EE profile, Tekken Tag snow fight on the PC (`PCENV="PS2_THREADS=1 PS2_PROFILE=... PS2_PROFILE_FROM=2700" ttt_pc_stage.sh prof 111 3600`,
+  2039 samples): the four skinning VU0 programs 38.7 %, game functions f_00398CD8 4.0 %, f_0035C678 3.9 %, DMA deliver 2.2 %, SPR->RAM
+  1.7 %; no syscall, semaphore or VSync spin above 0.5 %. On the Switch the VU0 programs are replaced by the hand NEON code, so this
+  profile does not rank the review's EE items there; the inline-syscall and VSync items show no PC cost worth a change.
+
+## Console results for the split/D16 builds (12-08, 00:30)
+
+Measured on the Switch from ps2run.log `[waits]` lines (frames per second of emulation) during a fight, frames checked by screenshot.
+
+- Exact split everywhere (`ttt_zsplit3`): Tekken Tag savanna 35 fps, snow 31; without the split 42-45. Cause: on Maxwell a fragment
+  shader with discard and depth write loses early-Z. The default split now covers only ZTST GREATER draws (the shadow receivers);
+  `PS2_GS_HW_SPLIT=all` restores the exact split everywhere, `0` turns it off. A pass-only draw is used where the failing pixels change
+  nothing (blend C=As, D=Cd, failing alpha 0, frame alpha not kept).
+- `builds/ttt_zsplit6.nro` + `ttt_launch_zsplit.txt`: Tekken Tag savanna fight 46-49 fps, both shadows visible. GPU list 19.1 ms per frame
+  (upload compute 4.2 ms, opaque pass 5.4 ms); window thread ~990 ms/s busy, so Tekken Tag is GPU/render-thread bound.
+- `builds/t5_zsplit6.nro` + `t5_launch_zsplit.txt`: Tekken 5 Practice fight (Dragon's Nest) 60.2-60.3 fps over 80 s, frames correct;
+  window thread 966-986 ms/s busy, GPU wait ~200 ms/s. No regression from the depth and split changes.
+
+## Tekken 4 (USA) first port (12-08, 01:15, console)
+
+Built from the merged tree: `/d/ps2/t4_port2.sh` (port.sh, exploring run pressing into Practice/Training and fighting: 1 round, no
+missing code, 45 VU programs) then `/d/ps2/t4_nro.sh` (deko3d Switch build, no PGO, no hand code) -> `builds/t4_first.nro`,
+launch file `/d/ps2/t4_launch.txt` (= Tekken 5's settings: GS_HW=1, HW_DECODE=1, SLOTS=4, ZFMT=auto). The installed "Tekken 4" home-menu
+forwarder reports corrupted data; launched through hbmenu (title takeover) instead. Screenshots in this mode need `stack=lastframe`.
+- Intro movie, menus 59-60 fps; Practice fight (Xiaoyu vs Xiaoyu, hotel lobby) frames correct, 52 fps at the start of the fight and
+  43-46 fps later (ps2run.log `[waits]`, ~45 s). In the fight the window thread renders ~590 ms/s (not the limit), VU thread idle
+  ~190 ms/s, no VU1 program interpreted, no sound waits: the EE (game) thread is the likely limit. Not yet tuned: no PGO profile,
+  no function order, no per-game VU hand code.
+
+## Checklist: Ash's 19:04 review and 19:06 backlog (12-08)
+
+Where the limit is now (console, `[waits]`): Tekken 5 fights 60 fps (done); Tekken Tag fights 46-49, window thread/GPU bound
+(GPU list 19 ms); Tekken 4 fights 43-52, window thread ~60 % busy, so the EE thread is its limit. EE-side items are therefore measured
+on Tekken 4 (and checked for no regression on Tekken 5 / Tekken Tag); GPU-side items on Tekken Tag.
+
+| Item | Status | Verdict and how measured |
+|---|---|---|
+| Stage 1 direct calls | done | `t5_direct.nro`, in all current builds |
+| Re-measure TTT on the merged build | done | 46-49 savanna (`ttt_zsplit6`), see above |
+| Bisect T5 merge regression | done | VU0 macro arithmetic, NEON restored: 51-54 -> 60 |
+| PGO function ordering | done, no gain | `t5_order.nro` 57.45 vs 57.02 mean, within noise |
+| Back-edge-only cycle checks | already so | generator checks budget only on backward branches / tail calls |
+| Spin-wait detection | improved | Tekken 4 waits `while (T0_COUNT < 1828)` each frame (pc 0x196C98). The timer skip had to re-prove the loop (24+ reads) after every tick: ~35,000 timer reads a frame. Now it stays armed across ticks (hw.cpp `timer_spin_watch`): 4x fewer register reads on the PC, frames identical at all 6 checks; console EE profile hw::read32 1.74 -> 0.77 ms a frame. Tekken 4's fps did not move: the freed time went into waiting for the VU thread (see below) |
+| Lock-free submission | already so | `Ring::post` rings, producer stalls 0 in T5 console logs |
+| Inline hot syscalls (FlushCache, PollSema, DI/EI) | no gain | Tekken 4 console EE profile: no syscall handler above 0.2 %; Tekken Tag ruins: kernel/syscall code 0.14 ms a frame |
+| VBlank / EE cycle calibration (WaitVSync spins) | no gain | Tekken Tag ruins EE profile (`D:/ps2/ttt_eeprof.log`, 40,000 samples, 42-44 fps): EE kernel/syscall/interrupt code 0.14 ms a frame, no WaitVSync spin. The game's own wait loop f_00398CD8 (spins on a flag at gp-25728 until a handler clears it, 1.2 ms of ld32) is waiting for the VU/GS side, not work |
+| Fastmem | not worth it now | address translation ~0.4 ms a frame on Tekken 4 (at most ~2 %); Tekken Tag's EE waits for the drawing thread |
+| LLVM IR / custom CC | deferred | EE-side; Tekken 5 is at 60 and Tekken Tag's EE waits ~4 ms a frame for the drawing thread (ruins profile, 12-08), so no fps to gain now. Revisit for Tekken 4 Practice (EE-bound, 52-54) |
+| NEON VU0 / MMI | done where it counts | VU0 macro NEON restored (T5 51-54 -> 60). MMI: no out-of-line mmi:: function in the Tekken Tag ruins EE profile (`D:/ps2/ttt_eeprof.log`, 40,000 samples, 42-44 fps) (all inline in generated code); VU0 macro/data helpers 0.05 ms a frame |
+| Static SDK/libc HLE (memcpy/memset...) | deferred | EE-side; Tekken 5 is at 60 and Tekken Tag's EE waits ~4 ms a frame for the drawing thread (ruins profile, 12-08), so no fps to gain now. Revisit for Tekken 4 Practice (EE-bound, 52-54) |
+| IOP IRX HLE by export table | not now | iop::execute 0.9-1.0 ms/frame on T5 (already 60); Tekken Tag ruins EE profile (`D:/ps2/ttt_eeprof.log`, 40,000 samples, 42-44 fps): all IOP/SIF/SPU2 0.8 ms a frame while the EE waits ~4 ms a frame for the drawing thread, so HLE would not raise Tekken Tag's fps |
+| 32-bit register narrowing | deferred | EE-side; Tekken 5 is at 60 and Tekken Tag's EE waits ~4 ms a frame for the drawing thread (ruins profile, 12-08), so no fps to gain now. Revisit for Tekken 4 Practice (EE-bound, 52-54) |
+| FPCR FZ/DN instead of soft clamps | no gain on the EE | Tekken Tag ruins EE profile (`D:/ps2/ttt_eeprof.log`, 40,000 samples, 42-44 fps): EE soft float (fp::ee::*) 0.09 ms a frame. The VU side's float cost is the exact EFU (div/sqrt, ~1.1 ms on Tekken 4), which FZ/DN would not replace |
+| Delay-slot cleanup | deferred | EE-side; Tekken 5 is at 60 and Tekken Tag's EE waits ~4 ms a frame for the drawing thread (ruins profile, 12-08), so no fps to gain now. Revisit for Tekken 4 Practice (EE-bound, 52-54) |
+| Synchronous SPR DMA (ch8/9), STR cleared at once | already so | `dmac::start` runs ch8/9 to the end and clears STR at once; Tekken 4 reads ch8 CHCR ~2,000 times a frame, one or two per transfer (no spinning), ~0.1 ms |
+| SPR pointer specialisation | deferred | EE-side; Tekken 5 is at 60 and Tekken Tag's EE waits ~4 ms a frame for the drawing thread (ruins profile, 12-08), so no fps to gain now. Revisit for Tekken 4 Practice (EE-bound, 52-54) |
+| VU0 microprograms as direct calls | no gain | Tekken Tag ruins EE profile (`D:/ps2/ttt_eeprof.log`, 40,000 samples, 42-44 fps): vu0_compiled_fn + vu0_data 0.05 ms a frame |
+| Early D1_CHCR.STR clear | no gain | Tekken Tag ruins EE profile (`D:/ps2/ttt_eeprof.log`, 40,000 samples, 42-44 fps): dmac::read + dmac::write 0.3 ms a frame in all, no CHCR spin loop among the hot game functions |
+| Lazy GS write-back until LOCAL->HOST | partly | write-back only for slots that are read; 2.2 -> 0.8-1.3 ms on TTT |
+
+### Tekken 4 after the timer skip: the VU thread is the limit (console, 12-08 01:27)
+
+`PS2_HW_READ_STATS=1` (new, hw.cpp: read32 counts per address and per pc, printed every 4M reads) found the timer loop. With it fixed,
+the EE profile (`PS2_EE_SAMPLE=1`, 15,000 samples) shows svcWaitForAddress 3.0 -> 4.8 ms a frame and the VU thread idle only 65 ms a
+second. VU-thread profile (`PS2_VU_SAMPLE=1 PS2_VU_TIME=1`, hotel stage fight 44-51 fps): compiled VU1 programs ~37 % (vu1_2CBD8759B1F25317
+3.6 ms a frame, 459FAE37A3DA217A 1.7, 4DC6B5956C6E9943 1.6, 17F086565DF1A977 0.7), VIF unpack/transfer ~3.6 ms, EFU (exact soft
+float: efu_squares/efu_root/vefu) ~1.1 ms, idle (waiting for work) 3.7 ms. Next levers for Tekken 4: the VU1 program code and the EFU.
+- Regression check of the timer skip (console, 12-08 01:31): `builds/t5_spin.nro` Tekken 5 Practice (Dragon's Nest) 60.1-60.4 over 30 s,
+  frames correct. `builds/ttt_spin.nro` Tekken Tag Arcade, temple stage (Xiaoyu/Paul vs Jin): 34-40 fps, window thread 992 ms/s busy,
+  EE waiting 9.4 ms a frame for it, VU thread idle 9 ms/s. Not comparable with the savanna's 46-49 (other stage); the change only
+  touches EE timer reads, and this stage is render-bound. Tekken Tag's temple stage is the worst case seen so far.
+
+### Tekken Tag's drawing thread (console, 12-08 01:40-02:05)
+
+The drawing (window) thread is Tekken Tag's limit: `PS2_RENDER_SAMPLE=1 PS2_SAMPLE_LINES=4000` on the snow stage (Xiaoyu vs Armor King)
+gave about 32 ms of CPU a frame at 31 fps, while the GPU list took 17.6 ms with lists 29.7 ms apart. Leaf functions (D:/ps2/sample_cmp2.py,
+callers from the `[samplelr]` lines with D:/ps2/lr_of.py): draw_tris 5.4 ms, write_packed_run 4.8, hw_emit 3.7, memmove 2.8, gpu::draw 2.0,
+hw_group_shapes 1.9, exact_add 1.3, svcSendSyncRequest 1.3, hw_split_mode 1.1. Changes, each checked on the PC fixed snow stage
+(`D:/ps2/ttt_pc_stage.sh <tag> 111`, six frames byte-identical to the run before):
+
+- Upload squares with the hardware path (`PS2_GPU_UPLOAD_BLOCKS_HW=1`, gpu.cpp `upload_in_squares`): compute upload pass 4.8-5.2 ms
+  (temple stage, ttt_spin) -> 3.3-4.1 ms (temple, ttt_upsq), 2.6-2.8 ms on the snow stage. Off by default; on in `D:/ps2/ttt_launch_upsq.txt`.
+- hw_emit: the pipeline key and blend constant once per setup, not per shape (and `hw_split_mode()` read once, it was a guarded static
+  with a string compare per shape). hw_emit 11.6 % -> 6.9 % of the thread's samples, hw_split_mode gone.
+- PACKED runs of other register layouts on the batched path: Tekken Tag sends RGBAQ then four ST, XYZF2 pairs (nine registers), which
+  missed write_packed_run's ST/RGBAQ/XYZ fast path and drew one gpu::draw per triangle (`PS2_PACKED_STATS=1` prints the layouts that
+  miss). gpu::draw 6.2 % -> 0.8 %.
+- hw_group_shapes reorders from the batch's own records instead of copying the arena first (one copy of every record less).
+- The log (ps2run.log) is fully buffered and written by a libnx thread four times a second (host/main.cpp). Line-buffered, each line was a
+  file-system request on the printing thread: fsFileWrite was most of svcSendSyncRequest, about 5 % of the drawing thread; afterwards
+  only binder/nvIoctl calls remain. (A first try with std::thread at that point stopped the program before main's crash handler; the
+  libnx thread works.)
+
+Results (`builds/ttt_draw3.nro`, `ttt_launch_upsq.txt`, Arcade, random stage): snow stage 37-44 fps (lists 20.5 ms on the GPU, 24 ms
+apart: the GPU is now nearly as busy as the CPU), Hong Kong street 48.6-49.4 fps with the drawing thread idle 12 % (EE/VU bound there).
+Earlier logs: snow 40-43 (ttt_vu4fast, different time in the fight). Tekken 5 (`builds/t5_draw3.nro`) Practice Dragon's Nest 59.9-60 fps,
+frames correct, emulation thread 2 ms a frame to spare.
+Left on the drawing thread: draw_tris (shape setup, prim_setup::triangle) ~17 %, write_packed_run ~9-11 %, hw_group_shapes 8 %, memmove 8-12 %
+(arena_append, wgpuQueueWriteBuffer, the reorder), exact_add 6 % (per pixel of sprites that read the frame).
+
+### Tekken 4: the sound mixer worker on the drawing thread's core (console, 12-08 02:10)
+
+Tekken 4 starts from the homebrew menu (its home-menu forwarder is broken), so the process gets cores 0x7, and iop/spu2.cpp put its
+mixing worker on core 0 with the drawing thread. The EE profile (`PS2_EE_SAMPLE=1`, callers from `[samplelr]`) showed svcWaitForAddress
+from spu2::read/write and the next tick: the EE waited about 3 ms a frame for the worker at each SPU2 access. Hotel stage Practice,
+`builds/t4_draw3.nro`: worker on core 0 47.0-48.7 fps; `PS2_SPU_CORE=-1` (mix on the EE thread) 52.3-54.5 fps, no waits for the sound.
+Now the default when core 3 is not granted (forwarder titles such as Tekken 5 and Tekken Tag keep the worker on core 3).
+
+Verdicts from the same EE profile (Tekken 4 Practice, 48 fps, 20.8 ms a frame): address translation (ld32, slow_ld32, resolve,
+physical, slow_st32) about 0.4 ms a frame, so fastmem would gain at most ~2 % here; no syscall handler above 0.2 %, so inlining hot
+syscalls gains nothing measurable; the hottest game function, f_0022A140 (1.7 ms), is a wait loop on a byte set by an interrupt
+(`while (*(u8*)0x1CCAFB7 == 1)`), i.e. waiting time, not work; hw::same_registers + memcmp (the timer-spin check) 0.45 ms.
+
+### Tekken 4 Arena: the GPU is the limit; NEON VU flags; upload skip (console, 12-08 08:30-10:10)
+
+Benchmark: Tekken 4 Arena, Kazuya vs Kazuya (sequence in D:/ps2 memory notes), `[waits]` lines in ps2run.log after 25 s of fight.
+- Arena runs 44.7-46.1 fps with the window thread 995 ms a second busy and the VU thread idle 300-340 ms a second, so here the drawing
+  side is the limit, not the EE or VU. `PS2_DEKO_TIME=1` (`[gputime]`): GPU list about 22 ms a frame, of which the compute upload pass
+  is 7.6 ms (about 1M pixels a frame, ~7 ns a pixel, `PS2_EMIT_LOG=1`: 49M pixels/s, 42 MB/s) and the opaque decode draws 9.3 ms.
+- `PS2_GPU_UPLOAD_BLOCKS_HW=1` (upload squares) gives nothing on Tekken 4: 45.1-45.6 fps (`t4_upsq.log`) vs 44.7-45.4 (`t4_new_dt.log`).
+- NEON `FlagPipeV::mac_of` and `vclip_value` (vu_ops.hpp, aarch64 branch next to the SSE2 one): VU thread idle 300-336 -> 328-346 ms a
+  second on Arena (`t4_old_def.log` vs `t4_macneon_def.log`), fps unchanged because Arena is GPU-bound. Small general VU win, kept.
+- Upload skip (gpu.cpp `queue_upload`, `PS2_UPLOAD_SKIP=0` turns it off): a GS upload whose bytes equal the last upload to the same
+  place, with no hw slot holding that range, is dropped. ~850-1,000 of ~5,100 uploads a second skipped, almost all CT32
+  (format 00), so it saves little (~0.2 ms a frame): 45.2-46.1 fps (`t4_skip5.log`).
+- Correctness fix found with it: draws on the hardware path (`flush_batch` with g_hw) never stamped the decode cache's page ids, so a
+  re-upload over memory the GPU had drawn looked unchanged. With the skip this gave P2 Kazuya the wrong costume (black pants). Now
+  hw draws stamp their colour and depth pages. Verified on the PC Tekken 4 harness (`D:/ps2/t4_pc_run.sh`, 22 of 22 frames identical
+  to the no-skip run) and on the console (costume correct).
+- Same build set on the other games: Tekken 5 Practice Dragon's Nest 59.8-60.1 fps (`builds/t5_skip5.nro`, frames correct); Tekken Tag
+  Arcade temple stage (Xiaoyu vs Hwoarang) 48.0-49.8 fps (`builds/ttt_skip5.nro`, `ttt_launch_upsq.txt`), window thread 76-82 % busy and
+  the EE thread never waiting for it, so this stage is now EE/VU bound (it was 34-40 fps and render-bound with ttt_spin).
+
+### Tekken Tag's vector thread and EE thread (console, 12-08 10:13-10:18)
+
+`builds/ttt_skip5.nro`, `ttt_launch_upsq.txt` plus a sampler, Arcade, random stage.
+- EE sampler (`PS2_EE_SAMPLE=1`, ruins, 42-44 fps, `D:/ps2/ttt_eeprof.log`): generated game code 7.8 ms a frame, svcWaitForAddress 3.7 ms
+  (from gs::post_present: waiting for the drawing thread), memmove 1.3 ms (Ring::post: VIF1 data copied into the vector ring),
+  ps2::ld32 1.2 ms (almost all from the game's wait loop f_00398CD8, spinning on a flag), VIF1 shadow parse on the EE (vif::run, execute,
+  data_words) ~2 ms, dmac::deliver 1.0 ms, all IOP 0.8 ms. The EE is not Tekken Tag's limit here.
+- VU sampler (`PS2_VU_SAMPLE=1 PS2_VU_TIME=1`, Hong Kong, 50-51.5 fps, `D:/ps2/ttt_vuprof.log`): VU thread idle 280-510 ms a second;
+  hottest work vu1_E778BEE81CBF0148 2.8 ms a frame, vu1_46782C2F61B11412 0.7, VIF unpack ~1.6 ms in all, vif::execute 0.8,
+  gif::packet_length 0.65, vefu 0.17. On the ruins stage the same thread had no idle time.
+- Verdict: Tekken Tag is limited by the drawing thread on two of three stages, and by the drawing thread plus the VU thread on the ruins.
+  EE-side items from the list cannot raise its fps until those two shrink.

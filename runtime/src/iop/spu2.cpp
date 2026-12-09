@@ -848,11 +848,12 @@ bool spu_worker_ready() {
     static const bool started = [] {
         static SpuWorkerCfg cfg;
         svcGetInfo(&cfg.mask, 0 /* InfoType_CoreMask */, 0xFFFF8001u /* CUR_PROCESS_HANDLE */, 0);
-        cfg.core = (cfg.mask & (1ull << 3)) ? 3 : 0;  // Core 3 when NPDM grants 0xf (isolated from Window/Core 0 and EE/Core 1); else Core 0
-        if (const char *v = std::getenv("PS2_SPU_CORE")) {
-            cfg.core = std::atoi(v);
-            if (cfg.core < 0) return false;
-        }
+        // Core 3 when the NPDM grants 0xf (away from the window thread on core 0 and the EE on core 1). Without it (a launch from the
+        // homebrew menu, cores 0x7) the mix runs on the EE thread: on core 0 the worker shared the drawing thread's core, and the EE
+        // waited on it at each SPU2 access (Tekken 4 Practice: about 3 ms a frame, 47-48.7 fps; mixed inline 52.3-54.5).
+        cfg.core = (cfg.mask & (1ull << 3)) ? 3 : -1;
+        if (const char *v = std::getenv("PS2_SPU_CORE")) cfg.core = std::atoi(v);
+        if (cfg.core < 0) return false;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 256u << 10);

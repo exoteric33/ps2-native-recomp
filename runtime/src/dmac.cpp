@@ -96,6 +96,16 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
     const std::size_t bytes = static_cast<std::size_t>(qwc) * 16;
     const std::size_t room = (address & 0x80000000u) ? kScratchpadSize - (address & (kScratchpadSize - 1)) : kRamSize - (address & (kRamSize - 16));
     const std::uint8_t *data = source(address);
+    // toSPR from main memory in one piece: straight into the scratchpad, in at most two copies (its end wraps to its start), instead of
+    // a source() call and two 16-byte copies per quadword (Tekken Tag: ~0.8 ms of the main CPU a frame)
+    if (ch == 9 && bytes <= room && !(address & 0x80000000u) && (address & 0x7FFF0000u) != 0x11000000u && bytes <= kScratchpadSize) {
+        const std::uint32_t at = g_ch[9].sadr & (kScratchpadSize - 1);
+        const std::size_t first = std::min<std::size_t>(bytes, kScratchpadSize - at);
+        std::memmove(g_spr + at, data, first);
+        if (bytes > first) std::memmove(g_spr, data + first, bytes - first);
+        g_ch[9].sadr = (g_ch[9].sadr + qwc * 16) & (kScratchpadSize - 1);
+        return;
+    }
     if (bytes > room || ch == 9 || ((address & 0x80000000u) == 0 && (address & 0x7FFF0000u) == 0x11000000u)) {  // a VU memory is small: copy by quadword
         buffer.resize(bytes);
         for (std::uint32_t i = 0; i < qwc; ++i) std::memcpy(buffer.data() + i * 16, source(address + i * 16), 16);

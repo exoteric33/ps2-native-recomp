@@ -801,7 +801,7 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
     u.num = 0;
 }
 
-std::uint32_t data_words(std::uint32_t cmd, const Unit &u) {
+[[gnu::always_inline]] inline std::uint32_t data_words(std::uint32_t cmd, const Unit &u) {
     const std::uint32_t op = (cmd >> 24) & 0x7Fu;
     const std::uint32_t num = (cmd >> 16) & 0xFFu;
     switch (op) {
@@ -814,6 +814,8 @@ std::uint32_t data_words(std::uint32_t cmd, const Unit &u) {
         return 0;
     }
 }
+
+std::atomic<int> g_trace_vif1{1};  // relaxed: the emulation and vector threads both read it
 
 void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c, const Tail *tail = nullptr) {
     Unit &u = c.u;
@@ -829,9 +831,13 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     if (!c.vu_thread) ++g_commands[unit][op];
     // PS2_TRACE_VIF1=<frame>[,<count>]: every VIF1 command of <count> frames (default 1) from <frame> on, to stderr, with the unit's
     // write cycle, add-row mode, mask and row as they stand before it, and the first data words of an UNPACK.
-    if (static const char *spec = std::getenv("PS2_TRACE_VIF1"); spec && unit == 1 && !c.dry) [[unlikely]] {
-        static const std::uint64_t from = std::strtoull(spec, nullptr, 10);
-        static const std::uint64_t count = std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 10) : 1;
+    // g_trace_vif1: 1 until the first command reads the switch (launch.txt sets it after start-up), then 0 unless it is set: a plain
+    // load per command instead of the function-static's guard (the guard check was a third of this function's samples).
+    if (g_trace_vif1.load(std::memory_order_relaxed) && unit == 1 && !c.dry) [[unlikely]] {
+        const char *spec = std::getenv("PS2_TRACE_VIF1");
+        g_trace_vif1.store(spec ? 2 : 0, std::memory_order_relaxed);
+        const std::uint64_t from = spec ? std::strtoull(spec, nullptr, 10) : 0;
+        const std::uint64_t count = !spec ? 0 : std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 10) : 1;
         if (const std::uint64_t f = frame_count(); f >= from && f < from + count) {
             std::fprintf(stderr, "[vif1-cmd] f%llu %08X %s | CL %u WL %u mode %u mask %08X row %08X %08X %08X %08X tops %u", static_cast<unsigned long long>(f), cmd,
                          command_name(cmd), u.cycle & 0xFFu, (u.cycle >> 8) & 0xFFu, u.mode, u.mask, u.row[0], u.row[1], u.row[2], u.row[3], u.tops);

@@ -44,7 +44,7 @@ STAGES = {"vert": ("vert", "vert"), "frag": ("frag", "frag"), "comp": ("comp", "
 # reads back through a textureLoad of a depth texture, which naga cannot write as GLSL at all ("not supported in GLSL"). The colour
 # writeback next to it is a separate program and compiles, which is what matters: only the depth half of the writeback is missing.
 WANTED = {
-    "hw.wgsl": ("hw_vs", "hw_full_vs", "hw_fs", "hw_fs_single", "hw_fs_opaque", "hw_fs_single_opaque", "hw_fs_dec_opaque", "hw_fs_untex", "hw_load_depth", "hw_load_color", "hw_writeback"),
+    "hw.wgsl": ("hw_vs", "hw_full_vs", "hw_fs", "hw_fs_single", "hw_fs_opaque", "hw_fs_single_opaque", "hw_fs_dec_opaque", "hw_fs_untex", "hw_fs_pass", "hw_fs_fail", "hw_fs_dec_pass", "hw_fs_dec_fail", "hw_load_depth", "hw_load_color", "hw_writeback", "hw_writeback_depth"),
     # the hardware path still uses these for video memory: uploads, the two halves of a local copy, CLUT loads, texture decoding, the
     # display (which is where the picture on the screen comes from), the snapshot and the resolve. `raster` is not needed: hw.wgsl draws
     # the triangles on this path.
@@ -52,7 +52,10 @@ WANTED = {
     "blit.wgsl": ("vs", "fs", "fs_fast"),
     "stage_draw.wgsl": ("triangle_vs", "triangle_fs"),
 }
-NOT_YET = ("hw_writeback_depth",)
+NOT_YET = ()
+# naga cannot write a depth texture read (textureLoad of texture_depth_2d) as GLSL, but deko3d can sample a depth image as a plain float
+# texture, so these entries are compiled from a copy of the shader that declares the depth texture as texture_2d<f32> and takes .x
+DEPTH_AS_FLOAT = ("hw_writeback_depth",)
 
 
 
@@ -152,7 +155,12 @@ def main():
             for entry in WANTED[path.name]:
                 if entry not in stages:
                     sys.exit(f"{path.name} no longer has {entry}: update WANTED in this script")
-                words = compile_program(naga, uam, path, text, entry, stages[entry], tmp)
+                src_path, src_text = path, text
+                if entry in DEPTH_AS_FLOAT:
+                    src_text = text.replace("texture_depth_2d", "texture_2d<f32>").replace("textureLoad(depth_in, vec2<i32>(xy), 0)", "textureLoad(depth_in, vec2<i32>(xy), 0).x")
+                    src_path = Path(tmp) / path.name
+                    src_path.write_text(src_text, encoding="utf-8", newline="\n")
+                words = compile_program(naga, uam, src_path, src_text, entry, stages[entry], tmp)
                 programs.append((entry, stages[entry], words))
                 print(f"{path.name}:{entry} ({stages[entry]}): {len(words) * 4} bytes")
             for entry in sorted(stages):

@@ -525,6 +525,66 @@ std::uint64_t scheduled_at(int event) {
     return UINT64_MAX;
 }
 
+// A waiting loop on main memory (codegen.cpp, pure_spin): a few loads and plain arithmetic, no store, no call, no hardware access,
+// every register it writes computed again from memory and unchanged registers each turn. Such a loop is a fixed point until something
+// writes the memory, and on this thread that only happens in the events at the end of the slice (interrupt handlers, DMA, the IOP).
+// So every turn up to the next event does exactly what the first did: the budget moves forward by whole turns instead of running them
+// (Tekken 4 waits `while (*(u8 *)0x1CCAFB7 == 1)` for its frame handler, 1.7 ms of every frame). The length of one turn is measured:
+// the second call in a row from the same loop, in the same slice, gives it. Only main memory and the scratchpad: a load from a
+// hardware register could change without an event. PS2_NO_SPIN_SKIP=1 switches it off.
+std::uint64_t g_ram_spin_skipped = 0;
+namespace {
+bool main_ram(std::uint32_t addr) {
+    const std::uint32_t seg = addr >> 28;
+    return ((seg == 0u || seg == 2u || seg == 3u || seg == 8u || seg == 0xAu) && (addr & 0x0FFFFFFFu) < 0x02000000u) || seg == 7u;
+}
+// Skips the turns and returns how many it skipped.
+std::uint64_t spin_turns(Cpu &c, std::uint32_t site) {
+    static std::uint32_t last_site = 0;
+    static std::int32_t last_budget = 0;
+    static std::uint64_t last_slice = ~0ull;
+    const std::int32_t budget = c.budget;
+    std::uint64_t turns = 0;
+    if (site == last_site && g_slices == last_slice && last_budget > budget) {
+        const std::int64_t turn = static_cast<std::int64_t>(last_budget) - budget;
+        if (budget > turn) {
+            turns = static_cast<std::uint64_t>((static_cast<std::int64_t>(budget) - 1) / turn);
+            const std::int64_t skip = static_cast<std::int64_t>(turns) * turn;
+            c.budget = static_cast<std::int32_t>(budget - skip);
+            g_ram_spin_skipped += static_cast<std::uint64_t>(skip);
+        }
+    }
+    last_site = site;
+    last_budget = c.budget;
+    last_slice = g_slices;
+    return turns;
+}
+bool spin_off() {  // read on first use: launch.txt sets the environment after start-up
+    static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;
+    return off;
+}
+}  // namespace
+
+void spin_ram(Cpu &c, std::uint32_t site, std::uint32_t addr) {
+    if (!spin_off() && main_ram(addr)) spin_turns(c, site);
+}
+
+// The same for a loop that also calls a leaf moving one word of memory to a*x + b each turn (codegen.cpp, affine_leaf; Tekken Tag's
+// frame wait advances a random number while it waits): the skipped turns move the word by as many steps, composed by squaring, so
+// memory ends as if they had run. Not when the word is the one the loop waits on.
+void spin_ram_affine(Cpu &c, std::uint32_t site, std::uint32_t addr, std::uint32_t word, std::uint32_t a, std::uint32_t b) {
+    if (spin_off() || !main_ram(addr) || !main_ram(word) || (addr & ~3u) == (word & ~3u)) return;
+    std::uint64_t n = spin_turns(c, site);
+    if (!n) return;
+    std::uint32_t ra = 1, rb = 0;  // the result map, x -> ra*x + rb
+    while (n) {
+        if (n & 1u) rb = a * rb + b, ra = a * ra;  // result = step after result
+        b = a * b + b, a = a * a;                  // step = step after step
+        n >>= 1;
+    }
+    st32(word, ra * ld32(word) + rb);
+}
+
 bool preempt(Cpu &c) {
     run_due_events();
     refill(c);
@@ -1342,6 +1402,8 @@ int run() {
     if (const std::uint64_t skipped = hw::spin_skipped_cycles())
         std::fprintf(stderr, "[spin] %llu cycles of waiting loops skipped (%.1f %% of the time since this run started)\n", static_cast<unsigned long long>(skipped),
                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
+    if (g_ram_spin_skipped)
+        std::fprintf(stderr, "[spin] %llu budget cycles of waiting loops on memory skipped (codegen pure_spin)\n", static_cast<unsigned long long>(g_ram_spin_skipped));
     std::fprintf(stderr, "[ee] stopped after %llu frames, %llu cycles: %s\n",
                  static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(now()), g_halt_reason.c_str());
     return 0;

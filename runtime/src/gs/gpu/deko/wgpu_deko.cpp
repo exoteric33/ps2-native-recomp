@@ -322,6 +322,7 @@ bool to_deko_format(WGPUTextureFormat format, ps2::gs::gpu::deko::Format &out) {
         case WGPUTextureFormat_RGBA8Uint: out = Format::Rgba8Uint; return true;
         case WGPUTextureFormat_R32Float: out = Format::R32Float; return true;
         case WGPUTextureFormat_Depth32Float: out = Format::Depth32Float; return true;
+        case WGPUTextureFormat_Depth16Unorm: out = Format::Depth16Unorm; return true;
         default: return false;
     }
 }
@@ -1161,6 +1162,12 @@ void wgpuCommandEncoderResolveQuerySet(WGPUCommandEncoder, WGPUQuerySet, std::ui
 
 WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice, WGPUQuerySetDescriptor const *) { return nullptr; }
 
+// PS2_DEKO_HEAVY_BARRIER=1 (debugging): a full barrier that invalidates every cache after each dispatch and each render pass
+static bool heavy_barrier() {
+    static const bool on = std::getenv("PS2_DEKO_HEAVY_BARRIER") && std::getenv("PS2_DEKO_HEAVY_BARRIER")[0] == '1';
+    return on;
+}
+
 WGPUComputePassEncoder wgpuCommandEncoderBeginComputePass(WGPUCommandEncoder e, WGPUComputePassDescriptor const *) {
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     static std::uint32_t passes_begun = 0;
@@ -1200,7 +1207,8 @@ void wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder p, std::uin
     DkCmdBuf cmd = p->encoder->commands;
     dkCmdBufDispatchCompute(cmd, x, y, z);
     // WebGPU: each dispatch sees what the one before it wrote.
-    dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    if (heavy_barrier()) dkCmdBufBarrier(cmd, DkBarrier_Full, 31u);
+    else dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
 }
 
 void wgpuComputePassEncoderEnd(WGPUComputePassEncoder p) {
@@ -1384,7 +1392,12 @@ void wgpuRenderPassEncoderDraw(WGPURenderPassEncoder p, std::uint32_t vertices, 
 
 void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder p) {
     std::lock_guard<std::recursive_mutex> hold(g_lock);
-    if (!p || p->begin_report == ~0u) return;
+    if (!p) return;
+    // WebGPU: what a pass drew is there for whatever reads it next (a compute pass loading the colour or depth image, a later pass sampling it).
+    // Without this a texture read can see the cache's old lines.
+    if (heavy_barrier()) dkCmdBufBarrier(p->encoder->commands, DkBarrier_Full, 31u);
+    else dkCmdBufBarrier(p->encoder->commands, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    if (p->begin_report == ~0u) return;
     WGPUDeviceImpl *d = p->encoder->device;
     const std::uint32_t end = d->time_mark(p->encoder->commands);
     if (end != ~0u) d->timing.passes[d->timing.at].push_back({p->timed_name.empty() ? "draw (clear only)" : p->timed_name, p->begin_report, end});

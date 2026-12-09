@@ -13,6 +13,13 @@
 #include <cstring>
 #include <unordered_map>
 
+// GCC cannot keep these tail calls in a build instrumented for profiling (-fprofile-generate, PS2_PGO_GEN)
+#if defined(PS2_PGO_GEN)
+#define PS2_MUSTTAIL
+#else
+#define PS2_MUSTTAIL [[clang::musttail]]
+#endif
+
 // The main processor interpreter.
 //
 // A game reaches code the build has no translation for (another stage, another path through the menus): the translated program stops
@@ -653,7 +660,7 @@ std::uint32_t g_reported = 0;
 
 // ---------------------------------------------------------------------------------------------------------------- the interpreter
 
-void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { [[clang::musttail]] return interpret_from(c, c.pc, depth); }
+void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { PS2_MUSTTAIL return interpret_from(c, c.pc, depth); }
 
 void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
     ++g_entries;
@@ -683,9 +690,9 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
                 look = true;
             }
             if (look && code_translated(pc)) {
-                if (same_image(from, pc)) [[clang::musttail]] return call_quiet(c, pc, depth);
+                if (same_image(from, pc)) PS2_MUSTTAIL return call_quiet(c, pc, depth);
                 c.pc = pc;
-                [[clang::musttail]] return dispatch(c, 0u, depth);
+                PS2_MUSTTAIL return dispatch(c, 0u, depth);
             }
             check = false;
         }
@@ -721,7 +728,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
             if (i.op == Eret) {
                 charge(c, pending);
                 c.pc = eret(c);
-                [[clang::musttail]] return dispatch(c, 0u, depth);
+                PS2_MUSTTAIL return dispatch(c, 0u, depth);
             }
             if (fl == Flow::Stop) {
                 charge(c, pending);
@@ -737,7 +744,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
                 switch (slot_flow(c, pc, Next{Next::Jump, pc + 4u, 0, 0}, 0, depth, pc)) {
                 case Go::Continue: check = true; break;
                 case Go::Return: return;
-                case Go::Dispatch: [[clang::musttail]] return dispatch(c, 0u, depth);
+                case Go::Dispatch: PS2_MUSTTAIL return dispatch(c, 0u, depth);
                 }
                 break;
             }
@@ -794,7 +801,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
                     check = false;
                     break;
                 }
-                [[clang::musttail]] return dispatch(c, 0u, depth);
+                PS2_MUSTTAIL return dispatch(c, 0u, depth);
             }
             case J:
                 if (!slot(c, ds)) return;

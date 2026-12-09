@@ -134,67 +134,54 @@ fn locate(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> Loc {
     var a = 0u;
     var shift = 0u;
     var mask = 0xFFFFFFFFu;
-    switch psm {
-        case 0x30u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFFZ32 + (y & 31u) * 64u + (x & 63u)];
-        }
-        case 0x31u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFFZ32 + (y & 31u) * 64u + (x & 63u)];
-            mask = 0xFFFFFFu;
-        }
-        case 0x01u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-            mask = 0xFFFFFFu;
-        }
-        case 0x02u {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFF16 + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x0Au {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFF16S + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x32u {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFFZ16 + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x3Au {
-            a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFFZ16S + (y & 63u) * 64u + (x & 63u)];
-            shift = (a & 2u) * 8u;
-            mask = 0xFFFFu;
-        }
-        case 0x13u {
-            a = page_addr(bp, bw, x, y, 128u, 64u) + tables[T_OFF8 + (y & 63u) * 128u + (x & 127u)];
-            shift = (a & 3u) * 8u;
-            mask = 0xFFu;
-        }
-        case 0x14u {
-            let n = tables[T_OFF4 + (y & 127u) * 128u + (x & 127u)];
-            a = page_addr(bp, bw, x, y, 128u, 128u) + n / 2u;
-            shift = (a & 3u) * 8u + (n & 1u) * 4u;
-            mask = 0xFu;
-        }
-        case 0x1Bu {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-            shift = 24u;
-            mask = 0xFFu;
-        }
-        case 0x24u {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-            shift = 24u;
-            mask = 0xFu;
-        }
-        case 0x2Cu {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-            shift = 28u;
-            mask = 0xFu;
-        }
-        default {
-            a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
-        }
+    // An if chain, not a switch: uam (the deko3d build) sent some cases of this switch to the default one
+    if (psm == 0x30u) {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFFZ32 + (y & 31u) * 64u + (x & 63u)];
+    } else if (psm == 0x31u) {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFFZ32 + (y & 31u) * 64u + (x & 63u)];
+        mask = 0xFFFFFFu;
+    } else if (psm == 0x01u) {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
+        mask = 0xFFFFFFu;
+    } else if (psm == 0x02u) {
+        a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFF16 + (y & 63u) * 64u + (x & 63u)];
+        shift = (a & 2u) * 8u;
+        mask = 0xFFFFu;
+    } else if (psm == 0x0Au) {
+        a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFF16S + (y & 63u) * 64u + (x & 63u)];
+        shift = (a & 2u) * 8u;
+        mask = 0xFFFFu;
+    } else if (psm == 0x32u) {
+        a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFFZ16 + (y & 63u) * 64u + (x & 63u)];
+        shift = (a & 2u) * 8u;
+        mask = 0xFFFFu;
+    } else if (psm == 0x3Au) {
+        a = page_addr(bp, bw, x, y, 64u, 64u) + tables[T_OFFZ16S + (y & 63u) * 64u + (x & 63u)];
+        shift = (a & 2u) * 8u;
+        mask = 0xFFFFu;
+    } else if (psm == 0x13u) {
+        a = page_addr(bp, bw, x, y, 128u, 64u) + tables[T_OFF8 + (y & 63u) * 128u + (x & 127u)];
+        shift = (a & 3u) * 8u;
+        mask = 0xFFu;
+    } else if (psm == 0x14u) {
+        let n = tables[T_OFF4 + (y & 127u) * 128u + (x & 127u)];
+        a = page_addr(bp, bw, x, y, 128u, 128u) + n / 2u;
+        shift = (a & 3u) * 8u + (n & 1u) * 4u;
+        mask = 0xFu;
+    } else if (psm == 0x1Bu) {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
+        shift = 24u;
+        mask = 0xFFu;
+    } else if (psm == 0x24u) {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
+        shift = 24u;
+        mask = 0xFu;
+    } else if (psm == 0x2Cu) {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
+        shift = 28u;
+        mask = 0xFu;
+    } else {
+        a = page_addr(bp, bw, x, y, 64u, 32u) + tables[T_OFF32 + (y & 31u) * 64u + (x & 63u)];
     }
     return Loc((a & 0x3FFFFFu) >> 2u, shift, mask);
 }
@@ -699,20 +686,16 @@ fn expand16(c: u32, s: Setup) -> u32 {
 }
 
 fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
-    switch m {
-        case 0u {
+    let sw_1 = m;
+    if (sw_1 == 0u) {
             return v & (size - 1);
-        }
-        case 1u {
+        } else if (sw_1 == 1u) {
             return clamp(v, 0, size - 1);
-        }
-        case 2u {
+        } else if (sw_1 == 2u) {
             return clamp(v, i32(mn), i32(mx));
-        }
-        default {
+        } else {
             return i32((u32(v) & mn) | mx);
         }
-    }
 }
 
 fn texel_x(s: Setup, xi: i32) -> u32 {
@@ -834,37 +817,31 @@ fn fetch_at(s: Setup, x: u32, y: u32, k: u32) -> u32 {
 }
 
 fn convert(s: Setup, raw: u32) -> u32 {
-    switch s.tpsm {
-        case 0x00u, 0x30u {
-            return raw;
+    // An if chain, not a switch: uam (the deko3d build) sent some cases of such switches to the default one
+    if (s.tpsm == 0x00u || s.tpsm == 0x30u) {
+        return raw;
+    } else if (s.tpsm == 0x01u || s.tpsm == 0x31u) {
+        var a = s.ta0;
+        if (has(s, F_AEM) && (raw & 0xFFFFFFu) == 0u) {
+            a = 0u;
         }
-        case 0x01u, 0x31u {
-            var a = s.ta0;
-            if (has(s, F_AEM) && (raw & 0xFFFFFFu) == 0u) {
-                a = 0u;
-            }
-            return (raw & 0xFFFFFFu) | (a << 24u);
+        return (raw & 0xFFFFFFu) | (a << 24u);
+    } else if (s.tpsm == 0x02u || s.tpsm == 0x0Au || s.tpsm == 0x32u || s.tpsm == 0x3Au) {
+        return expand16(raw, s);
+    } else if (s.tpsm == 0x13u || s.tpsm == 0x1Bu) {
+        let e = clut[s.clut * CLUT_ENTRIES + (raw & 255u)];
+        if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
+            return e;
         }
-        case 0x02u, 0x0Au, 0x32u, 0x3Au {
-            return expand16(raw, s);
+        return expand16(e, s);
+    } else if (s.tpsm == 0x14u || s.tpsm == 0x24u || s.tpsm == 0x2Cu) {
+        let e = clut[s.clut * CLUT_ENTRIES + (((s.csa & 15u) * 16u + (raw & 15u)) & 511u)];
+        if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
+            return e;
         }
-        case 0x13u, 0x1Bu {
-            let e = clut[s.clut * CLUT_ENTRIES + (raw & 255u)];
-            if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
-                return e;
-            }
-            return expand16(e, s);
-        }
-        case 0x14u, 0x24u, 0x2Cu {
-            let e = clut[s.clut * CLUT_ENTRIES + (((s.csa & 15u) * 16u + (raw & 15u)) & 511u)];
-            if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
-                return e;
-            }
-            return expand16(e, s);
-        }
-        default {
-            return raw;
-        }
+        return expand16(e, s);
+    } else {
+        return raw;
     }
 }
 
@@ -1080,21 +1057,18 @@ fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
 
 fn read_frame(s: Setup, l: Loc, k: u32) -> u32 {
     let raw = load_at(l, k);
-    switch s.fpsm {
-        case 0x01u {
+    let sw_2 = s.fpsm;
+    if (sw_2 == 0x01u) {
             return raw | 0x80000000u;
-        }
-        case 0x02u, 0x0Au {
+        } else if (sw_2 == 0x02u || sw_2 == 0x0Au) {
             var a = 0u;
             if ((raw & 0x8000u) != 0u) {
                 a = 0x80000000u;
             }
             return ((raw & 0x1Fu) << 3u) | (((raw >> 5u) & 0x1Fu) << 11u) | (((raw >> 10u) & 0x1Fu) << 19u) | a;
-        }
-        default {
+        } else {
             return raw;
         }
-    }
 }
 
 fn pack16(v: u32) -> u32 {
@@ -1106,22 +1080,20 @@ fn pack16(v: u32) -> u32 {
 }
 
 fn write_frame(s: Setup, l: Loc, k: u32, c: u32, mask: u32) {
-    switch s.fpsm {
-        case 0x02u, 0x0Au {
+    let sw_3 = s.fpsm;
+    if (sw_3 == 0x02u || sw_3 == 0x0Au) {
             let old = load_at(l, k);
             var m16 = pack16(mask);
             if ((mask & 0x80000000u) != 0u) {
                 m16 = m16 | 0x8000u;
             }
             store_diff(l, k, old, (pack16(c) & ~m16) | (old & m16));
-        }
-        case 0x01u {
+        } else if (sw_3 == 0x01u) {
             let l32 = Loc(l.word, 0u, 0xFFFFFFFFu);
             let old = load_at(l32, k);
             let m = mask | 0xFF000000u;
             store(l32, k, (c & ~m) | (old & m));
-        }
-        default {
+        } else {
             if (l.mask != 0xFFFFFFFFu) {
                 let old = load_at(l, k);
                 store_diff(l, k, old, (c & ~mask) | (old & mask));
@@ -1134,7 +1106,6 @@ fn write_frame(s: Setup, l: Loc, k: u32, c: u32, mask: u32) {
             }
             store(l, k, v);
         }
-    }
 }
 
 struct Attr {
@@ -1297,32 +1268,29 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         let tb = i32((t >> 16u) & 0xFFu);
         let ta = i32(t >> 24u);
         let tcc = has(s, F_TCC);
-        switch mode(s, 20u, 2u) {
-            case 0u {
+        let sw_4 = mode(s, 20u, 2u);
+        if (sw_4 == 0u) {
                 r = clamp255((tr * r) >> 7u);
                 g = clamp255((tg * g) >> 7u);
                 b = clamp255((tb * b) >> 7u);
                 if (tcc) {
                     a = clamp255((ta * a) >> 7u);
                 }
-            }
-            case 1u {
+            } else if (sw_4 == 1u) {
                 r = tr;
                 g = tg;
                 b = tb;
                 if (tcc) {
                     a = ta;
                 }
-            }
-            case 2u {
+            } else if (sw_4 == 2u) {
                 r = clamp255(((tr * r) >> 7u) + a);
                 g = clamp255(((tg * g) >> 7u) + a);
                 b = clamp255(((tb * b) >> 7u) + a);
                 if (tcc) {
                     a = clamp255(ta + a);
                 }
-            }
-            default {
+            } else {
                 r = clamp255(((tr * r) >> 7u) + a);
                 g = clamp255(((tg * g) >> 7u) + a);
                 b = clamp255(((tb * b) >> 7u) + a);
@@ -1330,7 +1298,6 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                     a = ta;
                 }
             }
-        }
     }
     if (has(s, F_FGE)) {
         let f = i32(at.f);
@@ -1348,48 +1315,36 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
     if (has(s, F_ATE)) {
         let av = u32(a);
         var ok = false;
-        switch mode(s, 0u, 3u) {
-            case 0u {
+        let sw_5 = mode(s, 0u, 3u);
+        if (sw_5 == 0u) {
                 ok = false;
-            }
-            case 1u {
+            } else if (sw_5 == 1u) {
                 ok = true;
-            }
-            case 2u {
+            } else if (sw_5 == 2u) {
                 ok = av < s.aref;
-            }
-            case 3u {
+            } else if (sw_5 == 3u) {
                 ok = av <= s.aref;
-            }
-            case 4u {
+            } else if (sw_5 == 4u) {
                 ok = av == s.aref;
-            }
-            case 5u {
+            } else if (sw_5 == 5u) {
                 ok = av >= s.aref;
-            }
-            case 6u {
+            } else if (sw_5 == 6u) {
                 ok = av > s.aref;
-            }
-            default {
+            } else {
                 ok = av != s.aref;
             }
-        }
         if (!ok) {
-            switch mode(s, 4u, 2u) {
-                case 0u {
+            let sw_6 = mode(s, 4u, 2u);
+            if (sw_6 == 0u) {
                     return;
-                }
-                case 1u {
+                } else if (sw_6 == 1u) {
                     write_z = false;
-                }
-                case 2u {
+                } else if (sw_6 == 2u) {
                     write_fb = false;
-                }
-                default {
+                } else {
                     write_z = false;
                     write_alpha = false;
                 }
-            }
         }
     }
 
@@ -1518,8 +1473,8 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
     upscaled_source = (data[p + 1u] & 0x100u) != 0u;
     var at: Attr;
     sharp_sprite = false;
-    switch kind {
-        case 0u {
+    let sw_7 = kind;
+    if (sw_7 == 0u) {
             let x0 = fat(p + 4u);
             let y0 = fat(p + 5u);
             let x1 = fat(p + 6u);
@@ -1614,8 +1569,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             var t = weighted4(t0, t1, t2, w0, w1, w2);
             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, tz);
-        }
-        case 1u {
+        } else if (sw_7 == 1u) {
             let x0 = fat(p + 4u);
             let y0 = fat(p + 5u);
             let dx = fat(p + 6u);
@@ -1690,8 +1644,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             }
             let c = vertex_attr(p, 1u);
             at = Attr(c.x, c.y, c.z, c.w, lerp1(a.x, b.x, tx), lerp1(a.y, b.y, ty), b.z, b.w, data[p + 24u]);
-        }
-        case 2u {
+        } else if (sw_7 == 2u) {
             let x0 = fat(p + 4u);
             let y0 = fat(p + 5u);
             let x1 = fat(p + 6u);
@@ -1737,8 +1690,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             var tex = weighted2(e0, e1, t);
             tex.w = lerp1(e0.w, e1.w, t);
             at = Attr(c.x, c.y, c.z, c.w, tex.x, tex.y, tex.z, tex.w, lz);
-        }
-        default {
+        } else {
             if (x != i32(data[p + 4u]) || y != i32(data[p + 5u])) {
                 return;
             }
@@ -1749,7 +1701,6 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let t = vertex_tex(p, 0u);
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, data[p + 24u]);
         }
-    }
     plot(s, x, y, k, at);
 }
 

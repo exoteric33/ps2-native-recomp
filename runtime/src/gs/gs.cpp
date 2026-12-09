@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -37,7 +38,8 @@ extern std::uint64_t g_frame, g_number;
 extern int g_path;
 bool traced(std::uint64_t frame);
 void offset_set(int ctx, std::uint64_t value);
-bool any();  // PS2_TRACE_DRAWS is set: kick() looks at this flag instead of calling into the trace code for every shape
+extern bool g_any;  // set in gs::init(), after switches.txt
+inline bool any() { return g_any; }  // PS2_TRACE_DRAWS is set: kick() looks at this flag instead of calling into the trace code for every shape
 }
 
 State g_state;
@@ -564,11 +566,18 @@ void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uin
     }
 }
 
+// PS2_TRACE_GSSEQ=<n>: the register writes from the n-th on. Read in init(), after switches.txt; a plain global, since a
+// function-local static costs a guard check on every register write.
+static const char *g_gsseq = nullptr;
+static inline const char *gsseq() { return g_gsseq; }
+
 void init() {
     static bool built = false;
     if (built) return;
     build_tables();
     built = true;
+    g_gsseq = std::getenv("PS2_TRACE_GSSEQ");
+    trace::g_any = std::getenv("PS2_TRACE_DRAWS") != nullptr;
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
     const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
@@ -636,10 +645,7 @@ const char *spec() {
     return value;
 }
 
-bool any() {  // read on first use, not when the program loads, so switches.txt can set it
-    static const bool on = spec() != nullptr;
-    return on;
-}
+bool g_any = false;
 
 std::uint64_t g_frame = 0;  // frame of the draws the render side is doing now
 int g_path = 0;             // GIF path (1-3) of the data the render side is reading now (gif::render sets it; 0 before any)
@@ -858,11 +864,6 @@ void transfer(const State &s, std::uint64_t dir) {
     kick(draw);
 }
 
-// PS2_TRACE_GSSEQ=<n>: the register writes from the n-th on. Read on first use, so switches.txt can set it.
-static const char *gsseq() {
-    static const char *const value = std::getenv("PS2_TRACE_GSSEQ");
-    return value;
-}
 
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
@@ -1083,6 +1084,17 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
 // `count` qwords of PACKED data in a row, the first for descriptor `reg` of `regs` (`nreg` of them): the same writes in the same order as
 // write_packed for each one, but one call for the run instead of one per qword. On the God of War ship (about 53,000 small triangles a
 // frame, nine qwords each) the calls, the trace check and the reloads around them took about 0.3 ms of the drawing thread a frame.
+// True when the tag's descriptors are only RGBAQ, ST, UV, XYZF2 and XYZ2, with at least one XYZ
+static bool packed_tri_regs(std::uint64_t regs, std::uint32_t nreg) {
+    bool xyz = false;
+    for (std::uint32_t r = 0; r < nreg; ++r) {
+        const std::uint32_t d = static_cast<std::uint32_t>(regs >> (r * 4)) & 0xFu;
+        if (d < 1u || d > 5u) return false;
+        xyz = xyz || d >= 4u;
+    }
+    return xyz;
+}
+
 void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64_t regs, std::uint32_t nreg, std::uint32_t reg) {
 #ifdef PS2_GPU
     if (!gsseq() && !trace::any() && !cpu_raster() && gpu_on() && reg == 0u && nreg == 3u && count >= 9u &&
@@ -1096,20 +1108,39 @@ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64
             const std::uint32_t u_cur = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
             const std::uint32_t v_cur = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
             static thread_local std::vector<Vertex> tris;
-            const std::size_t max_verts = static_cast<std::size_t>(nverts) * 3u;
+            static thread_local std::vector<std::uint32_t> starts;
+            // lists and strips: each vertex is written once to a stream (after the up to two still queued), and a triangle is three
+            // vertices in a row there, passed by where it starts; copying three vertices out per triangle was the hottest line here
+            const bool streamed = prim != 5u;
+            const std::size_t max_verts = streamed ? static_cast<std::size_t>(nverts) + 2u : static_cast<std::size_t>(nverts) * 3u;
             if (tris.size() < max_verts) tris.resize(max_verts);
+            if (streamed && starts.size() < nverts) starts.resize(nverts);
             Vertex *out = tris.data();
             std::uint64_t last_st = s.st, last_rgbaq = s.rgbaq;
             float last_q = s.q;
             std::uint32_t draws = 0, adcs = 0;
+            std::uint32_t n = 0, cnt = 0, ntri_streamed = 0;
+            if (streamed) {
+                cnt = s.count >= 3 ? 2u : static_cast<std::uint32_t>(s.count);
+                for (std::uint32_t c = 0; c < cnt; ++c) out[n++] = s.queue[c];
+            }
             for (std::uint32_t k = 0; k < nverts; ++k) {
                 const std::uint8_t *p = data + static_cast<std::size_t>(k) * 48u;
+                // the three loads below were 40% of this function (sampler): the packet was just written by the vector unit thread on
+                // another core. Ask for the lines eight vertices ahead (past the end only reads, never faults: prfm).
+                __builtin_prefetch(p + 384);
                 std::uint32_t st_w[4], col_w[4], xyz_w[4];
                 std::memcpy(st_w, p, 16);
                 std::memcpy(col_w, p + 16, 16);
                 std::memcpy(xyz_w, p + 32, 16);
-                if (s.count >= 3) s.count = 2;
-                Vertex &v = s.queue[s.count++];
+                Vertex *vp;
+                if (streamed) {
+                    vp = &out[n++];
+                } else {
+                    if (s.count >= 3) s.count = 2;
+                    vp = &s.queue[s.count++];
+                }
+                Vertex &v = *vp;
                 std::memcpy(&v.s, &st_w[0], 4);
                 std::memcpy(&v.t, &st_w[1], 4);
                 std::memcpy(&v.q, &st_w[2], 4);
@@ -1125,6 +1156,107 @@ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64
                 v.v = v_cur;
                 const bool adc = (xyz_w[3] >> 15) & 1u;
                 if (adc) ++adcs; else ++draws;
+                if (streamed) {
+                    if (++cnt >= 3) {
+                        starts[ntri_streamed] = n - 3u;
+                        ntri_streamed += adc ? 0u : 1u;
+                        if (!adc) ++g_primitives;
+                        cnt = prim == 4u ? 2u : 0u;
+                    }
+                } else if (s.count >= 3) {
+                    if (!adc) {
+                        out[0] = s.queue[0];
+                        out[1] = s.queue[1];
+                        out[2] = s.queue[2];
+                        out += 3;
+                        ++g_primitives;
+                    }
+                    s.queue[1] = s.queue[2];
+                    s.count = 2;
+                }
+                if (k + 1u == nverts) {
+                    last_st = static_cast<std::uint64_t>(st_w[0]) | (static_cast<std::uint64_t>(st_w[1]) << 32);
+                    last_q = v.q;
+                    last_rgbaq = static_cast<std::uint64_t>(v.r) | (static_cast<std::uint64_t>(v.g) << 8) |
+                                 (static_cast<std::uint64_t>(v.b) << 16) | (static_cast<std::uint64_t>(v.a) << 24) |
+                                 (static_cast<std::uint64_t>(st_w[2]) << 32);
+                }
+            }
+            if (streamed) {
+                for (std::uint32_t c = 0; c < cnt; ++c) s.queue[c] = out[n - cnt + c];
+                s.count = static_cast<int>(cnt);
+            }
+            s.st = last_st;
+            s.q = last_q;
+            s.rgbaq = last_rgbaq;
+            g_writes[is_xyzf2 ? 0x04 : 0x05] += draws;
+            g_writes[is_xyzf2 ? 0x0C : 0x0D] += adcs;
+            if (streamed) {
+                if (ntri_streamed > 0) gpu::draw_tris(s, tris.data(), static_cast<int>(ntri_streamed), starts.data());
+            } else {
+                const int ntris = static_cast<int>((out - tris.data()) / 3);
+                if (ntris > 0) gpu::draw_tris(s, tris.data(), ntris);
+            }
+            const std::uint32_t done = nverts * 3u;
+            for (std::uint32_t k = done; k < count; ++k) {
+                Reg128 q;
+                std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);
+                const std::uint32_t r = static_cast<std::uint32_t>(regs >> (reg * 4)) & 0xFu;
+                packed_one(r, q);
+                if (++reg >= nreg) reg = 0;
+            }
+            return;
+        }
+    }
+    // Any other run of RGBAQ, ST, UV and XYZ(F)2 descriptors for triangles (Tekken Tag: RGBAQ then four ST, XYZF2 pairs, nine
+    // registers): the same register writes as packed_one, but the triangles go to the renderer in one draw_tris call, not one draw each.
+    if (!gsseq() && !trace::any() && !cpu_raster() && gpu_on() && count >= 6u && nreg >= 2u && nreg <= 16u && packed_tri_regs(regs, nreg)) {
+        State &s = g_state;
+        const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
+        if (prim >= 3u && prim <= 5u) {
+            static thread_local std::vector<Vertex> tris;
+            if (tris.size() < static_cast<std::size_t>(count) * 3u) tris.resize(static_cast<std::size_t>(count) * 3u);
+            Vertex *out = tris.data();
+            std::uint32_t xyzf2[2] = {0, 0}, xyz2[2] = {0, 0};  // [draws, adcs]
+            for (std::uint32_t k = 0; k < count; ++k) {
+                std::uint32_t w[4];
+                std::memcpy(w, data + static_cast<std::size_t>(k) * 16, 16);
+                const std::uint32_t r = static_cast<std::uint32_t>(regs >> (reg * 4)) & 0xFu;
+                if (++reg >= nreg) reg = 0;
+                if (r == 0x1u) {
+                    std::uint32_t qbits;
+                    std::memcpy(&qbits, &s.q, 4);
+                    s.rgbaq = (w[0] & 0xFFu) | ((w[1] & 0xFFu) << 8) | ((w[2] & 0xFFu) << 16) | ((w[3] & 0xFFu) << 24) | (static_cast<std::uint64_t>(qbits) << 32);
+                    continue;
+                }
+                if (r == 0x2u) {
+                    s.st = static_cast<std::uint64_t>(w[0]) | (static_cast<std::uint64_t>(w[1]) << 32);
+                    std::memcpy(&s.q, &w[2], 4);
+                    continue;
+                }
+                if (r == 0x3u) {
+                    s.uv = (w[0] & 0x3FFFu) | ((w[1] & 0x3FFFu) << 16);
+                    continue;
+                }
+                const bool f2 = r == 0x4u;
+                const bool adc = (w[3] >> 15) & 1u;
+                ++(f2 ? xyzf2 : xyz2)[adc ? 1 : 0];
+                if (s.count >= 3) s.count = 2;
+                Vertex &v = s.queue[s.count++];
+                v.x = w[0] & 0xFFFFu;
+                v.y = w[1] & 0xFFFFu;
+                v.z = f2 ? ((w[2] >> 4) & 0xFFFFFFu) : w[2];
+                v.f = f2 ? static_cast<std::uint8_t>((w[3] >> 4) & 0xFFu) : static_cast<std::uint8_t>(s.fog >> 56);
+                v.r = static_cast<std::uint8_t>(s.rgbaq);
+                v.g = static_cast<std::uint8_t>(s.rgbaq >> 8);
+                v.b = static_cast<std::uint8_t>(s.rgbaq >> 16);
+                v.a = static_cast<std::uint8_t>(s.rgbaq >> 24);
+                const std::uint32_t qbits = static_cast<std::uint32_t>(s.rgbaq >> 32), sbits = static_cast<std::uint32_t>(s.st), tbits = static_cast<std::uint32_t>(s.st >> 32);
+                std::memcpy(&v.q, &qbits, 4);
+                std::memcpy(&v.s, &sbits, 4);
+                std::memcpy(&v.t, &tbits, 4);
+                v.u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
+                v.v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
                 if (s.count >= 3) {
                     if (!adc) {
                         out[0] = s.queue[0];
@@ -1137,33 +1269,36 @@ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64
                     else if (prim == 5u) { s.queue[1] = s.queue[2]; s.count = 2; }
                     else s.count = 0;
                 }
-                if (k + 1u == nverts) {
-                    last_st = static_cast<std::uint64_t>(st_w[0]) | (static_cast<std::uint64_t>(st_w[1]) << 32);
-                    last_q = v.q;
-                    last_rgbaq = static_cast<std::uint64_t>(v.r) | (static_cast<std::uint64_t>(v.g) << 8) |
-                                 (static_cast<std::uint64_t>(v.b) << 16) | (static_cast<std::uint64_t>(v.a) << 24) |
-                                 (static_cast<std::uint64_t>(st_w[2]) << 32);
-                }
             }
-            s.st = last_st;
-            s.q = last_q;
-            s.rgbaq = last_rgbaq;
-            g_writes[is_xyzf2 ? 0x04 : 0x05] += draws;
-            g_writes[is_xyzf2 ? 0x0C : 0x0D] += adcs;
+            g_writes[0x04] += xyzf2[0];
+            g_writes[0x0C] += xyzf2[1];
+            g_writes[0x05] += xyz2[0];
+            g_writes[0x0D] += xyz2[1];
             const int ntris = static_cast<int>((out - tris.data()) / 3);
             if (ntris > 0) gpu::draw_tris(s, tris.data(), ntris);
-            const std::uint32_t done = nverts * 3u;
-            for (std::uint32_t k = done; k < count; ++k) {
-                Reg128 q;
-                std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);
-                const std::uint32_t r = static_cast<std::uint32_t>(regs >> (reg * 4)) & 0xFu;
-                packed_one(r, q);
-                if (++reg >= nreg) reg = 0;
-            }
             return;
         }
     }
 #endif
+    {  // PS2_PACKED_STATS=1: which PACKED runs miss the path above (descriptor, registers, primitive, qwords), every 2^20 qwords
+        static const bool on = std::getenv("PS2_PACKED_STATS") != nullptr;
+        if (on) [[unlikely]] {
+            static std::map<std::string, std::uint64_t> seen;
+            static std::uint64_t total = 0;
+            char k[96];
+            std::snprintf(k, sizeof k, "regs=%llX nreg=%u reg=%u prim=%u count%s", static_cast<unsigned long long>(nreg >= 16u ? regs : regs & ((1ull << (nreg * 4)) - 1ull)), nreg, reg,
+                          static_cast<unsigned>(g_state.prim & 7u), count >= 9u ? ">=9" : "<9");
+            seen[k] += count;
+            if ((total += count) >> 20) {
+                std::vector<std::pair<std::uint64_t, std::string>> v;
+                for (auto &e : seen) v.push_back({e.second, e.first});
+                std::sort(v.rbegin(), v.rend());
+                for (std::size_t i = 0; i < v.size() && i < 10; ++i) std::fprintf(stderr, "[packed] %llu qwords: %s\n", static_cast<unsigned long long>(v[i].first), v[i].second.c_str());
+                seen.clear();
+                total = 0;
+            }
+        }
+    }
     for (std::uint32_t k = 0; k < count; ++k) {
         Reg128 q;
         std::memcpy(&q, data + static_cast<std::size_t>(k) * 16, 16);

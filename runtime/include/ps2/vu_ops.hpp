@@ -870,7 +870,7 @@ PS2_VU_INLINE v4i vkey(v4u x) {
     return (m & ~negative) | (-m & negative);
 }
 PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
-#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+#if 0  // exact even in the fast mode (post-merge lazy clean-up leaves raw values here)
     return (v4u)vmaxq_f32((float32x4_t)a, (float32x4_t)b);
 #else
     const v4u ge = (v4u)(vkey(a) >= vkey(b));
@@ -878,7 +878,7 @@ PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
 #endif
 }
 PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
-#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+#if 0  // exact even in the fast mode (post-merge lazy clean-up leaves raw values here)
     return (v4u)vminq_f32((float32x4_t)a, (float32x4_t)b);
 #else
     const v4u le = (v4u)(vkey(a) <= vkey(b));
@@ -906,7 +906,7 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
 }
 #elif defined(__aarch64__)
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
-#ifdef PS2_FAST_VU_FLOAT
+#if 0  // exact even in the fast mode
     const float32x4_t f = fraction ? vmulq_n_f32((float32x4_t)x, static_cast<float>(1u << fraction)) : (float32x4_t)x;
 #else
     const float32x4_t f = fraction ? vmulq_n_f32((float32x4_t)vfix(x), static_cast<float>(1u << fraction)) : (float32x4_t)vfix(x);
@@ -1002,7 +1002,7 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
 #endif
 
 PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
-#if defined(__aarch64__) && defined(PS2_FAST_VU_FLOAT)
+#if 0  // exact even in the fast mode (post-merge lazy clean-up leaves raw values here)
     static constexpr uint32x4_t pbits = {1u, 4u, 16u, 0u};
     static constexpr uint32x4_t nbits = {2u, 8u, 32u, 0u};
     const std::int32_t lim = fp::key(w & fp::kAbs);
@@ -1039,6 +1039,18 @@ PS2_VU_INLINE std::uint32_t vclip_value(const Vu0Regs &r, const Reg128 &s, std::
     const unsigned pos = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_andnot_si128(v, above)))) & 7u;
     const unsigned neg = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(v, above)))) & 7u;
     return ((r.clip << 6) | kClipSpread[pos] | (static_cast<std::uint32_t>(kClipSpread[neg]) << 1)) & 0xFFFFFFu;
+#elif defined(__aarch64__)
+    // As above: lane x, y, z of "above" give the clip bits 0/1, 2/3, 4/5 (positive, negative); w gives none.
+    static constexpr uint32x4_t pb = {1u, 4u, 16u, 0u}, nb = {2u, 8u, 32u, 0u};
+    uint32x4_t v;
+    std::memcpy(&v, &s, 16);
+    const uint32x4_t zero_exp = vceqq_u32(vandq_u32(v, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+    const uint32x4_t mag = vbicq_u32(vandq_u32(v, vdupq_n_u32(0x7FFFFFFFu)), zero_exp);
+    const std::uint32_t lim = (w & 0x7F800000u) ? (w & 0x7FFFFFFFu) : 0u;
+    const uint32x4_t above = vcgtq_s32(vreinterpretq_s32_u32(mag), vdupq_n_s32(static_cast<std::int32_t>(lim)));
+    const uint32x4_t neg = vcltq_s32(vreinterpretq_s32_u32(v), vdupq_n_s32(0));
+    const std::uint32_t bits = vaddvq_u32(vorrq_u32(vandq_u32(vbicq_u32(above, neg), pb), vandq_u32(vandq_u32(above, neg), nb)));
+    return ((r.clip << 6) | bits) & 0xFFFFFFu;
 #else
     return clip_value(r, s, w);
 #endif
@@ -1173,6 +1185,14 @@ struct FlagPipeV : FlagPipe {
         const unsigned sign = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(x)));
         const unsigned over = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7FFFFFFF)))));
         return kReverse4[zero] | (static_cast<std::uint32_t>(kReverse4[sign]) << 4) | (static_cast<std::uint32_t>(kReverse4[over]) << 12);
+#elif defined(__aarch64__)
+        // The same bits as flags() with every lane: each lane mask picks its own bit weight, and the bits never collide.
+        static constexpr uint32x4_t zb = {0x8u, 0x4u, 0x2u, 0x1u}, sb = {0x80u, 0x40u, 0x20u, 0x10u}, ob = {0x8000u, 0x4000u, 0x2000u, 0x1000u};
+        const uint32x4_t x = (uint32x4_t)v;
+        const uint32x4_t zm = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0u));
+        const uint32x4_t sm = vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0));
+        const uint32x4_t om = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu));
+        return vaddvq_u32(vorrq_u32(vorrq_u32(vandq_u32(zm, zb), vandq_u32(sm, sb)), vandq_u32(om, ob)));
 #else
         Vu0Regs t{};
         Reg128 u;
@@ -1461,7 +1481,7 @@ PS2_VU_INLINE void vhop(std::uint32_t &hop, std::uint32_t pc) { hop = pc; }
 #if PS2_VU_DAZ
 #define PS2_VU_BODY static __attribute__((noinline))
 #if defined(__aarch64__)
-#ifndef PS2_FAST_VU_FLOAT
+#if !defined(PS2_FAST_VU_FLOAT)
 #define PS2_FAST_VU_FLOAT 1
 #endif
 inline constexpr unsigned kMxcsrDaz = 1u << 24;  // FPCR.FZ
@@ -1480,14 +1500,14 @@ PS2_VU_INLINE v4u vopaque(v4u x) {
     return x;
 }
 PS2_VU_INLINE v4u vclamp(v4u x) {
-#ifdef PS2_FAST_VU_FLOAT
+#if 0  // kept even in the fast mode: the generator since the upstream merge leaves results to these clamps
     return x;
 #endif
     const uint32x4_t low = vminq_u32((uint32x4_t)x, vdupq_n_u32(0xFF7FFFFFu));
     return (v4u)vminq_s32(vreinterpretq_s32_u32(low), vdupq_n_s32(0x7F7FFFFF));
 }
 PS2_VU_INLINE v4u vclamp_result(v4f x) {
-#ifdef PS2_FAST_VU_FLOAT
+#if 0  // as vclamp
     return (v4u)x;
 #endif
     const float32x4_t high = vminq_f32((float32x4_t)x, vreinterpretq_f32_u32(vdupq_n_u32(0x7F7FFFFFu)));
@@ -1627,11 +1647,13 @@ inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint
     daz.on = false;
     vu::kick(unit, address);
 }
-inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    ps2_setcsr(csr);
-    efu(r, index, fs, fsf);
-    ps2_setcsr(csr | kMxcsrVu);
-}
+// The elementary-function unit runs in the body's mode as it is: its sums and products are integer code (fp::add, fp::mul), and
+// its only host float operations are a double quotient or root of a float, rounded again to float bits by hand, or a product of
+// two 24-bit mantissas, which is exact. A double result can only round the other way between the two modes when the exact value
+// is within 2^-53 of a float rounding boundary, which a quotient or root of 24-bit numbers never is. Checked on PC: every
+// instruction on 2.58 billion inputs (every 7th float for the one-operand ones) gives the same bits under both modes. This
+// saves the two FPCR writes per instruction, each of which waits for the float pipeline to drain.
+PS2_VU_INLINE void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) { efu(r, index, fs, fsf); }
 #else
 #define PS2_VU_BODY static __attribute__((noinline))  // not inlined into the function that sets the rounding, as above
 // Opaque as above, so that a LOI just before cannot make the compiler work out vf00.w + I with its own rounding (to nearest; found by

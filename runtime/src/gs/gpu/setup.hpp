@@ -121,22 +121,39 @@ inline F4 floor4(F4 a) {
     return F4{std::floor(a[0]), std::floor(a[1]), std::floor(a[2]), std::floor(a[3])};
 #endif
 }
-// std::min (b < a ? b : a) and std::max (a < b ? b : a), lane by lane
+// std::min (b < a ? b : a) and std::max (a < b ? b : a), lane by lane. On AArch64 one fmin/fmax: the same result for every input
+// triangle() passes (no NaN, and no -0.0, since its values are integers minus an integer offset, times 1/16), one instruction instead of three.
 inline F4 min4(F4 a, F4 b) {
+#if defined(__aarch64__)
+    return (F4)vminq_f32((float32x4_t)a, (float32x4_t)b);
+#else
     const I4 m = b < a;
     return (F4)((m & (I4)b) | (~m & (I4)a));
+#endif
 }
 inline F4 max4(F4 a, F4 b) {
+#if defined(__aarch64__)
+    return (F4)vmaxq_f32((float32x4_t)a, (float32x4_t)b);
+#else
     const I4 m = a < b;
     return (F4)((m & (I4)b) | (~m & (I4)a));
+#endif
 }
 inline I4 imin4(I4 a, I4 b) {
+#if defined(__aarch64__)
+    return (I4)vminq_s32((int32x4_t)a, (int32x4_t)b);
+#else
     const I4 m = b < a;
     return (m & b) | (~m & a);
+#endif
 }
 inline I4 imax4(I4 a, I4 b) {
+#if defined(__aarch64__)
+    return (I4)vmaxq_s32((int32x4_t)a, (int32x4_t)b);
+#else
     const I4 m = a < b;
     return (m & b) | (~m & a);
+#endif
 }
 }  // namespace vec
 
@@ -190,8 +207,9 @@ inline void corner_attrs3(std::uint32_t *rec, const Vertex *v, bool fst, bool ii
     const I4 ib = {static_cast<std::int32_t>(x2), static_cast<std::int32_t>(y2), static_cast<std::int32_t>(x2), static_cast<std::int32_t>(y2)};
     const float fx = static_cast<float>(ofx), fy = static_cast<float>(ofy);
     const F4 off = {fx, fy, fx, fy};
-    const F4 sixteen = {16.0f, 16.0f, 16.0f, 16.0f};
-    const F4 a = (__builtin_convertvector(ia, F4) - off) / sixteen, b = (__builtin_convertvector(ib, F4) - off) / sixteen;
+    // times 1/16 instead of divided by 16: the same result (a power of two), without a vector divide (~10 cycles) in front of everything else
+    const F4 sixteenth = {0.0625f, 0.0625f, 0.0625f, 0.0625f};
+    const F4 a = (__builtin_convertvector(ia, F4) - off) * sixteenth, b = (__builtin_convertvector(ib, F4) - off) * sixteenth;
     // d = {x1 - x0, y1 - y0, x2 - x0, y2 - y0}; area = d0 * d3 - d2 * d1
     const F4 d = __builtin_shufflevector(a, b, 2, 3, 4, 5) - __builtin_shufflevector(a, a, 0, 1, 0, 1);
     const F4 p = d * __builtin_shufflevector(d, d, 3, 2, 1, 0);

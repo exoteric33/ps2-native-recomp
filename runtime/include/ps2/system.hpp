@@ -21,6 +21,7 @@ struct Press {
     std::uint32_t frames;
     std::uint16_t buttons;
     std::uint8_t stick = 0;
+    std::uint8_t pad = 0;  // 0-3: the host pad the press is for (--press p2:...); pad 0 without the prefix
 };
 
 struct Patch {
@@ -181,7 +182,9 @@ double gpu_busy_ms();
 void browser_yield();
 std::uint64_t frames_run();
 std::uint64_t primitives_drawn();
-// pad 0 is the first controller port, pad 1 the second, which starts unplugged
+// pad 0 is the first controller port, pad 1 the second, which starts unplugged. With PS2_MULTITAP=1, pad_count() is 4 and the
+// pads fill the first port's four multitap slots; pad 1 also answers the second port's first slot.
+int pad_count();
 void set_pad_buttons(std::uint16_t pressed, int pad = 0);
 void set_pad_axis(int axis, std::uint8_t value, int pad = 0);
 void set_pad_pressure(int button, std::uint8_t value, int pad = 0);

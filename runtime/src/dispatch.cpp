@@ -347,26 +347,33 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
     for (const Instance &i : g_instances)
         if (i.base < end && i.base + i.module->size > base) active.push_back(&i);
 
-    addrs.erase(std::remove_if(addrs.begin(), addrs.end(), [&](std::uint32_t pc) {
-        bool served = false;
+    std::vector<std::uint8_t> served(addrs.size(), 0);
+    for (std::size_t n = 0; n < addrs.size(); ++n) {
+        const std::uint32_t pc = addrs[n];
         const UnitInfo *u = unit_for(pc);
         if (u && u->entries[(pc - u->base) >> 2] != 0) {
-            served = true;
-        } else {
-            for (const Instance *inst : active) {
-                if (pc - inst->base >= inst->module->size) continue;
-                const UnitInfo *mu = nullptr;
-                if (module_entry(*inst, pc, mu)) {
-                    served = true;
-                    break;
-                }
-            }
-            // A module without a fixed base (relocatable SNR2 / xff2) is only found by its header: ask has_code() for those, so the
-            // answer stays the per-address one. Games with code windows alone never get here (relocatable is false).
-            if (!served && relocatable) served = instance_for(pc, true) != nullptr;
+            served[n] = 1;
+            continue;
         }
-        return served != keep_served;
-    }), addrs.end());
+        for (const Instance *inst : active) {
+            if (pc - inst->base >= inst->module->size) continue;
+            const UnitInfo *mu = nullptr;
+            if (module_entry(*inst, pc, mu)) {
+                served[n] = 1;
+                break;
+            }
+        }
+    }
+    // A module without a fixed base (relocatable SNR2 / xff2) is only found by its header: ask has_code() for the addresses left, so the
+    // answer stays the per-address one. Games with code windows alone skip this (relocatable is false). It runs after the loop above
+    // because instance_for() adds and drops instances, which would leave the pointers in `active` dangling.
+    if (relocatable)
+        for (std::size_t n = 0; n < addrs.size(); ++n)
+            if (!served[n]) served[n] = has_code(addrs[n]);
+    std::size_t kept = 0;
+    for (std::size_t n = 0; n < addrs.size(); ++n)
+        if (static_cast<bool>(served[n]) == keep_served) addrs[kept++] = addrs[n];
+    addrs.resize(kept);
 }
 
 // ---------------------------------------------------------------------------------------------------------------- the interpreter (interp.cpp)

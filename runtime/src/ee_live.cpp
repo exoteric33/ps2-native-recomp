@@ -2078,7 +2078,7 @@ bool translate_missing(std::uint32_t pc) {
             std::size_t sc = 0, ke = 0;
             add_window_entries(up, sc, ke);
             g->fast.insert(name);
-            queue_upgrade(base, name, std::move(image), false, pointers_into(base, size), std::move(up.entries), {}, false);
+            queue_upgrade(base, name, std::move(image), flat, pointers_into(base, size), std::move(up.entries), {}, false);
         }
         return true;
     }
@@ -2109,10 +2109,9 @@ bool translate_missing(std::uint32_t pc) {
     request.image = image;
     request.name = name;
     request.focused = region || whole_done || partly || force_focus;
-    // Use dense checks (checks_for_window) for flat loaded-code regions so reuse_for_miss()
-    // / plan_view() can strip mutated heap/data entries in ~45 ms and reuse all unchanged
-    // functions (>16 insns) instead of re-translating the 4 MiB overlay on every miss.
-    request.sparse_checks = false;
+    // Loaded code keeps the sparse checks (the first words of its entries): with every word checked, a few changed data words in a big
+    // overlay take its whole library out of use (Metal Gear Solid 3: 29 of 543172 words, then a new 30 s stop).
+    request.sparse_checks = flat;
     if (region) limit_to_new_code(request, {pc});
     if (partly) request.served = served_calls(request.image, base);
     const auto pointers_began = Clock::now();
@@ -2172,7 +2171,7 @@ bool translate_missing(std::uint32_t pc) {
     if (!flat) remember(name, base, image, {pc}, region);   // a loaded program is not an overlay of the build: eerecomp checks those word for word
     if (quick) {
         g->reused_upgrades.insert(name);
-        queue_upgrade(base, name, std::move(image), false, std::move(request.candidates), std::move(request.entries), std::move(built.generated.accepted), request.focused);
+        queue_upgrade(base, name, std::move(image), flat, std::move(request.candidates), std::move(request.entries), std::move(built.generated.accepted), request.focused);
     }
     return true;
 }

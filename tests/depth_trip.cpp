@@ -12,6 +12,9 @@
 //   neighbour the EE touches a byte next to the buffer in the same page: the bytes are made right, then the load is a plain one
 //   twice     two store/load rounds into the same buffer, then the EE reads it (the second download replaces the first)
 //   z16       the same as trip with PSMZ16
+//   pair      the two page rows stored into two buffers straight after each other, neither on a page boundary, so they share a page
+//             (Digital Devil Saga's two depth buffers), then loaded back: both are put back from the copy, with no guard stop
+//   pair-read as pair, but the EE reads the end of the first buffer, on the shared page, before the loads: both are made right
 //   timing    the trip case 200 times; prints the time per round, compared by the script, not part of the equal lines
 //
 // `depth_trip vif` (issue #122, Digital Devil Saga loads its depth back through VIF1): the round trip with the load sent back four ways,
@@ -185,7 +188,42 @@ void after(std::uint32_t zpsm) {
     quad(0, 0, kWidth, kHeight, zpsm == gs::PSMZ32 ? 0x00080000 : 0x8000, zpsm == gs::PSMZ32 ? 0x00080000 : 0x8000, 0xFFFF0000u, 2);
 }
 
+// StoreImage of one page row of PSMZ32 depth (rows y to y + 31) into main memory at `to`.
+void store_row(std::uint32_t y, std::uint32_t to) {
+    transfer(bitbltbuf(kZbp * 32, kWidth / 64, gs::PSMZ32, 0, 0, 0), 0, y, kWidth, 32, 1);
+    gs::read_image(ram(to), bytes_of(gs::PSMZ32, kWidth, 32) / 16);
+}
+
+// The pair cases: the two page rows into two buffers one after the other, the second one not starting on a page of this machine.
+std::string run_pair(const std::string &name) {
+    const std::uint32_t size = bytes_of(gs::PSMZ32, kWidth, kHeight), half = size / 2;
+    std::uint32_t first = kBuffer + 0x940;
+    while (reinterpret_cast<std::uintptr_t>(ram(first + half)) % 4096 == 0) first += 0x40;
+    std::memset(ram(kBuffer - 4096), 0x5A, size + 16384);
+    scene(gs::PSMZ32);
+    const gs::TripCounts before = gs::trip_counts();
+    store_row(0, first);
+    store_row(32, first + half);
+    std::uint64_t seen = 0;
+    if (name == "pair-read") seen = fnv(ram(first + half - 64), 128);  // the end of the first and the start of the second, on the shared page
+    over_and_back(gs::PSMZ32);
+    load(first, kZbp * 32, gs::PSMZ32, 0, 0, kWidth, 32);
+    load(first + half, kZbp * 32, gs::PSMZ32, 0, 32, kWidth, 32);
+    after(gs::PSMZ32);
+    const std::uint64_t gs_sum = gs_state_sum();  // waits for the drawing thread
+    const std::uint64_t memory = memory_sum(gs::PSMZ32);
+    // to stderr: what the trip did in this case up to here, before the buffers are read below (tests/depth_trip.py checks it with =1)
+    const gs::TripCounts now = gs::trip_counts();
+    char line[200];
+    std::snprintf(line, sizeof line, "%-9s seen %016llx memory %016llx buffer-after %016llx gs %016llx", name.c_str(), static_cast<unsigned long long>(seen),
+                  static_cast<unsigned long long>(memory), static_cast<unsigned long long>(fnv(ram(first), size)), static_cast<unsigned long long>(gs_sum));
+    std::fprintf(stderr, "[test] %s: kept %u, put back from the copy %u, made right %u, guard stops %u\n", name.c_str(), now.kept - before.kept,
+                 now.restored - before.restored, now.resolved - before.resolved, now.touches - before.touches);
+    return line;
+}
+
 std::string run_case(const std::string &name) {
+    if (name == "pair" || name == "pair-read") return run_pair(name);
     const std::uint32_t zpsm = name == "z16" ? gs::PSMZ16 : gs::PSMZ32;
     const std::uint32_t size = bytes_of(zpsm, kWidth, kHeight);
     std::memset(ram(kBuffer - 4096), 0x5A, size + 8192);
@@ -424,7 +462,7 @@ int main(int argc, char **argv) {
         *reinterpret_cast<volatile std::uint32_t *>(static_cast<std::uintptr_t>(0x10)) = 1;
         std::printf("crash: the fault was swallowed\n");
     } else {
-        for (const char *name : {"trip", "read", "write", "other", "neighbour", "twice", "z16"}) std::printf("%s\n", run_case(name).c_str());
+        for (const char *name : {"trip", "read", "write", "other", "neighbour", "twice", "z16", "pair", "pair-read"}) std::printf("%s\n", run_case(name).c_str());
     }
     std::fflush(stdout);
     stop = true;

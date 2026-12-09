@@ -88,9 +88,10 @@ SDL_Renderer *g_renderer = nullptr;
 SDL_Texture *g_texture = nullptr;
 SDL_AudioDeviceID g_audio = 0;
 ps2sound::SoundPipe *g_pipe = nullptr;  // the game's sound: pushed by the emulation thread, played (and stretched) by the device thread, host/stretch.hpp
-// the keyboard drives the first controller port along with the first game controller, a second one is player 2
-SDL_GameController *g_pads[2] = {};
-// PS2_PAD_LOG=1 prints every change of what the two controller ports send to the game, and every rumble request
+// the keyboard drives the first controller port along with the first game controller, a second one is player 2; with
+// PS2_MULTITAP=1 the first four controllers fill the first port's four multitap slots
+SDL_GameController *g_pads[4] = {};
+// PS2_PAD_LOG=1 prints every change of what the controller ports send to the game, and every rumble request
 bool g_pad_log = false;
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
 std::uint64_t g_last = 0;
@@ -156,8 +157,8 @@ quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
 int g_menu_texture_w = 0, g_menu_texture_h = 0;
 Uint32 g_menu_opened_ticks = 0;
-bool g_block_input[2] = {};
-int g_stick_step[2] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
+bool g_block_input[4] = {};
+int g_stick_step[4] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
 // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
 int g_scale_now = 1, g_scale_next = 1;
 bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini does not count
@@ -255,9 +256,9 @@ void stick(SDL_GameController *pad, SDL_GameControllerAxis ax, SDL_GameControlle
 }
 
 void rumble(int port) {
-    static double last_strong[2] = {};
-    static bool last_weak[2] = {};
-    static Uint32 sent[2] = {};
+    static double last_strong[4] = {};
+    static bool last_weak[4] = {};
+    static Uint32 sent[4] = {};
     SDL_GameController *pad = g_pads[port];
     if (!pad) return;
     const std::uint16_t motors = ps2::pad_rumble(port);
@@ -289,23 +290,31 @@ const char *pad_kind(SDL_GameController *pad) {
 
 const char *or_unknown(const char *name) { return name ? name : "a controller"; }
 
-// a new controller takes the first free port, the second one plugs in player 2
+// a new controller takes the first free port, the second one plugs in player 2; with a multitap there are four
 void open_pad(int device) {
+    // The pad test (host/pad_test.cpp) plugs virtual controllers in and expects them in the first ports: with PS2_PAD_NO_HARDWARE=1
+    // a real controller that is plugged in stays out, so it cannot take a port from the test's own pads.
+    static const bool no_hardware = [] {
+        const std::string value = ps2::os::env("PS2_PAD_NO_HARDWARE");
+        return !value.empty() && value != "0";
+    }();
+    if (no_hardware && !SDL_JoystickIsVirtual(device)) return;
     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
     for (SDL_GameController *pad : g_pads)
         if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id) return;
-    for (int port = 0; port < 2; ++port)
+    for (int port = 0; port < ps2::pad_count(); ++port)
         if (!g_pads[port]) {
             g_pads[port] = SDL_GameControllerOpen(device);
             if (g_pads[port]) std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), port + 1);
             else std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", device, SDL_GetError());
             return;
         }
-    std::fprintf(stderr, "[pad] %s is not used: both ports have a controller\n", or_unknown(SDL_GameControllerNameForIndex(device)));
+    std::fprintf(stderr, "[pad] %s is not used: %s have a controller\n", or_unknown(SDL_GameControllerNameForIndex(device)),
+                 ps2::pad_count() == 4 ? "the four ports" : "both ports");
 }
 
 void close_pad(SDL_JoystickID id) {
-    for (int port = 0; port < 2; ++port) {
+    for (int port = 0; port < ps2::pad_count(); ++port) {
         SDL_GameController *&pad = g_pads[port];
         if (!pad || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) != id) continue;
         std::fprintf(stderr, "[pad] %s unplugged from port %d\n", or_unknown(SDL_GameControllerName(pad)), port + 1);
@@ -767,7 +776,7 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
 }
 
 void poll_port(int port) {
-    static bool plugged[2] = {};
+    static bool plugged[4] = {};
     SDL_GameController *pad = g_pads[port];
     if (port > 0 && plugged[port] != (pad != nullptr)) {
         plugged[port] = pad != nullptr;
@@ -783,8 +792,8 @@ void poll_port(int port) {
         // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
         // held for 300 ms without Start, or as a short press when it is let go without Start. (Start first and then Select would
         // already have reached the game: the way is Select first.) A Select of the keyboard (Tab) is not held back.
-        static Uint32 select_since[2] = {}, select_tap_until[2] = {};
-        static bool select_combo[2] = {};
+        static Uint32 select_since[4] = {}, select_tap_until[4] = {};
+        static bool select_combo[4] = {};
         const bool sel = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK), st = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
         const Uint32 now = SDL_GetTicks();
         bool select_to_game = false;
@@ -819,7 +828,7 @@ void poll_port(int port) {
     } else {
         rumble(port);  // while the game waits its rumble is not sent again, so it stops after 200 ms
     }
-    static std::uint64_t last[2] = {~0ull, ~0ull};
+    static std::uint64_t last[4] = {~0ull, ~0ull, ~0ull, ~0ull};
     const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
                                 (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
     if (state == last[port]) return;
@@ -993,7 +1002,7 @@ void open_menu(const char *why) {
 void close_menu(const char *why) {
     if (!g_menu.is_open()) return;
     g_menu.close();
-    g_block_input[0] = g_block_input[1] = true;
+    for (bool &blocked : g_block_input) blocked = true;
     menu_paint();  // takes the panel away (shown at once, before the game's next picture)
     SDL_ShowCursor(SDL_DISABLE);
     apply_mouse_mode();
@@ -1246,7 +1255,10 @@ bool menu_event(const SDL_Event &e) {
     case SDL_CONTROLLERAXISMOTION:
         if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
             // the left stick moves the highlight once per push
-            int &was = g_stick_step[g_pads[1] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[1])) == e.caxis.which ? 1 : 0];
+            int port = 0;
+            for (int p = 0; p < 4; ++p)
+                if (g_pads[p] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[p])) == e.caxis.which) port = p;
+            int &was = g_stick_step[port];
             const int now = e.caxis.value < -20000 ? -1 : e.caxis.value > 20000 ? 1 : (std::abs(e.caxis.value) < 8000 ? 0 : was);
             if (now && now != was) move(now);
             was = now;
@@ -1372,8 +1384,7 @@ void poll() {
     }
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
-    poll_port(0);
-    poll_port(1);
+    for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)

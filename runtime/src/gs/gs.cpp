@@ -1629,7 +1629,8 @@ bool trip_restore(const TripTicket &ticket, std::uint32_t qwc) {
                       ((buf >> 56) & 0x3Fu) == ((s.buf >> 24) & 0x3Fu) && ((pos >> 32) & 0x7FFu) == (s.pos & 0x7FFu) && ((pos >> 48) & 0x7FFu) == ((s.pos >> 16) & 0x7FFu) &&
                       (reg & 0xFFFu) == (s.reg & 0xFFFu) && ((reg >> 32) & 0xFFFu) == ((s.reg >> 32) & 0xFFFu);
     if (!same || !gpu::trip_restore(ticket.slot % trip::kSlots, s.first, s.bytes)) return false;
-    g_transfer.active = false;
+    // g_transfer stays as it is: an upload on this path (the card's) hands its data to gpu::image_data, which does not count x and y,
+    // so after a whole upload the transfer is still active until the next TRXDIR, and a save state must say the same either way.
     trip::g_counts.restored.fetch_add(1);
     trip::report();
     return true;

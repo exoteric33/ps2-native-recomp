@@ -34,6 +34,7 @@
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #include "ps2/memory.hpp"
+#include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
 #include <atomic>
@@ -142,6 +143,18 @@ std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
     return h;
 }
 
+// The graphics side of a save state (registers, the transfer under way, graphics memory): a trip must leave it as the waiting path
+// does (an upload put back from the copy once left the transfer closed where a real upload leaves it open). Only at 1x: at a higher
+// internal scale the trip puts back every sample of the depth, the waiting path only what main memory holds, so the scaled copy in
+// the state differs on purpose (main memory and graphics memory, which `memory` compares, do not). 0 there.
+std::uint64_t gs_state_sum() {
+    if (const char *scale = std::getenv("PS2_SCALE"); scale && std::atoi(scale) > 1) return 0;
+    ps2::state::Writer w;
+    w.set_version(11);
+    gs::state(w);
+    return fnv(w.out.data(), w.out.size());
+}
+
 // The picture and the depth as they are now, read the exact way (rectangles that are not whole pages never take the trip).
 std::uint64_t memory_sum(std::uint32_t zpsm) {
     std::vector<std::uint8_t> out(kWidth * kHeight * 4 + 16);
@@ -193,9 +206,10 @@ std::string run_case(const std::string &name) {
         seen = fnv(ram(kBuffer), size);
     }
     after(zpsm);
+    const std::uint64_t gs_sum = gs_state_sum();
     char line[200];
-    std::snprintf(line, sizeof line, "%-9s seen %016llx memory %016llx buffer-after %016llx", name.c_str(), static_cast<unsigned long long>(seen),
-                  static_cast<unsigned long long>(memory_sum(zpsm)), static_cast<unsigned long long>(fnv(ram(kBuffer), size)));
+    std::snprintf(line, sizeof line, "%-9s seen %016llx memory %016llx buffer-after %016llx gs %016llx", name.c_str(), static_cast<unsigned long long>(seen),
+                  static_cast<unsigned long long>(memory_sum(zpsm)), static_cast<unsigned long long>(fnv(ram(kBuffer), size)), static_cast<unsigned long long>(gs_sum));
     return line;
 }
 

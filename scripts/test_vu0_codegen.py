@@ -157,6 +157,11 @@ int main(int argc, char **argv) {
     // Code wrap and 4 KiB data wrap, plus final flags with no microcode reader.
     add({{tc::sq(15, 1, 0, 256), tc::add(3, 1, 2) | tc::kEnd}, {tc::lq(15, 4, 0, 256), tc::kUnop}}, 4088);
     add({{tc::kLnop, tc::fmac(0x28, 0, 3, 1, 2) | tc::kEnd}, tc::kNop});
+    // A 4-instruction VU0 poll loop (IBEQ vi2, vi0, exit; NOP; B -3; NOP) compiles and yields/resumes via vu0_yield + vu0_vi_written.
+    add({{tc::iaddiu(2, 0, 1), tc::kUnop}, tc::kNop,
+         {tc::branch(0x28, 2, 0, 16, 48), tc::kUnop}, tc::kNop,
+         {tc::branch(0x20, 0, 0, 32, 16), tc::kUnop}, tc::kNop,
+         {tc::iaddiu(3, 0, 99), tc::kUnop | tc::kEnd}, tc::kNop});
     // A cycle without an end bit must stop at the reference interpreter's budget.
     add({{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop});
     // A flag site nothing reads (the next ADD sets the flags again) whose lanes come from fp:: (operands with an exponent of 255):
@@ -363,6 +368,28 @@ int main(int argc, char **argv) {
         compare(tc::random_program(0), 0); // verifier rejects and keeps exact result
         compare(tc::random_program(0), 0); // blacklisted, never called again
         if (calls != 1) return 3;
+    }
+    // Compiled 4-instruction VU0 poll loop: yields back to the EE, resumes on CTC2 (vu0_vi_written), and matches the interpreter.
+    {
+        const std::vector<tc::Pair> poll_prog = {
+            {tc::iaddiu(2, 0, 1), tc::kUnop}, tc::kNop,
+            {tc::branch(0x28, 2, 0, 16, 48), tc::kUnop}, tc::kNop,
+            {tc::branch(0x20, 0, 0, 32, 16), tc::kUnop}, tc::kNop,
+            {tc::iaddiu(3, 0, 99), tc::kUnop | tc::kEnd}, tc::kNop,
+        };
+        std::memset(g_vu0_code, 0, sizeof g_vu0_code);
+        for (unsigned k = 0; k < poll_prog.size(); ++k) std::memcpy(g_vu0_code + k * 8u, poll_prog[k].data(), 8);
+        vu::code_changed(0);
+        g_cpu.vu0 = {}; g_cpu.vu0.vf[0].w[3] = 0x3F800000u;
+        const std::uint64_t before = vu::g_vu0_compiled;
+        vu::run(0, 0);
+        if (!vu::vu0_polling() || g_cpu.vu0.tpc != 16u || g_cpu.vu0.vi[2] != 1u || g_cpu.vu0.vi[3] != 0u) return 6;
+        g_cpu.vu0.vi[2] = 0;
+        vu::vu0_vi_written(2);
+        if (vu::vu0_polling() || g_cpu.vu0.vi[3] != 99u) return 7;
+        const bool force_i = argc > 1 && std::string(argv[1]) == "force-interpret";
+        if (!force_i && vu::g_vu0_compiled == before) return 8;
+        vu::cancel_vu0_poll();
     }
     std::puts("VU0 exact full-state, wrap, registry, invalidation and fallback checks passed");
 }

@@ -40,6 +40,8 @@ static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &comp
 namespace {
 
 std::uint32_t vu0_wait_mask = 0;
+ProgramFn g_vu0_running_fn = nullptr;
+ProgramFn g_vu0_wait_fn = nullptr;
 
 struct Unit {
     Vu0Regs *regs;
@@ -841,7 +843,14 @@ void set_tops(std::uint32_t top, std::uint32_t itop) {
 }
 
 bool vu0_polling() { return vu0_wait_mask != 0; }
-void cancel_vu0_poll() { vu0_wait_mask = 0; }
+void cancel_vu0_poll() {
+    vu0_wait_mask = 0;
+    g_vu0_wait_fn = nullptr;
+}
+void vu0_yield(std::uint32_t mask) {
+    vu0_wait_mask = mask;
+    g_vu0_wait_fn = g_vu0_running_fn;
+}
 
 void run_fast(int n, std::uint32_t address);
 
@@ -971,18 +980,33 @@ bool run_compiled_vu0(std::uint32_t address) {
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
     if (!fn || interpret_only) return false;
     static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
-    if (!verify) { fn(g_cpu.vu0, g_vu0_mem); return true; }
+    if (!verify) {
+        g_cpu.vu0.tpc = address & 4095u;
+        g_vu0_running_fn = fn;
+        fn(g_cpu.vu0, g_vu0_mem);
+        if (!vu0_wait_mask) g_vu0_running_fn = nullptr;
+        return true;
+    }
     // Both executions start from identical state. Retain the exact result on a
     // mismatch and blacklist the program, so verification never installs bad state.
     const Vu0Regs before = g_cpu.vu0;
     std::uint8_t memory[4096], after_memory[4096];
     std::memcpy(memory, g_vu0_mem, sizeof memory);
+    g_cpu.vu0.tpc = address & 4095u;
+    g_vu0_running_fn = fn;
     fn(g_cpu.vu0, g_vu0_mem);
+    const std::uint32_t compiled_wait = vu0_wait_mask;
     const Vu0Regs after = g_cpu.vu0;
     std::memcpy(after_memory, g_vu0_mem, sizeof after_memory);
+    cancel_vu0_poll();
+    g_vu0_running_fn = nullptr;
     g_cpu.vu0 = before;
     std::memcpy(g_vu0_mem, memory, sizeof memory);
     run_reference(0, address);
+    if (compiled_wait) {
+        vu0_wait_mask = compiled_wait;
+        g_vu0_wait_fn = fn;
+    }
     auto &checked = g_vu0_checked;
     auto &mismatches = g_vu0_mismatches;
     ++checked;
@@ -1565,6 +1589,13 @@ void run_fast(int n, std::uint32_t address) {
 void vu0_vi_written(unsigned reg) {
     if (!(vu0_wait_mask & (1u << reg))) return;
     vu0_wait_mask = 0;
+    if (ProgramFn fn = g_vu0_wait_fn) {
+        g_vu0_wait_fn = nullptr;
+        g_vu0_running_fn = fn;
+        fn(g_cpu.vu0, g_vu0_mem);
+        if (!vu0_wait_mask) g_vu0_running_fn = nullptr;
+        return;
+    }
     run_reference(0, g_cpu.vu0.tpc);
 }
 
@@ -1647,19 +1678,25 @@ void run_reference(int n, std::uint32_t address) {
             std::uint32_t target = npc;
             lower(u, lo, current, target, branch);
             if (branch) npc = target;
-            if (branch && n == 0 && target == current && pc == ((current + 8u) & u.code_mask) && !ending) {
-                // See the branch taken twice, past any delayed VI write entering the loop.
-                if (current == last_poll && steps - last_poll_step == 2) {
-                    const unsigned mask = vu0_poll_mask(u.code, current);
-                    if (mask) {
-                        pipe.flush_q(r);
-                        r.tpc = current;
-                        vu0_wait_mask = mask;
-                        return;
+            if (branch && n == 0 && pc == ((current + 8u) & u.code_mask) && !ending) {
+                const bool self_poll = target == current;
+                const bool back3_poll = target == ((current - 16u) & u.code_mask);
+                if (self_poll || back3_poll) {
+                    // See the back-edge taken twice, past any delayed VI write entering the loop.
+                    const std::uint32_t expected_stride = self_poll ? 2u : 4u;
+                    if (current == last_poll && steps - last_poll_step == expected_stride) {
+                        const std::uint32_t loop_pc = target;
+                        const unsigned mask = vu0_poll_mask(u.code, loop_pc);
+                        if (mask) {
+                            pipe.flush_q(r);
+                            r.tpc = loop_pc;
+                            vu0_wait_mask = mask;
+                            return;
+                        }
                     }
+                    last_poll = current;
+                    last_poll_step = steps;
                 }
-                last_poll = current;
-                last_poll_step = steps;
             }
             if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
         }

@@ -789,6 +789,15 @@ if(PS2_GENERATED)
         else()
             target_link_options(ps2run PRIVATE -Wl,--stack,16777216)
         endif()
+        # The program's icon (host/ps2run.rc: the crab of assets/icon.ico) for Explorer, shortcuts, the taskbar and the window.
+        # Only when a resource compiler is found (llvm-mingw has llvm-windres as windres) and the icon file is there, so a build
+        # without either still makes a working program, just without the icon.
+        include(CheckLanguage)
+        check_language(RC)
+        if(CMAKE_RC_COMPILER AND EXISTS "${CMAKE_SOURCE_DIR}/assets/icon.ico")
+            enable_language(RC)
+            target_sources(ps2run PRIVATE host/ps2run.rc)
+        endif()
         list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/sdl2")
         set(SDL2_NO_MWINDOWS ON)
     endif()

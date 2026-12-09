@@ -1,0 +1,4 @@
+// The program's icon: the project's red crab (assets/icon.ico, 16 to 256 px). Explorer, desktop shortcuts and the taskbar show it,
+// and SDL2 gives the game window the first icon of the program it runs in, so the window shows it too. Windows only (CMakeLists.txt).
+// The path is relative to this file.
+1 ICON "../assets/icon.ico"

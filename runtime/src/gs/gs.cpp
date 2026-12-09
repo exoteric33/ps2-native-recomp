@@ -278,9 +278,17 @@ struct ShadowDownload {
 };
 ShadowDownload g_shadow_download{};
 
-void remember(const DownloadKey &key, const std::uint8_t *data, std::size_t bytes) {
+// `refresh`: the drawing thread's fresh copy after a cache hit (kDownloadAsync). It updates the data of an entry that is still there and keeps
+// the frame the game asked in: stamped with the drawing thread's later frame, a read in the next frame would look like a same-frame re-read
+// and wait; an entry an upload or copy removed meanwhile stays removed (the copy was read before that write).
+void remember(const DownloadKey &key, const std::uint8_t *data, std::size_t bytes, bool refresh = false) {
     std::lock_guard lock(g_cache_mutex);
     auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
+    if (refresh) {
+        if (it == g_download_cache.end()) return;
+        it->data.assign(data, data + bytes);
+        return;
+    }
     if (it == g_download_cache.end()) {
         if (g_download_cache.size() >= 16)
             g_download_cache.erase(std::min_element(g_download_cache.begin(), g_download_cache.end(),
@@ -2119,7 +2127,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             std::memcpy(&key, payload, sizeof key);
             std::vector<std::uint8_t> fresh(static_cast<std::size_t>(h.arg0) * 16);
             render_read_image(fresh.data(), h.arg0);
-            if (key.buf == g_state.bitbltbuf && key.pos == g_state.trxpos && key.reg == g_state.trxreg) remember(key, fresh.data(), fresh.size());
+            if (key.buf == g_state.bitbltbuf && key.pos == g_state.trxpos && key.reg == g_state.trxreg) remember(key, fresh.data(), fresh.size(), true);
             else forget(key);
             break;
         }
@@ -2237,7 +2245,7 @@ void render_state(ps2::state::Stream &s) {
         {
             std::lock_guard lock(g_cache_mutex);
             g_download_cache.clear();
-        g_download_cache_count.store(0, std::memory_order_relaxed);
+            g_download_cache_count.store(0, std::memory_order_relaxed);
         }
 #ifdef PS2_GPU
         g_seen_ranges.clear();

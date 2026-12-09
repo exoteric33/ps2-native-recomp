@@ -58,6 +58,7 @@ std::deque<std::uint8_t> g_kinds;
 int g_max_rank = 0;
 std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while the game runs
 std::uint32_t g_module_span = 0;
+bool g_relocatable = false;   // some module has no fixed base, so a header may sit anywhere before the pc asked for
 std::vector<Instance> g_instances;
 
 bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
@@ -147,6 +148,10 @@ const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
         }
     }
     if (serving) return nullptr;
+    // Only a module without a fixed base is found by its header. With fixed base modules alone (loaded_at refuses one at any other base,
+    // and the loop above has been through them) the search backwards over up to g_module_span bytes (megabytes) can find nothing, and
+    // it ran for every pc that no module covers.
+    if (!g_relocatable) return nullptr;
     for (std::uint32_t at = pc & ~15u; pc - at < g_module_span; at -= 16) {
         if (const std::uint32_t magic = ld32(at); magic == kModuleMagic || magic == kXffMagic) {
             for (const ModuleInfo &m : g_modules)
@@ -215,7 +220,11 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     ++g_epoch;
     g_instances.clear();
     g_module_span = 0;
-    for (std::uint32_t k = 0; k < count; ++k) g_module_span = std::max(g_module_span, modules[k].size);
+    g_relocatable = false;
+    for (std::uint32_t k = 0; k < count; ++k) {
+        g_module_span = std::max(g_module_span, modules[k].size);
+        g_relocatable = g_relocatable || !modules[k].fixed_base;
+    }
 }
 
 void add_modules(const ModuleInfo *modules, std::uint32_t count) { add_modules_ranked(modules, count, 0); }
@@ -232,6 +241,7 @@ void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
             for (std::uint32_t at = 0; at + 2 <= soft[k].count && at + 2 + 2 * soft[k].words[at + 1] <= soft[k].count; at += 2 + 2 * soft[k].words[at + 1])
                 index.groups.emplace(soft[k].words[at], soft[k].words + at);
         g_module_span = std::max(g_module_span, modules[k].size);
+        g_relocatable = g_relocatable || !modules[k].fixed_base;
     }
     ++g_epoch;
     // A module of a better rank than the ones in use must be looked at first: the instances made so far are made again when they are
@@ -246,6 +256,7 @@ void add_view_module(const ModuleInfo &view, int rank, bool covers) {
     g_kinds.push_back(covers ? kViewCovers : kViewPartial);
     g_soft.emplace_back();
     g_module_span = std::max(g_module_span, view.size);
+    g_relocatable = g_relocatable || !view.fixed_base;
     ++g_epoch;
     if (rank > g_max_rank) g_max_rank = rank;
     if (rank > 0) g_instances.clear();

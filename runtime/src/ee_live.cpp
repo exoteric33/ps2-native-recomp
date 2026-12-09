@@ -175,7 +175,9 @@ struct State {
     std::vector<std::shared_ptr<BgJob>> done;
     std::atomic<std::size_t> done_count{0};
     bool worker_started = false;
-    std::atomic<bool> worker_busy{false};
+    bool priority_worker = true;          // PS2_EE_LIVE_PRIORITY_WORKER=0 turns off the worker that never takes an improving build (the old behaviour)
+    bool priority_worker_started = false; // under mutex
+    std::atomic<int> worker_busy{0};      // workers in a build
     std::atomic<bool> quitting{false};
     std::mutex prep_mutex;                // the headers in the cache and the program analysis: made once, by whoever needs them first
     std::mutex generate_mutex;            // the translator is used by one thread at a time
@@ -1261,20 +1263,28 @@ void refresh_views(const std::string &name) {
 
 // ---------------------------------------------------------------------------------------------------------------- background
 
-// The worker thread: one background build at a time, in the order the windows settled.
-void worker_main() {
+// The worker threads: one background build at a time each, in the order the windows settled. The first worker takes any job; with
+// `priority_only` a second one takes only the builds the game may wait for, never one that only improves code. The second one exists
+// because a build that improves code holds back while such a build is queued or running (job.hold, in compile_and_link): with one worker
+// the held build kept the worker, the queued build behind it never ran, and when the game reached its window it had to stop and build
+// it itself (Tekken 5: an upgrade waited 110 s of 118 s that way).
+void worker_main(bool priority_only) {
     crash::enter_thread(crash::Thread::LiveEe);
     for (;;) {
         std::shared_ptr<BgJob> job;
         {
             std::unique_lock lock(g->mutex);
-            g->wake.wait(lock, [] { return !g->queue.empty() || g->quitting.load(); });
+            const auto next = [priority_only] {
+                return priority_only ? std::find_if(g->queue.begin(), g->queue.end(), [](const std::shared_ptr<BgJob> &j) { return !j->upgrade; }) : g->queue.begin();
+            };
+            g->wake.wait(lock, [&] { return g->quitting.load() || next() != g->queue.end(); });
             if (g->quitting.load()) return;
             crash::test_poll(crash::Thread::LiveEe);
-            job = g->queue.front();
-            g->queue.pop_front();
+            const auto at = next();
+            job = *at;
+            g->queue.erase(at);
             job->state = kRunning;
-            g->worker_busy = true;
+            ++g->worker_busy;
         }
         const auto began = Clock::now();
         recomp::LiveRequest request;
@@ -1305,7 +1315,7 @@ void worker_main() {
             job->state = built.ok ? kBuilt : kFailed;
             g->done.push_back(job);
             g->done_count = g->done.size();
-            g->worker_busy = false;
+            --g->worker_busy;
         }
     }
 }
@@ -1318,7 +1328,7 @@ void quit_worker() {
     g->quitting = true;
     g->wake.notify_all();
     lb::stop_all();   // a compile in progress ends, so that the worker does too
-    for (int i = 0; i < 300 && g->worker_busy.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int i = 0; i < 300 && g->worker_busy.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 // The text of a marker file in the cache: which windows were translated as a whole, and whether by a quick build that is still to be
@@ -1338,12 +1348,16 @@ void enqueue(const std::shared_ptr<BgJob> &job) {
         g->queue.insert(at, job);
         if (!g->worker_started) {
             g->worker_started = true;
-            std::thread(worker_main).detach();
+            std::thread(worker_main, false).detach();
+        }
+        if (!job->upgrade && !g->priority_worker_started && g->priority_worker) {
+            g->priority_worker_started = true;
+            std::thread(worker_main, true).detach();
         }
     }
     if (!job->upgrade) ++g->priority_work;
     g->active.push_back(job);
-    g->wake.notify_one();
+    g->wake.notify_all();   // the idle worker may be the one that takes only builds the game may wait for
 }
 
 // A window with a quick library: the same code again with the normal flags, in the background. The game goes on meanwhile; at a frame
@@ -1765,6 +1779,9 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     g->jobs = std::clamp<std::size_t>(std::thread::hardware_concurrency() * 3 / 4, 2, 9);   // a build in the background: most of the machine, below normal priority
     g->jobs_now = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 2, 16);   // the game is paused while this runs: all of it
     if (const std::string v = ps2::os::env("PS2_EE_LIVE_JOBS"); !v.empty()) g->jobs = g->jobs_now = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 16);
+    // PS2_EE_LIVE_BGJOBS=<n>: compilers at a time for the builds in the background only (the game plays meanwhile); a stop keeps all threads.
+    if (const std::string v = ps2::os::env("PS2_EE_LIVE_BGJOBS"); !v.empty()) g->jobs = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 16);
+    g->priority_worker = ps2::os::env("PS2_EE_LIVE_PRIORITY_WORKER") != "0";
 
     // The stamp says which libraries this runner may load: the translator, the headers, the flags and the program they were made for.
     std::uint64_t h = 0xCBF29CE484222325ull;

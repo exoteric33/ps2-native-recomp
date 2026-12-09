@@ -1473,6 +1473,8 @@ function Get-ExitCodeText([int]$code) {
         'C00000FD' { 'the program ran out of stack memory' }
         'C0000409' { 'the program stopped itself after a failed check' }
         '00000003' { 'the program stopped itself after a failed check' }
+        # STATUS_APPLICATION_HANG: the window did not answer Windows for some seconds and was closed ("not responding"); nothing crashed
+        'CFFFFFFF' { 'the game window stopped answering and was closed (Windows showed it as "not responding")' }
         default { '' }
     }
     if ($why) { "code $hex, $why" } else { "code $hex" }

@@ -1844,6 +1844,25 @@ void finish_audio() {
 
 void poll_input() { poll(); }
 
+// Between open_window and run_window the runner loads what earlier runs compiled (the live vector programs and translated code windows,
+// main.cpp). That can take long: on one player's PC a single library of the cache took 11 s to load (a virus scanner most likely) and the
+// window took no message for about a minute. Windows marks such a window "not responding" after 5 s and ends the program when it is clicked
+// (exit code CFFFFFFF, no crash line in the log). So the work runs on a helper thread (with the emulation's big stack)
+// while this thread lets SDL take the window's messages. SDL_PumpEvents only queues the events: a close request waits in the queue for
+// run_window, which handles it as usual.
+void while_window_answers(const std::function<void()> &work) {
+    std::atomic<bool> finished{false};
+    ps2::host::BigStackThread helper([&] {
+        work();
+        finished.store(true);
+    });
+    while (!finished.load()) {
+        SDL_PumpEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    helper.join();
+}
+
 bool open_window(bool fullscreen) {
     const std::string script = ps2::os::env("PS2_PAD_SCRIPT"), pad_log = ps2::os::env("PS2_PAD_LOG"), no_beep = ps2::os::env("PS2_NO_BEEP");
     g_beep_on = no_beep.empty() || no_beep == "0";

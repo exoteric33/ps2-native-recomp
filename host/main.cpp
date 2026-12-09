@@ -17,6 +17,7 @@
 #include "profile.hpp"
 #endif
 
+#include <functional>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -519,6 +520,15 @@ void after_crash([[maybe_unused]] bool crashed, [[maybe_unused]] const char *rep
 
 }
 
+// Work done after the window opened and before the game runs: with a window it runs while the window goes on answering (window.cpp,
+// while_window_answers), else here as it is.
+static void while_window_open([[maybe_unused]] bool window, const std::function<void()> &work) {
+#ifdef PS2_WINDOW
+    if (window) return while_window_answers(work);
+#endif
+    work();
+}
+
 // One line about the machine for the log, next to the [gpu] lines: a tester's log then says which processor (and how many cores) the speed
 // was seen on. The name comes from CPUID on x86 (any system); the core count and the split into fast and small cores (an "efficiency
 // class" of Windows) from Windows' own list; elsewhere only the number of logical processors is known.
@@ -995,7 +1005,7 @@ int main(int argc, char **argv) {
             std::string cache = setting == "1" || setting == "on" ? std::string() : setting;
             if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("vu1-live");  // libraries packed with the game
             if (cache.empty()) cache = ps2::os::utf8(data_dir / "vu1-live");
-            ps2::vu::live::start(cache);
+            while_window_open(window, [&] { ps2::vu::live::start(cache); });
         }
     }
     register_generated_code();
@@ -1013,9 +1023,11 @@ int main(int argc, char **argv) {
                 if (!packed.empty()) cache = packed;
             }
             // A packed game has no game folder: nothing to write entries.txt and overlays into
-            if (use_self_bundle) ps2::ee::live::start(disc_elf, cache, std::string());
-            else if (from_disc) ps2::ee::live::start(disc_elf, cache, ps2::os::utf8(game_dir));
-            else ps2::ee::live::start(program_location, cache, ps2::os::utf8(game_dir));
+            while_window_open(window, [&] {
+                if (use_self_bundle) ps2::ee::live::start(disc_elf, cache, std::string());
+                else if (from_disc) ps2::ee::live::start(disc_elf, cache, ps2::os::utf8(game_dir));
+                else ps2::ee::live::start(program_location, cache, ps2::os::utf8(game_dir));
+            });
         }
     }
     const auto emulate = [&]() -> int {

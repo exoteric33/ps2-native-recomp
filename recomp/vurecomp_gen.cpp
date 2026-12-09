@@ -608,6 +608,23 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
 }
 
 bool upper_sets_flags(std::uint32_t hi) { return upper(hi, true).sets_flags; }
+// Flag pipeline kind written by an upper instruction: bit 0 = MAC/status, bit 1 = CLIP.
+unsigned upper_pipe_flag_kind(std::uint32_t hi) {
+    const Upper u = upper(hi, true);
+    unsigned mask = 0;
+    if (u.sets_flags) mask |= 1u;
+    if (u.post.find("fl.set_clip(") != std::string::npos) mask |= 2u;
+    return mask;
+}
+// Flag pipeline kind read by a lower instruction: bit 0 = MAC/status, bit 1 = CLIP.
+unsigned lower_pipe_flag_read(std::uint32_t lo, std::uint32_t hi) {
+    if (hi & 0x80000000u) return 0;
+    switch (lo >> 25) {
+    case 0x10: case 0x11: case 0x12: case 0x1C: return 2u;
+    case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: return 1u;
+    default: return 0;
+    }
+}
 
 void replace_all(std::string &s, const std::string &from, const std::string &to) {
     for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) s.replace(at, from.size(), to);
@@ -792,6 +809,65 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         }
         return s;
     };
+    // If a VU1 program exits via JR/JALR while MAC/STATUS/CLIP writes are still in the 4-cycle FlagPipe,
+    // calling fl.finish(r) before hopping collapses the pipeline latency. That only changes results if a jump
+    // target assigned to the jump register reads the same flag kind before the pipeline would have caught up
+    // (e.g. Ratchet: Deadlocked's clip-plane stubs 1B98..1BE8 -> 17E8, where 17F8/1800 read MAC at cycles +2/+3).
+    // Leave only those programs to the interpreter so FlagPipe stays continuous across the jump.
+    if (p.unit == 1) {
+        std::map<std::uint32_t, std::vector<std::uint32_t>> preds;
+        for (std::uint32_t pc : pcs) {
+            for (std::int64_t s : successors(pc))
+                if (s >= 0 && in.count(static_cast<std::uint32_t>(s))) preds[static_cast<std::uint32_t>(s)].push_back(pc);
+        }
+        for (std::uint32_t pc : pcs) {
+            if (!lowers[pc].jump) continue;
+            // Maximum number of target cycles (0..depth-1) before each in-flight write lands:
+            // delay slot -> 4 cycles, JR pair -> 3, 1st pred -> 2, 2nd pred -> 1.
+            unsigned depth_mac = 0, depth_clip = 0;
+            const auto note_write = [&](std::uint32_t wpc, unsigned d) {
+                const unsigned k = upper_pipe_flag_kind(word(p.code, wpc + 4));
+                if (k & 1u) depth_mac = std::max(depth_mac, d);
+                if (k & 2u) depth_clip = std::max(depth_clip, d);
+            };
+            const std::uint32_t slot = (pc + 8u) & kMask;
+            if (in.count(slot)) note_write(slot, 4u);
+            note_write(pc, 3u);
+            for (std::uint32_t p1 : preds[pc]) {
+                note_write(p1, 2u);
+                for (std::uint32_t p2 : preds[p1]) note_write(p2, 1u);
+            }
+            if (!depth_mac && !depth_clip) continue;
+            const unsigned reg = (word(p.code, pc) >> 11) & 15u;
+            const auto target_reads_early = [&](std::uint32_t tpc) {
+                const unsigned max_k = std::max(depth_mac, depth_clip);
+                for (unsigned k = 0; k < max_k; ++k) {
+                    const std::uint32_t at = (tpc + k * 8u) & kMask;
+                    const std::uint32_t tlo = word(p.code, at), thi = word(p.code, at + 4);
+                    const unsigned rk = lower_pipe_flag_read(tlo, thi);
+                    if (((rk & 1u) && k < depth_mac) || ((rk & 2u) && k < depth_clip)) return true;
+                    if (thi & 0x40000000u) break;
+                }
+                return false;
+            };
+            for (std::uint32_t scan = 0; scan <= kMask; scan += 8u) {
+                const std::uint32_t slo = word(p.code, scan), shi = word(p.code, scan + 4);
+                if (shi & 0x80000000u) continue;
+                const unsigned sop = slo >> 25, sit = (slo >> 16) & 15u, sis = (slo >> 11) & 15u;
+                std::uint32_t tpc = ~0u;
+                if ((sop == 0x21u || sop == 0x25u) && sit == reg) {
+                    tpc = (scan + 16u) & kMask;
+                } else if (sop == 0x08u && sit == reg && sis == 0) {
+                    const unsigned imm = (((slo >> 21) & 15u) << 11) | (slo & 0x7FFu);
+                    if (imm < 2048u) tpc = (imm * 8u) & kMask;
+                } else if (sop == 0x40u && (slo & 63u) == 0x32u && sit == reg && sis == 0) {
+                    const unsigned imm = (slo >> 6) & 31u;
+                    tpc = (imm * 8u) & kMask;
+                }
+                if (tpc != ~0u && target_reads_early(tpc)) return {};
+            }
+        }
+    }
     for (std::uint32_t pc : pcs) live_in[pc] = false;
     for (bool changed = true; changed;) {
         changed = false;

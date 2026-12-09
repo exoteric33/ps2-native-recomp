@@ -33,4 +33,4 @@ The VU0 suite also compiles the same synthetic `XTOP`/`XITOP` programs for both 
 
 ## Draft boundaries
 
-VU0 compilation is ahead of time. Native VU0 background compilation and the browser's VU0 recording/export UI are follow-up work; the generator rejects VU0 live-library requests. Broader game coverage and full Linux, Windows and WebAssembly build/playtest coverage are still needed. Generated game code, real microcode recordings, memory cards and game states are not part of this change.
+VU0 compilation supports both ahead-of-time builds and native live background compilation (`PS2_VU_LIVE=1`, via `LiveHost`). The browser's VU0 recording/export UI remains follow-up work. Broader game coverage and full Linux, Windows and WebAssembly build/playtest coverage are still needed. Generated game code, real microcode recordings, memory cards and game states are not part of this change.

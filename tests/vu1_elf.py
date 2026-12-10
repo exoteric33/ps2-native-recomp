@@ -13,7 +13,9 @@ The checks:
   2. the images: one per overlay; A and C each with D around it, D with A (the first of the alternatives A and C in the table), the
      code taken from the segment, not from the zero sections;
   3. a second run writes nothing and leaves the file times as they were; a file that is no candidate any more is deleted;
-  4. an ELF without the table: one line that says so, no folder; given a folder of an earlier run, its candidates are removed.
+  4. an ELF without the table: one line that says so, no folder; given a folder of an earlier run, its candidates are removed;
+  5. an ELF whose headers can't be read (cut off before its section headers; only the 4-byte magic): the same line, with the
+     reason, and exit status 0 (port.sh runs with set -e).
 
 Run from the repository root: python tests/vu1_elf.py
 """
@@ -129,6 +131,14 @@ with tempfile.TemporaryDirectory(prefix='vu1-elf-') as tmp:
     check(said == 'no VU1 overlay table in the boot ELF' and not plain.exists(), f'an ELF without the table: {said!r}, no folder')
     said = run(tmp / 'plain.elf', folder)
     check(said == 'no VU1 overlay table in the boot ELF' and not any(folder.iterdir()), 'the candidates of an earlier run are removed')
+
+    good = elf(rows)
+    for name, data in (('cut.elf', good[:struct.unpack_from('<I', good, 0x20)[0] + 8]), ('magic.elf', b'\x7fELF')):
+        (tmp / name).write_bytes(data)
+        broken = tmp / ('out-' + name)
+        said = run(tmp / name, broken)
+        check(said == 'no VU1 overlay table in the boot ELF (its headers could not be read)' and not broken.exists(),
+              f'{name}: {said!r}, no folder, exit status 0')
 
 print('all passed' if not failures else f'{failures} failed')
 sys.exit(1 if failures else 0)

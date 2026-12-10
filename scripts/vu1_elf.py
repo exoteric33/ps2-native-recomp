@@ -25,6 +25,8 @@ port.sh hands to vurecomp with --vu1-dir. vurecomp works the key out from the co
 that is already there with the same bytes is left alone, because vurecomp orders programs by the time of their file and a build
 compiles again only the files whose text changed (#112). Files of an earlier run that are not candidates any more are deleted.
 
+An ELF whose headers point outside the file counts as one without the table (port.sh runs with set -e).
+
 Usage: python3 scripts/vu1_elf.py <ELF> <folder>    (prints one line; an ELF without the table makes no folder)
 """
 import os
@@ -108,7 +110,11 @@ def main():
         sys.exit(__doc__.strip().splitlines()[-1])
     elf, folder = sys.argv[1], sys.argv[2]
     with open(elf, 'rb') as f:
-        rows = overlays(f.read())
+        data = f.read()
+    try:
+        rows, broken = overlays(data), False
+    except (struct.error, ValueError, IndexError):  # an offset or a name past the end of the file
+        rows, broken = [], True
     wanted = {}
     for i, (vu, code) in enumerate(rows):
         memory = code_memory(rows, i)
@@ -133,7 +139,7 @@ def main():
             f.write(image)
         written += 1
     if not rows:
-        print('no VU1 overlay table in the boot ELF')
+        print('no VU1 overlay table in the boot ELF' + (' (its headers could not be read)' if broken else ''))
     else:
         print(f'{len(rows)} VU1 overlays in the boot ELF, {len(wanted)} candidate programs ({written} written, {kept} as before)')
 

@@ -285,12 +285,11 @@ else
 fi
 
 echo "== [5/6] vector unit programs"
-if compgen -G "$game/vu1/*.bin" > /dev/null || compgen -G "$game/vu0/*.bin" > /dev/null; then
-  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" | tail -1
-else
-  # vurecomp replaces the old files itself; with nothing recorded it never runs, so programs of an earlier run would stay in the build.
-  rm -f "$generated"/vu1_*.cpp
+vu_summary=$("$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1)
+if [[ "$vu_summary" == "0 VU programs,"* ]]; then
   echo "none recorded, the native runner interprets them and the page compiles them on the fly"
+else
+  echo "$vu_summary"
 fi
 
 echo "== [6/6] builds"

@@ -448,7 +448,8 @@ runs the same build steps as the command line.
 - **Exact pictures.** The drawing follows the chip's rules as far as they are known and tested, but wrong pictures happen.
 - **Faults.** There is no memory protection or fault handling like on the console. A game that depends on it does not work.
 - **Patches written into memory while the game runs** have no effect on translated code.
-- **Some hardware.** There is nothing yet for the network adapter, USB devices, a multitap, light guns or the camera.
+- **Some hardware.** There is nothing yet for the network adapter, USB devices, light guns or the camera. A game can use four
+  controllers on a multitap with `PS2_MULTITAP=1` (see [docs/multitap.md](docs/multitap.md)).
 - **Most games** have not been tried. A game is only known to work if somebody played it (see [*What runs*](#what-runs)).
 
 ## Credits and license

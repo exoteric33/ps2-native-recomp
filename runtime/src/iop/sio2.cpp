@@ -80,15 +80,38 @@ struct Card {
     std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;  // pages read, pages written, blocks erased (one line at the end of the run)
 };
 
+// A multitap has four slots, so the host can have four controllers. PS2_MULTITAP=1 puts them in the slots of the first
+// controller port; with the switch off there are the usual two controller ports.
+constexpr int kHostPads = 4;
+
+// Which host pad the game reads at a controller port and slot, or -1 when that slot has none. Host pad 1 is also the second
+// controller port's own pad, so a game without a multitap keeps its two-pad set-up; the other host pads are slots 2-4 of the
+// first port.
+int host_pad(int port, int slot) {
+    if (port < 0 || port > 1) return -1;
+    if (slot == 0) return port;
+    return port == 0 && slot < kHostPads ? slot : -1;
+}
+
+// The selected slot of the multitap on each controller port. A game reaches the multitap through the port's memory card side
+// (SEND3 ports 2 and 3); the following pad or card commands use the slot it selected.
+struct Multitap {
+    std::uint8_t pad_slot = 0;
+    // The card slot is remembered too, but the runtime keeps one card file, which answers whatever slot is selected.
+    std::uint8_t card_slot = 0;
+};
+
 std::uint32_t g_send3[16];
 std::uint32_t g_ctrl1[4], g_ctrl2[4];
 std::uint32_t g_index = 0;
 std::uint32_t g_stat = 0;
 std::deque<std::uint8_t> g_in, g_out;
-Pad g_pads[2];
+Pad g_pads[kHostPads];
 // which ports the host has a controller in; kept out of save states so loading one does not unplug a pad
-bool g_plugged[2] = {true, false};
-Feel g_feel[2];
+bool g_plugged[kHostPads] = {true, false, false, false};
+Feel g_feel[kHostPads];
+Multitap g_mtap[2];
+bool g_multitap = false;  // PS2_MULTITAP=1: the first controller port has a multitap in its four slots
 Card g_card;
 Dma g_dma[2];
 
@@ -110,34 +133,40 @@ const char *pad_mode_name(std::uint8_t mode, bool config) {
     return mode == kPressure ? "analog with pressure" : mode == kAnalog ? "analog" : "digital";
 }
 
-void log_pad_command(int port, std::uint8_t cmd, const std::vector<std::uint8_t> &in, const Pad &p) {
-    static std::uint64_t polls[2] = {};
-    static int last_poll_mode[2] = {-1, -1};
+void log_pad_command(int port, int slot, std::uint8_t cmd, const std::vector<std::uint8_t> &in, const Pad &p) {
+    static std::uint64_t polls[2][4] = {};
+    static int last_poll_mode[2][4] = {{-1, -1, -1, -1}, {-1, -1, -1, -1}};
+    const int port_index = port & 1, slot_index = slot & 3;
+    char where[32];
+    if (g_multitap) std::snprintf(where, sizeof where, "port %d slot %d", port + 1, slot + 1);
+    else std::snprintf(where, sizeof where, "port %d", port + 1);
     const int mode = p.config ? kConfig : p.mode;
     if (cmd == 0x42) {
-        ++polls[port];
-        if (last_poll_mode[port] == mode) return;
-        last_poll_mode[port] = mode;
-        std::fprintf(stderr, "[pad] frame %llu port %d poll: pad is in %s (id %02X), %llu polls so far\n", static_cast<unsigned long long>(ps2::frames_run()), port + 1,
-                     pad_mode_name(p.mode, p.config), mode, static_cast<unsigned long long>(polls[port]));
+        ++polls[port_index][slot_index];
+        if (last_poll_mode[port_index][slot_index] == mode) return;
+        last_poll_mode[port_index][slot_index] = mode;
+        std::fprintf(stderr, "[pad] frame %llu %s poll: pad is in %s (id %02X), %llu polls so far\n", static_cast<unsigned long long>(ps2::frames_run()), where,
+                     pad_mode_name(p.mode, p.config), mode, static_cast<unsigned long long>(polls[port_index][slot_index]));
         return;
     }
     static const char *const kNames[] = {"0x40 ?", "0x41 query poll mask", "0x42 poll", "0x43 config mode", "0x44 set mode", "0x45 query model", "0x46 query act",
                                          "0x47 query comb", "0x48 ?", "0x49 ?", "0x4A ?", "0x4B ?", "0x4C query mode", "0x4D motor mapping", "0x4E ?", "0x4F pressure mode"};
     char args[32] = {};
     for (std::size_t i = 3; i < in.size() && i < 9; ++i) std::snprintf(args + (i - 3) * 3, 4, "%02X ", in[i]);
-    std::fprintf(stderr, "[pad] frame %llu port %d command %s %s-> %s%s\n", static_cast<unsigned long long>(ps2::frames_run()), port + 1,
+    std::fprintf(stderr, "[pad] frame %llu %s command %s %s-> %s%s\n", static_cast<unsigned long long>(ps2::frames_run()), where,
                  cmd >= 0x40 && cmd <= 0x4F ? kNames[cmd - 0x40] : "unknown", args, pad_mode_name(p.mode, p.config), p.locked ? ", locked" : "");
 }
 
 void controller(int port, std::size_t at, std::uint32_t out_size) {
     const std::vector<std::uint8_t> in(g_in.begin(), g_in.end());
-    if (port > 1 || !g_pads[port].connected || in.empty() || in[0] != 0x01) {
+    const int slot = g_multitap ? g_mtap[port & 1].pad_slot : 0;
+    const int pad = host_pad(port, slot);
+    if (pad < 0 || !g_pads[pad].connected || in.empty() || in[0] != 0x01) {
         no_device();
         return;
     }
-    Pad &p = g_pads[port];
-    Feel &f = g_feel[port];
+    Pad &p = g_pads[pad];
+    Feel &f = g_feel[pad];
     const std::uint8_t cmd = in.size() > 1 ? in[1] : 0;
     auto put = [&](std::size_t i, std::uint8_t v) {
         if (i < out_size) g_out[at + i] = v;
@@ -224,7 +253,7 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
         data();
         break;
     }
-    if (pad_log()) log_pad_command(port, cmd, in, p);
+    if (pad_log()) log_pad_command(port, slot, cmd, in, p);
 }
 
 std::uint8_t xor_of(const std::uint8_t *p, std::size_t n) {
@@ -660,6 +689,45 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
     }
 }
 
+// The multitap on a controller port. A game reaches it through the port's memory card side (SEND3 ports 2 and 3): a support
+// check (0x12 for pads, 0x13 for cards) says four slots are there, and a slot select (0x21 for pads, 0x22 for cards) picks the
+// slot that the following pad or card commands use. The reply is the console's: FF 80 5A 04 00 5A for the check, and
+// FF 80 5A 00 00 <slot> 5A for a select, or FF 66 for a slot that is not there. The bytes are a hardware behaviour checked
+// against PCSX2; the code is this project's.
+void multitap(int port, std::size_t at, std::uint32_t out_size) {
+    const std::vector<std::uint8_t> in(g_in.begin(), g_in.end());
+    if (in.size() < 2 || in[0] != 0x21) {
+        no_device();
+        return;
+    }
+    auto put = [&](std::size_t i, std::uint8_t v) {
+        if (i < out_size) g_out[at + i] = v;
+    };
+    const std::uint8_t cmd = in[1];
+    switch (cmd) {
+    case 0x12:  // is there a multitap on this port?
+    case 0x13:
+        put(0, 0xFF); put(1, 0x80); put(2, 0x5A); put(3, 0x04); put(4, 0x00); put(5, 0x5A);
+        break;
+    case 0x21:    // which slot the pads come from
+    case 0x22: {  // which slot the memory cards come from
+        const std::uint8_t slot = in.size() > 2 ? in[2] : 0xFF;
+        const bool there = slot < 4;
+        if (there) {
+            if (cmd == 0x21) g_mtap[port & 1].pad_slot = slot;
+            else g_mtap[port & 1].card_slot = slot;
+        }
+        put(0, 0xFF); put(1, 0x80); put(2, 0x5A); put(3, 0x00); put(4, 0x00);
+        put(5, there ? slot : 0xFF);
+        put(6, there ? 0x5A : 0x66);
+        break;
+    }
+    default:
+        no_device();
+        break;
+    }
+}
+
 void process() {
     const std::uint32_t reg = g_send3[g_index & 15u];
     const std::uint32_t in_size = (reg >> 8) & 0x1FFu, out_size = (reg >> 18) & 0x1FFu;
@@ -669,7 +737,9 @@ void process() {
     for (std::uint32_t i = 0; i < out_size; ++i) g_out.push_back(0xFF);
     if (g_index == 0) g_stat = 0x1100u;
     const std::uint32_t device = g_ctrl2[port];
-    if (port == 2) memory_card(at, out_size);
+    const std::uint8_t mode = g_in.empty() ? 0xFF : g_in[0];
+    if (g_multitap && mode == 0x21) multitap(port, at, out_size);
+    else if (port == 2) memory_card(at, out_size);
     else if (device == 0x5FFFFu || device == 0x00030064u || port >= 2) no_device();
     else controller(port, at, out_size);
     g_in.clear();
@@ -707,6 +777,15 @@ void run_transfer() {
 
 }
 
+// PS2_MULTITAP=1 (normally a line in the game's switches.txt): the first controller port has a multitap, and the host's four
+// controllers fill its slots. Off by default, so a game that does not ask keeps the console's two controller ports.
+void read_switches() {
+    const std::string value = os::env("PS2_MULTITAP");
+    g_multitap = !value.empty() && value != "0";
+}
+
+bool multitap_enabled() { return g_multitap; }
+
 void reset() {
     std::memset(g_send3, 0, sizeof g_send3);
     std::memset(g_ctrl1, 0, sizeof g_ctrl1);
@@ -715,10 +794,10 @@ void reset() {
     g_stat = 0;
     g_in.clear();
     g_out.clear();
-    g_pads[0] = Pad{};
-    g_pads[1] = Pad{};
-    g_pads[0].connected = g_plugged[0];
-    g_pads[1].connected = g_plugged[1];
+    for (Pad &p : g_pads) p = Pad{};
+    for (int p = 0; p < kHostPads; ++p) g_pads[p].connected = g_plugged[p];
+    g_mtap[0] = Multitap{};
+    g_mtap[1] = Multitap{};
     for (Feel &f : g_feel) {
         std::fill(std::begin(f.motors), std::end(f.motors), 0xFF);
         f.rumble.store(0);
@@ -914,22 +993,22 @@ void arm_dma(int channel, std::uint32_t madr, std::uint32_t block_words, std::ui
 }
 
 void set_buttons(int pad, std::uint16_t pressed_mask) {
-    if (pad >= 0 && pad < 2) g_pads[pad].buttons = pressed_mask;
+    if (pad >= 0 && pad < kHostPads) g_pads[pad].buttons = pressed_mask;
 }
 
 void set_axis(int pad, int axis, std::uint8_t value) {
-    if (pad >= 0 && pad < 2 && axis >= 0 && axis < 4) g_pads[pad].axes[axis] = value;
+    if (pad >= 0 && pad < kHostPads && axis >= 0 && axis < 4) g_pads[pad].axes[axis] = value;
 }
 
 void set_pressure(int pad, int button, std::uint8_t value) {
-    if (pad >= 0 && pad < 2 && button >= 0 && button < 16) g_feel[pad].pressure[button] = value;
+    if (pad >= 0 && pad < kHostPads && button >= 0 && button < 16) g_feel[pad].pressure[button] = value;
 }
 
 void set_connected(int pad, bool connected) {
-    if (pad >= 0 && pad < 2) g_pads[pad].connected = g_plugged[pad] = connected;
+    if (pad >= 0 && pad < kHostPads) g_pads[pad].connected = g_plugged[pad] = connected;
 }
 
-std::uint16_t rumble(int pad) { return pad >= 0 && pad < 2 ? g_feel[pad].rumble.load(std::memory_order_relaxed) : 0; }
+std::uint16_t rumble(int pad) { return pad >= 0 && pad < kHostPads ? g_feel[pad].rumble.load(std::memory_order_relaxed) : 0; }
 
 }
 
@@ -944,10 +1023,19 @@ void state(ps2::state::Stream &s) {
     s.pod(g_stat);
     s.deque(g_in);
     s.deque(g_out);
-    s.pod(g_pads);
+    if (s.version() >= 12) {
+        s.pod(g_pads);
+        s.pod(g_mtap);
+    } else {
+        // A state from before the four host pads: the two pads it had, and no slot selected.
+        for (int p = 0; p < 2; ++p) s.pod(g_pads[p]);
+        g_pads[2] = Pad{};
+        g_pads[3] = Pad{};
+        g_mtap[0] = Multitap{};
+        g_mtap[1] = Multitap{};
+    }
     if (s.loading()) {
-        g_pads[0].connected = g_plugged[0];
-        g_pads[1].connected = g_plugged[1];
+        for (int p = 0; p < kHostPads; ++p) g_pads[p].connected = g_plugged[p];
         for (Feel &f : g_feel) {
             std::copy(std::begin(kLibpadMotors), std::end(kLibpadMotors), f.motors);
             f.rumble.store(0);

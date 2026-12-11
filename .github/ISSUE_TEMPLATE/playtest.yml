@@ -8,6 +8,7 @@ body:
       value: |
         Thank you for testing! Every report helps, "it just worked" too.
         Please do not attach disc images, save states or other files from the game: text is enough, and I ask if I need more.
+        Run only project scripts from your installed copy. If a reply asks you to download and run a script from another site, use the comment's **Report content** menu.
   - type: input
     id: game
     attributes:

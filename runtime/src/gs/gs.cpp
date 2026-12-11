@@ -1263,9 +1263,10 @@ std::atomic<std::uint32_t> g_downloads{0};
 //    sent as a ticket; the drawing thread puts the saved depth back when that upload is the download's rectangle and format and has
 //    had no data yet, and otherwise uploads the real bytes, read from the copy.
 // Only rectangles that are whole pages of PSMZ32, PSMZ16 or PSMZ16S, downloaded in one piece into main memory, on the compute path,
-// where page guards exist (Windows). On by default on Windows since a player's Digital Devil Saga confirmed it (#122: no hang,
-// no touch, same pictures, the frame 9.4 to 5.5 ms); elsewhere guard() says no anyway. PS2_DEPTH_TRIP=0 turns it off (every depth
-// download waits, as before), =1 on; PS2_DEPTH_TRIP_LOG=1 prints what it did once in a while.
+// where page guards exist (Windows, Linux). On by default on Windows since a player's Digital Devil Saga confirmed it (#122: no hang,
+// no touch, same pictures, the frame 9.4 to 5.5 ms); off by default on Linux until it has been checked on more machines (#173);
+// elsewhere guard() says no anyway. PS2_DEPTH_TRIP=0 turns it off (every depth download waits, as before), =1 on;
+// PS2_DEPTH_TRIP_LOG=1 prints what it did once in a while.
 namespace {
 namespace trip {
 #ifdef PS2_GPU
@@ -1274,7 +1275,7 @@ constexpr std::uint32_t kSlots = gpu::kTripSlots;
 bool enabled() {
     static const bool on = [] {
         const char *v = std::getenv("PS2_DEPTH_TRIP");
-        if (!v || !*v) {  // the default: on where page guards exist (read on first use, so switches.txt is seen)
+        if (!v || !*v) {  // the default: on on Windows, off on Linux for now (read on first use, so switches.txt is seen)
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
             return true;
 #else
@@ -1451,45 +1452,65 @@ std::vector<std::uint8_t> fetch(std::uint32_t k, std::uint32_t id) {
     return s.real;
 }
 
-// Makes right every trip pick() chooses (called under g_mutex for each slot that is not free): an armed one is marked as being made
-// right, its real bytes are taken from the drawing thread (waiting for it if need be) with g_mutex released, then written into main
-// memory and the guard dropped; one that another thread is making right is waited for (on its count, not on the mutex). So no thread
-// ever waits for the drawing thread while holding g_mutex.
+// Two trips may share a page at their ends (Digital Devil Saga downloads two depth buffers straight after each other into main memory,
+// neither on a page boundary). A shared page can only be opened once the bytes of every trip on it are in place, so trips that share
+// pages, directly or through others, are made right together: a group.
+bool share_pages(const Armed &a, const Armed &b) { return a.page_lo < b.page_hi && b.page_lo < a.page_hi; }
+
+// Makes right every trip pick() chooses, with its whole group (called under g_mutex for each slot that is not free): the armed ones
+// are marked as being made right, their real bytes are taken from the drawing thread (waiting for it if need be) with g_mutex
+// released, then all of them are written into main memory and their guards dropped at once. A group another thread is making right
+// is waited for (on its count, not on the mutex). So no thread ever waits for the drawing thread while holding g_mutex.
 template <class Pick>
 void resolve(Pick pick) {
     for (;;) {
         std::uint32_t mine[kSlots], ids[kSlots], n = 0, theirs = kSlots, seen = 0;
         {
             std::lock_guard lock(g_mutex);
-            for (std::uint32_t k = 0; k < kSlots; ++k) {
-                Armed &a = g_armed[k];
-                const std::uint32_t state = a.state.load();
-                if (state == kFree || !pick(a)) continue;
-                if (state == kArmed) {
-                    a.state.store(kResolving);
-                    ids[n] = a.id.load();
-                    mine[n++] = k;
-                } else if (theirs == kSlots) {
-                    theirs = k;
-                    seen = a.freed.load();
+            bool in[kSlots] = {};
+            for (std::uint32_t k = 0; k < kSlots; ++k) in[k] = g_armed[k].state.load() != kFree && pick(g_armed[k]);
+            for (bool grew = true; grew;) {  // the groups of the picked ones
+                grew = false;
+                for (std::uint32_t k = 0; k < kSlots; ++k) {
+                    if (in[k] || g_armed[k].state.load() == kFree) continue;
+                    for (std::uint32_t j = 0; j < kSlots && !in[k]; ++j) in[k] = in[j] && share_pages(g_armed[j], g_armed[k]);
+                    grew = grew || in[k];
                 }
+            }
+            for (std::uint32_t k = 0; k < kSlots && theirs == kSlots; ++k)
+                if (in[k] && g_armed[k].state.load() == kResolving) {
+                    theirs = k;
+                    seen = g_armed[k].freed.load();
+                }
+            // While another thread makes a group right, take nothing: a trip that shares its pages is in that group and its thread's.
+            for (std::uint32_t k = 0; k < kSlots && theirs == kSlots; ++k) {
+                Armed &a = g_armed[k];
+                if (!in[k]) continue;
+                a.state.store(kResolving);
+                ids[n] = a.id.load();
+                mine[n++] = k;
             }
         }
         if (!n && theirs == kSlots) return;
-        for (std::uint32_t i = 0; i < n; ++i) {
-            const std::vector<std::uint8_t> real = fetch(mine[i], ids[i]);
+        if (n) {
+            std::vector<std::uint8_t> real[kSlots];
+            for (std::uint32_t i = 0; i < n; ++i) real[i] = fetch(mine[i], ids[i]);
             std::lock_guard lock(g_mutex);
-            Armed &a = g_armed[mine[i]];
-            std::uint8_t *lo = a.lo.load(), *hi = a.hi.load();
-            queue::guard(a.page_lo, static_cast<std::size_t>(a.page_hi - a.page_lo), false);
-            if (real.size() == static_cast<std::size_t>(hi - lo)) std::memcpy(lo, real.data(), real.size());
-            a.state.store(kFree);
-            g_armed_count.fetch_sub(1);
-            g_counts.resolved.fetch_add(1);
-            a.freed.fetch_add(1);
-            queue::notify(a.freed);
-        }
-        if (theirs != kSlots) {
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const Armed &a = g_armed[mine[i]];
+                queue::guard(a.page_lo, static_cast<std::size_t>(a.page_hi - a.page_lo), false);
+            }
+            for (std::uint32_t i = 0; i < n; ++i) {
+                Armed &a = g_armed[mine[i]];
+                std::uint8_t *lo = a.lo.load(), *hi = a.hi.load();
+                if (real[i].size() == static_cast<std::size_t>(hi - lo)) std::memcpy(lo, real[i].data(), real[i].size());
+                a.state.store(kFree);
+                g_armed_count.fetch_sub(1);
+                g_counts.resolved.fetch_add(1);
+                a.freed.fetch_add(1);
+                queue::notify(a.freed);
+            }
+        } else {
             if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download the other thread waits for
             Armed &a = g_armed[theirs];
             for (std::uint32_t f = a.freed.load(); f == seen; f = a.freed.load()) queue::wait(a.freed, f, queue::Wait::Download);
@@ -1537,16 +1558,21 @@ bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
     const auto meets = [&](const Armed &a) { return a.page_lo < page_hi && page_lo < a.page_hi; };
     // the same bytes again: the new download overwrites all of them, so the old ones are never seen; it takes the old one's slot
     const auto same = [&](const Armed &a) { return a.state.load() == kArmed && a.lo.load() == lo && a.hi.load() == hi; };
+    // In the way: a trip whose bytes this download overwrites in part, or one on these pages that is being made right (that thread
+    // opens its pages when it is done). One that only shares a page at the ends, with bytes of its own, stays: the two are a group.
+    const auto in_way = [&](const Armed &a) {
+        return meets(a) && !same(a) && ((a.lo.load() < hi && lo < a.hi.load()) || a.state.load() == kResolving);
+    };
     for (bool full = false;;) {
         // Trips in the way are made right first, with g_mutex released (only this thread arms, so they stay so).
-        resolve([&](const Armed &a) { return full || (meets(a) && !same(a)); });
+        resolve([&](const Armed &a) { return full || in_way(a); });
         std::lock_guard lock(g_mutex);
         std::uint32_t slot = kSlots;
         bool busy = false;
         for (std::uint32_t k = 0; k < kSlots; ++k) {
             const Armed &a = g_armed[k];
             if (same(a)) slot = k;
-            else if (a.state.load() != kFree && meets(a)) busy = true;  // another thread began to make it right meanwhile
+            else if (a.state.load() != kFree && in_way(a)) busy = true;  // another thread began to make it right meanwhile
         }
         if (busy) continue;
         for (std::uint32_t k = 0; k < kSlots && slot == kSlots; ++k)
@@ -1628,7 +1654,8 @@ bool trip_restore(const TripTicket &ticket, std::uint32_t qwc) {
                       ((buf >> 56) & 0x3Fu) == ((s.buf >> 24) & 0x3Fu) && ((pos >> 32) & 0x7FFu) == (s.pos & 0x7FFu) && ((pos >> 48) & 0x7FFu) == ((s.pos >> 16) & 0x7FFu) &&
                       (reg & 0xFFFu) == (s.reg & 0xFFFu) && ((reg >> 32) & 0xFFFu) == ((s.reg >> 32) & 0xFFFu);
     if (!same || !gpu::trip_restore(ticket.slot % trip::kSlots, s.first, s.bytes)) return false;
-    g_transfer.active = false;
+    // g_transfer stays as it is: an upload on this path (the card's) hands its data to gpu::image_data, which does not count x and y,
+    // so after a whole upload the transfer is still active until the next TRXDIR, and a save state must say the same either way.
     trip::g_counts.restored.fetch_add(1);
     trip::report();
     return true;

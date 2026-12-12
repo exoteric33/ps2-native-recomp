@@ -55,19 +55,38 @@ def no_file_code(elf, v):
 
 
 def window_segments(elf):
-    # no PT_LOAD, code in the file, empty, not executable, or outside RAM
-    return [v for v in load_phdrs(elf) if v[0] == 1 and no_file_code(elf, v) and v[5] and v[6] & 1 and v[2] < 0x02000000]
+    # Executable PT_LOAD segments in main RAM that have no file code or overlap another executable PT_LOAD segment (e.g. FF12 overlays).
+    exec_loads = [v for v in load_phdrs(elf) if v[0] == 1 and v[5] and v[6] & 1 and v[2] < 0x02000000]
+    out = []
+    for i, v in enumerate(exec_loads):
+        if no_file_code(elf, v) or any(
+            i != j and v[2] < o[2] + o[5] and o[2] < v[2] + v[5] for j, o in enumerate(exec_loads)
+        ):
+            out.append(v)
+    return out
 
 
 def windows(elf):
     out = []
+    ranges = []
     for v in window_segments(elf):
-        base = v[2] & ~(UNIT - 1)
-        limit = min(0x02000000, (v[2] + v[5] + UNIT - 1) & ~(UNIT - 1))
+        vaddr, seg_end = v[2], v[2] + v[5]
+        # Overlapping overlay segments share one code window regardless of PHDR order.
+        merged = False
+        for idx, (rb, re) in enumerate(ranges):
+            if vaddr < re and rb < seg_end:
+                ranges[idx] = (min(rb, vaddr), max(re, seg_end))
+                merged = True
+                break
+        if merged:
+            continue
+        base = vaddr & ~(UNIT - 1)
+        limit = min(0x02000000, (seg_end + UNIT - 1) & ~(UNIT - 1))
         while base < limit and base in [b for b, _ in out]:
             base += UNIT
         if base < limit:
             out.append((base, UNIT))
+            ranges.append((vaddr, seg_end))
     return out
 
 

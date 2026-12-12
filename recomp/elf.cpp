@@ -35,6 +35,32 @@ bool no_file_code(std::span<const std::uint8_t> elf, std::uint32_t offset, std::
     return std::all_of(elf.begin() + offset, elf.begin() + offset + filesz, [](std::uint8_t b) { return b == 0; });
 }
 
+bool is_code_window_phdr(std::span<const std::uint8_t> elf, std::uint32_t phoff, std::uint16_t phentsize, std::uint16_t phnum, std::uint32_t index) {
+    const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(index) * phentsize;
+    if (at + 32 > elf.size()) return false;
+    const auto type = read<std::uint32_t>(elf, at);
+    const auto offset = read<std::uint32_t>(elf, at + 4), vaddr = read<std::uint32_t>(elf, at + 8);
+    const auto filesz = read<std::uint32_t>(elf, at + 16), memsz = read<std::uint32_t>(elf, at + 20);
+    const auto flags = read<std::uint32_t>(elf, at + 24);
+    if (type != 1u || !(flags & 1u) || !memsz || vaddr >= 0x02000000u) return false;
+    if (no_file_code(elf, offset, filesz)) return true;
+    // Overlapping executable PT_LOAD segments at the same VMA indicate linker-defined overlays
+    // swapped in RAM at runtime (e.g. Final Fantasy XII's 0x01780000 overlays).
+    const std::uint64_t end = std::uint64_t{vaddr} + memsz;
+    for (std::uint32_t j = 0; j < phnum; ++j) {
+        if (j == index) continue;
+        const std::size_t other = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(j) * phentsize;
+        if (other + 32 > elf.size()) break;
+        const auto otype = read<std::uint32_t>(elf, other);
+        const auto ovaddr = read<std::uint32_t>(elf, other + 8);
+        const auto omemsz = read<std::uint32_t>(elf, other + 20);
+        const auto oflags = read<std::uint32_t>(elf, other + 24);
+        if (otype != 1u || !(oflags & 1u) || !omemsz || ovaddr >= 0x02000000u) continue;
+        if (std::uint64_t{vaddr} < std::uint64_t{ovaddr} + omemsz && std::uint64_t{ovaddr} < end) return true;
+    }
+    return false;
+}
+
 Image Image::load(std::span<const std::uint8_t> data) {
     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF\x01\x01", 6) != 0)
         throw std::runtime_error("not a little endian ELF32 file");
@@ -53,10 +79,10 @@ Image Image::load(std::span<const std::uint8_t> data) {
         const auto filesz = read<std::uint32_t>(data, ph + 16), memsz = read<std::uint32_t>(data, ph + 20);
         const auto flags = read<std::uint32_t>(data, ph + 24);
         if (offset + filesz > data.size()) throw std::runtime_error("segment outside the file");
-        // An executable segment with no file contents (or only zero bytes, no_file_code) is a code window:
-        // the game rewrites it at runtime, so it holds no code to translate here
-        // and any call into it walks to the images the game puts there.
-        if ((flags & 1u) && no_file_code(data, offset, filesz)) continue;
+        // An executable segment with no file contents (or overlapping another executable PT_LOAD segment)
+        // is a code window: the game rewrites it at runtime, so it holds no fixed code to translate here
+        // and any call into it goes through dynamic dispatch to whichever overlay is currently in RAM.
+        if (is_code_window_phdr(data, phoff, phentsize, phnum, i)) continue;
         if (!filesz && !memsz) continue;
         // Segments outside the 32 MiB of main memory (the scratchpad at
         // 0x70000000, or an empty marker at 0x03000000..0x04000000) hold no

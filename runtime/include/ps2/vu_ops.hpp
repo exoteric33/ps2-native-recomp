@@ -49,6 +49,8 @@ inline void give_up(int unit, std::uint32_t address, std::uint32_t rounds) {
 // already back as they were at the start; the whole program runs in the interpreter).
 std::uint64_t vu0_key(std::uint32_t entry);
 void vu0_restart(std::uint32_t entry);
+// Pause a compiled VU0 program at a poll loop until the EE modifies a VI register in mask.
+void vu0_yield(std::uint32_t mask);
 
 using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
 
@@ -109,8 +111,10 @@ inline bool is_branch(std::uint32_t lo) {
     const std::uint32_t op = lower_major(lo);
     return op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25 || (op >= 0x28 && op <= 0x2F && op != 0x2A && op != 0x2B);
 }
-// A VU0 IBEQ/IBNE that can only make progress when the EE changes a VI register.
-// Both upper slots and the lower delay slot must be NOPs, including the control bits.
+// A VU0 IBEQ/IBNE poll loop that can only make progress when the EE changes a VI register.
+// Matches either the 2-instruction form (IBEQ/IBNE -1; NOP) or the 4-instruction form
+// (IBEQ/IBNE exit; NOP; B -3; NOP, used by Ratchet: Deadlocked).
+// All upper slots and lower delay slots must be plain NOPs, including the control bits.
 inline unsigned vu0_poll_mask(const std::uint8_t *code, std::uint32_t pc) {
     std::uint32_t lo, hi, delay_lo, delay_hi;
     std::memcpy(&lo, code + pc, 4);
@@ -118,9 +122,17 @@ inline unsigned vu0_poll_mask(const std::uint8_t *code, std::uint32_t pc) {
     std::memcpy(&delay_lo, code + ((pc + 8u) & 4095u), 4);
     std::memcpy(&delay_hi, code + ((pc + 12u) & 4095u), 4);
     const unsigned op = lo >> 25, is = (lo >> 11) & 15u, it = (lo >> 16) & 15u;
-    if ((op != 0x28 && op != 0x29) || is == it || (lo & 0x7ffu) != 0x7ffu ||
+    if ((op != 0x28 && op != 0x29) || is == it ||
         hi != 0x2ffu || delay_hi != 0x2ffu || delay_lo != 0x8000033cu) return 0;
-    return ((1u << is) | (1u << it)) & ~1u;
+    const unsigned mask = ((1u << is) | (1u << it)) & ~1u;
+    if ((lo & 0x7ffu) == 0x7ffu) return mask;
+    std::uint32_t b_lo, b_hi, b_delay_lo, b_delay_hi;
+    std::memcpy(&b_lo, code + ((pc + 16u) & 4095u), 4);
+    std::memcpy(&b_hi, code + ((pc + 20u) & 4095u), 4);
+    std::memcpy(&b_delay_lo, code + ((pc + 24u) & 4095u), 4);
+    std::memcpy(&b_delay_hi, code + ((pc + 28u) & 4095u), 4);
+    if (b_hi == 0x2ffu && b_lo == 0x400007fdu && b_delay_hi == 0x2ffu && b_delay_lo == 0x8000033cu) return mask;
+    return 0;
 }
 
 // A branch whose delay slot holds another branch: the compiled and the Wasm code leave it to the interpreter (upstream c243416).

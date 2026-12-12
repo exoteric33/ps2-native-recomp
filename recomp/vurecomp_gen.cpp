@@ -764,10 +764,19 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // A VU0 program's MAC and status are read by the EE after it: every way out counts as a reader in live_in below, so the last flag
     // sites before an end stay live; the others only add their sticky bits, as in a VU1 program.
     bool any_status = false, any_flags = false, any_q = false, any_status_low = false;
+    // VU0 poll loops (2-insn or 4-insn): map back-edge delay slot PC -> (loop_pc, vi_wait_mask).
+    // Compiled VU0 programs yield back to the EE at these loops and resume via switch(r.tpc) on CTC2.
+    std::map<std::uint32_t, std::pair<std::uint32_t, unsigned>> poll_back;
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
-        // A synchronous compiled call cannot hand execution back to the EE mid-program.
-        if (p.unit == 0 && ps2::vu::vu0_poll_mask(p.code.data(), pc)) return {};
+        if (p.unit == 0) {
+            if (const unsigned pmask = ps2::vu::vu0_poll_mask(p.code.data(), pc)) {
+                if (dyn) return {};
+                const bool self_poll = (lo & 0x7ffu) == 0x7ffu;
+                const std::uint32_t ds = (pc + (self_poll ? 8u : 24u)) & kMask;
+                poll_back[ds] = {pc, pmask};
+            }
+        }
         Lower l;
         if (!(hi & 0x80000000u)) l = lower(lo, pc, kMask, p.unit == 0, p.unit == 1);
         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc)) l.supported = false;
@@ -1095,7 +1104,14 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (plan.tracked[e.from >> 3]) o += std::format("    static constexpr std::uint8_t ke_{:04X}_{:04X}[] = {{{}}};\n", e.from, e.to, list(e.next));
     }
     for (int reg : shadowed) o += std::format("    v4u {} = vshadow({});\n", shadow(reg), raw(reg));
-    o += std::format("    goto {};\n", label(p.entry & kMask));
+    if (!poll_back.empty()) {
+        o += "    std::uint32_t last_poll = ~0u;\n    switch (r.tpc) {\n";
+        for (const auto &[ds, info] : poll_back)
+            o += std::format("    case {}u: goto {};\n", info.first, label(info.first));
+        o += std::format("    default: goto {};\n    }}\n", label(p.entry & kMask));
+    } else {
+        o += std::format("    goto {};\n", label(p.entry & kMask));
+    }
     std::set<std::uint32_t> split_slot;
     for (std::uint32_t pc : pcs) {
         if (!lowers[pc].branch) continue;
@@ -1198,16 +1214,24 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 o += std::format("    if (ending) {{ {}r.tpc = {}; return; }}\n", leave(pc), tpc);
             }
             if (pl.branch) {
-                std::string count;
-                if (back(pc)) {
-                    std::string to = "goto give_up;";
-                    if (const std::string f = leave(pc); !f.empty()) {
-                        to = std::format("site = {}u; goto give_up;", give_up_flush.size());
-                        give_up_flush.push_back(f);
+                if (const auto pit = poll_back.find(pc); pit != poll_back.end()) {
+                    const std::uint32_t loop_pc = pit->second.first;
+                    const unsigned pmask = pit->second.second;
+                    // Yield after seeing the poll back-edge taken twice so any delayed VI write entering the loop settles first.
+                    o += std::format("    if (pend) {{ pend = false; if (last_poll == {}u) {{ {}r.tpc = {}u; vu::vu0_yield({}u); return; }} last_poll = {}u; {}{}goto {}; }}\n",
+                                     loop_pc, leave(pc), loop_pc, pmask, loop_pc, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+                } else {
+                    std::string count;
+                    if (back(pc)) {
+                        std::string to = "goto give_up;";
+                        if (const std::string f = leave(pc); !f.empty()) {
+                            to = std::format("site = {}u; goto give_up;", give_up_flush.size());
+                            give_up_flush.push_back(f);
+                        }
+                        count = std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
                     }
-                    count = std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
+                    o += std::format("    if (pend) {{ pend = false; {}{}{}goto {}; }}\n", count, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
                 }
-                o += std::format("    if (pend) {{ pend = false; {}{}{}goto {}; }}\n", count, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
             }
             if (pl.jump && dyn) {
                 // a call or a return (vu0_calls above): the targets this function knows, else the whole program in the interpreter

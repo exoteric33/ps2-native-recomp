@@ -164,8 +164,8 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
         for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.command('clang++-18', '''case "$*" in
-  *-stdlib=libc++*) echo "linker: cannot find -lc++abi" >&2 ;;
-  *) echo "fatal error: format not found" >&2 ;;
+  *-stdlib=libc++*) echo "linker: cannot find -lc++abi" ;;
+  *) echo "fatal error: format not found" ;;
 esac
 exit 1
 ''')
@@ -176,6 +176,17 @@ exit 1
         self.assertIn('fatal error: format not found', result.stderr)
         self.assertIn('clang++-18 -std=c++20 -stdlib=libc++:', result.stderr)
         self.assertIn('linker: cannot find -lc++abi', result.stderr)
+
+    def test_compiler_probe_explains_silent_failure(self):
+        shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
+        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.command('clang++-18', 'exit 1\n')
+        result = subprocess.run(['/bin/bash', '-c', 'cxx_tools=1; . "$ROOT/scripts/cxx.sh"'],
+                                env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('clang++-18 -std=c++20 <default standard library>:', result.stderr)
+        self.assertIn('compiler exited with status 1 without diagnostics', result.stderr)
 
     def test_compiler_probe_hides_errors_when_fallback_succeeds(self):
         shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')

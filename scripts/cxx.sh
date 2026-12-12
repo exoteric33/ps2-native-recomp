@@ -48,7 +48,7 @@ PROBE
   for cxx in "${cxx_candidates[@]}"; do
     command -v "$cxx" > /dev/null || continue
     for stdlib in "" -stdlib=libc++; do
-      if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" 2> "$cxx_probe/error"; then
+      if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" > "$cxx_probe/output" 2>&1; then
         cxx=$(command -v "$cxx")
         [ -f "$cxx.exe" ] && cxx="$cxx.exe"
         # Git Bash: CMake gets a Windows path (C:/dir/clang++.exe) when the folder name holds an apostrophe ("Sam's Games"): Git Bash
@@ -58,9 +58,15 @@ PROBE
         cxx_bin=$cxx
         cxx_stdlib=$stdlib
         break 2
+      else
+        cxx_status=$?
       fi
       printf '\n%s -std=c++20 %s:\n' "$cxx" "${stdlib:-<default standard library>}" >> "$cxx_probe/errors"
-      cat "$cxx_probe/error" >> "$cxx_probe/errors"
+      if [ -s "$cxx_probe/output" ]; then
+        cat "$cxx_probe/output" >> "$cxx_probe/errors"
+      else
+        printf 'compiler exited with status %s without diagnostics\n' "$cxx_status" >> "$cxx_probe/errors"
+      fi
     done
   done
   if [ -n "${CXX:-}" ] && [ ${#cxx_flags[@]} -gt 0 ] && [ "$cxx_bin" != "$(command -v "$CXX" 2> /dev/null)" ] && [ "$cxx_bin" != "$(command -v "$CXX" 2> /dev/null).exe" ]; then

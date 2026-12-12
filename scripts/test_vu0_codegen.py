@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
     auto unaligned = inputs.front(); unaligned.entry = 1;
     auto truncated = inputs.front(); truncated.code.pop_back();
     if (ps2::vurecomp::generate_files({invalid_unit, invalid_entry, unaligned, truncated}, fs::path(argv[1]) / "invalid", 0).programs) return 3;
-    if (ps2::vurecomp::generate_files({inputs.front()}, fs::path(argv[1]) / "live-vu0", 1).programs) return 4;
+    if (ps2::vurecomp::generate_files({inputs.front()}, fs::path(argv[1]) / "live-vu0", 0x123456789ABCDEF0ull).programs != 1) return 4;
     return 0;
 }
 '''
@@ -224,13 +224,20 @@ std::uint32_t test_itop[2] = {};
 std::uint32_t itop(int unit) { return test_itop[unit]; } void describe_vu1() {}
 }
 namespace vu::live {
-std::atomic<bool> g_ready{false}; bool active() { return false; }
-void note_call(std::uint64_t) {} std::vector<Program> take() { return {}; }
+std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; }
+void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; }
+std::vector<Program> take_vu0() { return {}; }
 void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
+void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
 }}
 '''
 DRIVER = r'''
 #include <cstddef>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #include "tops.h"
 #include "calls.h"
 namespace ps2::vu { extern std::uint64_t g_vu0_restarts, g_vu0_compiled; }
@@ -319,7 +326,41 @@ static int check_calls() {
                 (unsigned long long)clean, (unsigned long long)restarted, (unsigned long long)changed);
     return 0;
 }
+static int check_live_vu0(const char *path) {
+#if defined(_WIN32)
+    HMODULE lib = LoadLibraryA(path);
+    auto sym = [&](const char *n) { return reinterpret_cast<void *>(GetProcAddress(lib, n)); };
+#else
+    void *lib = dlopen(path, RTLD_NOW);
+    auto sym = [&](const char *n) { return dlsym(lib, n); };
+#endif
+    if (!lib) { std::fprintf(stderr, "failed to load live VU0 library: %s\n", path); return 10; }
+    using StampFn = std::uint64_t (*)();
+    using InitFn = const vu::Program *(*)(const vu::LiveHost *, std::uint32_t *);
+    const auto stamp = reinterpret_cast<StampFn>(sym("ps2_vu_live_stamp"));
+    const auto init = reinterpret_cast<InitFn>(sym("ps2_vu_live_init"));
+    if (!stamp || !init || stamp() != 0x123456789ABCDEF0ull) { std::fprintf(stderr, "bad live VU0 stamp\n"); return 11; }
+    static const std::atomic<bool> stop_flag{false};
+    static const vu::LiveHost host = {
+        &vu::interpret, &vu::kick, &vu::top,
+        static_cast<std::uint32_t (*)()>(&vu::itop),
+        static_cast<std::uint32_t (*)(int)>(&vu::itop),
+        &vu::entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart,
+    };
+    std::uint32_t count = 0;
+    const vu::Program *table = init(&host, &count);
+    if (!table || count != 1 || table[0].unit != 0 || !table[0].function) { std::fprintf(stderr, "bad live VU0 table\n"); return 12; }
+    vu::register_programs(table, count);
+    vif::test_itop[0] = 0x123u;
+    const std::uint64_t before = vu::g_vu0_compiled;
+    compare(top_cases().front(), 42);
+    vif::test_itop[0] = 0;
+    if (vu::g_vu0_compiled == before) { std::fprintf(stderr, "live VU0 function did not run\n"); return 13; }
+    std::puts("Live VU0 library build and differential check passed");
+    return 0;
+}
 int main(int argc, char **argv) {
+    if (argc > 2 && std::string(argv[1]) == "live") return check_live_vu0(argv[2]);
     register_generated_vu();
     if (argc > 1 && std::string(argv[1]) == "calls") return check_calls();
     check_tops();
@@ -409,6 +450,14 @@ with tempfile.TemporaryDirectory(prefix='vu0-codegen-') as tmp:
         sys.exit('verifier must report exactly the injected mismatch:\n' + checked.stderr)
     print(checked.stdout, end='')
     print('Verifier negative control: one injected mismatch detected and blacklisted')
+
+    # Build the live VU0 shared library produced by the generator and verify it matches the interpreter.
+    live_ext = '.dll' if sys.platform == 'win32' else ('.dylib' if sys.platform == 'darwin' else '.so')
+    live_lib = tmp / ('live_vu0' + live_ext)
+    live_flags = ['-shared'] + ([] if sys.platform == 'win32' else ['-fPIC'])
+    run(base + live_flags + [str(p) for p in sorted((tmp / 'live-vu0').glob('vu1_*.cpp'))] + ['-o', str(live_lib)])
+    live_run = run([str(tmp / 'check'), 'live', str(live_lib)], env=environment)
+    print(live_run.stdout, end='')
 
     # Exercise the public CLI with synthetic recordings, including equal keys in
     # both units. Every path is temporary and independent of any game layout.

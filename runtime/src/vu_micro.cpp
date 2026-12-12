@@ -917,6 +917,7 @@ ProgramFn lookup_vu0(std::uint32_t address) {
     }
     const auto it = g_vu0_programs.find(e.key);
     e.function = it == g_vu0_programs.end() || g_vu0_rejected.count(e.key) ? nullptr : it->second;
+    if (!e.function) live::unknown_vu0(e.key, address, g_vu0_code);
     static const std::string record = ps2::os::env("PS2_VU0_RECORD");
     // Each program is looked for on disk once per run: a window run records by default, and a game that uploads its VU0 code often
     // (Silent Hill 2) asked the file system on every upload, about 14 % of the emulation thread on Windows. A known
@@ -966,10 +967,19 @@ bool same_vu0_regs(const Vu0Regs &a, const Vu0Regs &b) {
 
 bool stopped() { return ps2::halted(); }
 
+void install_live_vu0() {
+    for (const Program &p : live::take_vu0()) g_vu0_programs.emplace(p.key, p.function);
+    for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
+}
+
 bool run_compiled_vu0(std::uint32_t address) {
-    const ProgramFn fn = lookup_vu0(address);
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
-    if (!fn || interpret_only) return false;
+    if (!interpret_only && live::ready_vu0()) install_live_vu0();
+    const ProgramFn fn = lookup_vu0(address);
+    if (!fn || interpret_only) {
+        if (!fn && !interpret_only && live::active()) live::note_call(g_vu0_entries[(address & 4095u) >> 3].key, 0);
+        return false;
+    }
     static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
     if (!verify) { fn(g_cpu.vu0, g_vu0_mem); return true; }
     // Both executions start from identical state. Retain the exact result on a

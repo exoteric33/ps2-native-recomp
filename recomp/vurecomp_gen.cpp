@@ -1304,7 +1304,8 @@ namespace ps2::vurecomp {
 // 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
 // 23: adds, subtracts and multiplies round toward zero as the console does (#128).
 // 24: XGKICK executes after a 1-instruction delay so a store in its delay slot completes first.
-const char *const kGeneratorVersion = "vurecomp 24";
+// 25: Live VU0 compilation via LiveHost.
+const char *const kGeneratorVersion = "vurecomp 25";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
@@ -1329,8 +1330,8 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
     for (Input &in : inputs) {
         Program p{in.key, in.entry, std::move(in.code), in.unit, in.order};
         const std::uint32_t kMask = p.unit == 0 ? 4095u : 16383u;
-        if ((p.unit != 0 && p.unit != 1) || p.entry > kMask || (p.entry & 7u) || p.code.size() != kMask + 1u || (live_stamp && p.unit == 0)) {
-            std::fprintf(stderr, "vu%d %016llX at %04X: invalid input or unsupported VU0 live-library request, skipped\n", p.unit, static_cast<unsigned long long>(p.key), p.entry);
+        if ((p.unit != 0 && p.unit != 1) || p.entry > kMask || (p.entry & 7u) || p.code.size() != kMask + 1u) {
+            std::fprintf(stderr, "vu%d %016llX at %04X: invalid input, skipped\n", p.unit, static_cast<unsigned long long>(p.key), p.entry);
             continue;
         }
         const std::uint64_t key = key_of(p.unit, p.code, p.entry);
@@ -1452,7 +1453,11 @@ void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
 void kick(int unit, std::uint32_t address) {{ g_host.kick(unit, address); }}
 std::uint32_t top() {{ return g_host.top(); }}
 std::uint32_t itop() {{ return g_host.itop(); }}
+std::uint32_t itop(int unit) {{ return g_host.itop_unit(unit); }}
 std::uint32_t entry() {{ return g_host.entry(); }}
+bool stopped() {{ return g_host.stopped(); }}
+std::uint64_t vu0_key(std::uint32_t entry) {{ return g_host.vu0_key(entry); }}
+void vu0_restart(std::uint32_t entry) {{ g_host.vu0_restart(entry); }}
 }}
 
 PS2_LIVE_EXPORT std::uint64_t ps2_vu_live_stamp() {{ return 0x{:016X}ull; }}

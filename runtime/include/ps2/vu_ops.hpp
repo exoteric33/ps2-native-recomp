@@ -61,14 +61,18 @@ struct Program {
 void register_programs(const Program *programs, std::uint32_t count);
 
 // The functions of the runner that generated code calls. A library made while the game runs (runtime/src/vu_live.cpp) is not
-// linked to the runner: it gets these five in a table when it is loaded, and the stop switch (g_stop).
+// linked to the runner: it gets these in a table when it is loaded, and the stop switch (g_stop).
 struct LiveHost {
     void (*interpret)(int unit, std::uint32_t pc);
     void (*kick)(int unit, std::uint32_t address);
     std::uint32_t (*top)();
     std::uint32_t (*itop)();
+    std::uint32_t (*itop_unit)(int unit);
     std::uint32_t (*entry)();
     const std::atomic<bool> *stop;
+    bool (*stopped)();
+    std::uint64_t (*vu0_key)(std::uint32_t entry);
+    void (*vu0_restart)(std::uint32_t entry);
 };
 
 inline std::uint32_t lower_major(std::uint32_t lo) { return lo >> 25; }

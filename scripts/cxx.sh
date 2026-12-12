@@ -15,7 +15,7 @@ cxx_stat() { (cd "$(dirname "$1")" && { stat -c '%s %Y' "$(basename "$1")" 2> /d
 cached_env=; cached_cxx=; cached_stamp=; cached_stdlib=; cached_probe=
 [ ! -f "$cxx_cache" ] || { IFS= read -r cached_env; IFS= read -r cached_cxx; IFS= read -r cached_stamp; IFS= read -r cached_stdlib; IFS= read -r cached_probe; } < "$cxx_cache" || true
 # the fifth line names the probe; a file the older probe wrote (it also took g++) means probing again
-if [ -n "$cached_cxx" ] && [ "$cached_probe" = clang-vector ] && [ "$cached_env" = "${CXX:-}" ] && [ -f "$cached_cxx" ] && [ "$(cxx_stat "$cached_cxx")" = "$cached_stamp" ]; then
+if [ "${cxx_reprobe:-0}" != 1 ] && [ -n "$cached_cxx" ] && [ "$cached_probe" = clang-vector ] && [ "$cached_env" = "${CXX:-}" ] && [ -f "$cached_cxx" ] && [ "$(cxx_stat "$cached_cxx")" = "$cached_stamp" ]; then
   cxx_flags=(-DCMAKE_CXX_COMPILER="$cached_cxx")
   cxx_bin=$cached_cxx
   cxx_stdlib=$cached_stdlib
@@ -36,6 +36,15 @@ PROBE
   cxx_candidates=()
   [ -n "${CXX:-}" ] && cxx_candidates+=("$CXX")
   cxx_candidates+=($(compgen -c clang++- | grep -E '^clang\+\+-[0-9]+$' | sort -t- -k2 -rn | uniq || true) clang++)
+  case "$(uname -s)" in
+    Darwin)
+      if command -v brew > /dev/null; then
+        cxx_brew_prefix=$(brew --prefix llvm 2> /dev/null || true)
+        [ -z "$cxx_brew_prefix" ] || cxx_candidates+=("$cxx_brew_prefix/bin/clang++")
+      fi ;;
+    MINGW*|MSYS*)
+      cxx_candidates+=("${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/tools/portable/llvm-mingw/bin/clang++.exe") ;;
+  esac
   for cxx in "${cxx_candidates[@]}"; do
     command -v "$cxx" > /dev/null || continue
     for stdlib in "" -stdlib=libc++; do

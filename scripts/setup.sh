@@ -29,7 +29,7 @@ case "$(uname -s)" in
     command -v ninja > /dev/null || missing+=(ninja)
     command -v unzip > /dev/null || missing+=(unzip)
     command -v sdl2-config > /dev/null || missing+=(sdl2)
-    (cxx_tools=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1 || missing+=(clang)
+    (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1 || missing+=(clang)
 
     if [ ${#missing[@]} -gt 0 ]; then
       packages=()
@@ -39,7 +39,7 @@ case "$(uname -s)" in
             python) packages+=(python3) ;;
             ninja) packages+=(ninja-build) ;;
             sdl2) packages+=(libsdl2-dev) ;;
-            clang) packages+=(clang libc++-dev libc++abi-dev) ;;
+            clang) ;;
             *) packages+=("$item") ;;
           esac
         done
@@ -48,8 +48,23 @@ case "$(uname -s)" in
           command -v sudo > /dev/null || { echo "Install the missing requirements: ${packages[*]} (sudo is not available)" >&2; exit 1; }
           install_cmd=(sudo apt-get)
         fi
-        echo "== installing build requirements: ${packages[*]}"
         "${install_cmd[@]}" update
+        if [[ " ${missing[*]} " == *" clang "* ]]; then
+          clang_packages=()
+          for version in 24 23 22 21 20 19 18 17; do
+            if apt-cache show "clang-$version" > /dev/null 2>&1 &&
+               apt-cache show "libc++-$version-dev" > /dev/null 2>&1 &&
+               apt-cache show "libc++abi-$version-dev" > /dev/null 2>&1; then
+              clang_packages=("clang-$version" "libc++-$version-dev" "libc++abi-$version-dev")
+              break
+            fi
+          done
+          if [ ${#clang_packages[@]} -eq 0 ]; then
+            clang_packages=(clang libc++-dev libc++abi-dev)
+          fi
+          packages+=("${clang_packages[@]}")
+        fi
+        echo "== installing build requirements: ${packages[*]}"
         "${install_cmd[@]}" install -y "${packages[@]}"
       elif command -v pacman > /dev/null || command -v dnf > /dev/null || { [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; }; then
         if command -v pacman > /dev/null; then manager=pacman
@@ -96,7 +111,7 @@ case "$(uname -s)" in
        ! command -v git > /dev/null || ! command -v curl > /dev/null ||
        ! { python -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 ||
            py -3 -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1; } ||
-       ! (cxx_tools=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1; then
+       ! (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1; then
       echo "== downloading the portable Windows build tools"
       powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/portable.ps1")"
       PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
@@ -104,6 +119,11 @@ case "$(uname -s)" in
       echo "== for future commands, use tools/portable/shell.cmd to put the build tools on PATH"
     fi ;;
 esac
+
+cxx_tools=1
+cxx_reprobe=1
+. "$ROOT/scripts/cxx.sh"
+unset cxx_reprobe
 
 # emsdk looks for python3, which on Windows is the Microsoft Store stub; hand it a Python that runs.
 if [ -z "${EMSDK_PYTHON:-}" ]; then
@@ -141,8 +161,6 @@ case "$(uname -s)" in MINGW*|MSYS*)
   fi;;
 esac
 
-cxx_tools=1  # the tools get no AVX2 flags
-. "$ROOT/scripts/cxx.sh"
 cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" > /dev/null
 ninja -C "$ROOT/build/tools" eerecomp vurecomp
 echo "== ready"

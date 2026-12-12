@@ -11,6 +11,18 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 case "$ROOT" in *"'"*) case "$(uname -s)" in MINGW*|MSYS*) ROOT=$(cd "$ROOT" && pwd -W) ;; esac ;; esac
 here="$ROOT/scripts"
 
+portable_tools() {
+  case "$(uname -s)" in MINGW*|MSYS*)
+    local portable
+    portable=$(cygpath -u "$ROOT/tools/portable")
+    if [ -f "$portable/llvm-mingw/bin/clang++.exe" ]; then
+      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+      export PATH
+    fi ;;
+  esac
+}
+portable_tools
+
 usage() {
   cat <<'EOF'
 usage: scripts/port.sh <name> <game.iso | game.bin | game.cue | game.zip | game.7z | game.chd> [options]
@@ -86,6 +98,7 @@ export EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
 setup=()
 [ "$web" = 1 ] || setup=(--native-only)
 if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp" ] || [ ! -x "$tools/vurecomp" ]; then "$here/setup.sh" "${setup[@]}"; fi
+portable_tools
 # An update can bring a newer translator (the app replaces recomp/ but keeps build/): ninja compiles the tools again when their
 # sources changed, about a second when nothing did. Without this, games built after an update would still use the old translator.
 if [ -f "$tools/build.ninja" ]; then

@@ -87,6 +87,69 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('apt-get install -y clang libc++-dev libc++abi-dev', self.log())
 
+    def test_apt_chooses_matching_recent_compiler_packages(self):
+        (self.root / 'scripts/cxx.sh').write_text('[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\n')
+        self.command('apt-cache', '''case "$2" in
+  clang-19|libc++-19-dev|libc++abi-19-dev) exit 0 ;;
+  *) exit 1 ;;
+esac
+''')
+        self.command('apt-get', '''echo "apt-get $*" >> "$LOG"
+if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
+''')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y clang-19 libc++-19-dev libc++abi-19-dev', self.log())
+
+    def test_setup_stops_if_installed_compiler_is_still_unusable(self):
+        (self.root / 'scripts/cxx.sh').write_text('echo "compiler still unusable" >&2\nexit 1\n')
+        self.command('apt-get', 'echo "apt-get $*" >> "$LOG"\n')
+        result = self.run_setup('--native-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('compiler still unusable', result.stderr)
+        self.assertNotIn('fetch-wgpu', self.log())
+
+    def test_setup_forces_fresh_compiler_probe(self):
+        (self.root / 'scripts/cxx.sh').write_text('''[ "${cxx_reprobe:-0}" = 1 ] || exit 1
+cxx_flags=()
+''')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_setup_rechecks_a_cached_compiler_after_library_disappears(self):
+        shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
+        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.command('clang++', '[ -f "$ROOT/compiler-ready" ]\n')
+        (self.root / 'compiler-ready').touch()
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.root / 'compiler-ready').unlink()
+        self.command('apt-get', '''echo "apt-get $*" >> "$LOG"
+if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
+''')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y clang libc++-dev libc++abi-dev', self.log())
+
+    def test_compiler_discovery_finds_installed_platform_toolchains(self):
+        shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
+        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.command('brew', 'echo "$ROOT/llvm"\n')
+        for os_name, relative in (
+                ('Darwin', 'llvm/bin/clang++'),
+                ('MINGW64_NT', 'tools/portable/llvm-mingw/bin/clang++.exe')):
+            with self.subTest(os=os_name):
+                compiler = self.root / relative
+                compiler.parent.mkdir(parents=True, exist_ok=True)
+                self.script(compiler, 'exit 0\n')
+                result = subprocess.run(['/bin/bash', '-c',
+                                         'cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh"; printf "%s" "$cxx_bin"'],
+                                        env=dict(self.env, TEST_OS=os_name), text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, str(compiler))
+
     def test_unknown_package_manager_reports_missing_requirements(self):
         (self.bin / 'sdl2-config').unlink()
         result = self.run_setup('--native-only')

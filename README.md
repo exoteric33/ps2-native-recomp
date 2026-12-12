@@ -230,7 +230,8 @@ building a game takes several minutes. *Make desktop shortcut* puts the game on 
 Run `bash scripts/setup.sh --native-only`, then `bash scripts/port.sh mygame "My Game.iso" --native-only`, and run the
 line it prints. Setup installs missing build tools and SDL2 development files using apt, pacman or dnf (with sudo when
 needed); on other distributions install those requirements yourself. A Vulkan driver is still needed. Checked on CachyOS
-with an NVIDIA graphics card.
+with an NVIDIA graphics card. On apt-based systems setup selects matching Clang and libc++ packages when available; if
+the distribution's packages are too old, install Clang 17 or newer with libc++ from a suitable package repository.
 
 For a prebuilt x86-64 Linux tool package, run **Linux build** from GitHub Actions and download its artifact. Unpack the
 `.tar.gz` and use `bash scripts/port.sh mygame "My Game.iso" --native-only` from the extracted folder. It includes the

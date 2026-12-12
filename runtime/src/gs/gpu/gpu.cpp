@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
+#include "pcsx2tex.hpp"
 #include "setup.hpp"
 #include "tiles.hpp"
 #include "ps2/hitch.hpp"
@@ -68,7 +69,7 @@ static_assert(kKindMask == tiles::kKindMask, "the tile lists (tiles.cpp) read th
 constexpr std::uint32_t kSetupWords = 40;  // 25 fields, then the texture, frame and depth formats as the shader needs them (fmt_words)
 constexpr std::uint32_t kMipWords = 8;     // the mipmap words of a setup, in a table beside the setups (Batch::mips, make_mip)
 constexpr std::uint32_t kDecodedWords = 4u << 20;
-constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // allocated in g_decoded only when PS2_TEX_OVERRIDES is enabled
+constexpr std::uint32_t kDecodedOverrideWords = 28u << 20;  // allocated in g_decoded when PS2_TEX_OVERRIDES or PS2_TEX_PACK is enabled
 constexpr std::uint32_t kDecodePrims = 64;
 
 
@@ -1387,6 +1388,11 @@ void kept_drop(std::uint32_t i) {
     g_kept_free.push_back(i);
 }
 
+// The name of a pack texture, remembered per texture identity: the hash only changes when the texture's
+// pages or its palette are rewritten, which the identity tracks, so the walk of the video memory runs once.
+struct PackNameMemo { std::uint64_t tex0_hash = 0, clut_hash = 0; std::uint32_t bits = 0; bool has_file = false; };
+std::unordered_map<std::uint64_t, PackNameMemo> g_pack_hash_memo;
+
 void dec_reset() {
     g_kept.clear();
     g_kept_free.clear();
@@ -1394,6 +1400,7 @@ void dec_reset() {
     for (auto &list : g_space) list.clear();
     g_space[kCachedOrder].push_back(0);
     g_tex_memo.clear();
+    g_pack_hash_memo.clear();  // the texture names, keyed by an identity this reset retires
     if (g_id.slot.empty()) g_id.slot.assign(kClutSlots, {});
     everything_fresh();
 }
@@ -1472,6 +1479,8 @@ struct PendingVramCopy {
 std::vector<PendingVramCopy> g_pending_vram_copies;
 std::vector<std::uint8_t> g_pending_vram_bytes;
 std::vector<std::uint8_t> g_state_vram_1x;
+pcsx2tex::Pack g_tex_pack;
+std::unordered_map<std::string, std::uint32_t> g_pack_decoded;  // the pack file -> the offset of its decoded texture
 std::uint32_t g_override_used = 0;
 bool g_tex_overrides_enabled = false;
 bool g_tex_override_all = false;
@@ -2051,6 +2060,7 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
 void init_tex_overrides() {
     g_tex_index.clear();
     g_ident_tex_key.clear();
+    g_pack_hash_memo.clear();
     std::memset(g_tex_size_in_index, 0, sizeof g_tex_size_in_index);
     std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
     std::memset(g_dbp_whole_upload, 0, sizeof g_dbp_whole_upload);
@@ -2064,6 +2074,22 @@ void init_tex_overrides() {
     g_tex_dump_enabled = false;
     g_tex_dump_dir.clear();
     g_dumped_tex_keys.clear();
+    g_tex_pack = pcsx2tex::Pack();
+    g_pack_decoded.clear();
+
+    const std::string pack_opt = os::env("PS2_TEX_PACK");
+    if (!pack_opt.empty() && pack_opt != "0") {
+        std::error_code pack_ec;
+        if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
+            std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pack_opt.c_str());
+        else if (g_tex_pack.load(pack_opt)) {
+            g_state_vram_1x.assign(kMemorySize, 0);
+            g_dump_clut.assign(kClutSlots, {});
+            std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_opt.c_str());
+        }
+        else
+            std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_opt.c_str());
+    }
 
     const std::string dump_opt = os::env("PS2_TEX_DUMP");
     if (!dump_opt.empty() && dump_opt != "0") {
@@ -2593,7 +2619,129 @@ void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint3
 }
 
 // Called during plan_decodes: never calls stat(); reads only in-memory flags updated at upload time and every 120 frames at frame end.
+// The replacement PCSX2 would use for the texture a draw samples: the pack names its files after the texture, the
+// way PCSX2 does, so the name is the hash of the texture's data and of its palette.
+std::uint32_t resolve_pack_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+    if (g_tex_pack.empty() || g_state_vram_1x.size() < kMemorySize || g_swizzle.empty()) return 0xFFFFFFFFu;
+    if (rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return 0xFFFFFFFFu;
+    pcsx2tex::Setup setup;
+    setup.psm = w[14];
+    setup.tw = w[15] & 0xFFu;
+    setup.th = w[15] >> 8;
+    setup.ta0 = w[20] & 0xFFu;
+    setup.ta1 = w[20] >> 8;
+    setup.aem = (w[0] & 32768u) != 0;  // TEXA's AEM bit, the flag the setup already carries
+    if (setup.tw > 10 || setup.th > 10) return 0xFFFFFFFFu;
+    pcsx2tex::Memory memory;
+    memory.bytes = g_state_vram_1x.data();
+    memory.swizzle = g_swizzle.data();
+    const std::uint32_t *fmt = w + 25;
+    memory.base = fmt[0];
+    memory.row_pages = fmt[1];
+    memory.table = fmt[2];
+    memory.page_w = 1u << (fmt[3] & 0xFu);
+    memory.page_h = 1u << ((fmt[3] >> 4) & 0xFu);
+    memory.swizzle_words = static_cast<std::uint32_t>(g_swizzle.size());
+    pcsx2tex::Name name;
+    const std::string *file = nullptr;
+    const std::uint64_t ident = clut_tex_key(w, lookup_drawn_tex_key(w, base_w, base_h));
+    // The identity covers the texture's and the palette's pages; the name also depends on the setup words
+    // (the format, TEXA and the CLUT addressing), so they join the key of the memo.
+    std::uint64_t memo_key = mix64(ident, (static_cast<std::uint64_t>(w[14]) << 32) | w[15]);
+    memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[16]) << 32) | w[17]);
+    memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[20]) << 32) | w[22]);
+    memo_key = mix64(memo_key, w[0] & 32768u);
+    if (ident && ident != 1ull) {
+        const auto memo = g_pack_hash_memo.find(memo_key);
+        if (memo != g_pack_hash_memo.end()) {
+            if (!memo->second.has_file) return 0xFFFFFFFFu;
+            name = {memo->second.tex0_hash, memo->second.clut_hash, memo->second.bits};
+            file = g_tex_pack.find(name);
+        }
+    }
+    if (!file) {
+        flush_pending_vram_copies();
+        name.tex0_hash = pcsx2tex::hash_texture(memory, setup);
+        if (!name.tex0_hash) return 0xFFFFFFFFu;
+        name.bits = pcsx2tex::name_bits(setup);
+        const bool palette = setup.psm == PSMT8 || setup.psm == PSMT4 || setup.psm == PSMT8H ||
+                             setup.psm == PSMT4HL || setup.psm == PSMT4HH;
+        if (palette) {
+        const std::uint32_t entries =
+            (setup.psm == PSMT4 || setup.psm == PSMT4HL || setup.psm == PSMT4HH) ? 16u : 256u;
+        if (g_dump_clut.size() < kClutSlots) return 0xFFFFFFFFu;
+        const std::uint32_t *clut = g_dump_clut[w[22] % kClutSlots].data() + (entries == 16u ? (w[17] & 15u) * 16u : 0u);
+        std::uint32_t words[256];
+        const std::uint32_t cpsm = w[16];
+        for (std::uint32_t i = 0; i < entries; ++i) {
+            const std::uint32_t c = clut[i];
+            if (cpsm == PSMCT16 || cpsm == PSMCT16S) {
+                const std::uint32_t alpha = (c & 0x8000u) ? setup.ta1 : ((!setup.aem || (c & 0x7FFFu)) ? setup.ta0 : 0u);
+                words[i] = (alpha << 24) | ((c & 0x7C00u) << 9) | ((c & 0x03E0u) << 6) | ((c & 0x001Fu) << 3);
+            } else if (cpsm == PSMCT24) {
+                words[i] = ((!setup.aem || (c & 0xFFFFFFu)) ? setup.ta0 : 0u) << 24 | (c & 0xFFFFFFu);
+            } else {
+                words[i] = c;
+            }
+        }
+        name.clut_hash = pcsx2tex::hash_clut(words, entries);
+        }
+        file = g_tex_pack.find(name);
+        if (ident && ident != 1ull) {
+            if (g_pack_hash_memo.size() >= 16384u) g_pack_hash_memo.clear();
+            g_pack_hash_memo[memo_key] = {name.tex0_hash, name.clut_hash, name.bits, file != nullptr};
+        }
+        if (!file) return 0xFFFFFFFFu;
+    }
+    const auto cached = g_pack_decoded.find(*file);
+    if (cached != g_pack_decoded.end()) return cached->second;
+    std::uint32_t pack_w = 0, pack_h = 0;
+    std::vector<std::uint32_t> words;
+    if (!pcsx2tex::decode_dds_rgba(*file, pack_w, pack_h, words)) {
+        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s\n", file->c_str());
+        g_pack_decoded[*file] = 0xFFFFFFFFu;
+        return 0xFFFFFFFFu;
+    }
+    const std::uint32_t tex_w = 1u << setup.tw, tex_h = 1u << setup.th;
+    std::uint32_t hd_shift = 0;
+    if (pack_w == tex_w * 2 && pack_h == tex_h * 2) hd_shift = 1;
+    else if (pack_w == tex_w * 4 && pack_h == tex_h * 4) hd_shift = 2;
+    else if (pack_w == tex_w * 8 && pack_h == tex_h * 8) hd_shift = 3;
+    else if (pack_w != tex_w || pack_h != tex_h) {
+        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, the texture is %ux%u\n", file->c_str(), pack_w, pack_h, tex_w, tex_h);
+        g_pack_decoded[*file] = 0xFFFFFFFFu;
+        return 0xFFFFFFFFu;
+    }
+    std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", file->c_str(), pack_w, pack_h);  // once per file, the first draw it is used in
+    const auto word_count = static_cast<std::uint32_t>(words.size());
+    if (word_count > kDecodedOverrideWords) {
+        std::fprintf(stderr, "[gpu] texture pack: %s needs %u words, the decoded buffer holds %u\n",
+                     file->c_str(), static_cast<unsigned>(word_count), static_cast<unsigned>(kDecodedOverrideWords));
+        g_pack_decoded[*file] = 0xFFFFFFFFu;
+        return 0xFFFFFFFFu;
+    }
+    if (g_override_used + word_count > kDecodedOverrideWords) {
+        // shortcut: the arena resets mid-submit and may overwrite words earlier setups of the same submit still
+        // point at; upgrade = double-buffer the decoded arena, or reset it at a frame the GPU has finished
+        g_override_used = 0;
+        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+        g_pack_decoded.clear();
+    }
+    const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
+    g_override_used += word_count;
+    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, words.data(),
+                          static_cast<std::uint64_t>(word_count) * 4);
+    const std::uint32_t dec = dec_offset | (hd_shift << 28);
+    g_pack_decoded[*file] = dec;
+    std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", file->c_str(), pack_w, pack_h);
+    return dec;
+}
+
 std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+    if (!g_tex_pack.empty()) {
+        const std::uint32_t pack_dec = resolve_pack_override(w, base_w, base_h);
+        if (pack_dec != 0xFFFFFFFFu) return pack_dec;
+    }
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     if (tw > 10 || th > 10 || !g_tex_size_in_index[tw][th]) return 0xFFFFFFFFu;
@@ -2630,10 +2778,18 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     }
 
     const auto word_count = static_cast<std::uint32_t>(words.size());
+    if (word_count > kDecodedOverrideWords) {
+        std::fprintf(stderr, "[gpu] live override: %s needs %u words, the decoded buffer holds %u\n",
+                     e.active_path.c_str(), static_cast<unsigned>(word_count), static_cast<unsigned>(kDecodedOverrideWords));
+        e.dirty = false;
+        return 0xFFFFFFFFu;
+    }
     if (g_override_used + word_count > kDecodedOverrideWords) {
+        // shortcut: the arena resets mid-submit and may overwrite words earlier setups of the same submit still
+        // point at; upgrade = double-buffer the decoded arena, or reset it at a frame the GPU has finished
         g_override_used = 0;
         for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
-        if (word_count > kDecodedOverrideWords) return 0xFFFFFFFFu;
+        g_pack_decoded.clear();
     }
     const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
     g_override_used += word_count;
@@ -2722,7 +2878,7 @@ void plan_decodes(std::uint32_t prims) {
             out_v1 = static_cast<std::uint32_t>(rr.v1);
         }
     };
-    if (g_tex_dump_enabled || g_tex_overrides_enabled) {
+    if (g_tex_dump_enabled || g_tex_overrides_enabled || !g_tex_pack.empty()) {
         for (std::uint32_t i = 0; i < setups; ++i) {
             std::uint32_t *w = b.setups.data() + i * kSetupWords;
             if (!(w[0] & 2u)) continue;
@@ -2738,7 +2894,7 @@ void plan_decodes(std::uint32_t prims) {
             }
             if (!skip_sparse_page) {
                 if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
-                if (g_tex_overrides_enabled) {
+                if (g_tex_overrides_enabled || !g_tex_pack.empty()) {
                     const std::uint32_t ov = resolve_tex_override(w, bw, bh);
                     if (ov != 0xFFFFFFFFu) w[24] = ov;
                 }
@@ -3412,7 +3568,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
         }
         if (cached) source = 0x80000000u;
         if (g_cache_seen.size() > 65536) g_cache_seen.clear();
-    } else if ((g_tex_overrides_enabled || g_tex_dump_enabled) && im.done == 0 && n >= 64) {
+    } else if ((g_tex_overrides_enabled || g_tex_dump_enabled || !g_tex_pack.empty()) && im.done == 0 && n >= 64) {
         upload_key = content_key(bytes, n);
     }
     if (!source) offset = arena_append(bytes, n);
@@ -3429,7 +3585,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     const Range pal_range_of_upload = op.range;
     queue_pre(op);
     const bool upload_changed = g_dec_on ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
-    if (g_tex_overrides_enabled || g_tex_dump_enabled) {
+    if (g_tex_overrides_enabled || g_tex_dump_enabled || !g_tex_pack.empty()) {
         if (op.range.lo < op.range.hi) {
             const std::uint32_t b0 = static_cast<std::uint32_t>(op.range.lo >> 8) & 0x3FFFu;
             const std::uint32_t b1 = static_cast<std::uint32_t>((op.range.hi - 1) >> 8) & 0x3FFFu;
@@ -5202,9 +5358,10 @@ bool init(Mode m) {
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
-    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
-    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0);
-    g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
+    const bool overrides_on = g_tex_overrides_enabled || !g_tex_pack.empty();
+    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (overrides_on ? kDecodedOverrideWords : 0);
+    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (overrides_on ? WGPUBufferUsage_CopyDst : 0);
+    g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space when PS2_TEX_OVERRIDES or PS2_TEX_PACK is on)
     if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     if (const char *cache = std::getenv("PS2_DECODE_CACHE")) g_dec_on = std::atoi(cache) != 0, g_dec_small = std::atoi(cache) != 2;  // 0 off, 2 not for small batches
     g_dec_stat = !os::env("PS2_DECODE_CACHE_STAT").empty();
@@ -5801,7 +5958,8 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
     op.range = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
                    : region(cbp, 1, cpsm, 0, 0, 15, 15);
     queue_pre(op);
-    if ((g_tex_dump_enabled || g_tex_overrides_enabled) && !g_swizzle.empty() && g_state_vram_1x.size() >= kMemorySize) {
+    if ((g_tex_dump_enabled || g_tex_overrides_enabled || !g_tex_pack.empty()) && !g_swizzle.empty() &&
+        g_state_vram_1x.size() >= kMemorySize) {
         flush_pending_vram_copies_overlapping(op.range.lo, op.range.hi);
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
         g_dump_clut[next] = g_dump_clut[g_clut_slot];
@@ -6095,19 +6253,20 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     dec_reset();  // memory and palette are new: nothing kept is valid
     const std::size_t words = kMemorySize / 4;
     const std::uint32_t from = scale * scale, to = g_scale * g_scale;
-    if ((g_tex_overrides_enabled || g_tex_dump_enabled) && from > 0 && vram.size() >= words * from) {
+    if ((g_tex_overrides_enabled || g_tex_dump_enabled || !g_tex_pack.empty()) && from > 0 && vram.size() >= words * from) {
         std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
         std::memset(g_dbp_whole_upload, 0, sizeof g_dbp_whole_upload);
         g_pending_vram_copies.clear();
         g_pending_vram_bytes.clear();
         g_ident_tex_key.clear();
+        g_pack_hash_memo.clear();  // the video memory the names were hashed from is replaced wholesale
         g_state_vram_1x.resize(kMemorySize);
         for (std::size_t w = 0; w < words; ++w) {
             const std::uint32_t word = vram[w * from];
             std::memcpy(&g_state_vram_1x[w * 4], &word, 4);
         }
     }
-    if ((g_tex_dump_enabled || g_tex_overrides_enabled) && clut.size() >= kClutEntries) {
+    if ((g_tex_dump_enabled || g_tex_overrides_enabled || !g_tex_pack.empty()) && clut.size() >= kClutEntries) {
         if (g_dump_clut.size() < kClutSlots) g_dump_clut.assign(kClutSlots, {});
         std::memcpy(g_dump_clut[g_clut_slot].data(), clut.data(), kClutEntries * 4);
     }

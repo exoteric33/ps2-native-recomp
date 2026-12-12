@@ -32,6 +32,14 @@ struct Path {
 
 Path g_paths[4];
 std::uint32_t g_stat = 0;
+// Channel 2 (PATH3) finishes synchronously here; games that start PATH3 and immediately poll
+// GIF_STAT for OPH (bit 9) and APATH (bits 10..11) to see PATH3 active before kicking VIF1
+// (e.g. 007: Quantum of Solace, WRC 4) otherwise spin forever. Tie the busy window to EE cycle
+// time (2 cycles per quadword — the same 128-bit bus rate used by VIF1 and IPU — with a small
+// minimum so an immediate poll after a tiny transfer still sees it) rather than a read count, so
+// a read much later (e.g. GTA Vice City polling GIF_STAT once per frame) always sees idle.
+constexpr std::uint64_t kPath3MinBusyCycles = 64;
+std::uint64_t g_path3_busy_until = 0;
 std::uint64_t g_tags[4][4];
 
 template <typename Sink>
@@ -383,6 +391,7 @@ void drop_held() {
 
 void reset() {
     g_stat = 0;
+    g_path3_busy_until = 0;
     if (hold_here()) {
         drop_held();
         g_scan[1] = Path{};  // PATH1's reader belongs to the thread that runs VU1; the vector thread resets its own (reset_path1_scan)
@@ -445,6 +454,11 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (path & kEndPacket) [[unlikely]] {  // the message above, should it come through the vector thread's queue
         end_runaway_kick(qwc);
         return;
+    }
+    if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu) {
+        const std::uint64_t t = now();
+        const std::uint64_t start = std::max(g_path3_busy_until, t);
+        g_path3_busy_until = std::max(start + 2ull * qwc, t + kPath3MinBusyCycles);
     }
     Held &h = g_held;
     if (path & kTripFlag) [[unlikely]] {  // a depth trip's ticket (out() above, or VIF1 DIRECT data: transfer_ticket), here on the vector thread
@@ -596,7 +610,13 @@ std::uint32_t read(std::uint32_t a) {
     // While PATH3 is masked a real GIF holds the stalled channel 2 transfer in its FIFO, and
     // games wait for FQC to read non-zero before they touch the GS; channel 2 finishes at
     // once here, so report the FIFO full for as long as the mask is up.
-    if ((a & 0xF0u) == 0x20u) return g_stat | ((g_stat & 2u) ? 16u << 24 : 0u);
+    if ((a & 0xF0u) == 0x20u) {
+        std::uint32_t v = g_stat | ((g_stat & 2u) ? 16u << 24 : 0u);
+        if (!(g_stat & 2u) && now() < g_path3_busy_until) {
+            v |= (1u << 9) | (3u << 10);  // OPH = 1, APATH = 3 (PATH3)
+        }
+        return v;
+    }
     return 0;
 }
 
@@ -642,6 +662,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_stat);
     s.pod(g_tags);
     s.pod(g_scan);
+    if (s.loading()) g_path3_busy_until = 0;
 }
 
 }

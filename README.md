@@ -218,25 +218,26 @@ building a game takes several minutes. *Make desktop shortcut* puts the game on 
 
 **From the command line** (for developers):
 
-1. Install llvm-mingw (UCRT), CMake, Ninja, Python 3 and Git for Windows. `scripts\bootstrap.ps1` installs them with
-   winget. No Visual Studio is needed.
-2. In Git Bash: `bash scripts/setup.sh --native-only`
+1. In Git Bash: `bash scripts/setup.sh --native-only`. If build tools are missing, setup downloads the portable Windows
+   toolchain into `tools/portable`. Alternatively, `scripts\bootstrap.ps1` installs the tools with winget.
+2. If setup downloaded the portable toolchain, open `tools\portable\shell.cmd` for the following commands.
 3. `bash scripts/port.sh mygame "/c/Games/My Game.iso" --native-only`
 4. Run the line `port.sh` prints at the end, for example
    `build/native-mygame/ps2run.exe games/mygame/disc/BOOT.ELF --disc games/mygame/disc.iso --window --memcard mygame.ps2`
 
 ## Get started on Linux
 
-You need git, clang, CMake, Ninja, Python 3, the SDL2 development files and a Vulkan driver. Then
-`bash scripts/setup.sh --native-only` and `bash scripts/port.sh mygame "My Game.iso" --native-only`, and run the line it
-prints. Checked on CachyOS with an NVIDIA graphics card.
+Run `bash scripts/setup.sh --native-only`, then `bash scripts/port.sh mygame "My Game.iso" --native-only`, and run the
+line it prints. Setup installs missing build tools and SDL2 development files using apt, pacman or dnf (with sudo when
+needed); on other distributions install those requirements yourself. A Vulkan driver is still needed. Checked on CachyOS
+with an NVIDIA graphics card.
 
 For a prebuilt x86-64 Linux tool package, run **Linux build** from GitHub Actions and download its artifact. Unpack the
 `.tar.gz` and use `bash scripts/port.sh mygame "My Game.iso" --native-only` from the extracted folder. It includes the
 translator tools, source, wgpu-native and a built runtime library; `port.sh` builds a runtime and runner for your game on
 your own machine, so the prerequisites above are still needed. The package is built on Ubuntu 24.04.
 
-**macOS:** [n0madic](https://github.com/n0madic) is the macOS maintainer: builds and tests it on an Apple Silicon Mac and looks after Mac issues and pull requests. GitHub also builds every change on macOS.
+**macOS:** Setup requires Bash 4 or newer and uses Homebrew to install missing build tools and SDL2. [n0madic](https://github.com/n0madic) is the macOS maintainer: builds and tests it on an Apple Silicon Mac and looks after Mac issues and pull requests. GitHub also builds every change on macOS.
 
 ## Playing
 

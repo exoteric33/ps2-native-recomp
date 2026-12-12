@@ -14,6 +14,97 @@ EMSDK_VERSION="6.0.11"
 web=1
 [ "${1:-}" = "--native-only" ] && web=0
 
+case "$(uname -s)" in
+  Linux|Darwin)
+    if [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; then
+      brew_llvm="$(brew --prefix llvm)/bin"
+      [ ! -x "$brew_llvm/clang++" ] || PATH="$PATH:$brew_llvm"
+      export PATH
+    fi
+    missing=()
+    command -v git > /dev/null || missing+=(git)
+    command -v curl > /dev/null || missing+=(curl)
+    command -v python3 > /dev/null || missing+=(python)
+    command -v cmake > /dev/null || missing+=(cmake)
+    command -v ninja > /dev/null || missing+=(ninja)
+    command -v unzip > /dev/null || missing+=(unzip)
+    command -v sdl2-config > /dev/null || missing+=(sdl2)
+    (cxx_tools=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1 || missing+=(clang)
+
+    if [ ${#missing[@]} -gt 0 ]; then
+      packages=()
+      if command -v apt-get > /dev/null; then
+        for item in "${missing[@]}"; do
+          case "$item" in
+            python) packages+=(python3) ;;
+            ninja) packages+=(ninja-build) ;;
+            sdl2) packages+=(libsdl2-dev) ;;
+            clang) packages+=(clang libc++-dev libc++abi-dev) ;;
+            *) packages+=("$item") ;;
+          esac
+        done
+        install_cmd=(apt-get)
+        if [ "$(id -u)" -ne 0 ]; then
+          command -v sudo > /dev/null || { echo "Install the missing requirements: ${packages[*]} (sudo is not available)" >&2; exit 1; }
+          install_cmd=(sudo apt-get)
+        fi
+        echo "== installing build requirements: ${packages[*]}"
+        "${install_cmd[@]}" update
+        "${install_cmd[@]}" install -y "${packages[@]}"
+      elif command -v pacman > /dev/null || command -v dnf > /dev/null || { [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; }; then
+        if command -v pacman > /dev/null; then manager=pacman
+        elif command -v dnf > /dev/null; then manager=dnf
+        else manager=brew; fi
+        for item in "${missing[@]}"; do
+          case "$manager:$item" in
+            pacman:python) packages+=(python) ;;
+            dnf:python) packages+=(python3) ;;
+            pacman:sdl2) packages+=(sdl2) ;;
+            pacman:clang) packages+=(clang libc++ libc++abi) ;;
+            dnf:sdl2) packages+=(SDL2-devel) ;;
+            dnf:clang) packages+=(clang libcxx-devel libcxxabi-devel) ;;
+            brew:python) packages+=(python) ;;
+            brew:clang) packages+=(llvm) ;;
+            *) packages+=("$item") ;;
+          esac
+        done
+        echo "== installing build requirements: ${packages[*]}"
+        if [ "$manager" = brew ]; then
+          brew install "${packages[@]}"
+          PATH="$PATH:$(brew --prefix llvm)/bin"; export PATH
+        else
+          install_cmd=("$manager")
+          if [ "$(id -u)" -ne 0 ]; then
+            command -v sudo > /dev/null || { echo "Install the missing requirements: ${packages[*]} (sudo is not available)" >&2; exit 1; }
+            install_cmd=(sudo "$manager")
+          fi
+          if [ "$manager" = pacman ]; then "${install_cmd[@]}" -S --needed "${packages[@]}"
+          else "${install_cmd[@]}" install -y "${packages[@]}"; fi
+        fi
+      else
+        echo "Install the missing build requirements and run setup again: ${missing[*]}" >&2
+        exit 1
+      fi
+    fi ;;
+  MINGW*|MSYS*)
+    portable="$ROOT/tools/portable"
+    if [ -f "$portable/llvm-mingw/bin/clang++.exe" ]; then
+      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+      export PATH
+    fi
+    if ! command -v cmake > /dev/null || ! command -v ninja > /dev/null ||
+       ! command -v git > /dev/null || ! command -v curl > /dev/null ||
+       ! { python -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 ||
+           py -3 -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1; } ||
+       ! (cxx_tools=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1; then
+      echo "== downloading the portable Windows build tools"
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/portable.ps1")"
+      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+      export PATH
+      echo "== for future commands, use tools/portable/shell.cmd to put the build tools on PATH"
+    fi ;;
+esac
+
 # emsdk looks for python3, which on Windows is the Microsoft Store stub; hand it a Python that runs.
 if [ -z "${EMSDK_PYTHON:-}" ]; then
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)

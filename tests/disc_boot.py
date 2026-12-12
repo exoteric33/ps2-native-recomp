@@ -8,6 +8,7 @@ No game data or GPU is needed. All generated files live in a temporary directory
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -15,6 +16,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools.ps2_disc_toolkit.bundler import _ee_live_cpu_size, compute_ee_live_stamp
 
 
 def run(command, expected=0, **kwargs):
@@ -57,10 +61,27 @@ def main():
         cwd = work / 'empty run folder'
         cwd.mkdir()
         env = os.environ.copy()
-        env.update(PS2_GS='cpu', PS2_VU_LIVE='0', PS2_EE_LIVE_BG='0', PS2_EE_LIVE_QUICK='off')
+        env.update(PS2_GS='cpu', SDL_AUDIODRIVER='dummy', PS2_VU_LIVE='0', PS2_EE_LIVE_BG='0',
+                   PS2_EE_LIVE_QUICK='off', PS2_EE_LIVE_OPT='-O1', PS2_EE_LIVE_KEEP='1')
         env['PS2_EE_LIVE'] = str(work / 'external-cache')
         external = run([exe, elf, '--disc', iso, '--frames', '30'], cwd=cwd, env=env)
         assert 'stopped after 30 frames' in external, external
+        # Compare against a stamp written by the runtime, including all 64 bits in its generated export.
+        cache = work / 'external-cache'
+        table, = cache.glob('work-*/src/table.cpp')
+        published = re.search(r'ps2_ee_live_stamp\(\)\s*\{\s*return\s+0x([\dA-Fa-f]+)ull;', table.read_text(encoding='utf-8'))
+        assert published, table
+        actual = int(published[1], 16)
+        size = _ee_live_cpu_size(ROOT, args.cxx)
+        target_os = 'windows' if os.name == 'nt' else sys.platform
+        # The supplied runtime may have either CPU feature enabled according to its build flags.
+        matches = [(avx2, fma) for avx2 in (False, True) for fma in (False, True)
+                   if compute_ee_live_stamp(ROOT, elf, target_os, avx2, sizeof_cpu=size, fma=fma) == actual]
+        assert len(matches) == 1, f'bundler stamp disagrees with runtime stamp {actual:016x}'
+        assert list(cache.glob(f'{actual >> 32:08x}-*')), 'runtime cache filename disagrees with its stamp'
+        avx2, fma = matches[0]
+        print(f'EE live stamp {actual:016x} matches {target_os} runtime (sizeof(Cpu)={size}, AVX2={avx2}, FMA={fma})')
+        del env['PS2_EE_LIVE_KEEP']
         # The linked runner contains translated code, but no copy of the ELF and no remaining host file.
         elf.unlink()
         env['PS2_EE_LIVE'] = str(work / 'disc-cache')

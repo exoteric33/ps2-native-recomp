@@ -1,0 +1,42 @@
+name: Linux build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PS2_AVX2: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libsdl2-dev
+
+      - name: Build Linux tools and runtime
+        run: |
+          bash scripts/setup.sh --native-only
+          ninja -C build/tools chdunpack ps2runtime
+
+      - name: Package Linux build
+        run: |
+          package="$RUNNER_TEMP/ps2-native-recomp-linux-x86_64"
+          mkdir -p "$package/build/tools" "$package/third_party"
+          git archive HEAD | tar -x -C "$package"
+          cp build/tools/{eerecomp,vurecomp,chdunpack,libps2runtime.a} "$package/build/tools/"
+          cp -a third_party/wgpu-native "$package/third_party/"
+          tar -czf "$RUNNER_TEMP/ps2-native-recomp-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" ps2-native-recomp-linux-x86_64
+
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps2-native-recomp-linux-x86_64
+          path: ${{ runner.temp }}/ps2-native-recomp-linux-x86_64.tar.gz
+          if-no-files-found: error

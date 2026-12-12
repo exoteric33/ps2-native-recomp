@@ -45,7 +45,7 @@ case "$(uname -s)" in
         done
         install_cmd=(apt-get)
         if [ "$(id -u)" -ne 0 ]; then
-          command -v sudo > /dev/null || { echo "Install the missing requirements: ${packages[*]} (sudo is not available)" >&2; exit 1; }
+          command -v sudo > /dev/null || { echo "Install the missing requirements: ${missing[*]} (sudo is not available)" >&2; exit 1; }
           install_cmd=(sudo apt-get)
         fi
         "${install_cmd[@]}" update

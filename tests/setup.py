@@ -109,6 +109,14 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
         self.assertIn('compiler still unusable', result.stderr)
         self.assertNotIn('fetch-wgpu', self.log())
 
+    def test_missing_compiler_is_reported_when_sudo_is_unavailable(self):
+        (self.root / 'scripts/cxx.sh').write_text('exit 1\n')
+        self.command('apt-get', 'exit 0\n')
+        self.command('id', 'echo 1000\n')
+        result = self.run_setup('--native-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('clang (sudo is not available)', result.stderr)
+
     def test_setup_forces_fresh_compiler_probe(self):
         (self.root / 'scripts/cxx.sh').write_text('''[ "${cxx_reprobe:-0}" = 1 ] || exit 1
 cxx_flags=()

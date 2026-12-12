@@ -29,7 +29,10 @@ case "$(uname -s)" in
     command -v ninja > /dev/null || missing+=(ninja)
     command -v unzip > /dev/null || missing+=(unzip)
     command -v sdl2-config > /dev/null || missing+=(sdl2)
-    (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1 || missing+=(clang)
+    if ! cxx_check=$(cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh" 2>&1); then
+      [ -z "$cxx_check" ] || printf '%s\n' "$cxx_check" >&2
+      missing+=(clang)
+    fi
 
     if [ ${#missing[@]} -gt 0 ]; then
       packages=()

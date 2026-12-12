@@ -48,7 +48,7 @@ PROBE
   for cxx in "${cxx_candidates[@]}"; do
     command -v "$cxx" > /dev/null || continue
     for stdlib in "" -stdlib=libc++; do
-      if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" 2> /dev/null; then
+      if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" 2> "$cxx_probe/error"; then
         cxx=$(command -v "$cxx")
         [ -f "$cxx.exe" ] && cxx="$cxx.exe"
         # Git Bash: CMake gets a Windows path (C:/dir/clang++.exe) when the folder name holds an apostrophe ("Sam's Games"): Git Bash
@@ -59,17 +59,26 @@ PROBE
         cxx_stdlib=$stdlib
         break 2
       fi
+      printf '\n%s -std=c++20 %s:\n' "$cxx" "${stdlib:-<default standard library>}" >> "$cxx_probe/errors"
+      cat "$cxx_probe/error" >> "$cxx_probe/errors"
     done
   done
-  rm -rf "$cxx_probe"
   if [ -n "${CXX:-}" ] && [ ${#cxx_flags[@]} -gt 0 ] && [ "$cxx_bin" != "$(command -v "$CXX" 2> /dev/null)" ] && [ "$cxx_bin" != "$(command -v "$CXX" 2> /dev/null).exe" ]; then
     echo "CXX=$CXX is not a working clang (GCC lacks the vector builtins the project uses), so $cxx_bin builds instead" >&2
   fi
   if [ ${#cxx_flags[@]} -eq 0 ]; then
     [ -z "${CXX:-}" ] || echo "CXX=$CXX does not work here: it must be clang (GCC lacks the vector builtins the project uses)" >&2
-    echo "no clang C++ compiler with <format> found: install clang 17+ with libc++ (e.g. clang-19 libc++-19-dev; macOS: Xcode's clang), or point CXX at one" >&2
+    echo "no working clang C++ compiler found: the compiler must compile and link C++20 <format> and the required vector builtins" >&2
+    if [ -f "$cxx_probe/errors" ]; then
+      echo "Compiler probe errors:" >&2
+      cat "$cxx_probe/errors" >&2
+    else
+      echo "No clang++ compiler was found on PATH; install clang or set CXX to its full path." >&2
+    fi
+    rm -rf "$cxx_probe"
     exit 1
   fi
+  rm -rf "$cxx_probe"
   cxx_stamp=$(cxx_stat "$cxx")
   if [ -n "$cxx_stamp" ] && mkdir -p "$(dirname "$cxx_cache")" 2> /dev/null; then
     printf '%s\n%s\n%s\n%s\nclang-vector\n' "${CXX:-}" "$cxx" "$cxx_stamp" "$stdlib" > "$cxx_cache.$$" 2> /dev/null && mv -f "$cxx_cache.$$" "$cxx_cache" 2> /dev/null || rm -f "$cxx_cache.$$"

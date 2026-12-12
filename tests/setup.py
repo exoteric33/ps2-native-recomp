@@ -110,12 +110,13 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
         self.assertNotIn('fetch-wgpu', self.log())
 
     def test_missing_compiler_is_reported_when_sudo_is_unavailable(self):
-        (self.root / 'scripts/cxx.sh').write_text('exit 1\n')
+        (self.root / 'scripts/cxx.sh').write_text('echo "linker failed" >&2\nexit 1\n')
         self.command('apt-get', 'exit 0\n')
         self.command('id', 'echo 1000\n')
         result = self.run_setup('--native-only')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('clang (sudo is not available)', result.stderr)
+        self.assertIn('linker failed', result.stderr)
 
     def test_setup_forces_fresh_compiler_probe(self):
         (self.root / 'scripts/cxx.sh').write_text('''[ "${cxx_reprobe:-0}" = 1 ] || exit 1
@@ -157,6 +158,40 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
                                         env=dict(self.env, TEST_OS=os_name), text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, str(compiler))
+
+    def test_compiler_probe_reports_the_actual_errors(self):
+        shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
+        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.command('clang++-18', '''case "$*" in
+  *-stdlib=libc++*) echo "linker: cannot find -lc++abi" >&2 ;;
+  *) echo "fatal error: format not found" >&2 ;;
+esac
+exit 1
+''')
+        result = subprocess.run(['/bin/bash', '-c', 'cxx_tools=1; . "$ROOT/scripts/cxx.sh"'],
+                                env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('clang++-18 -std=c++20 <default standard library>:', result.stderr)
+        self.assertIn('fatal error: format not found', result.stderr)
+        self.assertIn('clang++-18 -std=c++20 -stdlib=libc++:', result.stderr)
+        self.assertIn('linker: cannot find -lc++abi', result.stderr)
+
+    def test_compiler_probe_hides_errors_when_fallback_succeeds(self):
+        shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
+        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.command('clang++-18', '''case "$*" in
+  *-stdlib=libc++*) exit 0 ;;
+  *) echo "default library failed" >&2; exit 1 ;;
+esac
+''')
+        result = subprocess.run(['/bin/bash', '-c',
+                                 'cxx_tools=1; . "$ROOT/scripts/cxx.sh"; printf "%s" "$cxx_stdlib"'],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '-stdlib=libc++')
+        self.assertEqual(result.stderr, '')
 
     def test_unknown_package_manager_reports_missing_requirements(self):
         (self.bin / 'sdl2-config').unlink()

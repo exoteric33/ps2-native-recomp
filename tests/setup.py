@@ -78,6 +78,15 @@ fi
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('fetch-wgpu', self.log())
 
+    def test_missing_working_compiler_installs_clang_and_libcxx(self):
+        (self.root / 'scripts/cxx.sh').write_text('[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\n')
+        self.command('apt-get', '''echo "apt-get $*" >> "$LOG"
+if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
+''')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y clang libc++-dev libc++abi-dev', self.log())
+
     def test_unknown_package_manager_reports_missing_requirements(self):
         (self.bin / 'sdl2-config').unlink()
         result = self.run_setup('--native-only')

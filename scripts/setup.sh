@@ -87,7 +87,7 @@ case "$(uname -s)" in
       fi
     fi ;;
   MINGW*|MSYS*)
-    portable="$ROOT/tools/portable"
+    portable="$(cygpath -u "$ROOT/tools/portable")"
     if [ -f "$portable/llvm-mingw/bin/clang++.exe" ]; then
       PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
       export PATH

@@ -15,6 +15,11 @@ namespace recomp {
 // program calls into it directly: translating the zeros gave those calls a run of no-ops in place of the overlay that is there.
 bool no_file_code(std::span<const std::uint8_t> elf, std::uint32_t offset, std::uint32_t filesz);
 
+// True when PT_LOAD program header `index` is a runtime-swapped code window: an executable segment in main RAM with memsz > 0
+// that either has no file code (no_file_code) or overlaps another executable PT_LOAD segment in the same ELF (e.g. Final Fantasy XII's
+// SLUS_209.63 links two overlapping executable segments at 0x01780000 for its field/save-menu overlays).
+bool is_code_window_phdr(std::span<const std::uint8_t> elf, std::uint32_t phoff, std::uint16_t phentsize, std::uint16_t phnum, std::uint32_t index);
+
 struct Segment {
     std::uint32_t address{};
     std::vector<std::uint8_t> bytes;

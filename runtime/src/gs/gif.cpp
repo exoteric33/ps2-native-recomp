@@ -632,6 +632,8 @@ void set_path3_masked(bool masked) {
     }
 }
 
+bool path3_masked() { return (g_stat & 2u) != 0; }
+
 }
 
 namespace ps2::gif {

@@ -409,19 +409,12 @@ fn copy_write(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= w * h * n) {
         return;
     }
-    let dir = prm(7u);
     let k = i % n;
     let x = (i / n) % w;
     let y = (i / n) / w;
-    var sx = x;
-    var sy = y;
-    if ((dir & 1u) != 0u) {
-        sx = w - 1u - x;
-    }
-    if ((dir & 2u) != 0u) {
-        sy = h - 1u - y;
-    }
-    let src_at = (sy * w + sx) * n + k;
+    // TRXPOS.DIR (prm(7)) only sets the GS scan order for overlapping local-to-local transfers,
+    // never mirroring or flipping coordinates; copy_read already snapshots the source into scratch.
+    let src_at = (y * w + x) * n + k;
     if (src_at >= arrayLength(&scratch)) {
         return;
     }

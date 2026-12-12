@@ -231,6 +231,11 @@ You need git, clang, CMake, Ninja, Python 3, the SDL2 development files and a Vu
 `bash scripts/setup.sh --native-only` and `bash scripts/port.sh mygame "My Game.iso" --native-only`, and run the line it
 prints. Checked on CachyOS with an NVIDIA graphics card.
 
+For a prebuilt x86-64 Linux tool package, run **Linux build** from GitHub Actions and download its artifact. Unpack the
+`.tar.gz` and use `bash scripts/port.sh mygame "My Game.iso" --native-only` from the extracted folder. It includes the
+translator tools, source, wgpu-native and a built runtime library; `port.sh` builds a runtime and runner for your game on
+your own machine, so the prerequisites above are still needed. The package is built on Ubuntu 24.04.
+
 **macOS:** [n0madic](https://github.com/n0madic) is the macOS maintainer: builds and tests it on an Apple Silicon Mac and looks after Mac issues and pull requests. GitHub also builds every change on macOS.
 
 ## Playing

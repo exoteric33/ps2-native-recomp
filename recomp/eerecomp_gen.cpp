@@ -118,6 +118,7 @@ std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
     };
     const std::uint32_t phoff = u32(28);
     const std::uint16_t phentsize = u16(42), phnum = u16(44);
+    std::vector<std::uint32_t> file_overlays;
     for (std::uint32_t i = 0; i < phnum; ++i) {
         const std::size_t at = static_cast<std::size_t>(phoff) + static_cast<std::size_t>(i) * phentsize;
         if (at + 32 > elf.size()) break;
@@ -128,10 +129,16 @@ std::vector<std::uint32_t> code_windows(const std::vector<std::uint8_t> &elf) {
         const std::uint32_t limit = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(0x02000000ull, (seg_end + kWindowUnit - 1) & ~std::uint64_t{kWindowUnit - 1}));
         // File-backed alternatives share one slot. Empty headers may name multiple slots.
-        if (no_file_code(elf, u32(at + 4), u32(at + 16)))
-            while (base < limit && std::find(out.begin(), out.end(), base) != out.end()) base += kWindowUnit;
-        if (base < limit && std::find(out.begin(), out.end(), base) == out.end()) out.push_back(base);
+        if (!no_file_code(elf, u32(at + 4), u32(at + 16))) {
+            file_overlays.push_back(base);
+            continue;
+        }
+        while (base < limit && std::find(out.begin(), out.end(), base) != out.end()) base += kWindowUnit;
+        if (base < limit) out.push_back(base);
     }
+    // Keep an empty marker at the same address from allocating a second slot due to header order.
+    for (const std::uint32_t base : file_overlays)
+        if (std::find(out.begin(), out.end(), base) == out.end()) out.push_back(base);
     return out;
 }
 

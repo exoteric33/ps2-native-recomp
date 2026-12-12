@@ -67,15 +67,21 @@ def window_segments(elf):
 
 def windows(elf):
     out = []
+    file_overlays = []
     for v in window_segments(elf):
         vaddr, seg_end = v[2], v[2] + v[5]
         base = vaddr & ~(UNIT - 1)
         limit = min(0x02000000, (seg_end + UNIT - 1) & ~(UNIT - 1))
-        if no_file_code(elf, v):
-            while base < limit and (base, UNIT) in out:
-                base += UNIT
-        if base < limit and (base, UNIT) not in out:
+        if not no_file_code(elf, v):
+            file_overlays.append((base, UNIT))
+            continue
+        while base < limit and (base, UNIT) in out:
+            base += UNIT
+        if base < limit:
             out.append((base, UNIT))
+    for slot in file_overlays:
+        if slot not in out:
+            out.append(slot)
     return out
 
 

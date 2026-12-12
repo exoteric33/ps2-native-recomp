@@ -409,12 +409,12 @@ void elf_tests() {
     // Two file-backed images at one address are alternative code, while ordinary code under
     // an empty window or in partially overlapping executable segments stays available for AOT.
     for (const bool reverse : {false, true}) {
-        constexpr std::uint32_t headers = 52, payload = headers + 6 * 32;
+        constexpr std::uint32_t headers = 52, payload = headers + 7 * 32;
         constexpr std::uint32_t main = 0x00100000, overlay = 0x01780000;
         constexpr std::uint32_t short_code = 0x03E00008, long_code = 0x24020001;
         std::vector<std::uint8_t> elf(payload + 0x200);
         std::memcpy(elf.data(), "\177ELF\1\1\1", 7);
-        put(elf, 24, main); put(elf, 28, headers); put(elf, 42, std::uint16_t{32}); put(elf, 44, std::uint16_t{6});
+        put(elf, 24, main); put(elf, 28, headers); put(elf, 42, std::uint16_t{32}); put(elf, 44, std::uint16_t{7});
         const auto add_ph = [&](std::uint32_t index, std::uint32_t offset, std::uint32_t addr, std::uint32_t size, std::uint32_t mem) {
             const std::uint32_t at = headers + index * 32;
             put(elf, at, 1u); put(elf, at + 4, offset); put(elf, at + 8, addr);
@@ -427,8 +427,9 @@ void elf_tests() {
         add_ph(1, 0, main - 0x4000, 0, 0x8000);
         add_ph(2, payload + 0xC0, main + 0x8000, 0x40, 0x80);
         add_ph(3, payload + 0x100, main + 0x8040, 0x40, 0x80);
-        add_ph(reverse ? 5 : 4, payload + 0x40, overlay, 0x40, 0x7140);
-        add_ph(reverse ? 4 : 5, payload + 0x80, overlay, 0x40, 0x40100);
+        add_ph(reverse ? 6 : 4, payload + 0x40, overlay, 0x40, 0x7140);
+        add_ph(5, payload + 0x80, overlay, 0x40, 0x40100);
+        add_ph(reverse ? 4 : 6, 0, overlay, 0, 0x8000);
         const auto windows = recomp::code_windows(elf);
         check(windows == std::vector<std::uint32_t>{main - 0x4000, overlay} && recomp::window_cap(elf, overlay) == 0x44000,
               "file-backed overlays share one window and its cap covers the largest image in either PHDR order");

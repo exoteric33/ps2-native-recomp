@@ -506,10 +506,12 @@ struct Batch {
     std::vector<std::uint32_t> mips;  // kMipWords per setup, the same index as `setups` (make_mip)
     bool any_mip = false;             // a setup of the batch has mipmap words that are not zero: the table goes to the chip
     std::uint32_t setup_serial = 0;  // the cache serial of the setup that is the last one of `setups`; 0: none (see draw)
+    std::uint8_t setup_mip_mask = 0; // bitmask of mip levels already recorded in g_batch_reads for the current setup
     std::uint64_t key = ~0ull;
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
     bool zte = false, zwrite = false;
+    bool fb_writes_upper = false;  // true if any shape in the batch can modify bits 24..31 of its frame buffer words
     int route = 0;  // 1 when the card path draws this batch, else the painter
     std::uint32_t texflushes = 0;
     std::uint32_t shape_count = 0;  // shapes in the open batch (avoids a 64-bit modulo by 28 * kStreamStep on every shape)
@@ -2885,6 +2887,7 @@ void plan_decodes(std::uint32_t prims) {
 // drawing over does), only the rectangle of pages those textures cover is copied, row by row (`run` words of every `stride`); else the one range
 // from the first to the last word that both touch (follows upstream 883d903).
 std::uint32_t mip_top_of(const std::uint32_t *mip);
+void mip_span(const std::uint32_t *mip, const std::uint32_t *rec, std::uint32_t &lo, std::uint32_t &hi);
 Range mip_level_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t level);
 
 // `shared_depth`: the batch's frame and depth buffer share memory (flush_batch); the copy then also covers the words both can reach, which the
@@ -2914,50 +2917,63 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *setup = b.setups.data() + rec[0] * kSetupWords;
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
-        if (!(setup[0] & 2u) || (!top && reads_own_word(rec, setup))) continue;
+        std::uint32_t mip_lo = 0, mip_hi = 0;
+        if (top) mip_span(mip, rec, mip_lo, mip_hi);
+        if (!(setup[0] & 2u) || (!mip_hi && reads_own_word(rec, setup))) continue;
+        const std::uint32_t tpsm = setup[14];
+        const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
+        const bool fb_untouched = upper_byte && !b.fb_writes_upper;
+        const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
         int u0, v0, u1, v1;
-        if (top) {  // a shape that reads mip levels: the whole of every level it can reach (mip_range), never a rectangle of pages
+        if (mip_hi) {  // a shape that reads mip levels above 0: the whole of every level it can reach (mip_span), never a rectangle of pages
             u0 = v0 = 0;
             u1 = std::max(1 << (setup[15] & 0xFFu), static_cast<int>(setup[18] >> 16) + 1) - 1;
             v1 = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1) - 1;
         } else {
-            read_rect(rec, setup, u0, v0, u1, v1);
+            int taps[4];
+            if ((rec[1] & kKindMask) == 1u && sprite_rect(rec, setup, static_cast<int>(rec[2] & 0xFFFFu), static_cast<int>(rec[2] >> 16), static_cast<int>(rec[3] & 0xFFFFu), static_cast<int>(rec[3] >> 16), taps)) {
+                u0 = taps[0];
+                v0 = taps[1];
+                u1 = taps[2];
+                v1 = taps[3];
+            } else {
+                read_rect(rec, setup, u0, v0, u1, v1);
+            }
         }
         const Range rectangle = region(setup[12], setup[13], setup[14], u0, v0, u1, v1);  // the whole texture when read_rect cannot say
-        if (top) {
-            // Test each mip level's byte range individually rather than unioning disjoint levels into
-            // one convex-hull interval, which would falsely span across the frame or depth buffer.
-            bool any_hit = false;
-            for (std::uint32_t n = 0; n <= top; ++n) {
+        if (mip_hi) {
+            // Test only the mip levels this primitive's Q values can actually reach (mip_span), and test
+            // each level's byte range individually. Games with distance-based mipmap streaming (e.g. Harry
+            // Potter and the Chamber of Secrets) leave unallocated mip levels (including TBP0 = 0 for distant
+            // geometry or TBP1/2 = 0 for close geometry) at address 0, which overlaps fbp = 0 even though the
+            // shader never samples those levels.
+            for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
                 const Range lvl = n == 0 ? rectangle : mip_level_range(setup, mip, n);
-                if (b.zwrite && lvl.overlaps(z.lo, z.hi)) {
+                if (b.zwrite && !z_untouched && lvl.overlaps(z.lo, z.hi)) {
                     shared.add(std::max(lvl.lo, z.lo), std::min(lvl.hi, z.hi));
                     rect = false;
                     reads_z = true;
-                    any_hit = true;
                 }
-                if (lvl.overlaps(fb.lo, fb.hi)) {
+                if (!fb_untouched && lvl.overlaps(fb.lo, fb.hi)) {
                     shared.add(std::max(lvl.lo, fb.lo), std::min(lvl.hi, fb.hi));
                     rect = false;
-                    any_hit = true;
                 }
             }
-            (void)any_hit;
             continue;
         }
         const bool repeat = (rec[1] & kKindMask) == 1 && region_repeat(setup);
         const bool listed = repeat && g_exact.state == 1 && g_exact.reads_ok;  // the word sets know what such sprites read (exact_reads)
         const Range t = listed ? g_exact.reads : repeat ? repeat_range(rec, setup, rectangle) : rectangle;
-        if (b.zwrite && t.overlaps(z.lo, z.hi)) {
+        if (b.zwrite && !z_untouched && t.overlaps(z.lo, z.hi)) {
             shared.add(std::max(t.lo, z.lo), std::min(t.hi, z.hi));
             rect = false;
             reads_z = true;
         }
-        if (!t.overlaps(fb.lo, fb.hi)) continue;
+        if (fb_untouched || !t.overlaps(fb.lo, fb.hi)) continue;
         shared.add(std::max(t.lo, fb.lo), std::min(t.hi, fb.hi));
         std::uint32_t tpw, tph;
         page_size(setup[14], tpw, tph);
-        if (top || setup[12] != b.fbp || setup[13] != b.fbw || tpw != pw || tph != ph || repeat || u1 / static_cast<int>(pw) >= per_row) {
+        if (mip_hi || setup[12] != b.fbp || setup[13] != b.fbw || tpw != pw || tph != ph || repeat || u1 / static_cast<int>(pw) >= per_row) {
             rect = false;
             continue;
         }
@@ -4584,6 +4600,72 @@ std::uint32_t mip_top_of(const std::uint32_t *mip) {
     return mxl;
 }
 
+// The lowest and highest mip levels [lo, hi] that any pixel of `rec` can read from `mip`, matching
+// mip_pick in gs.wgsl and pick_level in raster.cpp. When LCM = 0, LOD(q) = log2(1/|q|) * (1 << L) + K
+// is monotonically decreasing in |q|, and q is linearly interpolated from the primitive's vertices.
+// Narrowing to the reachable span avoids false frame-buffer overlaps when games leave unallocated mip
+// levels (e.g. TBP0 = 0 for distant meshes or TBP1/2 = 0 for close meshes) at VRAM address 0.
+void mip_span(const std::uint32_t *mip, const std::uint32_t *rec, std::uint32_t &lo, std::uint32_t &hi) {
+    lo = 0;
+    hi = 0;
+    if (!mip || !mip[0]) return;
+    const std::uint32_t mxl = (mip[0] >> 1) & 7u, mmin = (mip[0] >> 5) & 7u;
+    if (mxl == 0 || mmin < 2) return;
+    const float lk = static_cast<float>(static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20) / 16.0f;
+    float lod_lo, lod_hi;
+    if (mip[0] & 1u) {
+        lod_lo = lod_hi = lk;
+    } else {
+        const std::uint32_t kind = rec[1] & kKindMask;
+        const int nv = kind == 0 ? 3 : kind == 3 ? 1 : 2;
+        float q_lo = 1e30f, q_hi = 0.0f;
+        bool pos = false, neg = false, all_zero = true;
+        for (int i = 0; i < nv; ++i) {
+            float q;
+            std::memcpy(&q, rec + 17 + i * 3, sizeof q);
+            if (!std::isfinite(q)) {
+                lo = 0;
+                hi = mxl;
+                return;
+            }
+            if (q != 0.0f) all_zero = false;
+            if (q > 0.0f) pos = true;
+            else if (q < 0.0f) neg = true;
+            else { pos = neg = true; }
+            const float aq = std::fabs(q);
+            if (aq < q_lo) q_lo = aq;
+            if (aq > q_hi) q_hi = aq;
+        }
+        if (all_zero) {
+            // gs.wgsl replaces q == 0 with 1.0, so log2(1/1) = 0 and LOD = K.
+            lod_lo = lod_hi = lk;
+        } else {
+            const float scale = static_cast<float>(1u << ((mip[0] >> 8) & 3u));
+            lod_lo = q_hi > 0.0f ? std::log2(1.0f / q_hi) * scale + lk : static_cast<float>(mxl) + 1.0f;
+            lod_hi = (pos && neg) || q_lo <= 0.0f ? static_cast<float>(mxl) + 1.0f : std::log2(1.0f / q_lo) * scale + lk;
+            // Small safety margin for float rounding between CPU and GPU log2/interpolation.
+            lod_lo -= 1e-3f;
+            lod_hi += 1e-3f;
+        }
+    }
+    const bool trilinear = (mmin & 1u) != 0u;
+    auto level_lo = [&](float lod) -> std::uint32_t {
+        if (!(lod > 0.0f)) return 0u;
+        if (!trilinear) return std::min(static_cast<std::uint32_t>(std::floor(lod + 0.5f)), mxl);
+        return std::min(static_cast<std::uint32_t>(std::floor(lod)), mxl);
+    };
+    auto level_hi = [&](float lod) -> std::uint32_t {
+        if (!(lod > 0.0f)) return 0u;
+        if (!trilinear) return std::min(static_cast<std::uint32_t>(std::floor(lod + 0.5f)), mxl);
+        const float whole = std::floor(lod);
+        if (whole >= static_cast<float>(mxl)) return mxl;
+        return std::min(static_cast<std::uint32_t>(whole) + (lod > whole ? 1u : 0u), mxl);
+    };
+    lo = level_lo(lod_lo);
+    hi = level_hi(lod_hi);
+    if (lo > hi) lo = hi;
+}
+
 // The shader's picture of a memory format: base address, pages per row, swizzle table, packed layout bits, pixel mask (what fmt_of in gs.wgsl used to compute per tile pass).
 void fmt_words(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t *out) {
     constexpr std::uint32_t kOff32 = 0, kOffZ32 = 2048, kOff16 = 4096, kOff16S = 8192, kOffZ16 = 12288, kOffZ16S = 16384, kOff8 = 20480, kOff4 = 28672;
@@ -5545,6 +5627,8 @@ void draw(const State &st, const Vertex *v, int count) {
         }
     }
     const Range &tex = cache.tex;
+    std::uint32_t mip_lo = 0, mip_hi = 0;
+    if ((flags & 2u) && cache.mip_top) mip_span(cache.mip, rec, mip_lo, mip_hi);
     if (flags & 2u) {
         if (!b.prims.empty()) {
             batch_ranges();
@@ -5554,19 +5638,23 @@ void draw(const State &st, const Vertex *v, int count) {
             const std::uint32_t tpsm = setup[14];
             const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
             const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
-            // The same holds for a 24-bit colour buffer: write_frame (gs.wgsl) keeps bits 24 to 31 of a PSMCT24 word. Gundam vs. Zeta Gundam
-            // keeps its font in the upper byte of its 24-bit colour buffer and reads it in thousands of small draws per menu frame (docs/gvz.md).
-            const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
+            // The same holds for a 24-bit colour buffer (PSMCT24) or a 32-bit colour buffer whose FBMSK
+            // masks out bits 24 to 31 (0xFF000000): write_frame (gs.wgsl) keeps bits 24 to 31 untouched.
+            // Gundam vs. Zeta Gundam keeps its font in PSMCT24's upper byte (docs/gvz.md), and Harry Potter
+            // and the Chamber of Secrets reads a PSMT8H alpha texture from its PSMCT32 render target while
+            // writing RGB with fbmsk 0xFF000000 in 47 strips per frame.
+            const bool fb_untouched = upper_byte && !b.fb_writes_upper;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
             const auto note = [&](Why why) {
                 if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
             };
-            if (cache.mip_top) {
-                // Check each mip level individually so disjoint levels do not falsely overlap fb/z.
-                // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
+            if (mip_hi) {
+                // Check only the mip levels this primitive's Q values can actually reach (mip_span), individually,
+                // so disjoint or unallocated mip levels (e.g. TBP0 = 0 for distant meshes) do not falsely cut batches.
+                // The rectangle and word-set tests below know only the base level: a shape that reads levels above 0 is cut off whenever any reachable level was drawn on.
                 bool mip_hit = false;
-                for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
+                for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
                     if (written(cache.mip_levels[n])) { mip_hit = true; break; }
                 }
                 if (mip_hit) {
@@ -5594,11 +5682,14 @@ void draw(const State &st, const Vertex *v, int count) {
                     const bool small = rect[2] - rect[0] < 64 && rect[3] - rect[1] < 64;
                     const bool cached = b.texflushes == g_texflushes && small && shares_frame(setup, b);
                     const bool same = shares_frame(setup, b);
-                    bool frame = !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
-                    // A sprite in the frame's own layout that the spare texel of texel_rect alone puts over an earlier shape: what it really reads (sprite_rect) decides.
-                    // Its reads come from the batch's snapshot (snapshot_batch takes read_rect, which still spares the texel), so a later shape writing them changes nothing.
+                    bool frame = !fb_untouched && !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
+                    // A sprite that the spare texel of texel_rect alone puts over an earlier shape (same layout) or an adjacent frame buffer (different layout):
+                    // what it really reads (sprite_rect) decides.
                     int taps[4] = {-1, -1, -1, -1};
-                    if (frame && same && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps) && !drawn_under(b, taps)) frame = false;
+                    if (frame && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps)) {
+                        if (same ? !drawn_under(b, taps) : !region(setup[12], setup[13], setup[14], taps[0], taps[1], taps[2], taps[3]).overlaps(b.fb_range.lo, b.fb_range.hi))
+                            frame = false;
+                    }
                     const bool zhit = b.zwrite && !z_untouched && used.overlaps(b.z_range.lo, b.z_range.hi);
                     if ((frame || zhit) && !(exact_ok && exact_join())) {
                         if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {
@@ -5631,11 +5722,14 @@ void draw(const State &st, const Vertex *v, int count) {
         b.zpsm = setup[6];
         b.zte = false;
         b.zwrite = false;
+        b.fb_writes_upper = false;
         b.route = sroute;
         b.rx1 = -2;
+        b.setup_mip_mask = 0;
     }
     b.zte = b.zte || zte;
     b.zwrite = b.zwrite || (zte && !(flags & 32u));
+    b.fb_writes_upper = b.fb_writes_upper || (b.fpsm != PSMCT24 && !(b.fpsm == PSMCT32 && (setup[4] & 0xFF000000u) == 0xFF000000u));
     const std::size_t setups = b.setups.size() / kSetupWords;
     std::uint32_t setup_index;
     bool new_setup = false;
@@ -5657,15 +5751,21 @@ void draw(const State &st, const Vertex *v, int count) {
             }
         }
         b.setup_serial = cache.serial;
+        b.setup_mip_mask = 0;
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
-    if (new_setup && (flags & 2u)) {
-        for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
-            const Range &lvl = cache.mip_levels[n];
-            if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
-                bool known = false;
-                for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
-                if (!known) g_batch_reads.push_back(lvl);
+    if (flags & 2u) {
+        const std::uint8_t want = static_cast<std::uint8_t>(((1u << (mip_hi + 1u)) - 1u) & ~((1u << mip_lo) - 1u));
+        if (new_setup || (want & ~b.setup_mip_mask)) {
+            for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
+                if (!new_setup && (b.setup_mip_mask & (1u << n))) continue;
+                b.setup_mip_mask |= static_cast<std::uint8_t>(1u << n);
+                const Range &lvl = cache.mip_levels[n];
+                if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
+                    bool known = false;
+                    for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
+                    if (!known) g_batch_reads.push_back(lvl);
+                }
             }
         }
     }

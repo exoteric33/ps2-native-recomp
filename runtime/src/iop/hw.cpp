@@ -149,6 +149,7 @@ void reset() {
     kernel::register_job(kernel::kJobDmaDone, [](const kernel::Job &j) { dma_done(j.a); });
     g_istat = g_imask = g_dicr = g_dicr2 = 0;
     g_ictrl = 1;
+    for (RecentRead &r : g_recent_reads) r = RecentRead{};
     g_regs.clear();
     std::memset(g_dma, 0, sizeof g_dma);
     std::memset(g_scratchpad, 0, sizeof g_scratchpad);
@@ -309,7 +310,29 @@ void ilink_write(std::uint32_t a, std::uint32_t v) {
     if (a == kIlinkIntr0Mask || a == kIlinkIntr1Mask || a == kIlinkIntr2Mask) ilink_check_irq();
 }
 
+RecentRead g_recent_reads[4];
+
+namespace {
+std::uint32_t read_register(std::uint32_t a, unsigned size);
+}
+
 std::uint32_t read(std::uint32_t a, unsigned size) {
+    const std::uint32_t v = read_register(a, size);
+    RecentRead *slot = g_recent_reads;
+    for (RecentRead &r : g_recent_reads) {
+        if (r.address == a && r.pc == g_cpu.pc) { slot = &r; break; }
+        if (r.at < slot->at) slot = &r;
+    }
+    if (slot->address != a || slot->pc != g_cpu.pc) *slot = RecentRead{a, g_cpu.pc};
+    slot->value = v;
+    slot->at = kernel::now();
+    ++slot->count;
+    return v;
+}
+
+namespace {
+
+std::uint32_t read_register(std::uint32_t a, unsigned size) {
     if (a >= 0x1F900000u && a < 0x1F900800u) return spu2::read(a, size);
     if (a >= 0x1F801600u && a < 0x1F801660u) return ohci_read(a);
     if (a >= 0x1F808200u && a < 0x1F808280u) return sio2::read(a);
@@ -348,6 +371,8 @@ std::uint32_t read(std::uint32_t a, unsigned size) {
     const std::uint32_t v = it == g_regs.end() ? 0 : it->second;
     report("read", a, v);
     return v;
+}
+
 }
 
 void write(std::uint32_t a, std::uint32_t v, unsigned size) {

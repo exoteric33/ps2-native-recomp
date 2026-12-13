@@ -336,6 +336,12 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2sifcmdtest PRIVATE synchronization)  # the GS queue's WaitOnAddress, which the wgpu line above adds only with wgpu
     endif()
+    add_executable(ps2gscopytest EXCLUDE_FROM_ALL tests/gs_local_copy.cpp)
+    target_include_directories(ps2gscopytest PRIVATE runtime/src)
+    target_link_libraries(ps2gscopytest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2gscopytest PRIVATE synchronization)
+    endif()
     # the four-lane VU0 macro helpers the recompiler calls against the one-lane ones, and the flag liveness that goes with
     # them (headers and the decoder only, no game needed): ninja ps2vu0inlinetest && ./ps2vu0inlinetest [rounds]
     add_executable(ps2vu0inlinetest EXCLUDE_FROM_ALL tests/vu0_inline.cpp recomp/r5900.cpp)

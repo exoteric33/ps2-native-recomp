@@ -662,6 +662,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2sifbindtest PRIVATE synchronization)
     endif()
+    # an IOP call to an EE server registered without a receive buffer is delivered, its data at EE address 0 (issue 256, no game needed): ninja ps2sifcallnobuftest
+    add_executable(ps2sifcallnobuftest EXCLUDE_FROM_ALL tests/sif_call_nobuf.cpp)
+    target_include_directories(ps2sifcallnobuftest PRIVATE runtime/src)
+    target_link_libraries(ps2sifcallnobuftest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2sifcallnobuftest PRIVATE synchronization)
+    endif()
     # ioman AddDrv and DelDrv call the driver's init and deinit and keep a table of its devices (no game needed): ninja ps2iomandrvtest
     add_executable(ps2iomandrvtest EXCLUDE_FROM_ALL tests/ioman_drivers.cpp)
     target_include_directories(ps2iomandrvtest PRIVATE runtime/src)

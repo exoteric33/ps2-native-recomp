@@ -48,6 +48,8 @@ struct CdState {
     // The running read, for sceCdGetReadPos only (not in save states: after loading one, the position of a read in flight reads as 0).
     std::uint64_t read_start = 0;
     std::uint32_t read_sectors = 0;
+    std::uint32_t read_lsn = 0;   // PS2_TRACE_CD only (not in save states either)
+    int read_thread = 0;
     // What sceCdSC (#50) keeps for its callers, with the values cdvdman starts with (ps2sdk cdvdman.c, AFL-2.0).
     std::uint32_t stream_flag = 0;
     std::int32_t sync_timeout = 15000;    // milliseconds
@@ -69,15 +71,22 @@ struct StreamState {
     bool active = false;
 } g_st;
 
-// PS2_TRACE_CD=1 prints every stream call (sceCdSt*) of the IOP.
+// PS2_TRACE_CD=1 prints every stream call (sceCdSt*) of the IOP, and every sceCdRead of an IOP module with its answer (started, or
+// refused because a read still runs, and whose), when each read ends, the blocking sceCdSync waits, sceCdGetError and sceCdCallback.
+// A game's own sound driver that reads the disc itself (Atelier Iris' EzADPCM/EzBGM, public issue 258: "over ERROR_RETRY") shows there
+// what it asked for and what it got. Polls (sceCdSync 1 and 17) are left out: a driver may poll thousands of times.
 bool trace_cd() {
     static const bool on = std::getenv("PS2_TRACE_CD") != nullptr;
     return on;
 }
 
+double trace_seconds() { return static_cast<double>(now()) / 36864000.0; }
+int trace_thread() { return current() ? current()->id : 0; }
+
 std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
 
 void finish_read() {
+    if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s read of lsn %u (%u sectors, thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_sectors, g_cd.read_thread);
     g_cd.busy = false;
     g_cd.read_sectors = 0;
     for (int id : g_cd.sync_waiters)
@@ -137,6 +146,8 @@ bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, 
     g_cd.error = 0;
     g_cd.read_start = now();
     g_cd.read_sectors = sectors;
+    g_cd.read_lsn = lsn;
+    g_cd.read_thread = trace_thread();
     disc::ready(lsn, sectors);
     schedule(now() + read_cycles(sectors), Job{kJobCdRead, lsn, sectors, buffer});
     return true;
@@ -162,10 +173,23 @@ void install_cdvd() {
     def("cdvdman", 5, "sceCdStandby", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 6, "sceCdRead", [](Cpu &c) {
         if (g_trace_hle) std::fprintf(stderr, "[cdvd] read lsn %u count %u to 0x%08X\n", arg(c, 0), arg(c, 1), arg(c, 2));
+        const bool was_busy = g_cd.busy;
+        const std::uint32_t running_lsn = g_cd.read_lsn;
+        const int running_thread = g_cd.read_thread;
         c.r[2] = start_read(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), false) ? 1u : 0u;
+        if (trace_cd()) {
+            const std::uint32_t m = arg(c, 3);  // sceCdRMode: try count, spindle control, data pattern
+            char why[96] = "started";
+            if (was_busy) std::snprintf(why, sizeof why, "refused (0): the read of lsn %u by thread %d still runs", running_lsn, running_thread);
+            std::fprintf(stderr, "[cd] %.3f s Read lsn %u count %u to 0x%08X mode %02X %02X %02X by thread %d (ra 0x%08X): %s\n", trace_seconds(), arg(c, 0),
+                         arg(c, 1), arg(c, 2), m ? read8(m) : 0u, m ? read8(m + 1) : 0u, m ? read8(m + 2) : 0u, trace_thread(), c.r[31], why);
+        }
     });
     def("cdvdman", 7, "sceCdSeek", [](Cpu &c) { c.r[2] = 1; });
-    def("cdvdman", 8, "sceCdGetError", [](Cpu &c) { c.r[2] = g_cd.error; });
+    def("cdvdman", 8, "sceCdGetError", [](Cpu &c) {
+        c.r[2] = g_cd.error;
+        if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s GetError -> %u (thread %d, ra 0x%08X)\n", trace_seconds(), g_cd.error, trace_thread(), c.r[31]);
+    });
     def("cdvdman", 10, "sceCdSearchFile", [](Cpu &c) {
         const std::string name = ram_string(arg(c, 1), 256);
         const auto entry = disc::find(name);
@@ -181,6 +205,7 @@ void install_cdvd() {
         if (arg(c, 0) == 1 || arg(c, 0) == 17) { c.r[2] = g_cd.busy ? 1u : 0u; return; }
         c.r[2] = 0;
         if (!g_cd.busy || !current()) return;
+        if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s Sync mode %u: thread %d waits for the read of lsn %u\n", trace_seconds(), arg(c, 0), trace_thread(), g_cd.read_lsn);
         g_cd.sync_waiters.push_back(current()->id);
         block(c, kWaitHle, 0);
     });
@@ -270,7 +295,11 @@ void install_cdvd() {
         c.r[2] = 1;
     });
     def("cdvdman", 28, "sceCdStatus", [](Cpu &c) { c.r[2] = cd_status(); });
-    def("cdvdman", 37, "sceCdCallback", [](Cpu &c) { c.r[2] = g_cd.callback; g_cd.callback = arg(c, 0); });
+    def("cdvdman", 37, "sceCdCallback", [](Cpu &c) {
+        if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s Callback 0x%08X (was 0x%08X), thread %d\n", trace_seconds(), arg(c, 0), g_cd.callback, trace_thread());
+        c.r[2] = g_cd.callback;
+        g_cd.callback = arg(c, 0);
+    });
     def("cdvdman", 38, "sceCdPause", [](Cpu &c) { c.r[2] = 1; });
     def("cdvdman", 39, "sceCdBreak", [](Cpu &c) { c.r[2] = 1; });
     // The stream functions, numbered in the alphabetical order of the library's export table (Init, Read, Seek, Start, Stat, Stop).

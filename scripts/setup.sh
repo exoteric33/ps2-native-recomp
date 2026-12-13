@@ -164,6 +164,6 @@ case "$(uname -s)" in MINGW*|MSYS*)
   fi;;
 esac
 
-cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" > /dev/null
+cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_REQUIRE_SDL2=ON "${cxx_flags[@]}" > /dev/null
 ninja -C "$ROOT/build/tools" eerecomp vurecomp
 echo "== ready"

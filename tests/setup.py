@@ -229,6 +229,21 @@ esac
                 (self.bin / manager).unlink()
                 self.command('sdl2-config', 'exit 0\n')
 
+    def test_port_runs_setup_for_missing_sdl_with_prebuilt_tools(self):
+        shutil.copy(ROOT / 'scripts/port.sh', self.root / 'scripts/port.sh')
+        self.script(self.root / 'scripts/setup.sh', 'echo "setup $*" >> "$LOG"\nexit 77\n')
+        tools = self.root / 'build/tools'
+        tools.mkdir(parents=True)
+        for name in ('eerecomp', 'vurecomp'):
+            self.script(tools / name, 'exit 0\n')
+        (self.bin / 'sdl2-config').unlink()
+        (self.root / 'disc.iso').touch()
+        result = subprocess.run(['/bin/bash', str(self.root / 'scripts/port.sh'), 'game',
+                                 str(self.root / 'disc.iso'), '--native-only'],
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertIn('setup --native-only', self.log())
+
     def test_windows_fetches_portable_toolchain_when_missing(self):
         (self.bin / 'ninja').unlink()
         self.command('cygpath', 'echo "$2"\n')

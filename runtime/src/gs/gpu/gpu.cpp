@@ -4722,6 +4722,7 @@ bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uin
     float u0, v0, u1, v1;
     if (!texel_extent(setup, v, count, prim, fst, u0, v0, u1, v1)) return false;
     const auto axis = [](std::uint32_t mode, float lo, float hi, int size, std::uint32_t clamp, int &a, int &b) {
+        if (!(lo >= -1e8f && hi <= 1e8f)) return false;
         a = static_cast<int>(std::floor(lo)) - 1;
         b = static_cast<int>(std::ceil(hi)) + 1;
         switch (mode) {
@@ -4750,6 +4751,43 @@ bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uin
     rect[1] = std::max(va, 0);
     rect[2] = std::max(ub, 0);
     rect[3] = std::max(vb, 0);
+    return true;
+}
+
+// Whether a triangle record is a 1:1 half-texel-centred flat-depth axis-aligned right-triangle copy
+// (flat && upright && level with non-zero area, matching rect_tri(), u = x + ou + 0.5, v = y + ov + 0.5 for integer
+// offsets ou, ov) with constant positive bounded Q (for STQ) and bounded texel coordinates.
+// Requiring constant Z matches gs.wgsl's `rect` pixel-centre coverage rule (avoiding left/top atlas bleed on sloped-Z
+// fractional quads), and axis-aligned right-triangle geometry avoids float32 determinant cancellation in narrow slivers.
+bool is_centred_1to1_rect_tri(const std::uint32_t *rec, const std::uint32_t *setup, bool fst) {
+    const auto rf = [&](int i) {
+        float val;
+        std::memcpy(&val, rec + i, 4);
+        return val;
+    };
+    if (rf(25) != 0.0f || rf(26) != 0.0f) return false;
+    const float x0 = rf(4), y0 = rf(5), x1 = rf(6), y1 = rf(7), x2 = rf(8), y2 = rf(9);
+    const bool flat = y0 == y1 || y1 == y2 || y2 == y0;
+    const bool upright = x0 == x1 || x1 == x2 || x2 == x0;
+    if (!flat || !upright) return false;
+    if ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) == 0.0f) return false;
+    const float q0 = rf(17);
+    if (!fst && (!(q0 >= 1e-30f && q0 <= 1e30f) || rf(20) != q0 || rf(23) != q0)) return false;
+    const float sx = fst ? (1.0f / 16.0f) : (static_cast<float>(1u << (setup[15] & 0xFFu)) / q0);
+    const float sy = fst ? (1.0f / 16.0f) : (static_cast<float>(1u << (setup[15] >> 8)) / q0);
+    float du0 = 0.0f, dv0 = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float u = rf(15 + i * 3) * sx;
+        const float v = rf(16 + i * 3) * sy;
+        if (!std::isfinite(u) || !std::isfinite(v) || std::fabs(u) > 8192.0f || std::fabs(v) > 8192.0f) return false;
+        const float du = u - rf(4 + i * 2);
+        const float dv = v - rf(5 + i * 2);
+        if (i == 0) {
+            du0 = std::round(du - 0.5f) + 0.5f;
+            dv0 = std::round(dv - 0.5f) + 0.5f;
+        }
+        if (std::fabs(du - du0) > 1e-3f || std::fabs(dv - dv0) > 1e-3f) return false;
+    }
     return true;
 }
 
@@ -5679,6 +5717,27 @@ void draw(const State &st, const Vertex *v, int count) {
             if (rendered(pages(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3])) ||
                 (!b.prims.empty() && used.overlaps(b.fb_range.lo, b.fb_range.hi)))
                 rec[1] |= kUpscaledSource;
+        }
+    }
+    // Upscaled, a 1:1 half-texel-centred nearest rectangular copy triangle (u = x + ou + 0.5, v = y + ov + 0.5) evaluates at
+    // sub-pixel positions px = x + sub/SCALE, so sub-samples with sub/SCALE >= 0.5 cross into texel (x + ou + 1).
+    // Shifting its vertex coordinates by (0.5/SCALE - 0.5) (the same pixel-centre offset sprites use in gs.wgsl) places every
+    // sub-sample at (x + ou) + (sub + 0.5)/SCALE, so floor() lands on texel (x + ou) across scales, edge rules, render targets,
+    // CPU-uploaded textures, indexed formats, and both the compute and hardware shaders without depending on batch cuts.
+    if (g_scale > 1 && (rec[1] & kKindMask) == 0 && (flags & 2u) && !(flags & 16384u) && cache.mip[0] == 0 &&
+        is_centred_1to1_rect_tri(rec, setup, fst)) {
+        const auto rf = [&](int i) {
+            float val;
+            std::memcpy(&val, rec + i, 4);
+            return val;
+        };
+        const float delta = 0.5f / static_cast<float>(g_scale) - 0.5f;
+        const float q = fst ? 1.0f : rf(17);
+        const float du_rec = fst ? (delta * 16.0f) : (delta * q / static_cast<float>(1u << (setup[15] & 0xFFu)));
+        const float dv_rec = fst ? (delta * 16.0f) : (delta * q / static_cast<float>(1u << (setup[15] >> 8)));
+        for (int i = 0; i < 3; ++i) {
+            rec[15 + i * 3] = f2u(rf(15 + i * 3) + du_rec);
+            rec[16 + i * 3] = f2u(rf(16 + i * 3) + dv_rec);
         }
     }
     rec[0] = setup_index;

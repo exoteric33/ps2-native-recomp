@@ -458,7 +458,7 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu) {
         const std::uint64_t t = now();
         const std::uint64_t start = std::max(g_path3_busy_until, t);
-        g_path3_busy_until = std::max(start + 2ull * qwc, t + kPath3MinBusyCycles);
+        g_path3_busy_until = std::max(start + std::uint64_t{2} * qwc, t + kPath3MinBusyCycles);
     }
     Held &h = g_held;
     if (path & kTripFlag) [[unlikely]] {  // a depth trip's ticket (out() above, or VIF1 DIRECT data: transfer_ticket), here on the vector thread

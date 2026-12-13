@@ -146,11 +146,27 @@ else
   esac
 fi
 "${py[@]}" -I "$here/disc.py" extract "$iso" "$game/disc" SYSTEM.CNF > /dev/null
+# PlayStation 1 discs are ISO 9660 too and get this far. Their SYSTEM.CNF says BOOT = cdrom:\SLUS_007.32;1 (no 2), and the
+# oldest ones have no SYSTEM.CNF and boot PSX.EXE. Say so plainly (the app shows this line to the player): a player who built
+# Gran Turismo 2 only saw "SYSTEM.CNF names no BOOT2 program".
+ps1_disc="This is a PlayStation 1 disc. Only PlayStation 2 games can be built."
+if [ ! -f "$game/disc/SYSTEM.CNF" ]; then
+  if "${py[@]}" -I "$here/disc.py" list "$iso" | awk 'toupper($4) ~ /^PSX\.EXE(;1)?$/ { found = 1 } END { exit !found }'; then
+    echo "$ps1_disc" >&2; exit 1
+  fi
+  echo "the disc has no SYSTEM.CNF, so it is not a PlayStation 2 game disc (or the image is damaged)" >&2; exit 1
+fi
 boot=$(tr '\r' '\n' < "$game/disc/SYSTEM.CNF" | awk -f "$here/boot2.awk")  # the same reading as pnach.py (tabs, any case, BOM)
 program=${boot#*:}      # without "cdrom0:"
 program=${program#"${program%%[!\\/]*}"}  # without leading \ or /
 program=${program%;*}   # without ";1"
-[ -n "$program" ] || { echo "SYSTEM.CNF names no BOOT2 program" >&2; exit 1; }
+if [ -z "$program" ]; then
+  # a BOOT line (any case, spaces or tabs, a BOM) and no usable BOOT2 line: a PS1 disc
+  if tr '\r' '\n' < "$game/disc/SYSTEM.CNF" | awk '{ sub(/^(\357\273\277)?[ \t]*/, ""); if (tolower($0) ~ /^boot[ \t]*=/) found = 1 } END { exit !found }'; then
+    echo "$ps1_disc" >&2; exit 1
+  fi
+  echo "SYSTEM.CNF names no BOOT2 program" >&2; exit 1
+fi
 # A real BOOT2 line is "cdrom0:\SLUS_212.00;1": the program is a file in the disc's top folder. Its name is used below as a
 # pattern for disc.py extract and as a file name, so a damaged or made-up SYSTEM.CNF must not bring wildcards or folders in.
 case "$program" in

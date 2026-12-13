@@ -321,7 +321,25 @@ bool is_file(const fs::path &p) {
     return fs::is_regular_file(p, error);
 }
 
-fs::path find_compiler() {
+namespace {
+
+// The app's own compiler, found from where the runner lies: the app puts a game's runner in <app>/build/native-<name>/ and
+// llvm-mingw in <app>/tools/portable/llvm-mingw/ (scripts/portable.ps1). Looked for in up to four folders above the runner, so an
+// app folder carried to another PC or drive letter still finds its compiler when the path baked in at build time is gone.
+fs::path portable_compiler(const fs::path &exe) {
+    fs::path dir = exe;
+    for (int up = 0; up < 4 && !dir.empty(); ++up) {
+        dir = dir.parent_path();
+        fs::path p = dir / "tools" / "portable" / "llvm-mingw" / "bin" / "clang++";
+#ifdef _WIN32
+        p += ".exe";
+#endif
+        if (is_file(p)) return p.lexically_normal();
+    }
+    return {};
+}
+
+fs::path search_compiler(std::string &why) {
     const auto usable = [](const std::string &name) -> fs::path {
         if (name.empty()) return {};
         fs::path p = ps2::os::path(name);
@@ -334,7 +352,7 @@ fs::path find_compiler() {
         }
         return on_path(name);
     };
-    if (const fs::path p = usable(ps2::os::env("PS2_VU_CXX")); !p.empty()) return p;
+    if (const fs::path p = usable(ps2::os::env("PS2_VU_CXX")); !p.empty()) return why = "PS2_VU_CXX", p;
     const fs::path exe = exe_directory();
     if (!exe.empty()) {
         for (const char *relative : {"compiler/bin/clang++", "compiler/bin/c++", "compiler/clang++", "../compiler/bin/clang++", "../compiler/bin/c++"}) {
@@ -342,14 +360,33 @@ fs::path find_compiler() {
 #ifdef _WIN32
             p += ".exe";
 #endif
-            if (is_file(p)) return p.lexically_normal();
+            if (is_file(p)) return why = "the compiler folder next to the runner", p.lexically_normal();
         }
     }
-    if (const fs::path p = usable(PS2_LIVE_DEFAULT_CXX); !p.empty()) return p;
-    if (const fs::path p = usable(ps2::os::env("CXX")); !p.empty()) return p;
+    const std::string baked = PS2_LIVE_DEFAULT_CXX;
+    if (const fs::path p = usable(baked); !p.empty()) return why = "the compiler the runner was built with", p;
+    const std::string gone = baked.empty() ? "" : " (the one it was built with, " + baked + ", is not there: was the folder moved?)";
+    if (!exe.empty())
+        if (const fs::path p = portable_compiler(exe); !p.empty()) return why = "the app's own compiler next to the build" + gone, p;
+    if (const fs::path p = usable(ps2::os::env("CXX")); !p.empty()) return why = "CXX" + gone, p;
     for (const char *name : {"clang++", "g++", "c++"})
-        if (const fs::path p = on_path(name); !p.empty()) return p;
+        if (const fs::path p = on_path(name); !p.empty()) return why = "the PATH" + gone, p;
+    why = "nothing found" + gone;
     return {};
+}
+
+}  // namespace
+
+fs::path find_compiler() {
+    // Searched once (the vector programs and the code translation both ask) and said once, so a log shows which compiler was used and why.
+    static const fs::path found = [] {
+        std::string why;
+        fs::path p = search_compiler(why);
+        if (p.empty()) std::fprintf(stderr, "[live] no C++ compiler: %s\n", why.c_str());
+        else std::fprintf(stderr, "[live] C++ compiler %s, from %s\n", ps2::os::utf8(p).c_str(), why.c_str());
+        return p;
+    }();
+    return found;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- libraries

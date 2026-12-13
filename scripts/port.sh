@@ -83,9 +83,41 @@ native="$ROOT/build/native-$name"
 tools="$ROOT/build/tools"
 export EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
 [ -e "$source_path" ] || [ -e "$game/disc.iso" ] || { echo "$source_path: no such file" >&2; exit 1; }
+
+# A build folder made in another place (the app folder copied to another PC or drive letter) holds that place's absolute paths:
+# CMake refuses its CMakeCache.txt ("directory H:/... is different than D:/...") and ninja re-runs a cmake.exe that is not there
+# ("CreateProcess failed"). Such a folder forgets its configuration here, so it is configured again for this place; its object
+# files stay, and ccache keeps the rebuild cheap where it has seen them.
+forget_moved_builds() {
+  local line file key value dir why
+  local -A moved=()
+  compgen -G "$ROOT/build/*/CMakeCache.txt" > /dev/null || return 0
+  # one grep over all caches (a sed per folder took half a minute for 150 folders on Windows)
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    file=${line%%:CMAKE_*}; line=${line#"$file":}
+    key=${line%%=*}; value=${line#*=}
+    dir=${file%/*}
+    [ -z "${moved[$dir]:-}" ] || continue
+    why=
+    case "$key" in
+      # the same folder by file identity, so C:/dir and c:\dir or a symlinked path count as the same place
+      CMAKE_CACHEFILE_DIR:*) [ -z "$value" ] || [ "$value" -ef "$dir" ] || why="it was made in $value" ;;
+      CMAKE_COMMAND:*) [ -z "$value" ] || [ -f "$value" ] || why="its cmake $value is not there" ;;
+      CMAKE_CXX_COMPILER:*) [ -z "$value" ] || [ "${value#*/}" = "$value" ] || [ -f "$value" ] || why="its compiler $value is not there" ;;
+    esac
+    if [ -n "$why" ]; then moved[$dir]=$why; fi
+  done < <(grep -H -E '^(CMAKE_CACHEFILE_DIR:INTERNAL|CMAKE_COMMAND:INTERNAL|CMAKE_CXX_COMPILER:[A-Z]+)=' "$ROOT"/build/*/CMakeCache.txt || true)
+  for dir in "${!moved[@]}"; do
+    echo "build/${dir##*/}: ${moved[$dir]}, so it is configured again here"
+    rm -rf "$dir/CMakeFiles" "$dir/CMakeCache.txt" "$dir/build.ninja" "$dir/cmake_install.cmake" "$dir/.port-config"
+  done
+}
+forget_moved_builds
+
 setup=()
 [ "$web" = 1 ] || setup=(--native-only)
-if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp" ] || [ ! -x "$tools/vurecomp" ]; then "$here/setup.sh" "${setup[@]}"; fi
+if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp" ] || [ ! -x "$tools/vurecomp" ] || [ ! -f "$tools/build.ninja" ]; then "$here/setup.sh" "${setup[@]}"; fi
 # An update can bring a newer translator (the app replaces recomp/ but keeps build/): ninja compiles the tools again when their
 # sources changed, about a second when nothing did. Without this, games built after an update would still use the old translator.
 if [ -f "$tools/build.ninja" ]; then

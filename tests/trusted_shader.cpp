@@ -15,6 +15,9 @@ int main() {
     check(trusted_shader(0x8086, false, ""), false, "Intel on Linux defaults off");
     check(trusted_shader(0x10de, true, ""), true, "NVIDIA on Windows defaults on");
     check(trusted_shader(0x10de, false, ""), false, "NVIDIA on Linux defaults off");
+    check(trusted_shader(0x10de, true, "", nullptr, false), false, "NVIDIA on Windows with Vulkan defaults off");
+    check(trusted_shader(0x10de, true, "1", nullptr, false), true, "1 turns NVIDIA on Windows with Vulkan on");
+    check(trusted_shader(0x8086, true, "", nullptr, false), true, "Intel on Windows with Vulkan stays on");
     check(trusted_shader(0x1002, true, ""), false, "AMD on Windows defaults off");
     check(trusted_shader(0, true, ""), false, "unknown vendor defaults off");
     check(trusted_shader(0x8086, true, "0"), false, "0 turns Intel on Windows off");

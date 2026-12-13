@@ -39,10 +39,10 @@ fi
 shared_runtime
 
 echo "== one-file runner for $name"
-config="static ${cxx_flags[*]} ${runtime_lib:-own runtime}"
+config="static sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
 if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" != "$config" ]; then
   mkdir -p "$pack"
-  cmake -S "$ROOT" -B "$pack" -G Ninja -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_WIN_STATIC=ON > /dev/null
+  cmake -S "$ROOT" -B "$pack" -G Ninja -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_WIN_STATIC=ON -DPS2_REQUIRE_SDL2=ON > /dev/null
   echo "$config" > "$pack/.pack-config"
 fi
 ps2_ninja "$pack" ps2run || exit 1

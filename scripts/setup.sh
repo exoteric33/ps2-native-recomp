@@ -14,6 +14,206 @@ EMSDK_VERSION="6.0.11"
 web=1
 [ "${1:-}" = "--native-only" ] && web=0
 
+check_sdl2() (
+  cxx_tools=1
+  cxx_reprobe=1
+  . "$ROOT/scripts/cxx.sh" > /dev/null 2>&1 || exit 1
+  sdl_cflags=$(sdl2-config --cflags) || exit 1
+  sdl_libs=$(sdl2-config --libs) || exit 1
+  [ -n "$sdl_libs" ] || exit 1
+  sdl_probe=$(mktemp -d)
+  trap 'rm -rf "$sdl_probe"' EXIT
+  # shellcheck disable=SC2086
+  printf '#include <SDL.h>\nint main() { SDL_Init(0); SDL_Quit(); }\n' |
+    "$cxx_bin" -std=c++20 ${cxx_stdlib:-} $sdl_cflags -x c++ - -x none -o "$sdl_probe/test" $sdl_libs > /dev/null 2>&1
+)
+
+check_sdl2_x11() (
+  sdl_cflags=$(sdl2-config --cflags) || exit 1
+  # shellcheck disable=SC2086
+  printf '#include <SDL.h>\n#ifdef SDL_VIDEO_DRIVER_X11\n#include <X11/Xlib.h>\n#endif\n' |
+    "$cxx_bin" -std=c++20 ${cxx_stdlib:-} $sdl_cflags -x c++ -fsyntax-only - > /dev/null 2>&1
+)
+
+case "$(uname -s)" in
+  Linux|Darwin)
+    if [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; then
+      brew_llvm="$(brew --prefix llvm)/bin"
+      [ ! -x "$brew_llvm/clang++" ] || PATH="$PATH:$brew_llvm"
+      export PATH
+    fi
+    missing=()
+    command -v git > /dev/null || missing+=(git)
+    command -v curl > /dev/null || missing+=(curl)
+    command -v python3 > /dev/null || missing+=(python)
+    command -v cmake > /dev/null || missing+=(cmake)
+    command -v ninja > /dev/null || missing+=(ninja)
+    command -v unzip > /dev/null || missing+=(unzip)
+    repair_sdl=0
+    sdl_deferred=0
+    command -v sdl2-config > /dev/null || missing+=(sdl2)
+    if ! cxx_check=$(cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh" 2>&1); then
+      [ -z "$cxx_check" ] || printf '%s\n' "$cxx_check" >&2
+      missing+=(clang)
+      command -v sdl2-config > /dev/null && sdl_deferred=1
+    elif command -v sdl2-config > /dev/null && ! check_sdl2; then
+      echo "SDL2 development files are unusable; installing the SDL2 package" >&2
+      missing+=(sdl2)
+      repair_sdl=1
+    fi
+
+    if [ ${#missing[@]} -gt 0 ]; then
+      packages=()
+      if command -v apt-get > /dev/null; then
+        manager=apt
+        for item in "${missing[@]}"; do
+          case "$item" in
+            python) packages+=(python3) ;;
+            ninja) packages+=(ninja-build) ;;
+            sdl2) packages+=(libsdl2-dev) ;;
+            clang) ;;
+            *) packages+=("$item") ;;
+          esac
+        done
+        install_cmd=(apt-get)
+        if [ "$(id -u)" -ne 0 ]; then
+          command -v sudo > /dev/null || { echo "Install the missing requirements: ${missing[*]} (sudo is not available)" >&2; exit 1; }
+          install_cmd=(sudo apt-get)
+        fi
+        "${install_cmd[@]}" update
+        if [[ " ${missing[*]} " == *" clang "* ]]; then
+          clang_packages=()
+          for version in 24 23 22 21 20 19 18 17; do
+            if apt-cache show "clang-$version" > /dev/null 2>&1 &&
+               apt-cache show "libc++-$version-dev" > /dev/null 2>&1 &&
+               apt-cache show "libc++abi-$version-dev" > /dev/null 2>&1; then
+              clang_packages=("clang-$version" "libc++-$version-dev" "libc++abi-$version-dev")
+              break
+            fi
+          done
+          if [ ${#clang_packages[@]} -eq 0 ]; then
+            clang_packages=(clang libc++-dev libc++abi-dev)
+          fi
+          packages+=("${clang_packages[@]}")
+        fi
+        echo "== installing build requirements: ${packages[*]}"
+        "${install_cmd[@]}" install -y "${packages[@]}"
+        [ "$repair_sdl" = 0 ] || "${install_cmd[@]}" install -y --reinstall libsdl2-dev
+      elif command -v pacman > /dev/null || command -v dnf > /dev/null || { [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; }; then
+        if command -v pacman > /dev/null; then manager=pacman
+        elif command -v dnf > /dev/null; then manager=dnf
+        else manager=brew; fi
+        for item in "${missing[@]}"; do
+          case "$manager:$item" in
+            pacman:python) packages+=(python) ;;
+            dnf:python) packages+=(python3) ;;
+            pacman:sdl2) packages+=(sdl2) ;;
+            pacman:clang) packages+=(clang libc++ libc++abi) ;;
+            dnf:sdl2) packages+=(SDL2-devel) ;;
+            dnf:clang) packages+=(clang libcxx-devel libcxxabi-devel) ;;
+            brew:python) packages+=(python) ;;
+            brew:clang) packages+=(llvm) ;;
+            *) packages+=("$item") ;;
+          esac
+        done
+        echo "== installing build requirements: ${packages[*]}"
+        if [ "$manager" = brew ]; then
+          brew install "${packages[@]}"
+          [ "$repair_sdl" = 0 ] || brew reinstall sdl2
+          PATH="$PATH:$(brew --prefix llvm)/bin"; export PATH
+        else
+          install_cmd=("$manager")
+          if [ "$(id -u)" -ne 0 ]; then
+            command -v sudo > /dev/null || { echo "Install the missing requirements: ${packages[*]} (sudo is not available)" >&2; exit 1; }
+            install_cmd=(sudo "$manager")
+          fi
+          if [ "$manager" = pacman ]; then
+            if [ "$repair_sdl" = 1 ]; then "${install_cmd[@]}" -S "${packages[@]}"
+            else "${install_cmd[@]}" -S --needed "${packages[@]}"; fi
+          else
+            "${install_cmd[@]}" install -y "${packages[@]}"
+            [ "$repair_sdl" = 0 ] || "${install_cmd[@]}" reinstall -y SDL2-devel
+          fi
+        fi
+      else
+        echo "Install the missing build requirements and run setup again: ${missing[*]}" >&2
+        exit 1
+      fi
+    fi ;;
+  MINGW*|MSYS*)
+    portable="$(cygpath -u "$ROOT/tools/portable")"
+    if [ -f "$portable/llvm-mingw/bin/clang++.exe" ]; then
+      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+      export PATH
+    fi
+    if ! command -v cmake > /dev/null || ! command -v ninja > /dev/null ||
+       ! command -v git > /dev/null || ! command -v curl > /dev/null ||
+       ! { python -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 ||
+           py -3 -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1; } ||
+       ! (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1; then
+      echo "== downloading the portable Windows build tools"
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/portable.ps1")"
+      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+      export PATH
+      echo "== for future commands, use tools/portable/shell.cmd to put the build tools on PATH"
+    fi ;;
+esac
+
+cxx_tools=1
+cxx_reprobe=1
+. "$ROOT/scripts/cxx.sh"
+unset cxx_reprobe
+
+case "$(uname -s)" in
+  Linux|Darwin)
+    if [ "$sdl_deferred" = 1 ] && ! check_sdl2; then
+      echo "SDL2 development files are unusable; reinstalling the SDL2 package" >&2
+      case "$manager" in
+        apt) "${install_cmd[@]}" install -y --reinstall libsdl2-dev ;;
+        pacman) "${install_cmd[@]}" -S sdl2 ;;
+        dnf) "${install_cmd[@]}" reinstall -y SDL2-devel ;;
+        brew) brew reinstall sdl2 ;;
+      esac
+    fi
+    if ! command -v sdl2-config > /dev/null || ! check_sdl2; then
+      echo "SDL2 is still unusable after setup: check the SDL2 package, headers and libraries, then run setup again." >&2
+      exit 1
+    fi ;;
+esac
+
+if [ "$(uname -s)" = Linux ] && ! check_sdl2_x11; then
+  echo "== installing X11 development headers needed by SDL2"
+  if command -v apt-get > /dev/null; then
+    install_cmd=(apt-get)
+    package=libx11-dev
+  elif command -v pacman > /dev/null; then
+    install_cmd=(pacman)
+    package=libx11
+  elif command -v dnf > /dev/null; then
+    install_cmd=(dnf)
+    package=libX11-devel
+  else
+    echo "Install the X11 development headers and run setup again." >&2
+    exit 1
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    command -v sudo > /dev/null || { echo "Install $package (sudo is not available)." >&2; exit 1; }
+    install_cmd=(sudo "${install_cmd[@]}")
+  fi
+  case "$package" in
+    libx11-dev) "${install_cmd[@]}" update; "${install_cmd[@]}" install -y --reinstall "$package" ;;
+    libx11) "${install_cmd[@]}" -S "$package" ;;
+    libX11-devel) "${install_cmd[@]}" install -y "$package" ;;
+  esac
+  if [ "$package" = libX11-devel ] && ! check_sdl2_x11; then
+    "${install_cmd[@]}" reinstall -y "$package"
+  fi
+  if ! check_sdl2_x11; then
+    echo "SDL2's X11 headers are still unusable; check the $package installation and run setup again." >&2
+    exit 1
+  fi
+fi
+
 # emsdk looks for python3, which on Windows is the Microsoft Store stub; hand it a Python that runs.
 if [ -z "${EMSDK_PYTHON:-}" ]; then
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
@@ -50,8 +250,6 @@ case "$(uname -s)" in MINGW*|MSYS*)
   fi;;
 esac
 
-cxx_tools=1  # the tools get no AVX2 flags
-. "$ROOT/scripts/cxx.sh"
-cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" > /dev/null
+cmake -S "$ROOT" -B "$ROOT/build/tools" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_REQUIRE_SDL2=ON "${cxx_flags[@]}" > /dev/null
 ninja -C "$ROOT/build/tools" eerecomp vurecomp
 echo "== ready"

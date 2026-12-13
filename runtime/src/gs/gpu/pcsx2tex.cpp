@@ -4,6 +4,7 @@
 #include "../gs.hpp"
 #include "ps2/os.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -123,7 +124,7 @@ std::string hex32(std::uint32_t value)
     return text;
 }
 
-// Decode one 4x4 block of BC3 (DXT5): eight bytes of alpha and four bytes of colour.
+// Decode one 4x4 block of BC3 (DXT5): eight bytes of alpha and eight of colour (two RGB565 endpoints, then the 2-bit indices).
 void decode_bc3_block(const std::uint8_t *block, std::uint8_t *out)  // out: the 4 by 4 texels of the block, 4 bytes each
 {
     std::uint8_t alpha[8];
@@ -165,6 +166,7 @@ void decode_bc3_block(const std::uint8_t *block, std::uint8_t *out)  // out: the
         dst[0] = palette[color_index][0];
         dst[1] = palette[color_index][1];
         dst[2] = palette[color_index][2];
+        // PS2 alpha: the GS treats 128 as opaque, so the file's 0..255 folds to 0..128
         dst[3] = static_cast<std::uint8_t>((std::uint32_t(alpha[alpha_index]) * 128u + 127u) / 255u);
     }
 }
@@ -312,23 +314,25 @@ const std::string *Pack::find(const Name &name) const
     return it == files_.end() ? nullptr : &it->second;
 }
 
-bool decode_dds_rgba(const std::string &path, std::uint32_t &out_w, std::uint32_t &out_h,
+bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint32_t &out_w, std::uint32_t &out_h,
                      std::vector<std::uint32_t> &out_words)
 {
     std::ifstream file(os::path(path), std::ios::binary | std::ios::ate);
     if (!file) return false;
     const auto size = file.tellg();
     if (size < 128 || size > 256 * 1024 * 1024) return false;
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
+    // The 128-byte header is read and settled first: the picture's size against the budget is known before
+    // anything but the header is read, and a file that is not a DDS is not read to the end.
+    std::vector<std::uint8_t> header(128);
     file.seekg(0);
-    if (!file.read(reinterpret_cast<char *>(data.data()), size)) return false;
-    if (std::memcmp(data.data(), "DDS ", 4) != 0) return false;
-    const std::uint32_t height = read_le32(data.data() + 12);
-    const std::uint32_t width = read_le32(data.data() + 16);
+    if (!file.read(reinterpret_cast<char *>(header.data()), 128)) return false;
+    if (std::memcmp(header.data(), "DDS ", 4) != 0) return false;
+    const std::uint32_t height = read_le32(header.data() + 12);
+    const std::uint32_t width = read_le32(header.data() + 16);
     if (!width || !height || width > 8192 || height > 8192) return false;
-    const std::uint32_t format_flags = read_le32(data.data() + 80);
-    const char *fourcc = reinterpret_cast<const char *>(data.data() + 84);
-    const std::uint8_t *pixels = data.data() + 128;
+    if (static_cast<std::uint64_t>(width) * height > max_words) return false;  // refused before any body is read
+    const std::uint32_t format_flags = read_le32(header.data() + 80);
+    const char *fourcc = reinterpret_cast<const char *>(header.data() + 84);
     std::size_t pixel_bytes = 0, blocks = 0;
     bool bc3 = false;
     if (format_flags & 0x4u) {
@@ -336,15 +340,15 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t &out_w, std::uint32_
         if (std::memcmp(fourcc, "DXT5", 4) != 0) return false;
         bc3 = true;
         blocks = (static_cast<std::size_t>(width) + 3) / 4 * ((height + 3) / 4);
-    } else if ((format_flags & 0x40u) && read_le32(data.data() + 88) == 32u) {
+    } else if ((format_flags & 0x40u) && read_le32(header.data() + 88) == 32u) {
         pixel_bytes = static_cast<std::size_t>(width) * height * 4u;
     } else {
         return false;
     }
     // The masks of the channels of an uncompressed pixel: each one contiguous run of bits, read once. A
     // fourcc file does not use them, and encoders leave arbitrary garbage there.
-    const std::uint32_t masks[4] = {bc3 ? 0u : read_le32(data.data() + 92), bc3 ? 0u : read_le32(data.data() + 96),
-                                    bc3 ? 0u : read_le32(data.data() + 100), bc3 ? 0u : read_le32(data.data() + 104)};
+    const std::uint32_t masks[4] = {bc3 ? 0u : read_le32(header.data() + 92), bc3 ? 0u : read_le32(header.data() + 96),
+                                    bc3 ? 0u : read_le32(header.data() + 100), bc3 ? 0u : read_le32(header.data() + 104)};
     struct Channel { std::uint32_t shift = 0, width = 0; };
     Channel channels[4];
     for (int i = 0; i < 4; ++i) {
@@ -365,17 +369,21 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t &out_w, std::uint32_
         return (value * 255u) / ((1u << ch.width) - 1u);
     };
     const std::size_t needed = bc3 ? 128u + blocks * 16u : pixel_bytes + 128u;
-    if (needed > data.size()) return false;
+    if (needed > static_cast<std::size_t>(size)) return false;
+    std::vector<std::uint8_t> data(needed);  // only the header and the picture are read; a file may carry anything after them
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char *>(data.data()), needed)) return false;
+    const std::uint8_t *pixels = data.data() + 128;
 
     out_w = width;
     out_h = height;
     out_words.assign(static_cast<std::size_t>(width) * height, 0);
     if (bc3) {
-        std::vector<std::uint8_t> block(64);
+        std::uint8_t block[64];
         for (std::uint32_t by = 0; by < (height + 3) / 4; ++by) {
             for (std::uint32_t bx = 0; bx < (width + 3) / 4; ++bx) {
                 const std::size_t index = (static_cast<std::size_t>(by) * ((width + 3) / 4) + bx) * 16u;
-                decode_bc3_block(data.data() + 128 + index, block.data());
+                decode_bc3_block(data.data() + 128 + index, block);
                 for (std::uint32_t y = 0; y < 4 && by * 4 + y < height; ++y) {
                     for (std::uint32_t x = 0; x < 4 && bx * 4 + x < width; ++x) {
                         const std::size_t src = (static_cast<std::size_t>(y) * 4 + x) * 4u;
@@ -394,6 +402,7 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t &out_w, std::uint32_
         const std::uint32_t pixel = read_le32(pixels + i * 4u);
         const std::uint32_t r = channel(pixel, 0), g = channel(pixel, 1), b = channel(pixel, 2);
         const std::uint32_t a = has_alpha ? channel(pixel, 3) : 255u;
+        // PS2 alpha: the GS treats 128 as opaque, so the file's 0..255 folds to 0..128
         const std::uint32_t alpha = (a * 128u + 127u) / 255u;
         out_words[i] = r | (g << 8) | (b << 16) | (alpha << 24);
     }

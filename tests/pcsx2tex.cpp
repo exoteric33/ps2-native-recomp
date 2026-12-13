@@ -174,7 +174,7 @@ int main()
         std::uint32_t w = 0, h = 0;
         std::vector<std::uint32_t> words;
         const std::filesystem::path rgba_path = write("ps2pcstest_rgba.dds", rgba);
-        check(pcsx2tex::decode_dds_rgba(rgba_path.string(), w, h, words) && w == 4 && h == 4 && words.size() == 16,
+        check(pcsx2tex::decode_dds_rgba(rgba_path.string(), 1024u, w, h, words) && w == 4 && h == 4 && words.size() == 16,
               "decode an uncompressed DDS");
         check(words.size() == 16 && (words[0] & 0xFFu) == 0x30 && ((words[0] >> 8) & 0xFFu) == 0x20 &&
                   ((words[0] >> 16) & 0xFFu) == 0x10 && ((words[0] >> 24) & 0xFFu) == 0x80,
@@ -195,7 +195,7 @@ int main()
         bc3[139] = 0xF8;
         const std::filesystem::path bc3_path = write("ps2pcstest_bc3.dds", bc3);
         words.clear();
-        check(pcsx2tex::decode_dds_rgba(bc3_path.string(), w, h, words) && w == 4 && h == 4 && words.size() == 16,
+        check(pcsx2tex::decode_dds_rgba(bc3_path.string(), 1024u, w, h, words) && w == 4 && h == 4 && words.size() == 16,
               "decode a BC3 DDS");
         check(words.size() == 16 && (words[0] & 0xFFu) == 0xFF && ((words[0] >> 8) & 0xFFu) == 0 &&
                   ((words[0] >> 16) & 0xFFu) == 0 && ((words[0] >> 24) & 0xFFu) == 0x80,
@@ -208,9 +208,39 @@ int main()
         const std::filesystem::path garbage_path = std::filesystem::temp_directory_path() / "ps2pcstest_gc.dds";
         { std::ofstream out(garbage_path, std::ios::binary); out.write(reinterpret_cast<const char *>(garbage.data()), (std::streamsize)garbage.size()); }
         words.clear();
-        check(pcsx2tex::decode_dds_rgba(garbage_path.string(), w, h, words) && w == 4 && h == 4 && words.size() == 16,
+        check(pcsx2tex::decode_dds_rgba(garbage_path.string(), 1024u, w, h, words) && w == 4 && h == 4 && words.size() == 16,
               "decode a BC3 DDS with garbage masks");
         std::filesystem::remove(garbage_path);
+
+        // The rejects of a bad file: each must return false, not crash, hang or allocate for the picture.
+        auto rejected = [&write, &w, &h, &words, &check](const char *what, std::vector<std::uint8_t> bytes,
+                                                 std::uint32_t budget = 1024u) {
+            const std::filesystem::path path = write("ps2pcstest_bad.dds", bytes);
+            words.clear();
+            const bool ok = pcsx2tex::decode_dds_rgba(path.string(), budget, w, h, words);
+            std::filesystem::remove(path);
+            check(!ok, what);
+        };
+        { std::vector<std::uint8_t> cut(bc3.begin(), bc3.begin() + 140); rejected("a BC3 DDS with a cut body is refused", cut); }
+        { std::vector<std::uint8_t> not5(bc3); std::memcpy(not5.data() + 84, "DXT1", 4); rejected("a DXT1 DDS is refused", not5); }
+        { std::vector<std::uint8_t> huge(bc3); huge[12] = 0; huge[13] = 0; huge[14] = 0x20; huge[15] = 0;  // height 8192+
+          rejected("a DDS higher than 8192 is refused", huge); }
+        { std::vector<std::uint8_t> big(bc3); big[12] = 0; big[13] = 0x40;  // height 0x4000 = 16384
+          rejected("a 16384-tall BC3 DDS is refused", big); }
+        { std::vector<std::uint8_t> small(bc3); rejected("a picture over the word budget is refused", small, 8u); }
+        std::vector<std::uint8_t> runs(rgba);
+        runs[92] = 0x03; runs[93] = 0x0C;  // red: two runs of bits
+        rejected("a DDS with a two-run channel mask is refused", runs);
+        std::vector<std::uint8_t> zeromask(rgba);
+        std::memset(zeromask.data() + 92, 0, 16);  // every channel mask zero: absent, not a hang
+        {
+            const std::filesystem::path path = write("ps2pcstest_zero.dds", zeromask);
+            words.clear();
+            const bool ok = pcsx2tex::decode_dds_rgba(path.string(), 1024u, w, h, words) && words.size() == 16 &&
+                            (words[0] >> 24) == 0x80;  // a pixel with no channels is opaque black, on the PS2 alpha scale
+            std::filesystem::remove(path);
+            check(ok, "a DDS with zero masks decodes to opaque black");
+        }
     }
 
     // A pack directory: only the .dds files whose names are a texture's hash, also in subfolders; the other

@@ -115,6 +115,14 @@ fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
     }
 }
 
+// A decoded texture word: the offset keeps the HD scale in bits 28-30, and the clamp stands in for wgpu's own
+// run-time index check (PS2_GPU_TRUSTED), the way fetch_at in gs.wgsl does.
+fn decoded_at(dec: u32, y: u32, x: u32, tw: u32) -> u32 {
+    let hd = (dec >> 28u) & 7u;
+    let base = dec & 0x0FFFFFFFu;
+    return decoded[min(base + (y << (tw + hd)) + x, arrayLength(&decoded) - 1u)];
+}
+
 fn unpack(c: u32) -> vec4<f32> {
     return vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u));
 }
@@ -467,7 +475,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
                 } else if (DIRECT) {
                     t = unpack(convert(tex, raw_axes_k(tex, axis_x(tex, x), axis_y(tex, y), sub_k)));
                 } else {
-                    t = unpack(decoded[dec + (y << tw) + x]);
+                    t = unpack(decoded_at(dec, y, x, tw));
                 }
             }
         } else if (upscaled_src) {
@@ -541,10 +549,10 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
                 t01 = unpack(c.z);
                 t11 = unpack(c.w);
             } else {
-                t00 = unpack(decoded[dec + (ya << tw) + xa]);
-                t10 = unpack(decoded[dec + (ya << tw) + xb]);
-                t01 = unpack(decoded[dec + (yb << tw) + xa]);
-                t11 = unpack(decoded[dec + (yb << tw) + xb]);
+                t00 = unpack(decoded_at(dec, ya, xa, tw));
+                t10 = unpack(decoded_at(dec, ya, xb, tw));
+                t01 = unpack(decoded_at(dec, yb, xa, tw));
+                t11 = unpack(decoded_at(dec, yb, xb, tw));
             }
             let top = mix(t00, t10, fx);
             let bottom = mix(t01, t11, fx);

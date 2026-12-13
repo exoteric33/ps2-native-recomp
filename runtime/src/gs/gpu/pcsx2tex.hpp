@@ -68,8 +68,10 @@ private:
     std::map<Name, std::string> files_;
 };
 
-// Decode a DDS file into the words the GPU samples. Uncompressed RGBA and BC3 (DXT5) are supported.
-bool decode_dds_rgba(const std::string &path, std::uint32_t &out_w, std::uint32_t &out_h,
+// Decode a DDS file into the words the GPU samples. Uncompressed RGBA and BC3 (DXT5) are supported. The
+// decoder refuses any file whose picture would need more than max_words before it reads the file body, so a
+// bad or hostile file in a pack cannot exhaust the memory.
+bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint32_t &out_w, std::uint32_t &out_h,
                      std::vector<std::uint32_t> &out_words);
 
 }  // namespace ps2::gs::gpu::pcsx2tex

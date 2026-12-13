@@ -28,6 +28,13 @@ check_sdl2() (
     "$cxx_bin" -std=c++20 ${cxx_stdlib:-} $sdl_cflags -x c++ - -x none -o "$sdl_probe/test" $sdl_libs > /dev/null 2>&1
 )
 
+check_sdl2_x11() (
+  sdl_cflags=$(sdl2-config --cflags) || exit 1
+  # shellcheck disable=SC2086
+  printf '#include <SDL.h>\n#ifdef SDL_VIDEO_DRIVER_X11\n#include <X11/Xlib.h>\n#endif\n' |
+    "$cxx_bin" -std=c++20 ${cxx_stdlib:-} $sdl_cflags -x c++ -fsyntax-only - > /dev/null 2>&1
+)
+
 case "$(uname -s)" in
   Linux|Darwin)
     if [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; then
@@ -173,6 +180,39 @@ case "$(uname -s)" in
       exit 1
     fi ;;
 esac
+
+if [ "$(uname -s)" = Linux ] && ! check_sdl2_x11; then
+  echo "== installing X11 development headers needed by SDL2"
+  if command -v apt-get > /dev/null; then
+    install_cmd=(apt-get)
+    package=libx11-dev
+  elif command -v pacman > /dev/null; then
+    install_cmd=(pacman)
+    package=libx11
+  elif command -v dnf > /dev/null; then
+    install_cmd=(dnf)
+    package=libX11-devel
+  else
+    echo "Install the X11 development headers and run setup again." >&2
+    exit 1
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    command -v sudo > /dev/null || { echo "Install $package (sudo is not available)." >&2; exit 1; }
+    install_cmd=(sudo "${install_cmd[@]}")
+  fi
+  case "$package" in
+    libx11-dev) "${install_cmd[@]}" update; "${install_cmd[@]}" install -y --reinstall "$package" ;;
+    libx11) "${install_cmd[@]}" -S "$package" ;;
+    libX11-devel) "${install_cmd[@]}" install -y "$package" ;;
+  esac
+  if [ "$package" = libX11-devel ] && ! check_sdl2_x11; then
+    "${install_cmd[@]}" reinstall -y "$package"
+  fi
+  if ! check_sdl2_x11; then
+    echo "SDL2's X11 headers are still unusable; check the $package installation and run setup again." >&2
+    exit 1
+  fi
+fi
 
 # emsdk looks for python3, which on Windows is the Microsoft Store stub; hand it a Python that runs.
 if [ -z "${EMSDK_PYTHON:-}" ]; then

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise setup's dependency installation without downloading packages or modifying the host."""
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -272,6 +273,65 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('SDL2 is still unusable', result.stderr)
         self.assertNotIn('fetch-wgpu', self.log())
+
+    def test_missing_x11_headers_are_installed_and_verified(self):
+        for manager, expected in (('apt-get', 'apt-get install -y --reinstall libx11-dev'),
+                                  ('pacman', 'pacman -S libx11'),
+                                  ('dnf', 'dnf install -y libX11-devel')):
+            with self.subTest(manager=manager):
+                (self.root / 'x11-ready').unlink(missing_ok=True)
+                self.command('clang++', '''case "$*" in
+  *-fsyntax-only*) [ -f "$ROOT/x11-ready" ] ;;
+  *) exit 0 ;;
+esac
+''')
+                self.command(manager, 'echo "' + manager + ' $*" >> "$LOG"\ntouch "$ROOT/x11-ready"\n')
+                result = self.run_setup('--native-only')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, self.log())
+                result = self.run_setup('--native-only')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.log().count(expected), 1)
+                (self.bin / manager).unlink()
+
+    def test_setup_stops_if_x11_headers_remain_unusable(self):
+        self.command('clang++', '''case "$*" in
+  *-fsyntax-only*) exit 1 ;;
+  *) exit 0 ;;
+esac
+''')
+        self.command('pacman', 'echo "pacman $*" >> "$LOG"\n')
+        result = self.run_setup('--native-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("X11 headers are still unusable", result.stderr)
+        self.assertNotIn('fetch-wgpu', self.log())
+
+    @unittest.skipUnless(shutil.which('clang++'), 'needs clang++')
+    def test_x11_probe_uses_sdl_driver_configuration(self):
+        include = self.root / 'include'
+        include.mkdir()
+        header = include / 'SDL.h'
+        header.write_text('#define SDL_VIDEO_DRIVER_X11 1\n')
+        self.command('sdl2-config', 'case "$1" in\n'
+                     '  --cflags) echo "-nostdinc -I$ROOT/include" ;;\n'
+                     '  --libs) echo -lSDL2 ;;\n'
+                     'esac\n')
+        self.command('clang++', 'case "$*" in\n'
+                     '  *-fsyntax-only*) exec ' + shlex.quote(shutil.which('clang++')) + ' "$@" ;;\n'
+                     '  *) exit 0 ;;\n'
+                     'esac\n')
+        self.command('pacman', '''echo "pacman $*" >> "$LOG"
+mkdir -p "$ROOT/include/X11"
+touch "$ROOT/include/X11/Xlib.h"
+''')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('pacman -S libx11', self.log())
+        (include / 'X11' / 'Xlib.h').unlink()
+        header.write_text('/* SDL built without X11 */\n')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log().count('pacman -S libx11'), 1)
 
     def test_sdl_is_repaired_after_compiler_installation(self):
         (self.root / 'scripts/cxx.sh').write_text(

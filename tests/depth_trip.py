@@ -2,8 +2,8 @@
 
 Builds tests/depth_trip.cpp against the newest native runtime in build/ (made by any port.sh build), runs it with PS2_DEPTH_TRIP=0
 (every depth download waits: the exact path) and =1, and wants the same line for every case; with =1 the trip log must show uploads
-put back from the copy. It also runs it with no PS2_DEPTH_TRIP set (the default: on on Windows, where the page guards exist, off
-elsewhere) and wants the =1 log on Windows and no trip elsewhere; and on Windows a build with host/crash.cpp that faults on purpose while a
+put back from the copy. It also runs it with no PS2_DEPTH_TRIP set (the default: on on Windows only; the other platforms, Linux
+included, start off and opt in with PS2_DEPTH_TRIP=1) and wants the =1 log on Windows and no trip elsewhere; and on Windows and Linux a build with host/crash.cpp that faults on purpose while a
 trip is armed (`crash`): the crash report must still be written. Then measures the trip case on both paths (--timing). Prints
 "depth trip: 0 failed" when all is well.
 
@@ -12,6 +12,7 @@ trip is armed (`crash`): the crash report must still be written. Then measures t
 import argparse
 import glob
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,16 @@ def build(runtime, out, crash=False):
         sources.append(os.path.join(ROOT, 'host', 'crash.cpp'))
     cmd = [cxx] + flags + sources + ['-o', out] + libs
     r = subprocess.run(cmd, capture_output=True, text=True)
+    # shortcut: container workaround, not a general build path — retry only when the plain link failed on the libc++
+    # the runtime lib was built with (cxx.sh picks libc++ when the system libstdc++ predates GCC 13); a different
+    # first-link error is reported as is instead of being replaced by the retry's
+    if r.returncode and os.name != 'nt' and ('libc++' in r.stderr or 'c++abi' in r.stderr or '__1::' in r.stderr):
+        cxx_new = shutil.which('clang++-19') or cxx  # this container has clang++-19; hosts with another version pass --runtime or set CXX
+        retry = subprocess.run([cxx_new] + flags + ['-stdlib=libc++'] + sources + ['-o', out] + libs, capture_output=True, text=True)
+        if retry.returncode:  # keep both errors: the retry may fail for a different reason than the first link
+            sys.stderr.write('first link (plain clang++):\n' + r.stderr[-3000:] + '\nretry link (-stdlib=libc++):\n' + retry.stderr[-3000:])
+            sys.exit('build failed')
+        return
     if r.returncode:
         sys.stderr.write(r.stderr[-6000:])
         sys.exit('build failed')
@@ -58,25 +69,29 @@ def notes_of(log):
     return [l for l in log if l.startswith('[depth-trip]')]
 
 
-# A real crash while a trip is armed must reach host/crash.cpp's report (the guard's vectored handler passes on what is not a trip).
+# A real crash while a trip is armed must reach host/crash.cpp's report (the guard's handler passes on what is not a trip).
 def crash_check(runtime, scale):
-    exe = os.path.join(ROOT, 'build', 'depth-trip-crash-test.exe')
+    exe = os.path.join(ROOT, 'build', 'depth-trip-crash-test' + ('.exe' if os.name == 'nt' else ''))
     build(runtime, exe, crash=True)
     failed = 0
     reads = {}
+    win = os.name == 'nt'
     for trip in (0, None):
         code, out, err = run(exe, trip, ['crash'], scale=scale)
         reads[trip] = [l for l in out if l.startswith('crash: the guarded buffer read')]
         report = [l for l in err if l.startswith('[crash] ')]
         hook = any(l.startswith("[test] the crash report's after hook ran (crashed 1)") for l in err)
         stops = notes_of(err)
-        ok = (code & 0xFFFFFFFF) == 0xC0000005 and report and 'access violation writing address 0x10' in report[0] and hook and \
+        died = (code & 0xFFFFFFFF) == 0xC0000005 if win else code == -signal.SIGSEGV
+        wrote = 'access violation writing' in (report[0] if report else '') and 'address 0x10' in (report[0] if report else '')
+        ok = died and report and wrote and hook and \
             not any('swallowed' in l for l in out) and 'a trip is armed' in ' '.join(out)
-        if trip is None:  # the default: the trip ran, the read stopped in the guard
+        if trip is None and os.name == 'nt':  # the default: the trip ran (Windows only; Linux's default is off), the read stopped in the guard
             ok = ok and stops and ' 0 guard stops' not in stops[-1]
         failed += not ok
-        print(('same  ' if ok else 'DIFF  ') + 'crash (PS2_DEPTH_TRIP=%s): exit 0x%08X, %s%s' % (
-            'default' if trip is None else trip, code & 0xFFFFFFFF, report[0] if report else 'no crash report',
+        print(('same  ' if ok else 'DIFF  ') + 'crash (PS2_DEPTH_TRIP=%s): exit %s, %s%s' % (
+            'default' if trip is None else trip, '0x%08X' % (code & 0xFFFFFFFF) if win else str(code),
+            report[0] if report else 'no crash report',
             '' if trip is not None else ', ' + (stops[-1].split(': ', 1)[-1] if stops else 'no trip')))
         if not ok:
             for l in (out + err)[-12:]:
@@ -108,7 +123,7 @@ def main():
         same = a == b
         failed += not same
         print(('same  ' if same else 'DIFF  ') + b + ('' if same else '\n      exact: ' + a))
-    # the default (no switch): the same lines; on Windows the trip as with =1, elsewhere no trip at all
+    # the default (no switch): the same lines; on Windows the trip as with =1, elsewhere none (Linux opts in with PS2_DEPTH_TRIP=1)
     coded, default, dlog = run(exe, None, scale=o.scale)
     dnotes = [l for l in dlog if l.startswith('[depth-trip]')]
     want = notes_of(log) if os.name == 'nt' else []
@@ -139,7 +154,7 @@ def main():
         ok = ok and not b.startswith('HANG')
         failed += not ok
         print(('same  ' if ok else 'DIFF  ') + 'vif: ' + b + ('' if ok else '\n      exact: ' + a))
-    # the default (no switch): the =1 lines on Windows, the =0 lines elsewhere
+    # the default (no switch): the =1 lines on Windows, the =0 lines elsewhere (PS2_DEPTH_TRIP=1 opts Linux in)
     vcoded, vdefault, _ = run(exe, None, ['vif'], scale=o.scale)
     vwant = vtrip if os.name == 'nt' else vexact
     ok = vcoded == 0 and vdefault == vwant
@@ -148,7 +163,7 @@ def main():
     if vcode0 or vcode1 or not vtrip or len(vexact) != len(vtrip):
         print('the vif run failed: exit %d / %d, %d / %d lines' % (vcode0, vcode1, len(vexact), len(vtrip)))
         failed += 1
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform.startswith('linux'):
         failed += crash_check(runtime, o.scale)
     if o.timing:
         for trip in (0, 1):

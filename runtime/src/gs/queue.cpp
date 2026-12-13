@@ -15,6 +15,8 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #elif defined(__linux__)
+#include <signal.h>
+#include <sys/mman.h>
 #include <ctime>
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -557,14 +559,53 @@ void stats_vblank(std::uint32_t frame, std::uint32_t presents_in_flight, std::ui
 
 // Page guards for the depth round trip: memory the game must not see before the drawing thread has caught up
 // is made inaccessible, and the first touch of it, by any thread and any code, lands in the handler, which makes it right and lets
-// the access go on. Windows only for now (a vectored handler runs before the crash filter of host/crash.cpp); elsewhere guard()
-// says no and the caller takes the waiting path.
+// the access go on. Windows (a vectored handler runs before the crash filter of host/crash.cpp) and Linux (a SIGSEGV handler chained
+// to the previous action, so a real crash still reaches host/crash.cpp's report); elsewhere guard() says no and the caller takes the
+// waiting path.
 namespace {
 bool (*g_guard_handler)(std::uintptr_t) = nullptr;
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
 LONG CALLBACK guard_fault(EXCEPTION_POINTERS *e) {
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->ExceptionRecord->NumberParameters < 2 || !g_guard_handler) return EXCEPTION_CONTINUE_SEARCH;
     return g_guard_handler(static_cast<std::uintptr_t>(e->ExceptionRecord->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+// The previous SIGSEGV action (host/crash.cpp's report, or nothing): what is not a trip goes there, or ends the program the usual way.
+// No SIGBUS handler: Linux reports a PROT_NONE access violation as SIGSEGV, so SIGBUS keeps meaning a real bus error.
+struct sigaction g_prev_action{};
+
+void guard_signal(int sig, siginfo_t *info, void *context) {
+    // The handler does the unguard inline, mutex and all: the faulting access can only resume once the page is
+    // readable again, so the work cannot be deferred to another thread. This mirrors the Windows VEH handler,
+    // which runs the same gs.cpp on_fault (mutex + resolve + VirtualProtect) in the faulting thread upstream.
+    // Async-signal-safety is fine here: the fault is always a plain load/store or memcpy on guest BSS memory,
+    // never inside malloc or a lock the drawing thread needs, and g_mutex is recursive, so a faulting thread
+    // that already holds it re-enters instead of deadlocking.
+    if (info && g_guard_handler && g_guard_handler(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;  // the access goes on
+    const bool chainable = (g_prev_action.sa_flags & SA_SIGINFO) ? g_prev_action.sa_sigaction != nullptr
+                                                                 : g_prev_action.sa_handler != SIG_DFL && g_prev_action.sa_handler != SIG_IGN;
+    if (chainable) {
+        if (g_prev_action.sa_flags & SA_SIGINFO) g_prev_action.sa_sigaction(sig, info, context);
+        else g_prev_action.sa_handler(sig);
+        return;
+    }
+    struct sigaction die{};  // nothing to chain to: end the program the way the default handler would
+    die.sa_handler = SIG_DFL;
+    sigaction(sig, &die, nullptr);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);  // the signal is blocked while its handler runs
+    raise(sig);
+    _exit(128 + sig);
+}
+
+bool install_guard_signal() {
+    struct sigaction action{};
+    action.sa_sigaction = guard_signal;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;  // ONSTACK as host/crash.cpp; NODEFER so a nested real fault re-enters, is not a trip, and still reaches the crash report instead of killing the process silently
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGSEGV, &action, &g_prev_action) == 0;
 }
 #endif
 }
@@ -576,6 +617,11 @@ bool guard(void *at, std::size_t bytes, bool on) {
     if (!installed) return false;
     DWORD old = 0;
     return VirtualProtect(at, bytes, on ? PAGE_NOACCESS : PAGE_READWRITE, &old) != 0;
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+    if (on && !g_guard_handler) return false;
+    static const bool installed = install_guard_signal();  // on the first guard or unguard call, taking over from host/crash.cpp
+    if (!installed) return false;
+    return mprotect(at, bytes, on ? PROT_NONE : PROT_READ | PROT_WRITE) == 0;
 #else
     (void)at, (void)bytes, (void)on;
     return false;
@@ -584,7 +630,17 @@ bool guard(void *at, std::size_t bytes, bool on) {
 
 void on_guard_fault(bool (*handler)(std::uintptr_t address)) { g_guard_handler = handler; }
 
-std::size_t guard_page() { return 4096; }
+std::size_t guard_page() {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    static const std::size_t page = [] {  // x86-64 is 4 KiB; aarch64 hosts may use 16 or 64 KiB
+        const long size = sysconf(_SC_PAGESIZE);
+        return size > 0 ? static_cast<std::size_t>(size) : static_cast<std::size_t>(4096);
+    }();
+    return page;
+#else
+    return 4096;
+#endif
+}
 
 }
 

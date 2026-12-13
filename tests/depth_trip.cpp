@@ -25,9 +25,10 @@
 //
 // `depth_trip crash` (only when built with -DDEPTH_TRIP_CRASH and host/crash.cpp, as tests/depth_trip.py does): the crash report must
 // still come with the trip's guard handler in place. It installs the runner's crash handlers (host/crash.cpp), arms a trip (the
-// vectored handler is installed then), reads the guarded buffer (the guard handler makes it right and the read goes on), arms a trip
-// again and then writes to address 0x10 on purpose. That fault is not a trip, so the guard handler must pass it on and the crash
-// report must be written as in the runner; the program ends with the access violation.
+// platform's guard handler is installed then: the Windows vectored handler or the Linux SIGSEGV handler), reads the guarded buffer
+// (the guard handler makes it right and the read goes on), arms a trip again and then writes to address 0x10 on purpose. That fault
+// is not a trip, so the guard handler must pass it on and the crash report must be written as in the runner; the program ends with
+// the access violation (Windows) or SIGSEGV (Linux, exit 139).
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
@@ -310,7 +311,7 @@ int vif_main() {
     hw::write32(0x1000E000u, 1);  // D_CTRL.DMAE
     const char *env = std::getenv("PS2_DEPTH_TRIP");
 #if defined(_WIN32)
-    const bool trip_on = !env || !*env || std::atoi(env) != 0;  // on by default where the page guards exist (runtime/src/gs/gs.cpp)
+    const bool trip_on = !env || !*env || std::atoi(env) != 0;  // on by default on Windows only (runtime/src/gs/gs.cpp); Linux starts off and opts in with PS2_DEPTH_TRIP=1
 #else
     const bool trip_on = env && *env && std::atoi(env) != 0;
 #endif

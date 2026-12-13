@@ -14,9 +14,11 @@ here="$ROOT/scripts"
 portable_tools() {
   case "$(uname -s)" in MINGW*|MSYS*)
     local portable
-    portable=$(cygpath -u "$ROOT/tools/portable")
-    if [ -f "$portable/llvm-mingw/bin/clang++.exe" ]; then
-      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+    # /c/... form from pwd: MinGit (the app's bash) has no cygpath, and a C:/... entry would split PATH at its colon
+    portable="$(cd "$ROOT" && pwd)/tools/portable"
+    # only fills gaps: the tools already on PATH (the app's, or a developer's own) keep winning
+    if [ -f "$portable/llvm-mingw/bin/clang++.exe" ] && [[ ":$PATH:" != *":$portable/llvm-mingw/bin:"* ]]; then
+      PATH="$PATH:$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
       export PATH
     fi ;;
   esac

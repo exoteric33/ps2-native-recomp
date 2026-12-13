@@ -12,7 +12,23 @@ case "$ROOT" in *"'"*) case "$(uname -s)" in MINGW*|MSYS*) ROOT=$(cd "$ROOT" && 
 EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
 EMSDK_VERSION="6.0.11"
 web=1
-[ "${1:-}" = "--native-only" ] && web=0
+install_deps=0
+for arg in "$@"; do
+  case "$arg" in
+    --native-only) web=0 ;;
+    --install-deps) install_deps=1 ;;
+  esac
+done
+
+# System packages are installed only when the user asks with --install-deps (port.sh never passes it); otherwise setup names
+# what is missing and stops, so it never runs sudo or a package manager on its own.
+ask_install() {
+  [ "$install_deps" = 1 ] && return 0
+  echo "Missing build requirements: $*" >&2
+  echo "Install them with your package manager, or run: bash scripts/setup.sh --native-only --install-deps" >&2
+  echo "(that installs them with ${manager:-apt, pacman, dnf or Homebrew}, using sudo when needed)" >&2
+  exit 1
+}
 
 check_sdl2() (
   cxx_tools=1
@@ -57,7 +73,7 @@ case "$(uname -s)" in
       missing+=(clang)
       command -v sdl2-config > /dev/null && sdl_deferred=1
     elif command -v sdl2-config > /dev/null && ! check_sdl2; then
-      echo "SDL2 development files are unusable; installing the SDL2 package" >&2
+      echo "SDL2 development files are unusable; the SDL2 package needs installing again" >&2
       missing+=(sdl2)
       repair_sdl=1
     fi
@@ -66,6 +82,7 @@ case "$(uname -s)" in
       packages=()
       if command -v apt-get > /dev/null; then
         manager=apt
+        ask_install "${missing[@]}"
         for item in "${missing[@]}"; do
           case "$item" in
             python) packages+=(python3) ;;
@@ -103,6 +120,7 @@ case "$(uname -s)" in
         if command -v pacman > /dev/null; then manager=pacman
         elif command -v dnf > /dev/null; then manager=dnf
         else manager=brew; fi
+        ask_install "${missing[@]}"
         for item in "${missing[@]}"; do
           case "$manager:$item" in
             pacman:python) packages+=(python) ;;
@@ -141,18 +159,21 @@ case "$(uname -s)" in
       fi
     fi ;;
   MINGW*|MSYS*)
-    portable="$(cygpath -u "$ROOT/tools/portable")"
+    # /c/... form from pwd: MinGit (the app's bash) has no cygpath, and a C:/... entry would split PATH at its colon
+    portable="$(cd "$ROOT" && pwd)/tools/portable"
+    # tools downloaded earlier only fill gaps: the ones already on PATH (the app's, or a developer's own) keep winning
     if [ -f "$portable/llvm-mingw/bin/clang++.exe" ]; then
-      PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
+      PATH="$PATH:$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
       export PATH
     fi
+    # git is needed only for the browser build (it clones emsdk)
     if ! command -v cmake > /dev/null || ! command -v ninja > /dev/null ||
-       ! command -v git > /dev/null || ! command -v curl > /dev/null ||
+       { [ "$web" = 1 ] && ! command -v git > /dev/null; } || ! command -v curl > /dev/null ||
        ! { python -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 ||
            py -3 -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1; } ||
        ! (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1; then
       echo "== downloading the portable Windows build tools"
-      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/portable.ps1")"
+      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ROOT/scripts/portable.ps1"
       PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
       export PATH
       echo "== for future commands, use tools/portable/shell.cmd to put the build tools on PATH"
@@ -182,7 +203,6 @@ case "$(uname -s)" in
 esac
 
 if [ "$(uname -s)" = Linux ] && ! check_sdl2_x11; then
-  echo "== installing X11 development headers needed by SDL2"
   if command -v apt-get > /dev/null; then
     install_cmd=(apt-get)
     package=libx11-dev
@@ -196,6 +216,8 @@ if [ "$(uname -s)" = Linux ] && ! check_sdl2_x11; then
     echo "Install the X11 development headers and run setup again." >&2
     exit 1
   fi
+  ask_install "$package (the X11 headers SDL2 needs)"
+  echo "== installing X11 development headers needed by SDL2"
   if [ "$(id -u)" -ne 0 ]; then
     command -v sudo > /dev/null || { echo "Install $package (sudo is not available)." >&2; exit 1; }
     install_cmd=(sudo "${install_cmd[@]}")

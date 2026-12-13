@@ -14,7 +14,8 @@ CMAKE = shutil.which('cmake')
 NINJA = shutil.which('ninja')
 
 
-@unittest.skipUnless(CXX and CMAKE and NINJA, 'needs clang++, cmake and ninja')
+# The stand-in SDL2 package below has no library file, and the Windows build copies SDL2.dll next to ps2run.exe, so this runs on Unix only.
+@unittest.skipUnless(CXX and CMAKE and NINJA and os.name == 'posix', 'needs clang++, cmake, ninja and a Unix system')
 class SDL2ConfigureTest(unittest.TestCase):
     def test_sdl2_is_required_and_existing_headless_cache_is_reconfigured(self):
         with tempfile.TemporaryDirectory(prefix='ps2-sdl2-') as temp:

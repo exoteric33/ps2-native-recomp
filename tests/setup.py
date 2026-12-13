@@ -45,7 +45,10 @@ class SetupTest(unittest.TestCase):
     def command(self, name, body):
         self.script(self.bin / name, body)
 
-    def run_setup(self, *args, **env):
+    def run_setup(self, *args, install=True, **env):
+        # the tests below exercise the installer, which runs only when asked for with --install-deps
+        if install:
+            args = args + ('--install-deps',)
         return subprocess.run(['/bin/bash', str(self.root / 'scripts/setup.sh'), *args],
                               env=dict(self.env, **env), text=True, capture_output=True)
 
@@ -74,6 +77,19 @@ fi
         self.assertEqual(self.log().count('apt-get update'), 1)
         self.assertEqual(self.log().count('fetch-wgpu'), 1)
         self.assertNotIn('git clone', self.log())
+
+    def test_nothing_is_installed_without_install_deps(self):
+        (self.bin / 'ninja').unlink()
+        (self.bin / 'sdl2-config').unlink()
+        self.command('apt-get', 'echo "apt-get $*" >> "$LOG"\n')
+        self.command('sudo', 'echo "sudo $*" >> "$LOG"\n')
+        result = self.run_setup('--native-only', install=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Missing build requirements: ninja sdl2', result.stderr)
+        self.assertIn('--install-deps', result.stderr)
+        self.assertNotIn('apt-get', self.log())
+        self.assertNotIn('sudo', self.log())
+        self.assertNotIn('fetch-wgpu', self.log())
 
     def test_package_failure_stops_setup(self):
         (self.bin / 'sdl2-config').unlink()

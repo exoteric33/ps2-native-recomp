@@ -52,9 +52,15 @@ std::uint32_t g_start_pending = 0;
 // into the Z-buffer with XYOFFSET_1=0,0 while kicking PATH3 to set XYOFFSET_1=1728,1936 and draw the
 // background, then syncs with sceGsSyncPath and clears the Z-buffer expecting XYOFFSET_1=0,0).
 // Narrowed to polled ch1 transfers (D_STAT.CIM1 clear, no MFIFO/stall/MSKPATH3) so games that rely on
-// ch1 DMA completion interrupts (e.g. God of War II) keep identical interrupt timing.
+// ch1 DMA completion interrupts keep identical interrupt timing.
 bool g_vif1_deferred = false;
 constexpr std::uint64_t kVif1DeferCycles = 16'000;
+// Off unless the switch PS2_VIF1_DEFER is set (not "0"; read on first use, so switches.txt can set it): the delay moves the timing of
+// every game that does not enable the channel 1 interrupt (God of War II among them), so only a game that needs it turns it on.
+bool vif1_defer_on() {
+    static const bool on = [] { const char *e = std::getenv("PS2_VIF1_DEFER"); return e && *e && *e != '0'; }();
+    return on;
+}
 
 // MFIFO: with D_CTRL.MFD set to 2 (VIF1) or 3 (GIF), fromSPR fills a ring buffer in main
 // memory (D_RBOR, D_RBSR) and the chosen drain channel runs a chain out of it, stalling
@@ -608,7 +614,7 @@ void start(int ch) {
         else ipu::dma_started(ch);
         return;
     }
-    if (ch == 1 && (c.chcr & 1u) && !g_vif1_deferred && mfifo_channel() != 1
+    if (ch == 1 && (c.chcr & 1u) && !g_vif1_deferred && vif1_defer_on() && mfifo_channel() != 1
         && (!(g_ctrl & 0xF0u) || stall_drain() != 1)
         && !(hw::read32(0x1000E010u) & (1u << 17))  // do not delay games waiting on ch1 DMA completion IRQ (D_STAT.CIM1)
         && !gif::path3_masked() && !vif1_starts_with_mskpath3(c)) {

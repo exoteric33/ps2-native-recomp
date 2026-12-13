@@ -20,6 +20,7 @@ class SetupTest(unittest.TestCase):
         self.bin.mkdir()
         (self.root / 'scripts').mkdir()
         shutil.copy(ROOT / 'scripts/setup.sh', self.root / 'scripts/setup.sh')
+        shutil.copy(ROOT / 'scripts/configure.sh', self.root / 'scripts/configure.sh')
         (self.root / 'scripts/cxx.sh').write_text('cxx_flags=()\ncxx_bin=clang++\n')
         self.script(self.root / 'scripts/fetch_wgpu.sh',
                     'echo fetch-wgpu >> "$LOG"\nmkdir -p "$ROOT/third_party/wgpu-native/lib"\n'

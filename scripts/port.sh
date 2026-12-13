@@ -98,6 +98,8 @@ tools="$ROOT/build/tools"
 export EMSDK="${EMSDK:-$ROOT/tools/emsdk}"
 [ -e "$source_path" ] || [ -e "$game/disc.iso" ] || { echo "$source_path: no such file" >&2; exit 1; }
 
+. "$here/configure.sh"
+
 # A build folder made in another place (the app folder copied to another PC or drive letter) holds that place's absolute paths:
 # CMake refuses its CMakeCache.txt ("directory H:/... is different than D:/...") and ninja re-runs a cmake.exe that is not there
 # ("CreateProcess failed"). Such a folder forgets its configuration here, so it is configured again for this place; its object
@@ -124,7 +126,7 @@ forget_moved_builds() {
   done < <(grep -H -E '^(CMAKE_CACHEFILE_DIR:INTERNAL|CMAKE_COMMAND:INTERNAL|CMAKE_CXX_COMPILER:[A-Z]+)=' "$ROOT"/build/*/CMakeCache.txt || true)
   for dir in "${!moved[@]}"; do
     echo "build/${dir##*/}: ${moved[$dir]}, so it is configured again here"
-    rm -rf "$dir/CMakeFiles" "$dir/CMakeCache.txt" "$dir/build.ninja" "$dir/cmake_install.cmake" "$dir/.port-config"
+    forget_configuration "$dir"
   done
 }
 forget_moved_builds
@@ -295,8 +297,10 @@ build_native() {
   . "$here/cxx.sh"
   shared_runtime
   config="sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
+  check_configuration "$native" PS2_GENERATED
   if [ ! -f "$native/build.ninja" ] || [ "$(cat "$native/.port-config" 2> /dev/null)" != "$config" ]; then
-    cmake -S "$ROOT" -B "$native" -G Ninja -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_REQUIRE_SDL2=ON > /dev/null
+    rm -f "$native/.port-config"  # written again only when the configuration is whole
+    configure_folder "$native" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_REQUIRE_SDL2=ON || exit 1
     echo "$config" > "$native/.port-config"
   fi
   # a unit that crashes the compiler is built again a step lower (scripts/build_units.sh); a real error stops here as before

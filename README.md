@@ -233,7 +233,9 @@ needed); on other distributions install those requirements yourself. A Vulkan dr
 with an NVIDIA graphics card. On apt-based systems setup selects matching Clang and libc++ packages when available; if
 the distribution's packages are too old, install Clang 17 or newer with libc++ from a suitable package repository.
 SDL2 development files must be discoverable by CMake; after installing them, run `port.sh` again to rebuild a game
-previously configured without window support.
+previously configured without window support. Setup installs or repairs SDL2 when its compile/link check fails. On
+SteamOS, package installation requires a writable system and a configured pacman keyring; setup does not change those
+system settings.
 
 For a prebuilt x86-64 Linux tool package, run **Linux build** from GitHub Actions and download its artifact. Unpack the
 `.tar.gz` and use `bash scripts/port.sh mygame "My Game.iso" --native-only` from the extracted folder. It includes the

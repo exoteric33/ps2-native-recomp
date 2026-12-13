@@ -14,6 +14,20 @@ EMSDK_VERSION="6.0.11"
 web=1
 [ "${1:-}" = "--native-only" ] && web=0
 
+check_sdl2() (
+  cxx_tools=1
+  cxx_reprobe=1
+  . "$ROOT/scripts/cxx.sh" > /dev/null 2>&1 || exit 1
+  sdl_cflags=$(sdl2-config --cflags) || exit 1
+  sdl_libs=$(sdl2-config --libs) || exit 1
+  [ -n "$sdl_libs" ] || exit 1
+  sdl_probe=$(mktemp -d)
+  trap 'rm -rf "$sdl_probe"' EXIT
+  # shellcheck disable=SC2086
+  printf '#include <SDL.h>\nint main() { SDL_Init(0); SDL_Quit(); }\n' |
+    "$cxx_bin" -std=c++20 ${cxx_stdlib:-} $sdl_cflags -x c++ - -x none -o "$sdl_probe/test" $sdl_libs > /dev/null 2>&1
+)
+
 case "$(uname -s)" in
   Linux|Darwin)
     if [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; then
@@ -28,15 +42,23 @@ case "$(uname -s)" in
     command -v cmake > /dev/null || missing+=(cmake)
     command -v ninja > /dev/null || missing+=(ninja)
     command -v unzip > /dev/null || missing+=(unzip)
+    repair_sdl=0
+    sdl_deferred=0
     command -v sdl2-config > /dev/null || missing+=(sdl2)
     if ! cxx_check=$(cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh" 2>&1); then
       [ -z "$cxx_check" ] || printf '%s\n' "$cxx_check" >&2
       missing+=(clang)
+      command -v sdl2-config > /dev/null && sdl_deferred=1
+    elif command -v sdl2-config > /dev/null && ! check_sdl2; then
+      echo "SDL2 development files are unusable; installing the SDL2 package" >&2
+      missing+=(sdl2)
+      repair_sdl=1
     fi
 
     if [ ${#missing[@]} -gt 0 ]; then
       packages=()
       if command -v apt-get > /dev/null; then
+        manager=apt
         for item in "${missing[@]}"; do
           case "$item" in
             python) packages+=(python3) ;;
@@ -69,6 +91,7 @@ case "$(uname -s)" in
         fi
         echo "== installing build requirements: ${packages[*]}"
         "${install_cmd[@]}" install -y "${packages[@]}"
+        [ "$repair_sdl" = 0 ] || "${install_cmd[@]}" install -y --reinstall libsdl2-dev
       elif command -v pacman > /dev/null || command -v dnf > /dev/null || { [ "$(uname -s)" = Darwin ] && command -v brew > /dev/null; }; then
         if command -v pacman > /dev/null; then manager=pacman
         elif command -v dnf > /dev/null; then manager=dnf
@@ -89,6 +112,7 @@ case "$(uname -s)" in
         echo "== installing build requirements: ${packages[*]}"
         if [ "$manager" = brew ]; then
           brew install "${packages[@]}"
+          [ "$repair_sdl" = 0 ] || brew reinstall sdl2
           PATH="$PATH:$(brew --prefix llvm)/bin"; export PATH
         else
           install_cmd=("$manager")
@@ -96,8 +120,13 @@ case "$(uname -s)" in
             command -v sudo > /dev/null || { echo "Install the missing requirements: ${packages[*]} (sudo is not available)" >&2; exit 1; }
             install_cmd=(sudo "$manager")
           fi
-          if [ "$manager" = pacman ]; then "${install_cmd[@]}" -S --needed "${packages[@]}"
-          else "${install_cmd[@]}" install -y "${packages[@]}"; fi
+          if [ "$manager" = pacman ]; then
+            if [ "$repair_sdl" = 1 ]; then "${install_cmd[@]}" -S "${packages[@]}"
+            else "${install_cmd[@]}" -S --needed "${packages[@]}"; fi
+          else
+            "${install_cmd[@]}" install -y "${packages[@]}"
+            [ "$repair_sdl" = 0 ] || "${install_cmd[@]}" reinstall -y SDL2-devel
+          fi
         fi
       else
         echo "Install the missing build requirements and run setup again: ${missing[*]}" >&2
@@ -127,6 +156,23 @@ cxx_tools=1
 cxx_reprobe=1
 . "$ROOT/scripts/cxx.sh"
 unset cxx_reprobe
+
+case "$(uname -s)" in
+  Linux|Darwin)
+    if [ "$sdl_deferred" = 1 ] && ! check_sdl2; then
+      echo "SDL2 development files are unusable; reinstalling the SDL2 package" >&2
+      case "$manager" in
+        apt) "${install_cmd[@]}" install -y --reinstall libsdl2-dev ;;
+        pacman) "${install_cmd[@]}" -S sdl2 ;;
+        dnf) "${install_cmd[@]}" reinstall -y SDL2-devel ;;
+        brew) brew reinstall sdl2 ;;
+      esac
+    fi
+    if ! command -v sdl2-config > /dev/null || ! check_sdl2; then
+      echo "SDL2 is still unusable after setup: check the SDL2 package, headers and libraries, then run setup again." >&2
+      exit 1
+    fi ;;
+esac
 
 # emsdk looks for python3, which on Windows is the Microsoft Store stub; hand it a Python that runs.
 if [ -z "${EMSDK_PYTHON:-}" ]; then

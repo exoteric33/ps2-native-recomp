@@ -19,16 +19,18 @@ class SetupTest(unittest.TestCase):
         self.bin.mkdir()
         (self.root / 'scripts').mkdir()
         shutil.copy(ROOT / 'scripts/setup.sh', self.root / 'scripts/setup.sh')
-        (self.root / 'scripts/cxx.sh').write_text('cxx_flags=()\n')
+        (self.root / 'scripts/cxx.sh').write_text('cxx_flags=()\ncxx_bin=clang++\n')
         self.script(self.root / 'scripts/fetch_wgpu.sh',
                     'echo fetch-wgpu >> "$LOG"\nmkdir -p "$ROOT/third_party/wgpu-native/lib"\n'
                     'touch "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a"\n')
         for name in ('sdl2', 'dxc'):
             self.script(self.root / ('scripts/fetch_' + name + '.sh'), 'echo fetch-' + name + ' >> "$LOG"\n')
-        for name in ('dirname', 'mkdir', 'touch'):
+        for name in ('dirname', 'mkdir', 'touch', 'mktemp', 'rm'):
             (self.bin / name).symlink_to(shutil.which(name))
         for name in ('git', 'curl', 'python3', 'cmake', 'ninja', 'unzip', 'sdl2-config'):
             self.command(name, 'echo "' + name + ' $*" >> "$LOG"\n')
+        self.command('clang++', 'exit 0\n')
+        self.command('sdl2-config', 'echo -lSDL2\n')
         self.command('uname', 'echo "${TEST_OS:-Linux}"\n')
         self.command('id', 'echo 0\n')
         self.env = dict(os.environ, PATH=str(self.bin), LOG=str(self.root / 'log'), ROOT=str(self.root))
@@ -56,7 +58,8 @@ class SetupTest(unittest.TestCase):
 if [ "$1" = install ]; then
   printf '#!/bin/bash\\necho "ninja $*" >> "$LOG"\\n' > "$ROOT/bin/ninja"
   chmod +x "$ROOT/bin/ninja"
-  cp "$ROOT/bin/ninja" "$ROOT/bin/sdl2-config"
+  printf '#!/bin/bash\\necho -lSDL2\\n' > "$ROOT/bin/sdl2-config"
+  chmod +x "$ROOT/bin/sdl2-config"
 fi
 ''')
         for name in ('chmod', 'cp'):
@@ -79,7 +82,7 @@ fi
         self.assertNotIn('fetch-wgpu', self.log())
 
     def test_missing_working_compiler_installs_clang_and_libcxx(self):
-        (self.root / 'scripts/cxx.sh').write_text('[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\n')
+        (self.root / 'scripts/cxx.sh').write_text('[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\ncxx_bin=clang++\n')
         self.command('apt-get', '''echo "apt-get $*" >> "$LOG"
 if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
 ''')
@@ -88,7 +91,7 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
         self.assertIn('apt-get install -y clang libc++-dev libc++abi-dev', self.log())
 
     def test_apt_chooses_matching_recent_compiler_packages(self):
-        (self.root / 'scripts/cxx.sh').write_text('[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\n')
+        (self.root / 'scripts/cxx.sh').write_text('[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\ncxx_bin=clang++\n')
         self.command('apt-cache', '''case "$2" in
   clang-19|libc++-19-dev|libc++abi-19-dev) exit 0 ;;
   *) exit 1 ;;
@@ -121,13 +124,14 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
     def test_setup_forces_fresh_compiler_probe(self):
         (self.root / 'scripts/cxx.sh').write_text('''[ "${cxx_reprobe:-0}" = 1 ] || exit 1
 cxx_flags=()
+cxx_bin=clang++
 ''')
         result = self.run_setup('--native-only')
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_setup_rechecks_a_cached_compiler_after_library_disappears(self):
         shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
-        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+        for name in ('cat', 'grep', 'sort', 'uniq', 'stat', 'basename'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.command('clang++', '[ -f "$ROOT/compiler-ready" ]\n')
         (self.root / 'compiler-ready').touch()
@@ -143,7 +147,8 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
 
     def test_compiler_discovery_finds_installed_platform_toolchains(self):
         shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
-        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+        (self.bin / 'clang++').unlink()
+        for name in ('cat', 'grep', 'sort', 'uniq', 'stat', 'basename'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.command('brew', 'echo "$ROOT/llvm"\n')
         for os_name, relative in (
@@ -161,7 +166,8 @@ if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
 
     def test_compiler_probe_reports_the_actual_errors(self):
         shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
-        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+        (self.bin / 'clang++').unlink()
+        for name in ('cat', 'grep', 'sort', 'uniq', 'stat', 'basename'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.command('clang++-18', '''case "$*" in
   *-stdlib=libc++*) echo "linker: cannot find -lc++abi" ;;
@@ -179,7 +185,8 @@ exit 1
 
     def test_compiler_probe_explains_silent_failure(self):
         shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
-        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+        (self.bin / 'clang++').unlink()
+        for name in ('cat', 'grep', 'sort', 'uniq', 'stat', 'basename'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.command('clang++-18', 'exit 1\n')
         result = subprocess.run(['/bin/bash', '-c', 'cxx_tools=1; . "$ROOT/scripts/cxx.sh"'],
@@ -190,7 +197,8 @@ exit 1
 
     def test_compiler_probe_hides_errors_when_fallback_succeeds(self):
         shutil.copy(ROOT / 'scripts/cxx.sh', self.root / 'scripts/cxx.sh')
-        for name in ('mktemp', 'cat', 'grep', 'sort', 'uniq', 'rm', 'stat', 'basename'):
+        (self.bin / 'clang++').unlink()
+        for name in ('cat', 'grep', 'sort', 'uniq', 'stat', 'basename'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.command('clang++-18', '''case "$*" in
   *-stdlib=libc++*) exit 0 ;;
@@ -212,7 +220,12 @@ esac
 
     def test_macos_uses_homebrew(self):
         (self.bin / 'sdl2-config').unlink()
-        self.command('brew', '''if [ "$1" = --prefix ]; then echo "$ROOT/llvm"; else echo "brew $*" >> "$LOG"; fi
+        (self.bin / 'chmod').symlink_to(shutil.which('chmod'))
+        self.command('brew', '''if [ "$1" = --prefix ]; then echo "$ROOT/llvm"; else
+  echo "brew $*" >> "$LOG"
+  printf '#!/bin/bash\\necho -lSDL2\\n' > "$ROOT/bin/sdl2-config"
+  chmod +x "$ROOT/bin/sdl2-config"
+fi
 ''')
         result = self.run_setup('--native-only', TEST_OS='Darwin')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -222,12 +235,73 @@ esac
         for manager, package in (('pacman', 'sdl2'), ('dnf', 'SDL2-devel')):
             with self.subTest(manager=manager):
                 (self.bin / 'sdl2-config').unlink()
-                self.command(manager, 'echo "' + manager + ' $*" >> "$LOG"\n')
+                self.command(manager, '''echo "''' + manager + ''' $*" >> "$LOG"
+printf '#!/bin/bash\\necho -lSDL2\\n' > "$ROOT/bin/sdl2-config"
+chmod +x "$ROOT/bin/sdl2-config"
+''')
+                if not (self.bin / 'chmod').exists():
+                    (self.bin / 'chmod').symlink_to(shutil.which('chmod'))
                 result = self.run_setup('--native-only')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(package, self.log())
                 (self.bin / manager).unlink()
-                self.command('sdl2-config', 'exit 0\n')
+                self.command('sdl2-config', 'echo -lSDL2\n')
+
+    def test_unusable_sdl_is_reinstalled(self):
+        for manager, expected in (('apt-get', 'apt-get install -y --reinstall libsdl2-dev'),
+                                  ('pacman', 'pacman -S sdl2'),
+                                  ('dnf', 'dnf reinstall -y SDL2-devel')):
+            with self.subTest(manager=manager):
+                marker = self.root / 'sdl-ready'
+                marker.unlink(missing_ok=True)
+                self.command('clang++', '''case "$*" in
+  *"-x c++"*) [ -f "$ROOT/sdl-ready" ] ;;
+  *) exit 0 ;;
+esac
+''')
+                self.command(manager, 'echo "' + manager + ' $*" >> "$LOG"\ntouch "$ROOT/sdl-ready"\n')
+                result = self.run_setup('--native-only')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, self.log())
+                (self.bin / manager).unlink()
+
+    def test_setup_fails_if_sdl_reinstall_does_not_fix_it(self):
+        self.command('clang++', 'exit 1\n')
+        self.command('pacman', 'echo "pacman $*" >> "$LOG"\n')
+        result = self.run_setup('--native-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SDL2 is still unusable', result.stderr)
+        self.assertNotIn('fetch-wgpu', self.log())
+
+    def test_sdl_is_repaired_after_compiler_installation(self):
+        (self.root / 'scripts/cxx.sh').write_text(
+            '[ -f "$ROOT/compiler-ready" ] || exit 1\ncxx_flags=()\ncxx_bin=clang++\n')
+        self.command('clang++', '[ -f "$ROOT/sdl-ready" ]\n')
+        self.command('apt-get', '''echo "apt-get $*" >> "$LOG"
+if [ "$1" = install ]; then touch "$ROOT/compiler-ready"; fi
+if [ "${3:-}" = --reinstall ]; then touch "$ROOT/sdl-ready"; fi
+''')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('apt-get install -y --reinstall libsdl2-dev', self.log())
+
+    @unittest.skipUnless(shutil.which('clang++') and shutil.which('ar'), 'needs clang++ and ar')
+    def test_sdl_probe_accepts_a_static_library_path(self):
+        compiler = shutil.which('clang++')
+        (self.root / 'scripts/cxx.sh').write_text('cxx_flags=()\ncxx_bin=' + compiler + '\n')
+        (self.root / 'SDL.h').write_text('int SDL_Init(unsigned int); void SDL_Quit();\n')
+        source = self.root / 'sdl.cpp'
+        source.write_text('int SDL_Init(unsigned int) { return 0; } void SDL_Quit() {}\n')
+        obj = self.root / 'sdl.o'
+        lib = self.root / 'libSDL2.a'
+        subprocess.run([compiler, '-c', str(source), '-o', str(obj)], check=True)
+        subprocess.run(['ar', 'rcs', str(lib), str(obj)], check=True)
+        self.command('sdl2-config', 'case "$1" in\n'
+                     '  --cflags) echo "-I$ROOT" ;;\n'
+                     '  --libs) echo "$ROOT/libSDL2.a" ;;\n'
+                     'esac\n')
+        result = self.run_setup('--native-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_port_runs_setup_for_missing_sdl_with_prebuilt_tools(self):
         shutil.copy(ROOT / 'scripts/port.sh', self.root / 'scripts/port.sh')

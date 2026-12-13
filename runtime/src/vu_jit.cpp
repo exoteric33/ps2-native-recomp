@@ -29,7 +29,8 @@ constexpr ImportType kImportTypes[kImports] = {
 };
 
 enum Local : std::uint32_t {
-    kR, kMem, kPend, kPendj, kEnding, kJpc, kPcw, kExit, kUclip, kTmp, kTmp2, kMacv, kStat, kSlot, kT, kSign, kExp, kBi, kBk, kBkNext, kVi0, kI32Locals = kVi0 + 16,
+    kR, kMem, kPend, kPendj, kEnding, kJpc, kPrevPend, kPrevPendj, kPrevEnding, kPrevJpc,
+    kPcw, kExit, kUclip, kTmp, kTmp2, kMacv, kStat, kSlot, kT, kSign, kExp, kBi, kBk, kBkNext, kVi0, kI32Locals = kVi0 + 16,
     kBits = kI32Locals, kUv, kV0, kV1, kV2, kV3, kV4, kV5, kShadow0
 };
 constexpr std::uint32_t kI32Count = kI32Locals - 2;
@@ -378,6 +379,7 @@ private:
     Code c_;
     std::vector<std::uint32_t> pcs_;
     std::set<std::uint32_t> in_;
+    std::set<std::uint32_t> e_handoff_;
     std::map<std::uint32_t, LowerInfo> lowers_;
     std::map<std::uint32_t, bool> live_in_;
     std::map<int, std::uint32_t> shadow_;
@@ -400,7 +402,12 @@ private:
         return v;
     }
 
+    bool hops_interp(std::uint32_t pc) const {
+        return e_handoff_.count(pc) != 0 || (!(word(pc + 4) & 0x80000000u) && !lowers_.at(pc).supported);
+    }
+
     std::vector<std::int64_t> successors(std::uint32_t pc) {
+        if (hops_interp(pc)) return {-1};
         std::vector<std::int64_t> s{static_cast<std::int64_t>((pc + 8u) & kMask)};
         const std::uint32_t prev = (pc - 8u) & kMask;
         if (in_.count(prev)) {
@@ -418,6 +425,7 @@ private:
     }
 
     std::vector<std::uint32_t> flow(std::uint32_t pc) {
+        if (hops_interp(pc)) return {};
         std::vector<std::uint32_t> s;
         const std::uint32_t next = (pc + 8u) & kMask;
         if (in_.count(next)) s.push_back(next);
@@ -1763,10 +1771,42 @@ void Translator::fsset(std::uint32_t w) {
 }
 
 void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
+    if (hops_interp(pc)) {
+        leave(pc);
+        return;
+    }
     const std::uint32_t lo = word(pc), hi = word(pc + 4);
     const Up u = decode_upper(hi);
     const bool flags_live = any_status_ ? true : (any_flags_ && out_live(pc));
     const LowerInfo &li = lowers_[pc];
+
+    // Snapshot any pending transfer from `prev` before `pc` executes so a direct branch into `pc`
+    // (a split delay slot) cannot cause `pc`'s own E-bit, branch, or jump to trigger `prev`'s transfer.
+    const std::uint32_t prev = (pc - 8u) & kMask;
+    const bool has_prev = in_.count(prev) != 0;
+    const bool prev_e = has_prev && (word(prev + 4) & 0x40000000u) != 0u;
+    const bool prev_b = has_prev && lowers_[prev].branch;
+    const bool prev_j = has_prev && lowers_[prev].jump;
+    if (prev_e) {
+        c_.get(kEnding);
+        c_.set(kPrevEnding);
+        c_.i32c(0);
+        c_.set(kEnding);
+    }
+    if (prev_b) {
+        c_.get(kPend);
+        c_.set(kPrevPend);
+        c_.i32c(0);
+        c_.set(kPend);
+    }
+    if (prev_j) {
+        c_.get(kPendj);
+        c_.set(kPrevPendj);
+        c_.i32c(0);
+        c_.set(kPendj);
+        c_.get(kJpc);
+        c_.set(kPrevJpc);
+    }
 
     c_.get(kT);
     c_.i32c(1 + plan_.stall[pc >> 3]);
@@ -1836,17 +1876,16 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
         c_.set(kEnding);
     }
 
-    const std::uint32_t prev = (pc - 8u) & kMask;
-    if (in_.count(prev)) {
+    if (has_prev) {
         const LowerInfo &pl = lowers_[prev];
-        if (word(prev + 4) & 0x40000000u) {
-            c_.get(kEnding);
+        if (prev_e) {
+            c_.get(kPrevEnding);
             c_.open_if();
-            if (pl.branch || pl.jump) {
-                if (pl.branch) c_.i32c(pl.target & kMask);
-                else c_.get(kJpc);
+            if (prev_b || prev_j) {
+                if (prev_b) c_.i32c(pl.target & kMask);
+                else c_.get(kPrevJpc);
                 c_.i32c((pc + 8u) & kMask);
-                c_.get(pl.branch ? kPend : kPendj);
+                c_.get(prev_b ? kPrevPend : kPrevPendj);
                 c_.op(kOpSelect);
             } else {
                 c_.i32c((pc + 8u) & kMask);
@@ -1855,20 +1894,16 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
             br(ret_depth());
             c_.end();
         }
-        if (pl.branch) {
-            c_.get(kPend);
+        if (prev_b && in_.count(pl.target)) {
+            c_.get(kPrevPend);
             c_.open_if();
-            c_.i32c(0);
-            c_.set(kPend);
             go(pl.target);
             c_.end();
         }
-        if (pl.jump) {
-            c_.get(kPendj);
+        if (prev_j) {
+            c_.get(kPrevPendj);
             c_.open_if();
-            c_.i32c(0);
-            c_.set(kPendj);
-            c_.get(kJpc);
+            c_.get(kPrevJpc);
             c_.set(kExit);
             br(fallback_depth());
             c_.end();
@@ -1942,6 +1977,21 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
         any_flags_ = any_flags_ || l.reads_flags;
         lowers_[pc] = l;
     }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::uint32_t pc : pcs_) {
+            if (hops_interp(pc)) continue;
+            const std::uint32_t slot = (pc + 8u) & kMask;
+            if (!in_.count(slot) || !hops_interp(slot)) continue;
+            const std::uint32_t hi = word(pc + 4);
+            const bool has_e = (hi & 0x40000000u) != 0u;
+            const bool has_pending_lower = !(hi & 0x80000000u) && (lowers_[pc].branch || lowers_[pc].jump);
+            if (!has_e && !has_pending_lower) continue;
+            e_handoff_.insert(pc);
+            changed = true;
+        }
+    }
+    if (hops_interp(entry_)) return false;
     for (std::uint32_t pc : pcs_) live_in_[pc] = false;
     for (bool changed = true; changed;) {
         changed = false;
@@ -1953,8 +2003,8 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
                 const std::uint32_t q = (pc + 8u * k) & kMask;
                 if (in_.count(q) && (lowers_[q].reads_flags || lowers_[q].branch || lowers_[q].jump)) reader_near = true;
             }
-            const bool kills = sets_flags(word(pc + 4)) && !reader_near;
-            const bool v = lowers_[pc].reads_flags || (!kills && out);
+            const bool kills = !hops_interp(pc) && sets_flags(word(pc + 4)) && !reader_near;
+            const bool v = hops_interp(pc) || lowers_[pc].reads_flags || (!kills && out);
             if (v != live_in_[pc]) {
                 live_in_[pc] = v;
                 changed = true;

@@ -79,10 +79,12 @@ def reachable(code, entry):
         pc = work.pop()
         stop_after = -1
         for _ in range(4096):
-            if seen[pc >> 3]:
+            need = 1 if stop_after == 0 else 2
+            if seen[pc >> 3] & need:
                 break
-            seen[pc >> 3] = 1
-            out.append(pc)
+            if not (seen[pc >> 3] & 1):
+                out.append(pc)
+            seen[pc >> 3] |= 1 if stop_after == 0 else 3
             if stop_after == 0:
                 break
             if stop_after > 0:

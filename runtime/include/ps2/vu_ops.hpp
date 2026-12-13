@@ -153,6 +153,7 @@ inline std::uint32_t branch_target(std::uint32_t lo, std::uint32_t pc, std::uint
 }
 
 inline std::vector<std::uint32_t> reachable(const std::uint8_t *code, std::uint32_t mask, std::uint32_t entry) {
+    // Bit 0: emitted into `out`; bit 1: walked as a normal instruction (not merely visited as a stop delay slot).
     std::vector<std::uint8_t> seen((mask + 1) / 8, 0);
     std::vector<std::uint32_t> work{entry & mask}, out;
     while (!work.empty()) {
@@ -160,9 +161,10 @@ inline std::vector<std::uint32_t> reachable(const std::uint8_t *code, std::uint3
         work.pop_back();
         int stop_after = -1;
         for (int guard = 0; guard < 4096; ++guard) {
-            if (seen[pc >> 3]) break;
-            seen[pc >> 3] = 1;
-            out.push_back(pc);
+            const std::uint8_t need = stop_after == 0 ? 1u : 2u;
+            if (seen[pc >> 3] & need) break;
+            if (!(seen[pc >> 3] & 1u)) out.push_back(pc);
+            seen[pc >> 3] |= stop_after == 0 ? 1u : 3u;
             if (stop_after == 0) break;
             if (stop_after > 0) --stop_after;
             std::uint32_t lo, hi;

@@ -21,7 +21,20 @@ public:
         if (!valid_target(address)) return;
         if (function) p_.functions.insert(address);
         p_.entries.insert(address);
-        if (!p_.is_code(address)) queue_.push_back(address);
+        queue_.push_back(address);
+    }
+
+    // Code entered at the delay slot of a `j` goes on with the word after the slot, which the walk of the jump never reaches: the jump
+    // leaves before it. A widescreen patch does this: it puts a `j` to its added code into the game's code, and the added code jumps back
+    // to that jump's own delay slot (a Mercenaries widescreen patch). Walk the word after the slot too. Only after `j`: the slot of a `jr ra` that an
+    // entry names (a symbol) is followed by padding and the next function, and taking it would change the code of unpatched games for
+    // nothing. After a branch, a call or a `jalr` the word after the slot is walked anyway. A slot that is itself a branch is left to the
+    // code generator (complex_slot), as before.
+    void after_slot(std::uint32_t slot) {
+        if (!p_.is_code(slot) || slot < p_.base + 4 || !p_.is_code(slot - 4)) return;
+        if (flow(decode(*image_.word(slot - 4), slot - 4).op) != Flow::Jump) return;
+        if (flow(decode(*image_.word(slot), slot).op) != Flow::None) return;
+        if (valid_target(slot + 4) && !p_.is_code(slot + 4)) queue_.push_back(slot + 4);
     }
 
     void drain() {
@@ -70,6 +83,10 @@ public:
 
 private:
     void walk(std::uint32_t pc) {
+        if (p_.is_code(pc)) {
+            after_slot(pc);
+            return;
+        }
         while (valid_target(pc) && !p_.is_code(pc)) {
             const Insn insn = decode(*image_.word(pc), pc);
             if (insn.op == Op::Invalid) return;
@@ -120,7 +137,7 @@ private:
     void local(std::uint32_t target, std::uint32_t from) {
         if (!valid_target(target)) return;
         if (target <= from) p_.entries.insert(target);
-        if (!p_.is_code(target)) queue_.push_back(target);
+        queue_.push_back(target);
     }
 
     void mark(std::uint32_t pc) { p_.code[(pc - p_.base) >> 2] = 1; }
@@ -288,7 +305,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
             if (p.is_code(target) || explorer.tentative(target)) {
                 p.entries.insert(target);
                 p.weak.insert(target);
-                if (!p.is_code(target)) explorer.strong(target, false);
+                if (!p.is_code(target)) explorer.strong(target, false);   // a guess at a delay slot is a data word, not a way in (after_slot)
                 ++added;
             } else {
                 p.rejected.insert(target);

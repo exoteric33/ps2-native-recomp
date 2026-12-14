@@ -2921,7 +2921,15 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
             u1 = std::max(1 << (setup[15] & 0xFFu), static_cast<int>(setup[18] >> 16) + 1) - 1;
             v1 = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1) - 1;
         } else {
-            read_rect(rec, setup, u0, v0, u1, v1);
+            int taps[4];
+            if ((rec[1] & kKindMask) == 1u && sprite_rect(rec, setup, static_cast<int>(rec[2] & 0xFFFFu), static_cast<int>(rec[2] >> 16), static_cast<int>(rec[3] & 0xFFFFu), static_cast<int>(rec[3] >> 16), taps)) {
+                u0 = taps[0];
+                v0 = taps[1];
+                u1 = taps[2];
+                v1 = taps[3];
+            } else {
+                read_rect(rec, setup, u0, v0, u1, v1);
+            }
         }
         const Range rectangle = region(setup[12], setup[13], setup[14], u0, v0, u1, v1);  // the whole texture when read_rect cannot say
         if (top) {
@@ -5595,10 +5603,13 @@ void draw(const State &st, const Vertex *v, int count) {
                     const bool cached = b.texflushes == g_texflushes && small && shares_frame(setup, b);
                     const bool same = shares_frame(setup, b);
                     bool frame = !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
-                    // A sprite in the frame's own layout that the spare texel of texel_rect alone puts over an earlier shape: what it really reads (sprite_rect) decides.
-                    // Its reads come from the batch's snapshot (snapshot_batch takes read_rect, which still spares the texel), so a later shape writing them changes nothing.
+                    // A sprite that the spare texel of texel_rect alone puts over an earlier shape (same layout) or an adjacent frame buffer (different layout):
+                    // what it really reads (sprite_rect) decides.
                     int taps[4] = {-1, -1, -1, -1};
-                    if (frame && same && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps) && !drawn_under(b, taps)) frame = false;
+                    if (frame && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps)) {
+                        if (same ? !drawn_under(b, taps) : !region(setup[12], setup[13], setup[14], taps[0], taps[1], taps[2], taps[3]).overlaps(b.fb_range.lo, b.fb_range.hi))
+                            frame = false;
+                    }
                     const bool zhit = b.zwrite && !z_untouched && used.overlaps(b.z_range.lo, b.z_range.hi);
                     if ((frame || zhit) && !(exact_ok && exact_join())) {
                         if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {

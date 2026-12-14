@@ -13,6 +13,11 @@ namespace ps2::iop::sio2 {
 
 void state(ps2::state::Stream &s);
 
+// PS2_MULTITAP=1, from ps2::read_switches() after switches.txt is in the environment: the first controller port has a
+// multitap with four slots, and the four host pads fill them. With the switch off the two controller ports work as before.
+void read_switches();
+bool multitap_enabled();
+
 void reset();
 std::uint32_t read(std::uint32_t a);
 void write(std::uint32_t a, std::uint32_t v);

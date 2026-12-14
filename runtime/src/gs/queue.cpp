@@ -16,10 +16,12 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #elif defined(__linux__)
+#include <cerrno>
 #include <signal.h>
 #include <sys/mman.h>
 #include <ctime>
 #include <linux/futex.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #elif defined(_WIN32)

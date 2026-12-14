@@ -78,7 +78,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest chdunpack
-          ninja -C build/ci ps2vifreadbacktest ps2vuregtest
+          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -89,6 +89,7 @@ jobs:
           build/ci/ps2sifbindtest
           build/ci/ps2vifreadbacktest
           build/ci/ps2vuregtest
+          PS2_GS=cpu build/ci/ps2gscopytest
           build/ci/ps2savetest "$RUNNER_TEMP/savetest"
           build/ci/ps2discinputtest
           build/ci/ps2iopboundstest
@@ -106,6 +107,7 @@ jobs:
           python3 scripts/test_vu_codegen.py "$CXX_BIN"
           CXX="$CXX_BIN" python3 scripts/test_vu0_codegen.py
           python3 tests/vurecomp_incremental.py --vurecomp build/tools/vurecomp
+          python3 tests/vurecomp_ovlytab.py --vurecomp build/tools/vurecomp
           python3 tests/chd_check.py --chdunpack build/ci/chdunpack
           python3 tests/card_files.py --cardtest build/ci/ps2cardfilestest
 

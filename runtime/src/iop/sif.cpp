@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace ps2::iop {
@@ -1019,12 +1020,25 @@ void install_iop_side() {
         const std::uint32_t destination = iop::read32(client + 20);
         const std::uint32_t ee_destination = destination & (kRamSize - 1u);
         if (send_size) {
-            if (!destination || ee_destination >= kRamSize || send_size > kRamSize - ee_destination) {
+            // A bound client whose EE server was registered without a receive buffer (sceSifRegisterRpc with buff 0, which the bind
+            // reply hands back as 0) still gets its call through on the console: sceSifCallRpc sends the data to the client's buff
+            // whatever it holds (ps2sdk sifrpc.c, AFL-2.0: sceSifSendCmd(..., sendbuf, cd->buff, ssize)), so it lands at EE address 0,
+            // and the server's function runs with a null buffer. Refusing the call left the caller without an answer for good:
+            // Rayman Revolution's sound driver UBISOUND makes such a call once at start and its sound never came on (public issue
+            // 256: no sound at all, both master volumes still 0). A client that was never bound (no server either) is still refused.
+            const bool bound = iop::read32(client + 36) != 0;
+            if ((!destination && !bound) || send_size > kRamSize - ee_destination) {
                 std::fprintf(stderr,
                              "[sif:iop-rpc] reject fn %u client 0x%08X EE buffer 0x%08X send 0x%08X from IOP 0x%08X\n",
                              fn, client, destination, send_size, send_ptr);
                 c.r[2] = static_cast<std::uint32_t>(-1);
                 return;
+            }
+            if (!destination) {
+                static std::set<std::uint32_t> told;  // once per client: the log says it happened without repeating it
+                if (told.insert(client).second)
+                    std::fprintf(stderr, "[sif:iop-rpc] fn %u client 0x%08X: its EE server 0x%08X has no receive buffer; the %u bytes go to EE address 0, "
+                                         "as on the console\n", fn, client, iop::read32(client + 36), send_size);
             }
             if (g_options.trace_iop_modules) {
                 std::uint32_t words[4] = {};

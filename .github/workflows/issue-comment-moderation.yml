@@ -1,0 +1,88 @@
+name: Issue comment moderation
+
+on:
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      comment_id:
+        description: Check moderation access on an existing issue comment without changing it
+        required: true
+        type: string
+
+permissions:
+  issues: write
+
+jobs:
+  moderate:
+    if: ${{ !github.event.repository.private && !github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check for PowerShell download-and-run commands
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          maintainers = {"OWNER", "MEMBER", "COLLABORATOR"}
+          download = r"(?:irm|iwr|invoke-restmethod|invoke-webrequest)"
+          execute = r"(?:iex|invoke-expression)"
+          command = re.compile(
+              rf"^\s*(?:powershell(?:\.exe)?\s+-(?:command|c)\s+)?"
+              rf"(?:{execute}\b\s*\(?\s*{download}\b|{download}\b[^\r\n]*\|\s*{execute}\b)",
+              re.IGNORECASE,
+          )
+
+          def matches(body):
+              return any(command.match(line) for line in body.splitlines()) or any(
+                  command.match(code) for code in re.findall(r"`([^`\r\n]+)`", body)
+              )
+
+          def api(endpoint, *args):
+              return json.loads(subprocess.check_output(["gh", "api", endpoint, *args], encoding="utf-8"))
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              event = json.load(source)
+
+          dry_run = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          if dry_run:
+              comment_id = event["inputs"]["comment_id"]
+              if not re.fullmatch(r"[1-9][0-9]*", comment_id):
+                  raise SystemExit("Use the numeric ID from an issue comment link.")
+              comment = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/issues/comments/{comment_id}")
+          else:
+              comment = event["comment"]
+              if comment["author_association"] in maintainers or not matches(comment["body"]):
+                  raise SystemExit(0)
+
+          # Read the current body so that queued runs use the latest edit.
+          node = api(
+              "graphql",
+              "-f", "query=query($id: ID!) { node(id: $id) { ... on IssueComment "
+              "{ authorAssociation body isMinimized viewerCanMinimize } } }",
+              "-f", f"id={comment['node_id']}",
+          )["data"]["node"]
+          if node is None or node["isMinimized"]:
+              raise SystemExit(0)
+          if not dry_run and (node["authorAssociation"] in maintainers or not matches(node["body"])):
+              raise SystemExit(0)
+          if not node["viewerCanMinimize"]:
+              raise SystemExit("The workflow token cannot minimize this comment.")
+          if dry_run:
+              print(f"Moderation access confirmed. Download-and-run match: {matches(node['body'])}.")
+          else:
+              result = api(
+                  "graphql",
+                  "-f", "query=mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: SPAM}) "
+                  "{ minimizedComment { isMinimized } } }",
+                  "-f", f"id={comment['node_id']}",
+              )
+              if not result["data"]["minimizeComment"]["minimizedComment"]["isMinimized"]:
+                  raise SystemExit("GitHub did not minimize the comment.")
+              print(f"Minimized issue comment {comment['id']} for maintainer review.")
+          PY

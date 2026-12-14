@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Code window support: the segments a game rewrites at runtime.
 
-An executable LOAD segment with no file contents (or only zero bytes) is a
-code window: the game unpacks a different image into it as it goes, so no
+An executable LOAD segment with no file code or linked at the same address as
+another file-backed executable image is a code window. The game unpacks a different image into it as it goes, so no
 single translation of the area can be right. The recompiler instead takes one
 module per image of the window, and the runtime picks the image in place by
 its check words.
@@ -55,19 +55,33 @@ def no_file_code(elf, v):
 
 
 def window_segments(elf):
-    # no PT_LOAD, code in the file, empty, not executable, or outside RAM
-    return [v for v in load_phdrs(elf) if v[0] == 1 and no_file_code(elf, v) and v[5] and v[6] & 1 and v[2] < 0x02000000]
+    # Match recomp/elf.cpp: empty windows and distinct executable images with the same virtual address.
+    exec_loads = [v for v in load_phdrs(elf) if v[0] == 1 and v[5] and v[6] & 1 and v[2] < 0x02000000]
+    out = []
+    file_loads = [v for v in exec_loads if not no_file_code(elf, v)]
+    for v in exec_loads:
+        if no_file_code(elf, v) or any(v[2] == o[2] and v[1] != o[1] for o in file_loads):
+            out.append(v)
+    return out
 
 
 def windows(elf):
     out = []
+    file_overlays = []
     for v in window_segments(elf):
-        base = v[2] & ~(UNIT - 1)
-        limit = min(0x02000000, (v[2] + v[5] + UNIT - 1) & ~(UNIT - 1))
-        while base < limit and base in [b for b, _ in out]:
+        vaddr, seg_end = v[2], v[2] + v[5]
+        base = vaddr & ~(UNIT - 1)
+        limit = min(0x02000000, (seg_end + UNIT - 1) & ~(UNIT - 1))
+        if not no_file_code(elf, v):
+            file_overlays.append((base, UNIT))
+            continue
+        while base < limit and (base, UNIT) in out:
             base += UNIT
         if base < limit:
             out.append((base, UNIT))
+    for slot in file_overlays:
+        if slot not in out:
+            out.append(slot)
     return out
 
 

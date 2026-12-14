@@ -2,9 +2,10 @@
 
 Builds tests/depth_trip.cpp against the newest native runtime in build/ (made by any port.sh build), runs it with PS2_DEPTH_TRIP=0
 (every depth download waits: the exact path) and =1, and wants the same line for every case; with =1 the trip log must show uploads
-put back from the copy. It also runs it with no PS2_DEPTH_TRIP set (the default: on on Windows only; the other platforms, Linux
-included, start off and opt in with PS2_DEPTH_TRIP=1) and wants the =1 log on Windows and no trip elsewhere; and on Windows and Linux a build with host/crash.cpp that faults on purpose while a
-trip is armed (`crash`): the crash report must still be written. Then measures the trip case on both paths (--timing). Prints
+put back from the copy. It also runs it with no PS2_DEPTH_TRIP set (the default: on on Windows only; off elsewhere, including Linux, where
+page guards exist but remain opt-in with PS2_DEPTH_TRIP=1) and wants the =1 log on Windows and no trip elsewhere; and on Windows and Linux a
+build with host/crash.cpp that faults on purpose while a trip is armed (`crash`): the crash report must still be written. Then measures
+ the trip case on both paths (--timing). Prints
 "depth trip: 0 failed" when all is well.
 
     python tests/depth_trip.py [--runtime build/runtime-native-.../libps2runtime.a] [--timing ROUNDS] [--scale N]
@@ -132,9 +133,17 @@ def main():
     failed += not ok
     print(('same  ' if ok else 'DIFF  ') + 'default (no PS2_DEPTH_TRIP): ' + (dnotes[-1] if dnotes else 'no trip') +
           ('' if ok else '\n      wanted: ' +(want[-1] if want else 'no trip') + ', exit %d, %d lines' % (coded, len(default))))
-    if code0 or code1 or len(exact) != 7 or len(trip) != 7:
+    if code0 or code1 or len(exact) != 9 or len(trip) != 9:
         print('a run failed: exit %d / %d, %d / %d lines' % (code0, code1, len(exact), len(trip)))
         failed += 1
+    # two downloads that share a page (Digital Devil Saga): both put back with no guard stop; read on the shared page first: both made right
+    want_pair = {'pair': 'kept 2, put back from the copy 2, made right 0, guard stops 0',
+                 'pair-read': 'kept 2, put back from the copy 0, made right 2, guard stops 1'}
+    for case, want in want_pair.items():
+        got = [l.split(': ', 1)[1] for l in log if l.startswith('[test] %s: ' % case)]
+        ok = got == [want]
+        failed += not ok
+        print(('same  ' if ok else 'DIFF  ') + '%s with the trip: %s' % (case, got[0] if got else 'no line') + ('' if ok else '\n      wanted: ' + want))
     notes = [l for l in log if l.startswith('[depth-trip]')]
     for l in notes[-1:]:
         print(l)

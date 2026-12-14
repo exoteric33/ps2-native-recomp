@@ -15,7 +15,7 @@ cxx_stat() { (cd "$(dirname "$1")" && { stat -c '%s %Y' "$(basename "$1")" 2> /d
 cached_env=; cached_cxx=; cached_stamp=; cached_stdlib=; cached_probe=
 [ ! -f "$cxx_cache" ] || { IFS= read -r cached_env; IFS= read -r cached_cxx; IFS= read -r cached_stamp; IFS= read -r cached_stdlib; IFS= read -r cached_probe; } < "$cxx_cache" || true
 # the fifth line names the probe; a file the older probe wrote (it also took g++) means probing again
-if [ -n "$cached_cxx" ] && [ "$cached_probe" = clang-vector ] && [ "$cached_env" = "${CXX:-}" ] && [ -f "$cached_cxx" ] && [ "$(cxx_stat "$cached_cxx")" = "$cached_stamp" ]; then
+if [ "${cxx_reprobe:-0}" != 1 ] && [ -n "$cached_cxx" ] && [ "$cached_probe" = clang-vector ] && [ "$cached_env" = "${CXX:-}" ] && [ -f "$cached_cxx" ] && [ "$(cxx_stat "$cached_cxx")" = "$cached_stamp" ]; then
   cxx_flags=(-DCMAKE_CXX_COMPILER="$cached_cxx")
   cxx_bin=$cached_cxx
   cxx_stdlib=$cached_stdlib
@@ -36,10 +36,19 @@ PROBE
   cxx_candidates=()
   [ -n "${CXX:-}" ] && cxx_candidates+=("$CXX")
   cxx_candidates+=($(compgen -c clang++- | grep -E '^clang\+\+-[0-9]+$' | sort -t- -k2 -rn | uniq || true) clang++)
+  case "$(uname -s)" in
+    Darwin)
+      if command -v brew > /dev/null; then
+        cxx_brew_prefix=$(brew --prefix llvm 2> /dev/null || true)
+        [ -z "$cxx_brew_prefix" ] || cxx_candidates+=("$cxx_brew_prefix/bin/clang++")
+      fi ;;
+    MINGW*|MSYS*)
+      cxx_candidates+=("${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/tools/portable/llvm-mingw/bin/clang++.exe") ;;
+  esac
   for cxx in "${cxx_candidates[@]}"; do
     command -v "$cxx" > /dev/null || continue
     for stdlib in "" -stdlib=libc++; do
-      if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" 2> /dev/null; then
+      if "$cxx" -std=c++20 $stdlib "$cxx_probe/t.cpp" -o "$cxx_probe/t" > "$cxx_probe/output" 2>&1; then
         cxx=$(command -v "$cxx")
         [ -f "$cxx.exe" ] && cxx="$cxx.exe"
         # Git Bash: CMake gets a Windows path (C:/dir/clang++.exe) when the folder name holds an apostrophe ("Sam's Games"): Git Bash
@@ -49,18 +58,33 @@ PROBE
         cxx_bin=$cxx
         cxx_stdlib=$stdlib
         break 2
+      else
+        cxx_status=$?
+      fi
+      printf '\n%s -std=c++20 %s:\n' "$cxx" "${stdlib:-<default standard library>}" >> "$cxx_probe/errors"
+      if [ -s "$cxx_probe/output" ]; then
+        cat "$cxx_probe/output" >> "$cxx_probe/errors"
+      else
+        printf 'compiler exited with status %s without diagnostics\n' "$cxx_status" >> "$cxx_probe/errors"
       fi
     done
   done
-  rm -rf "$cxx_probe"
   if [ -n "${CXX:-}" ] && [ ${#cxx_flags[@]} -gt 0 ] && [ "$cxx_bin" != "$(command -v "$CXX" 2> /dev/null)" ] && [ "$cxx_bin" != "$(command -v "$CXX" 2> /dev/null).exe" ]; then
     echo "CXX=$CXX is not a working clang (GCC lacks the vector builtins the project uses), so $cxx_bin builds instead" >&2
   fi
   if [ ${#cxx_flags[@]} -eq 0 ]; then
     [ -z "${CXX:-}" ] || echo "CXX=$CXX does not work here: it must be clang (GCC lacks the vector builtins the project uses)" >&2
-    echo "no clang C++ compiler with <format> found: install clang 17+ with libc++ (e.g. clang-19 libc++-19-dev; macOS: Xcode's clang), or point CXX at one" >&2
+    echo "no working clang C++ compiler found: the compiler must compile and link C++20 <format> and the required vector builtins" >&2
+    if [ -f "$cxx_probe/errors" ]; then
+      echo "Compiler probe errors:" >&2
+      cat "$cxx_probe/errors" >&2
+    else
+      echo "No clang++ compiler was found on PATH; install clang or set CXX to its full path." >&2
+    fi
+    rm -rf "$cxx_probe"
     exit 1
   fi
+  rm -rf "$cxx_probe"
   cxx_stamp=$(cxx_stat "$cxx")
   if [ -n "$cxx_stamp" ] && mkdir -p "$(dirname "$cxx_cache")" 2> /dev/null; then
     printf '%s\n%s\n%s\n%s\nclang-vector\n' "${CXX:-}" "$cxx" "$cxx_stamp" "$stdlib" > "$cxx_cache.$$" 2> /dev/null && mv -f "$cxx_cache.$$" "$cxx_cache" 2> /dev/null || rm -f "$cxx_cache.$$"

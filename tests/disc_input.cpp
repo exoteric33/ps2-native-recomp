@@ -405,6 +405,44 @@ void elf_tests() {
                   recomp::window_extent(ram.data(), static_cast<std::uint32_t>(ram.size()), 0x00A50000u, recomp::window_cap(elf, 0x00A50000u)) == 0x98000u,
               "window_extent: stops at its cap, the window's cap covers the whole overlay but not the memory past its segment");
     }
+
+    // Two file-backed images at one address are alternative code, while ordinary code under
+    // an empty window or in partially overlapping executable segments stays available for AOT.
+    for (const bool reverse : {false, true}) {
+        constexpr std::uint32_t headers = 52, payload = headers + 7 * 32;
+        constexpr std::uint32_t main = 0x00100000, overlay = 0x01780000;
+        constexpr std::uint32_t short_code = 0x03E00008, long_code = 0x24020001;
+        std::vector<std::uint8_t> elf(payload + 0x200);
+        std::memcpy(elf.data(), "\177ELF\1\1\1", 7);
+        put(elf, 24, main); put(elf, 28, headers); put(elf, 42, std::uint16_t{32}); put(elf, 44, std::uint16_t{7});
+        const auto add_ph = [&](std::uint32_t index, std::uint32_t offset, std::uint32_t addr, std::uint32_t size, std::uint32_t mem) {
+            const std::uint32_t at = headers + index * 32;
+            put(elf, at, 1u); put(elf, at + 4, offset); put(elf, at + 8, addr);
+            put(elf, at + 16, size); put(elf, at + 20, mem); put(elf, at + 24, 7u); put(elf, at + 28, 4u);
+        };
+        put(elf, payload, 0x03E00008u); put(elf, payload + 0x40, short_code);
+        put(elf, payload + 0x80, long_code); put(elf, payload + 0xC0, 0x24020002u);
+        put(elf, payload + 0x100, 0x24020003u);
+        add_ph(0, payload, main, 0x40, 0x40);
+        add_ph(1, 0, main - 0x4000, 0, 0x8000);
+        add_ph(2, payload + 0xC0, main + 0x8000, 0x40, 0x80);
+        add_ph(3, payload + 0x100, main + 0x8040, 0x40, 0x80);
+        add_ph(reverse ? 6 : 4, payload + 0x40, overlay, 0x40, 0x7140);
+        add_ph(5, payload + 0x80, overlay, 0x40, 0x40100);
+        add_ph(reverse ? 4 : 6, 0, overlay, 0, 0x8000);
+        const auto windows = recomp::code_windows(elf);
+        check(windows == std::vector<std::uint32_t>{main - 0x4000, overlay} && recomp::window_cap(elf, overlay) == 0x44000,
+              "file-backed overlays share one window and its cap covers the largest image in either PHDR order");
+        const auto image = recomp::Image::load(elf);
+        check(image.segments().size() == 3 && image.word(main) == short_code && !image.word(overlay) &&
+                  recomp::code_segments(elf).size() == 3 && recomp::file_segments(elf).size() == 3,
+              "file-backed overlays are excluded from AOT while intersecting ordinary code stays available");
+        std::uint32_t entry = 0, loaded_code = 0;
+        const bool loaded = ps2::load_elf(elf, entry);
+        std::memcpy(&loaded_code, ps2::g_ram + overlay, sizeof loaded_code);
+        check(loaded && entry == main && loaded_code == (reverse ? short_code : long_code),
+              "runtime ELF loading retains the later file-backed overlay in RAM");
+    }
 }
 
 void disc_folder_tests() {

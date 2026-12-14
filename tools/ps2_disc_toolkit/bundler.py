@@ -19,6 +19,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from typing import Callable, Dict, List, Optional, Tuple
@@ -336,32 +337,70 @@ def _fnv1a64(h: int, data: bytes) -> int:
     return h
 
 
+def _windows_cross_cxx(repo_root: str) -> str:
+    return os.path.join(repo_root, "third_party", "llvm-mingw", "bin", "x86_64-w64-mingw32-clang++")
+
+
+def _ee_live_cpu_size(repo_root: str, cxx: str) -> int:
+    # Read the target ABI's constant from Clang IR without running a target executable.
+    source = (
+        '#include "ps2/cpu.hpp"\n'
+        'extern "C" const unsigned long long ps2_pack_cpu_size = sizeof(ps2::Cpu);\n'
+    )
+    includes = os.path.join(repo_root, "runtime", "include")
+    ir = subprocess.run(
+        [cxx, "-std=c++20", f"-I{includes}", "-x", "c++", "-S", "-emit-llvm", "-o", "-", "-"],
+        input=source, text=True, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    match = re.search(r"^@ps2_pack_cpu_size = .*\bconstant i64 (\d+),", ir, re.MULTILINE)
+    if not match:
+        raise ValueError(f"Could not determine EE live CPU layout from {cxx}")
+    return int(match[1])
+
+
+def _ee_live_flags(target_os: str, avx2: bool, fma: bool) -> list[str]:
+    # The stamp excludes optimization levels from live_build.cpp's compile_flags().
+    flags = ["-std=c++20", "-DNDEBUG", "-ffp-contract=off", "-w"]
+    if avx2:
+        flags.append("-mavx2")
+    if fma:
+        flags.append("-mfma")
+    if target_os != "windows":
+        flags.extend(["-fPIC", "-fvisibility=hidden"])
+    return flags
+
+
 def compute_ee_live_stamp(
     repo_root: str,
     elf_path: str,
     target_os: str = "windows",
     avx2: bool = True,
-    sizeof_cpu: int = 1456,
+    sizeof_cpu: Optional[int] = None,
+    fma: bool = False,
 ) -> int:
     """
     Compute the 64-bit FNV-1a `ee-live` stamp matching `runtime/src/ee_live.cpp`.
     """
-    h = 0xCBF29CE484222325
-    h = _fnv1a64(h, b"ee-live 4")
+    source = os.path.join(repo_root, "runtime", "src", "ee_live.cpp")
+    with open(source, "rb") as sf:
+        version = re.search(
+            rb'^constexpr const char \*kGeneratorVersion\s*=\s*"([^"\r\n]+)";', sf.read(), re.MULTILINE,
+        )
+    if not version:
+        raise ValueError(f"Could not read the EE live generator version from {source}")
+    h = _fnv1a64(0xCBF29CE484222325, version[1])
     for hdr_name in ("cpu", "fpu", "vu", "memory", "mmi", "generated", "ee_live_abi"):
         hdr_path = os.path.join(repo_root, "runtime", "include", "ps2", f"{hdr_name}.hpp")
         with open(hdr_path, "rb") as hf:
-            h = _fnv1a64(h, hf.read())
-    flags = ["-std=c++20", "-O1", "-DNDEBUG", "-ffp-contract=off", "-w"]
-    if avx2:
-        flags.append("-mavx2")
-    if target_os != "windows":
-        flags.extend(["-fPIC", "-fvisibility=hidden"])
-    for f in flags:
-        if not f.startswith("-O"):
-            h = _fnv1a64(h, f.encode("utf-8") + b"\x00")
+            # CMake's embedded raw string has LF even when Git checks out CRLF.
+            h = _fnv1a64(h, hf.read().replace(b"\r\n", b"\n"))
+    for f in _ee_live_flags(target_os, avx2, fma):
+        h = _fnv1a64(h, f.encode("utf-8") + b"\x00")
     with open(elf_path, "rb") as ef:
         h = _fnv1a64(h, ef.read())
+    if sizeof_cpu is None:
+        cxx = _windows_cross_cxx(repo_root) if target_os == "windows" else "clang++"
+        sizeof_cpu = _ee_live_cpu_size(repo_root, cxx)
     h = _fnv1a64(h, struct.pack("<Q", sizeof_cpu))
     return h
 
@@ -378,127 +417,107 @@ def cross_compile_ee_live_for_windows(
     """
     if not os.path.isdir(linux_ee_live_dir):
         return 0
-    cxx = os.path.join(
-        repo_root, "third_party", "llvm-mingw", "bin", "x86_64-w64-mingw32-clang++"
-    )
+    cxx = _windows_cross_cxx(repo_root)
     if not os.path.isfile(cxx):
         return 0
 
-    win_stamp = compute_ee_live_stamp(repo_root, elf_path, target_os="windows", avx2=True)
-    win_stamp_hex = f"0x{win_stamp:016X}ull"
+    # ensure_windows_binary configures the pack runner for AVX2 without FMA.
+    win_stamp = compute_ee_live_stamp(repo_root, elf_path)
     win_prefix = f"{win_stamp >> 32:08x}"
+    linux_cpu_size = _ee_live_cpu_size(repo_root, "clang++")
+    linux_stamps = {
+        compute_ee_live_stamp(repo_root, elf_path, "linux", avx2, sizeof_cpu=linux_cpu_size, fma=fma)
+        for avx2 in (False, True) for fma in (False, True)
+    }
 
     os.makedirs(win_ee_live_dir, exist_ok=True)
-    inc_dir = os.path.join(linux_ee_live_dir, "include")
-    if not os.path.isdir(inc_dir):
-        inc_dir = os.path.join(repo_root, "runtime", "include")
-
-    # Copy any .mark files with the Windows stamp prefix
-    for fname in sorted(os.listdir(linux_ee_live_dir)):
-        if fname.endswith(".mark") and "-whole-" in fname:
-            rest = fname.split("-", 1)[1]
-            dst_mark = os.path.join(win_ee_live_dir, f"{win_prefix}-{rest}")
-            if not os.path.isfile(dst_mark):
-                shutil.copy2(os.path.join(linux_ee_live_dir, fname), dst_mark)
-
-    candidate_lib_ids: list[str] = []
-    seen_lib_ids: set[str] = set()
-    for fname in sorted(os.listdir(linux_ee_live_dir)):
-        if fname.endswith(".so") and "-" in fname[:-3]:
-            lid = fname[:-3].split("-", 1)[1]
-            if lid not in seen_lib_ids:
-                seen_lib_ids.add(lid)
-                candidate_lib_ids.append(lid)
-        elif fname.startswith("work-"):
-            lid = fname[5:]
-            if lid not in seen_lib_ids and os.path.isfile(
-                os.path.join(linux_ee_live_dir, fname, "src", "table.cpp")
-            ):
-                seen_lib_ids.add(lid)
-                candidate_lib_ids.append(lid)
-
-    built_count = 0
-    for lib_id in candidate_lib_ids:
+    inc_dir = os.path.join(repo_root, "runtime", "include")
+    cache_files = sorted(os.listdir(linux_ee_live_dir))
+    converted = set()
+    for fname in cache_files:
+        if not fname.startswith("work-"):
+            continue
+        lib_id = fname[5:]
+        src_dir = os.path.join(linux_ee_live_dir, fname, "src")
+        table_cpp = os.path.join(src_dir, "table.cpp")
+        if not os.path.isfile(table_cpp):
+            continue
+        with open(table_cpp, "r", encoding="utf-8") as tf:
+            txt = tf.read()
+        stamp = re.search(r"ps2_ee_live_stamp\(\)\s*\{\s*return\s+0x([0-9A-Fa-f]{1,16})ull;\s*\}", txt)
+        if not stamp or int(stamp[1], 16) not in linux_stamps:
+            continue
+        source_prefix = f"{int(stamp[1], 16) >> 32:08x}"
         dll_path = os.path.join(win_ee_live_dir, f"{win_prefix}-{lib_id}.dll")
         if os.path.isfile(dll_path):
-            built_count += 1
-            continue
-        src_dir = os.path.join(linux_ee_live_dir, f"work-{lib_id}", "src")
-        if not os.path.isdir(src_dir):
+            converted.add(f"{source_prefix}-{lib_id}.so")
             continue
 
-        tmp_work = os.path.join(win_ee_live_dir, f".tmp-work-{lib_id}")
-        if os.path.exists(tmp_work):
-            shutil.rmtree(tmp_work)
-        shutil.copytree(src_dir, tmp_work)
+        with tempfile.TemporaryDirectory(prefix=".tmp-work-", dir=win_ee_live_dir) as tmp_work:
+            shutil.copytree(src_dir, tmp_work, dirs_exist_ok=True)
 
-        table_cpp = os.path.join(tmp_work, "table.cpp")
-        if os.path.isfile(table_cpp):
-            with open(table_cpp, "r", encoding="utf-8") as tf:
-                txt = tf.read()
-            txt = re.sub(
-                r"ps2_ee_live_stamp\(\)\s*\{\s*return\s+0x[0-9A-Fa-f]+ull;\s*\}",
-                f"ps2_ee_live_stamp() {{ return {win_stamp_hex}; }}",
-                txt,
+            with open(os.path.join(tmp_work, "table.cpp"), "w", encoding="utf-8") as tf:
+                tf.write(txt[:stamp.start(1)] + f"{win_stamp:016X}" + txt[stamp.end(1):])
+
+            opt = "-O0" if lib_id.endswith("q") else "-O1"
+            cpp_files = sorted(
+                [
+                    os.path.join(tmp_work, f)
+                    for f in os.listdir(tmp_work)
+                    if f.endswith(".cpp")
+                ],
+                key=lambda p: os.path.getsize(p),
+                reverse=True,
             )
-            with open(table_cpp, "w", encoding="utf-8") as tf:
-                tf.write(txt)
+            flags = [*_ee_live_flags("windows", avx2=True, fma=False), opt, f"-I{inc_dir}"]
 
-        opt = "-O0" if lib_id.endswith("q") else "-O1"
-        cpp_files = sorted(
-            [
-                os.path.join(tmp_work, f)
-                for f in os.listdir(tmp_work)
-                if f.endswith(".cpp")
-            ],
-            key=lambda p: os.path.getsize(p),
-            reverse=True,
-        )
-        flags = [
-            "-std=c++20",
-            opt,
-            "-DNDEBUG",
-            "-ffp-contract=off",
-            "-w",
-            "-mavx2",
-            f"-I{inc_dir}",
-        ]
+            def _compile_unit(cpp_path: str) -> str:
+                obj_path = cpp_path[:-4] + ".obj"
+                subprocess.run(
+                    [cxx, *flags, "-c", cpp_path, "-o", obj_path],
+                    check=True,
+                )
+                return obj_path
 
-        def _compile_unit(cpp_path: str) -> str:
-            obj_path = cpp_path[:-4] + ".obj"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                objs = list(ex.map(_compile_unit, cpp_files))
+
             subprocess.run(
-                [cxx, *flags, "-c", cpp_path, "-o", obj_path],
+                [
+                    cxx,
+                    "-shared",
+                    "-DNDEBUG",
+                    "-ffp-contract=off",
+                    "-w",
+                    "-mavx2",
+                    "-static",
+                    "-static-libgcc",
+                    "-static-libstdc++",
+                    *objs,
+                    "-o",
+                    os.path.join(tmp_work, "library.dll"),
+                ],
                 check=True,
             )
-            return obj_path
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            objs = list(ex.map(_compile_unit, cpp_files))
-
-        subprocess.run(
-            [
-                cxx,
-                "-shared",
-                "-DNDEBUG",
-                "-ffp-contract=off",
-                "-w",
-                "-mavx2",
-                "-static",
-                "-static-libgcc",
-                "-static-libstdc++",
-                *objs,
-                "-o",
-                dll_path,
-            ],
-            check=True,
-        )
-        shutil.rmtree(tmp_work, ignore_errors=True)
+            os.replace(os.path.join(tmp_work, "library.dll"), dll_path)
         print(
             f"[ps2-bundler] Cross-compiled Windows ee-live DLL: {os.path.basename(dll_path)} "
             f"({os.path.getsize(dll_path):,} bytes)"
         )
-        built_count += 1
-    return built_count
+        converted.add(f"{source_prefix}-{lib_id}.so")
+
+    # A marker describes a whole image, not an individual library. Carry it over only for
+    # a current Linux cache whose libraries all made it to Windows.
+    linux_libraries = {name for name in cache_files if name.endswith(".so")}
+    complete = {name.partition("-")[0] for name in linux_libraries & converted}
+    complete.difference_update(name.partition("-")[0] for name in linux_libraries - converted)
+    for fname in cache_files:
+        prefix, sep, image = fname.partition("-whole-")
+        if sep and prefix in complete and image.endswith(".mark"):
+            dst_mark = os.path.join(win_ee_live_dir, f"{win_prefix}-whole-{image}")
+            if not os.path.isfile(dst_mark):
+                shutil.copy2(os.path.join(linux_ee_live_dir, fname), dst_mark)
+    return len(converted)
 
 
 def ensure_windows_binary(repo_root: str, game_name: str) -> str:
@@ -509,9 +528,7 @@ def ensure_windows_binary(repo_root: str, game_name: str) -> str:
     exe_path = os.path.join(win_build_dir, "ps2run.exe")
     toolchain_file = os.path.join(repo_root, "cmake", "win-x86_64-mingw.cmake")
     generated_dir = os.path.join(repo_root, "generated", game_name)
-    cxx = os.path.join(
-        repo_root, "third_party", "llvm-mingw", "bin", "x86_64-w64-mingw32-clang++"
-    )
+    cxx = _windows_cross_cxx(repo_root)
     if not os.path.isfile(cxx):
         fetch_script = os.path.join(repo_root, "scripts", "fetch_win_cross.sh")
         if os.path.isfile(fetch_script):

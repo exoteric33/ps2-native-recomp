@@ -61,13 +61,41 @@ $tools = @(
     # One exe, not a zip. MinGit lacks a few small commands the scripts use (sleep, tee, cksum, stat, ln, realpath,
     # sha256sum, ...); BusyBox has them all. Each name in Applets becomes a copy of busybox.exe (it works out what to do
     # from its own file name). The folder comes after MinGit on the PATH, so MinGit's GNU tools win where both exist.
+    # File, Url, Sha256 and Size are filled in below: the Unicode build, or the plain one on a Windows older than 1903.
     @{ Name = 'busybox'; Title = 'BusyBox for Windows FRP-6075 (64-bit): the small Unix commands MinGit lacks'
-       File = 'busybox-w64u-FRP-6075-g169694ebd.exe'
-       Url  = 'https://frippery.org/files/busybox/busybox-w64u-FRP-6075-g169694ebd.exe'
-       Sha256 = '6e263d154d8548d1eb936f65d1d8312c80df31c45974e48d6335e4dcc0f4f34c'; Size = 675840
        Single = 'busybox.exe'; Top = ''; Probe = 'busybox.exe'
        Applets = @('ln', 'realpath', 'sha256sum', 'sha1sum', 'md5sum', 'cksum', 'sleep', 'tee', 'stat', 'seq', 'nproc') }
 )
+
+# The Windows build number (10.0.<build>), from the registry because .NET may report an older version to some hosts.
+# PS2_PORTABLE_WINBUILD fakes it, for tests only (tests\portable_busybox.ps1).
+function Get-WindowsBuild {
+    if ($env:PS2_PORTABLE_WINBUILD) { return [int]$env:PS2_PORTABLE_WINBUILD }
+    try {
+        $value = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber).CurrentBuildNumber
+        return [int]$value
+    }
+    catch { return [Environment]::OSVersion.Version.Build }
+}
+
+# BusyBox's Unicode build (w64u) carries a manifest that switches the program to the UTF-8 code page, so its commands
+# take any file name (Chinese letters in a folder name on a Western Windows). Windows before 10 version 1903 (build
+# 18362) does not know that manifest entry and BusyBox then refuses to start ("UTF8 manifest not supported"), which
+# stopped every build for a player on Windows 10 LTSC 1809 (build 17763). There the plain build (w64) of the same version
+# is used. What it loses: its commands (ln, sha256sum, stat, tee, ...) see file names in the ANSI code page, so the app's
+# folder must not hold letters outside it (Chinese letters on a Western Windows); accented letters such as German or
+# French ones still work. The Unicode build cannot run there at all, so the plain one only adds. A Windows that is
+# updated to 1903 or later gets the Unicode build (0.7 MB) at the next start, because the marker names the hash.
+$busybox = $tools | Where-Object { $_.Name -eq 'busybox' } | Select-Object -First 1
+if ((Get-WindowsBuild) -ge 18362) {
+    $busybox.File = 'busybox-w64u-FRP-6075-g169694ebd.exe'
+    $busybox.Sha256 = '6e263d154d8548d1eb936f65d1d8312c80df31c45974e48d6335e4dcc0f4f34c'; $busybox.Size = 675840
+}
+else {
+    $busybox.File = 'busybox-w64-FRP-6075-g169694ebd.exe'
+    $busybox.Sha256 = '07bb1e5b095b00d68a695481f9240879f33c5724b40aa2308f999d54ed78f075'; $busybox.Size = 719360
+}
+$busybox.Url = "https://frippery.org/files/busybox/$($busybox.File)"
 # Space to have free on the drive: the zips plus the unpacked tools (measured 1.25 GB) plus room for wgpu and SDL2.
 $neededBytes = 2GB
 

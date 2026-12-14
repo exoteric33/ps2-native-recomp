@@ -15,6 +15,10 @@ namespace recomp {
 // program calls into it directly: translating the zeros gave those calls a run of no-ops in place of the overlay that is there.
 bool no_file_code(std::span<const std::uint8_t> elf, std::uint32_t offset, std::uint32_t filesz);
 
+// True when PT_LOAD program header `index` is a runtime-swapped code window: an executable segment in main RAM with memsz > 0
+// that either has no file code (no_file_code) or shares its virtual address with a distinct file-backed executable PT_LOAD segment.
+bool is_code_window_phdr(std::span<const std::uint8_t> elf, std::uint32_t phoff, std::uint16_t phentsize, std::uint16_t phnum, std::uint32_t index);
+
 struct Segment {
     std::uint32_t address{};
     std::vector<std::uint8_t> bytes;

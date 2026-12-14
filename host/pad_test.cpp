@@ -4,10 +4,14 @@
 //
 //   ninja -C build/native-<game> ps2padtest && build/native-<game>/ps2padtest
 //
+// A real controller that is plugged in would take a port from the test's own virtual ones; PS2_PAD_NO_HARDWARE=1 keeps it out
+// (host/window.cpp), and the test then uses ports 1-4 as it likes. The multitap part turns PS2_MULTITAP on by itself.
+//
 // It prints every check and ends with "pad test: N checks, M failed"; the exit code is 1 when one failed.
 
 #define SDL_MAIN_HANDLED
 #include "iop/sio2.hpp"
+#include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "window.hpp"
 
@@ -85,7 +89,7 @@ struct Virtual {
     Uint16 low = 0, high = 0;
     int rumbles = 0;
 };
-Virtual g_virtual[2];
+Virtual g_virtual[4];
 
 int SDLCALL on_rumble(void *user, Uint16 low, Uint16 high) {
     Virtual &v = *static_cast<Virtual *>(user);
@@ -103,7 +107,7 @@ void plug(int n) {
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
     desc.naxes = SDL_CONTROLLER_AXIS_MAX;
     desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
-    desc.name = n ? "pad test controller B" : "pad test controller A";
+    desc.name = n == 0 ? "pad test controller A" : n == 1 ? "pad test controller B" : n == 2 ? "pad test controller C" : "pad test controller D";
     desc.userdata = &g_virtual[n];
     desc.Rumble = on_rumble;
     const int device = SDL_JoystickAttachVirtualEx(&desc);
@@ -335,6 +339,83 @@ int main() {
         pump();
         check(exchange(1, {0x01, 0x42, 0x00, 0x00, 0x00})[1] == 0xFF, "controller B pulled out: port 2 is empty again");
         check(buttons(poll_state(0)) == 0 && poll_state(0)[1] == 0x79, "port 1 is not disturbed");
+    }
+
+    std::printf("multitap off (the default)\n");
+    {
+        const auto a = exchange(2, {0x21, 0x12, 0x00, 0x00, 0x00, 0x00});
+        const auto b = exchange(3, {0x21, 0x13, 0x00, 0x00, 0x00, 0x00});
+        const std::vector<std::uint8_t> none(6, 0xFF);
+        check(a == none && b == none, "no multitap on either port until PS2_MULTITAP=1: %02X%02X %02X%02X", a[0], a[1], b[0], b[1]);
+        check(ps2::pad_count() == 2, "the host has two pads: %d", ps2::pad_count());
+    }
+
+    std::printf("multitap on (PS2_MULTITAP=1)\n");
+    {
+        ps2::os::set_env("PS2_MULTITAP", "1");
+        ps2::iop::sio2::read_switches();
+        check(ps2::pad_count() == 4, "the host has four pads: %d", ps2::pad_count());
+
+        // A game that wants the extra slots asks the multitap on the port's memory card side (ports 3 and 4 in SEND3) and
+        // selects the slot that port's pads then come from. All four are always there: the test's four controllers fill them.
+        const auto slots = exchange(2, {0x21, 0x12, 0x00, 0x00, 0x00, 0x00});
+        check(slots[0] == 0xFF && slots[1] == 0x80 && slots[2] == 0x5A && slots[3] == 0x04 && slots[4] == 0x00 && slots[5] == 0x5A,
+              "port 1 has a multitap with four slots: %02X %02X %02X %02X %02X %02X", slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
+        const auto other = exchange(3, {0x21, 0x13, 0x00, 0x00, 0x00, 0x00});
+        check(other == slots, "the second port answers the same: %02X %02X %02X %02X %02X %02X", other[0], other[1], other[2], other[3], other[4],
+              other[5]);
+
+        plug(1);
+        pump();
+        plug(2);
+        pump();
+        plug(3);
+        pump();
+
+        // every controller presses a button of its own, so a poll says which slot answered
+        struct SlotCase {
+            int slot;
+            int pad;
+            SDL_GameControllerButton sdl;
+            const char *name;
+            int bit;
+        };
+        const SlotCase cases[] = {
+            {0, 0, SDL_CONTROLLER_BUTTON_A, "slot 1 -> controller A", 14},
+            {1, 1, SDL_CONTROLLER_BUTTON_B, "slot 2 -> controller B", 13},
+            {2, 2, SDL_CONTROLLER_BUTTON_X, "slot 3 -> controller C", 15},
+            {3, 3, SDL_CONTROLLER_BUTTON_Y, "slot 4 -> controller D", 12},
+        };
+        for (const SlotCase &c : cases) {
+            const auto sel = exchange(2, {0x21, 0x21, static_cast<std::uint8_t>(c.slot), 0x00, 0x00, 0x00, 0x00});
+            button(c.pad, c.sdl, true);
+            const auto a = poll_state(0);
+            button(c.pad, c.sdl, false);
+            check(sel[5] == c.slot && sel[6] == 0x5A && buttons(a) == (1u << c.bit), "%s: select %02X %02X, buttons %04X", c.name, sel[5], sel[6],
+                  buttons(a));
+            check(buttons(poll_state(0)) == 0, "%s: released", c.name);
+        }
+
+        const auto bad = exchange(2, {0x21, 0x21, 0x04, 0x00, 0x00, 0x00, 0x00});
+        check(bad[5] == 0xFF && bad[6] == 0x66, "a slot that is not there is refused: %02X %02X", bad[5], bad[6]);
+        button(3, SDL_CONTROLLER_BUTTON_Y, true);
+        check(buttons(poll_state(0)) == (1u << 12), "the refused select keeps the slot that was there (controller D)");
+        button(3, SDL_CONTROLLER_BUTTON_Y, false);
+
+        // the second port has one controller of its own in its first slot; its extra slots stay empty
+        const auto sel_b = exchange(3, {0x21, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00});
+        check(sel_b[5] == 0x01 && exchange(1, {0x01, 0x42, 0x00, 0x00, 0x00})[1] == 0xFF, "the second port's slot 2 is empty");
+        exchange(3, {0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00});
+        button(1, SDL_CONTROLLER_BUTTON_B, true);
+        check(buttons(poll_state(1)) == (1u << 13), "the second port's slot 1 is controller B");
+        button(1, SDL_CONTROLLER_BUTTON_B, false);
+        button(3, SDL_CONTROLLER_BUTTON_Y, true);
+        check(buttons(poll_state(0)) == (1u << 12), "the first port keeps its own slot (controller D)");
+        button(3, SDL_CONTROLLER_BUTTON_Y, false);
+
+        // and back to the first slot
+        exchange(2, {0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00});
+        check(poll_state(0)[1] == 0x79, "slot 1 answers the first port again: %02X", poll_state(0)[1]);
     }
 
     unplug(0);

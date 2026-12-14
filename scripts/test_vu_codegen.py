@@ -575,6 +575,31 @@ int main(int argc, char **argv) {
         if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at); return 1; }
     }
 
+    // A VU1 JR/JALR with pending MAC/STATUS/CLIP flag writes in its 4-cycle pipeline is left to the interpreter only when a
+    // target assigned to that jump register reads the same flag kind before the pipeline catches up; otherwise it still compiles.
+    for (const bool early_read : {true, false}) {
+        Program p{910u + early_read, 0, std::vector<std::uint8_t>(16384)};
+        const auto put = [&](unsigned pc, std::uint32_t lo, std::uint32_t hi = unop) {
+            std::memcpy(p.code.data() + pc, &lo, 4);
+            std::memcpy(p.code.data() + pc + 4, &hi, 4);
+        };
+        for (unsigned pc = 0; pc < 128; pc += 8) put(pc, nop);
+        const auto subf = [](unsigned fd, unsigned fs, unsigned ft) { return (15u << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2Cu; };
+        // PC 0: IADDIU vi10, vi0, 6 (target 0x30), then JR vi10 with ADD in JR pair and SUB in delay slot.
+        put(0, (0x08u << 25) | (10u << 16) | 6u);
+        put(16, (0x24u << 25) | (10u << 11), addf(3, 1, 2));
+        put(24, nop, subf(4, 0, 1));
+        // Target 0x30: when early_read is true, FMAND at cycle +2 (0x40) reads ADD's MAC flags (whereas fl.finish() at JR would
+        // overwrite r.mac with SUB's MAC flags). When early_read is false, FMAND is at cycle +4 (0x50), after the pipe drains.
+        const unsigned fmand_pc = early_read ? 64u : 80u;
+        put(fmand_pc, (0x1Au << 25) | (5u << 16) | (7u << 11));
+        put(fmand_pc + 8u, nop, unop | end);
+        std::string name;
+        const std::string text = generate(p, name);
+        if (early_read && !text.empty()) { std::fprintf(stderr, "VU1 JR with early target flag read was compiled\n"); return 1; }
+        if (!early_read && text.empty()) { std::fprintf(stderr, "VU1 JR with late target flag read was unnecessarily rejected\n"); return 1; }
+    }
+
     // The pipeline stall cases: compiled here, run by the interpreter harness, the native main and node.
     const auto programs = [&](const std::vector<tc::Pair> &pairs, std::uint64_t key) {
         Program p{key, 0, std::vector<std::uint8_t>(16384)};

@@ -141,6 +141,7 @@ else()
         runtime/src/gs/queue.cpp
         runtime/src/gs/raster.cpp
         runtime/src/iop/cpu.cpp
+        runtime/src/iop/iop_live.cpp
         runtime/src/iop/kernel.cpp
         runtime/src/iop/libs.cpp
         runtime/src/iop/hw.cpp

@@ -1,11 +1,13 @@
 #include "iop.hpp"
 #include "kernel.hpp"
+#include "ps2/iop_live.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <array>
 #include <iterator>
+#include <unordered_map>
 #include <vector>
 
 namespace ps2::iop {
@@ -163,18 +165,25 @@ struct BlockOp {
 };
 static_assert(sizeof(BlockOp) == 8);
 
-// A block in the arena: this head (four BlockOp places), then its n operations and its end (whose word is the first word for an
+// A block in the arena: this head (seven BlockOp places), then its n operations and its end (whose word is the first word for an
 // empty block, so every block has at least one word to check)
 struct BlockHead {
     std::uint64_t epoch;         // g_epoch when its words were last found equal to RAM
+    std::uint64_t hash;          // FNV-1a of (p, n, words[0..n-1]) for native block matching
+    live::NativeFn native;       // live-compiled native entry for this block, or nullptr
     std::uint32_t p;             // physical byte offset in RAM of the first word
     std::uint16_t n;             // instructions (0: the first one cannot be in a block, it runs one by one)
     std::uint16_t words;         // words kept to check (n, or 1 for an empty block)
     std::uint32_t succ_pc[2];    // the last block that followed it: on falling through [0] or on a jump [1], by virtual pc ...
     std::uint32_t succ_at[2];    // ... and its arena index (0: none)
+    std::uint32_t hits;          // interpreter executions before submitting to iop::live
+    std::uint32_t submitted;     // 1 once submitted to iop::live (or already native)
 };
-constexpr std::uint32_t kHeadOps = 4;
+constexpr std::uint32_t kHeadOps = 7;
 static_assert(sizeof(BlockHead) == kHeadOps * sizeof(BlockOp));
+
+// Live-compiled native block entries, keyed by block content hash so reloaded or reverted code still hits.
+std::unordered_map<std::uint64_t, live::NativeFn> g_native_by_hash;
 
 constexpr unsigned kMaxBlock = 64;
 constexpr std::size_t kMaxArena = 1u << 22;  // 32 MB; then every block is dropped and built again when next run
@@ -190,6 +199,31 @@ std::uint64_t g_code_lines[kRamSize / 64 / 64];
 inline bool code_line(std::uint32_t q) { return (g_code_lines[q >> 12] >> ((q >> 6) & 63u)) & 1u; }
 
 inline BlockHead &head(std::uint32_t at) { return *reinterpret_cast<BlockHead *>(g_arena.data() + at); }
+
+void drain_native() {
+    const std::vector<live::CompiledBlock> ready = live::take();
+    for (const live::CompiledBlock &cb : ready) {
+        if (!cb.fn) continue;
+        g_native_by_hash[cb.hash] = cb.fn;
+        const std::uint32_t at = g_block_at[cb.p >> 2];
+        if (at) {
+            BlockHead &h = head(at);
+            if (h.hash == cb.hash) {
+                h.native = cb.fn;
+                h.submitted = 1;
+            }
+        }
+    }
+}
+
+void submit_hot_block(std::uint32_t at) {
+    const BlockHead &h = head(at);
+    if (h.n == 0) return;
+    std::uint32_t words[kMaxBlock];
+    const BlockOp *ops = g_arena.data() + at + kHeadOps;
+    for (unsigned i = 0; i < h.n; ++i) words[i] = ops[i].w;
+    live::note_hot(h.p, h.hash, words, h.n);
+}
 
 bool in_block(std::uint8_t op) { return op != kSyscall && op != kBreak && op != kCop0 && op != kHle && op != kBad; }
 bool ends_block(std::uint8_t op) { return (op >= kJr && op <= kJalr) || (op >= kRegimm && op <= kBgtz); }
@@ -221,13 +255,20 @@ std::uint32_t build_block(std::uint32_t p, const std::int16_t *code) {
     }
     const auto at = static_cast<std::uint32_t>(g_arena.size());
     g_arena.resize(at + kHeadOps + n + 1);
-    head(at) = BlockHead{g_epoch, p, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}};
+    std::uint32_t raw_words[kMaxBlock];
     BlockOp *ops = g_arena.data() + at + kHeadOps;
     for (unsigned i = 0; i < n; ++i) {
         const std::uint32_t w = ram32(p + i * 4);
+        raw_words[i] = w;
         ops[i] = BlockOp{w, code[decode(w).op], static_cast<std::uint8_t>(i), 0};
     }
     ops[n] = BlockOp{n ? 0u : ram32(p), code[kBad], static_cast<std::uint8_t>(n), 0};
+    const std::uint64_t hash = n ? live::block_hash(p, raw_words, static_cast<std::uint16_t>(n)) : 0ull;
+    live::NativeFn native = nullptr;
+    if (hash && !g_native_by_hash.empty()) {
+        if (const auto it = g_native_by_hash.find(hash); it != g_native_by_hash.end()) native = it->second;
+    }
+    head(at) = BlockHead{g_epoch, hash, native, p, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}, 0u, native ? 1u : 0u};
     for (std::uint32_t q = p; q < p + (n ? n : 1) * 4; q += 4) g_code_lines[q >> 12] |= std::uint64_t{1} << ((q >> 6) & 63u);
     g_block_at[first] = at;
     return at;
@@ -286,6 +327,9 @@ void execute(Cpu &c, std::int64_t &budget_out) {
         return off;
     }();
     const char *const block_code = static_cast<const char *>(kBlockCode[0]);
+    if (live::g_ready.load(std::memory_order_acquire)) [[unlikely]] drain_native();
+    const bool live_on = live::active();
+    const std::uint32_t hot_limit = live_on ? live::hot_threshold() : 0u;
     ++g_epoch;  // anything may have written RAM since the last call
     std::int64_t budget = budget_out;
     std::uint32_t next = c.pc, after = c.npc;  // c.pc and c.npc
@@ -404,8 +448,25 @@ block: {
     }
 }
 enter: {
-    const BlockHead &h = head(at);
+    BlockHead &h = head(at);
     if (h.n == 0 || budget < h.n) goto step;
+    if (h.native) {
+        // Run this block (and any chained hot successors in the same compiled cluster) as native code.
+        live::NativeCtx ctx{r, &c.hi, &c.lo, g_ram, g_code_lines, &g_epoch, &g_watch_hi, budget, next, next + 4u};
+        const int rc = h.native(&ctx);
+        budget = ctx.budget;
+        next = ctx.next;
+        after = ctx.after;
+        if (rc != 0) [[unlikely]] goto step;
+        from_at = 0;
+        goto block;
+    }
+    if (live_on && !h.submitted) {
+        if (++h.hits == hot_limit) {
+            h.submitted = 1;
+            submit_hot_block(at);
+        }
+    }
     budget -= h.n;
     bn = h.n;
     base = next;

@@ -584,6 +584,7 @@ struct Batch {
     std::vector<std::uint32_t> mips;  // kMipWords per setup, the same index as `setups` (make_mip)
     bool any_mip = false;             // a setup of the batch has mipmap words that are not zero: the table goes to the chip
     std::uint32_t setup_serial = 0;  // the cache serial of the setup that is the last one of `setups`; 0: none (see draw)
+    std::uint8_t setup_mip_mask = 0; // bitmask of mip levels already recorded in g_batch_reads for the current setup
     std::uint64_t key = ~0ull;
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
@@ -2985,6 +2986,7 @@ void plan_decodes(std::uint32_t prims) {
 // drawing over does), only the rectangle of pages those textures cover is copied, row by row (`run` words of every `stride`); else the one range
 // from the first to the last word that both touch (follows upstream 883d903).
 std::uint32_t mip_top_of(const std::uint32_t *mip);
+void mip_span(const std::uint32_t *mip, const std::uint32_t *rec, std::uint32_t &lo, std::uint32_t &hi);
 Range mip_level_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t level);
 
 // `shared_depth`: the batch's frame and depth buffer share memory (flush_batch); the copy then also covers the words both can reach, which the
@@ -3014,13 +3016,15 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *setup = b.setups.data() + rec[0] * kSetupWords;
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
-        if (!(setup[0] & 2u) || (!top && reads_own_word(rec, setup))) continue;
+        std::uint32_t mip_lo = 0, mip_hi = 0;
+        if (top) mip_span(mip, rec, mip_lo, mip_hi);
+        if (!(setup[0] & 2u) || (!mip_hi && reads_own_word(rec, setup))) continue;
         const std::uint32_t tpsm = setup[14];
         const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
         const bool fb_untouched = upper_byte && !b.fb_writes_upper;
         const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
         int u0, v0, u1, v1;
-        if (top) {  // a shape that reads mip levels: the whole of every level it can reach (mip_range), never a rectangle of pages
+        if (mip_hi) {  // a shape that reads mip levels above 0: the whole of every level it can reach (mip_span), never a rectangle of pages
             u0 = v0 = 0;
             u1 = std::max(1 << (setup[15] & 0xFFu), static_cast<int>(setup[18] >> 16) + 1) - 1;
             v1 = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1) - 1;
@@ -3036,25 +3040,21 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
             }
         }
         const Range rectangle = region(setup[12], setup[13], setup[14], u0, v0, u1, v1);  // the whole texture when read_rect cannot say
-        if (top) {
-            // Test each mip level's byte range individually rather than unioning disjoint levels into
-            // one convex-hull interval, which would falsely span across the frame or depth buffer.
-            bool any_hit = false;
-            for (std::uint32_t n = 0; n <= top; ++n) {
+        if (mip_hi) {
+            // Test only the mip levels this primitive can actually reach (mip_span), individually,
+            // so disjoint or unallocated mip levels do not falsely overlap the frame or depth buffer.
+            for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
                 const Range lvl = n == 0 ? rectangle : mip_level_range(setup, mip, n);
                 if (b.zwrite && !z_untouched && lvl.overlaps(z.lo, z.hi)) {
                     shared.add(std::max(lvl.lo, z.lo), std::min(lvl.hi, z.hi));
                     rect = false;
                     reads_z = true;
-                    any_hit = true;
                 }
                 if (!fb_untouched && lvl.overlaps(fb.lo, fb.hi)) {
                     shared.add(std::max(lvl.lo, fb.lo), std::min(lvl.hi, fb.hi));
                     rect = false;
-                    any_hit = true;
                 }
             }
-            (void)any_hit;
             continue;
         }
         const bool repeat = (rec[1] & kKindMask) == 1 && region_repeat(setup);
@@ -3069,7 +3069,7 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         shared.add(std::max(t.lo, fb.lo), std::min(t.hi, fb.hi));
         std::uint32_t tpw, tph;
         page_size(setup[14], tpw, tph);
-        if (top || setup[12] != b.fbp || setup[13] != b.fbw || tpw != pw || tph != ph || repeat || u1 / static_cast<int>(pw) >= per_row) {
+        if (mip_hi || setup[12] != b.fbp || setup[13] != b.fbw || tpw != pw || tph != ph || repeat || u1 / static_cast<int>(pw) >= per_row) {
             rect = false;
             continue;
         }
@@ -4697,6 +4697,122 @@ std::uint32_t mip_top_of(const std::uint32_t *mip) {
     return mxl;
 }
 
+// The lowest and highest mip levels [lo, hi] that any pixel of `rec` can read from `mip`, matching
+// mip_pick in gs.wgsl and pick_level in raster.cpp. When LCM = 0, LOD(q) = log2(1/|q|) * (1 << L) + K
+// is monotonically decreasing in |q|. Keep the full [0, mxl] span whenever:
+// - any vertex Q is non-finite, zero (when not all zero), changes sign (so interpolated Q can cross 0
+//   where the shader substitutes Q = 1 -> level 0), or is near-zero (< 1e-30, where 1/|Q| could overflow);
+// - a triangle has varying Q and meets the upscaled edge-clamp `rect` condition in gs.wgsl
+//   (SCALE > 1 && flat && upright && level), where clamping (qx, qy) to the bounding rectangle can
+//   extrapolate Q outside the vertex range.
+// Always clamp the float LOD to [0, mxl] before converting to uint32_t to avoid undefined behaviour.
+void mip_span(const std::uint32_t *mip, const std::uint32_t *rec, std::uint32_t &lo, std::uint32_t &hi) {
+    lo = 0;
+    hi = 0;
+    if (!mip || !mip[0]) return;
+    const std::uint32_t mxl = (mip[0] >> 1) & 7u, mmin = (mip[0] >> 5) & 7u;
+    if (mxl == 0 || mmin < 2) return;
+    const float lk = static_cast<float>(static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20) / 16.0f;
+    float lod_lo, lod_hi;
+    if (mip[0] & 1u) {
+        lod_lo = lod_hi = lk;
+    } else {
+        const std::uint32_t kind = rec[1] & kKindMask;
+        float q_lo = 1e30f, q_hi = 0.0f;
+        bool pos = false, neg = false, any_zero = false, all_zero = true;
+        auto visit_q = [&](std::uint32_t word) -> bool {
+            float q;
+            std::memcpy(&q, &word, sizeof q);
+            if (!std::isfinite(q)) return false;
+            if (q == 0.0f) {
+                any_zero = true;
+            } else {
+                all_zero = false;
+                if (q > 0.0f) pos = true;
+                else neg = true;
+                const float aq = std::fabs(q);
+                if (aq < q_lo) q_lo = aq;
+                if (aq > q_hi) q_hi = aq;
+            }
+            return true;
+        };
+        bool ok = true;
+        if (kind == 1u) {
+            // Sprites use vertex 1's Q (or 1.0 when FST=1, which attrs() stores in rec[20]).
+            ok = visit_q(rec[20]);
+        } else if (kind == 3u) {
+            ok = visit_q(rec[17]);
+        } else {
+            const int nv = kind == 0u ? 3 : 2;
+            for (int i = 0; i < nv && ok; ++i) ok = visit_q(rec[17 + i * 3]);
+        }
+        if (!ok) {
+            lo = 0;
+            hi = mxl;
+            return;
+        }
+        if (all_zero) {
+            // gs.wgsl replaces q == 0 with 1.0, so log2(1/1) = 0 and LOD = K.
+            lod_lo = lod_hi = lk;
+        } else {
+            // Sign change, mixed zero/non-zero, or near-zero Q (< 1e-30): keep full [0, mxl] span.
+            if (any_zero || (pos && neg) || q_lo < 1e-30f) {
+                lo = 0;
+                hi = mxl;
+                return;
+            }
+            // At scale > 1, gs.wgsl's EDGE_CLAMP clamps (qx, qy) to the bounding rectangle for
+            // flat+upright+level triangles, which can push barycentric weights outside [0, 1] and
+            // extrapolate Q when vertex Q varies. Keep the full span for those triangles.
+            if (kind == 0u && q_lo != q_hi && g_scale > 1u) {
+                float x0, y0, x1, y1, x2, y2, dz1, dz2;
+                std::memcpy(&x0, rec + 4, sizeof x0);
+                std::memcpy(&y0, rec + 5, sizeof y0);
+                std::memcpy(&x1, rec + 6, sizeof x1);
+                std::memcpy(&y1, rec + 7, sizeof y1);
+                std::memcpy(&x2, rec + 8, sizeof x2);
+                std::memcpy(&y2, rec + 9, sizeof y2);
+                std::memcpy(&dz1, rec + 25, sizeof dz1);
+                std::memcpy(&dz2, rec + 26, sizeof dz2);
+                const bool flat = y0 == y1 || y1 == y2 || y2 == y0;
+                const bool upright = x0 == x1 || x1 == x2 || x2 == x0;
+                const bool level = dz1 == 0.0f && dz2 == 0.0f;
+                if (flat && upright && level) {
+                    lo = 0;
+                    hi = mxl;
+                    return;
+                }
+            }
+            const float scale = static_cast<float>(1u << ((mip[0] >> 8) & 3u));
+            lod_lo = std::log2(1.0f / q_hi) * scale + lk - 1e-3f;
+            lod_hi = std::log2(1.0f / q_lo) * scale + lk + 1e-3f;
+            if (!std::isfinite(lod_lo) || !std::isfinite(lod_hi)) {
+                lo = 0;
+                hi = mxl;
+                return;
+            }
+        }
+    }
+    const float fmxl = static_cast<float>(mxl);
+    const bool trilinear = (mmin & 1u) != 0u;
+    // Clamp the float LOD to [0, mxl] before converting to uint32_t to avoid undefined behaviour.
+    auto level_lo = [&](float v) -> std::uint32_t {
+        if (!(v > 0.0f)) return 0u;
+        const float f = std::clamp(trilinear ? std::floor(v) : std::floor(v + 0.5f), 0.0f, fmxl);
+        return static_cast<std::uint32_t>(f);
+    };
+    auto level_hi = [&](float v) -> std::uint32_t {
+        if (!(v > 0.0f)) return 0u;
+        if (!trilinear) return static_cast<std::uint32_t>(std::clamp(std::floor(v + 0.5f), 0.0f, fmxl));
+        const float whole = std::floor(v);
+        if (whole >= fmxl) return mxl;
+        return static_cast<std::uint32_t>(std::clamp(whole + (v > whole ? 1.0f : 0.0f), 0.0f, fmxl));
+    };
+    lo = level_lo(lod_lo);
+    hi = level_hi(lod_hi);
+    if (lo > hi) lo = hi;
+}
+
 // The shader's picture of a memory format: base address, pages per row, swizzle table, packed layout bits, pixel mask (what fmt_of in gs.wgsl used to compute per tile pass).
 void fmt_words(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t *out) {
     constexpr std::uint32_t kOff32 = 0, kOffZ32 = 2048, kOff16 = 4096, kOff16S = 8192, kOffZ16 = 12288, kOffZ16S = 16384, kOff8 = 20480, kOff4 = 28672;
@@ -5725,6 +5841,8 @@ void draw(const State &st, const Vertex *v, int count) {
         }
     }
     const Range &tex = cache.tex;
+    std::uint32_t mip_lo = 0, mip_hi = 0;
+    if ((flags & 2u) && cache.mip_top) mip_span(cache.mip, rec, mip_lo, mip_hi);
     if (flags & 2u) {
         if (!b.prims.empty()) {
             batch_ranges();
@@ -5742,11 +5860,12 @@ void draw(const State &st, const Vertex *v, int count) {
             const bool fb_untouched = upper_byte && !b.fb_writes_upper;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
-            if (cache.mip_top) {
-                // Check each mip level individually so disjoint levels do not falsely overlap fb/z.
-                // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
+            if (mip_hi) {
+                // Check only the mip levels this primitive can actually reach (mip_span), individually,
+                // so disjoint or unallocated mip levels do not falsely cut batches.
+                // The rectangle and word-set tests below know only the base level: a shape that reads levels above 0 is cut off whenever any reachable level was drawn on.
                 bool mip_hit = false;
-                for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
+                for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
                     if (written(cache.mip_levels[n])) { mip_hit = true; break; }
                 }
                 if (mip_hit) {
@@ -5820,6 +5939,7 @@ void draw(const State &st, const Vertex *v, int count) {
         b.fb_writes_upper = false;
         b.route = sroute;
         b.rx1 = -2;
+        b.setup_mip_mask = 0;
     }
     b.zte = b.zte || zte;
     if (may_write_z) {
@@ -5848,15 +5968,21 @@ void draw(const State &st, const Vertex *v, int count) {
             }
         }
         b.setup_serial = cache.serial;
+        b.setup_mip_mask = 0;
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
-    if (new_setup && (flags & 2u)) {
-        for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
-            const Range &lvl = cache.mip_levels[n];
-            if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
-                bool known = false;
-                for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
-                if (!known) g_batch_reads.push_back(lvl);
+    if (flags & 2u) {
+        const std::uint8_t want = static_cast<std::uint8_t>(((1u << (mip_hi + 1u)) - 1u) & ~((1u << mip_lo) - 1u));
+        if (new_setup || (want & ~b.setup_mip_mask)) {
+            for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
+                if (!new_setup && (b.setup_mip_mask & (1u << n))) continue;
+                b.setup_mip_mask |= static_cast<std::uint8_t>(1u << n);
+                const Range &lvl = cache.mip_levels[n];
+                if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
+                    bool known = false;
+                    for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
+                    if (!known) g_batch_reads.push_back(lvl);
+                }
             }
         }
     }

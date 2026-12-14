@@ -82,7 +82,8 @@ bool parse_filename(const std::string &file, Name &name, bool &palette);
 // kMaxPackFiles / kMaxPackVisited / kMaxPackPathBytes.
 class Pack {
 public:
-    bool load(const std::string &directory, bool *reported_error = nullptr);
+    bool load(const std::string &directory, bool *reported_error = nullptr,
+              std::size_t *skipped_out = nullptr, bool log_skipped = false);
     bool empty() const { return files_.empty(); }
     const std::string *find(const Name &name) const;
     std::size_t size() const { return files_.size(); }

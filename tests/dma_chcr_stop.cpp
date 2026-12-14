@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -198,6 +199,63 @@ void mod3_and_subword_io() {
     check((hw::read32(kD1Chcr) & 0xFFu) == 0x4Du, "subword io: sb to D1_CHCR+1 preserves low byte of CHCR");
     hw::write32(kDCtrl, 0x1u);
 }
+
+// 7. PS2_VIF1_DEFER MSKPATH3 scan wraps cleanly at the end of scratchpad, VU0 code, and VU1 memory without OOB reads.
+void vif1_defer_boundary() {
+#ifdef _WIN32
+    _putenv_s("PS2_VIF1_DEFER", "1");
+#else
+    setenv("PS2_VIF1_DEFER", "1", 1);
+#endif
+    constexpr std::uint32_t kD1Madr = 0x10009010u, kDStat = 0x1000E010u;
+    hw::write32(kDCtrl, 0x1u);  // DMAE only, no stall/MFIFO
+    hw::write32(kDStat, hw::read32(kDStat) & (1u << 17));  // clear D_STAT.CIM1 if set
+    std::memset(ps2::g_spr, 0, ps2::kScratchpadSize);
+    std::memset(ps2::g_vu0_code, 0, sizeof ps2::g_vu0_code);
+    std::memset(ps2::g_vu1_mem, 0, sizeof ps2::g_vu1_mem);
+    std::memset(ps2::g_ram + (0x11001000u & (ps2::kRamSize - 16)), 0, 64);
+    std::memset(ps2::g_ram + (0x11010000u & (ps2::kRamSize - 16)), 0, 64);
+
+    // SPR end wrap detecting MSKPATH3(1) placed at g_spr + 0 after quadword at 0x80003FF0.
+    const std::uint32_t msk1 = 0x06008000u;
+    std::memcpy(ps2::g_spr, &msk1, 4);
+    hw::write32(kD1Madr, 0x80003FF0u);
+    hw::write32(kD1Qwc, 4u);
+    hw::write32(kD1Chcr, kFromMemory | kStart);
+    check(!running(kD1Chcr), "vif1 defer boundary: SPR end wrap with MSKPATH3(1) executes cleanly");
+
+    // Clear MSKPATH3 with MSKPATH3(0) so following tests exercise deferred VIF1 lookup.
+    const std::uint32_t msk0 = 0x06000000u;
+    std::memcpy(ps2::g_spr, &msk0, 4);
+    hw::write32(kD1Madr, 0x80000000u);
+    hw::write32(kD1Qwc, 1u);
+    hw::write32(kD1Chcr, kFromMemory | kStart);
+    check(!running(kD1Chcr), "vif1 defer boundary: MSKPATH3(0) restores unmasked state");
+
+    // Unaligned SPR end without MSKPATH3.
+    std::memset(ps2::g_spr, 0, 64);
+    hw::write32(kD1Madr, 0x80003FFFu);
+    hw::write32(kD1Qwc, 4u);
+    hw::write32(kD1Chcr, kFromMemory | kStart);
+    check(!running(kD1Chcr), "vif1 defer boundary: unaligned SPR end completes after flush");
+
+    // VU0 code end and VU1 mem end.
+    for (const std::uint32_t vu_addr : {0x11000FF0u, 0x1100FFF0u}) {
+        hw::write32(kD1Madr, vu_addr);
+        hw::write32(kD1Qwc, 4u);
+        hw::write32(kD1Chcr, kFromMemory | kStart);
+        check(!running(kD1Chcr), "vif1 defer boundary: VU memory end completes cleanly");
+    }
+
+    // Chain mode with TADR at SPR end and TTE=1.
+    const std::uint64_t end_tag = 4u | (7ull << 28);
+    std::memcpy(ps2::g_spr + 0x3FF0u, &end_tag, 8);
+    std::memset(ps2::g_spr + 0x3FF8u, 0, 8);
+    hw::write32(kD1Qwc, 0u);
+    hw::write32(kD1Tadr, 0x80003FF0u);
+    hw::write32(kD1Chcr, kFromMemory | kChain | 0x40u | kStart);
+    check(!running(kD1Chcr), "vif1 defer boundary: chain TADR at SPR end with TTE=1 completes cleanly");
+}
 }  // namespace
 
 int main() {
@@ -210,6 +268,7 @@ int main() {
     gif_mfifo();
     cpu_stall_control();
     mod3_and_subword_io();
+    vif1_defer_boundary();
     std::printf("dma chcr stop: %d failed\n", failed);
     return failed ? 1 : 0;
 }

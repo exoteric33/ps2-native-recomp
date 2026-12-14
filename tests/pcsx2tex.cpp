@@ -658,7 +658,10 @@ int main()
         std::filesystem::create_symlink(outside, dir / "1111222233334444-00002500.dds", sym_ec);
 
         pcsx2tex::Pack pack;
-        check(pack.load(dir.string()) && pack.size() == 3, "the pack directory is walked (symlinks rejected)");
+        std::size_t skipped = 99u;
+        check(pack.load(dir.string(), nullptr, &skipped, false) && pack.size() == 3 &&
+                  skipped == (sym_ec ? 2u : 3u),
+              "the pack directory is walked (symlinks rejected, skipped files counted)");
         const std::string *found = pack.find({0x0123456789ABCDEFULL, 0, 0x12341678u});
         check(found && found->find("12341678.dds") != std::string::npos, "the pack finds .dds over .png");
         check(pack.find({0x0fadd7f8038f3651ULL, 0, 0x8080a202u}) != nullptr, "the pack finds unpadded .png");
@@ -783,11 +786,12 @@ int main()
             out.write(reinterpret_cast<const char *>(stub.data()), static_cast<std::streamsize>(stub.size()));
         };
 
-        pcsx2tex::Name full_lvl1, full_lvl2, basic_lvl2, full_lvl0, basic_lvl1;
+        pcsx2tex::Name full_lvl1, full_lvl2, basic_lvl2, full_lvl0, basic_lvl0, basic_lvl1;
         check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 1u, 3u, 0u, full_lvl1) != 0, "hash Full level 1..3");
         check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 2u, 2u, 0u, full_lvl2) != 0, "hash Full level 2..3");
         check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 2u, 1u, 0u, basic_lvl2) != 0, "hash Basic level 2");
         check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 0u, 4u, 0u, full_lvl0) != 0, "hash Full level 0..3");
+        check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 0u, 1u, 0u, basic_lvl0) != 0, "hash Basic level 0");
         check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 1u, 1u, 0u, basic_lvl1) != 0, "hash Basic level 1");
 
         const std::filesystem::path pdir = tmp / "ps2pcstest_mip_pack";
@@ -820,6 +824,23 @@ int main()
         hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, true, 28, matched_name, matched_lvl);
         check(hit && matched_lvl == 2u && matched_name == basic_lvl2,
               "fixed-LOD K=1.75 falls back to Basic single level 2");
+
+        // Fixed LOD K <= 0 (IsMipMapDraw() == false): prefer Basic base 0, fall back to Full chain 0..3 when absent.
+        reset_dir();
+        make_stub(pdir / (pcsx2tex::filename(full_lvl0, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load fixed-LOD K<=0 Full fallback pack");
+        for (const std::int32_t k_le0 : {0, -16}) {
+            hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, true, k_le0, matched_name, matched_lvl);
+            check(hit && matched_lvl == 0u && matched_name == full_lvl0,
+                  "fixed-LOD K<=0 falls back to Full chain 0..MXL when base-0 is absent");
+        }
+        make_stub(pdir / (pcsx2tex::filename(basic_lvl0, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load fixed-LOD K<=0 mixed base+chain pack");
+        for (const std::int32_t k_le0 : {0, -16}) {
+            hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, true, k_le0, matched_name, matched_lvl);
+            check(hit && matched_lvl == 0u && matched_name == basic_lvl0,
+                  "fixed-LOD K<=0 prefers Basic base level 0 over Full chain");
+        }
 
         // Blocker 4: Variable LOD (LCM=0) finds Basic single-level replacement for b=1..2, preferring Full when both exist.
         reset_dir();

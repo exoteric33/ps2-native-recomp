@@ -426,9 +426,10 @@ bool parse_filename(const std::string &file, Name &name, bool &palette)
     return parse_region_token(tokens[2], name.region_w, name.region_h);
 }
 
-bool Pack::load(const std::string &directory, bool *reported_error)
+bool Pack::load(const std::string &directory, bool *reported_error, std::size_t *skipped_out, bool log_skipped)
 {
     if (reported_error) *reported_error = false;
+    if (skipped_out) *skipped_out = 0;
     files_.clear();  // load() == false always leaves the pack empty
     const std::filesystem::path root = os::path(directory);
     std::error_code ec;
@@ -438,27 +439,49 @@ bool Pack::load(const std::string &directory, bool *reported_error)
 
     std::size_t visited = 0;
     std::size_t path_bytes = 0;
+    std::size_t skipped = 0;
+    std::size_t logged_skipped = 0;
+    const auto note_skip = [&](const std::filesystem::path &p, const char *reason) {
+        ++skipped;
+        if (!log_skipped) return;
+        if (logged_skipped < 16u) {
+            std::fprintf(stderr, "[gpu] texture pack skip (%s): %s\n", reason, os::utf8(p).c_str());
+        } else if (logged_skipped == 16u) {
+            std::fprintf(stderr, "[gpu] texture pack skip: further skipped files suppressed\n");
+        }
+        ++logged_skipped;
+    };
     std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec);
     for (const auto end = std::filesystem::recursive_directory_iterator(); !ec && it != end; it.increment(ec)) {
         if (++visited > kMaxPackVisited) {
             std::fprintf(stderr, "[gpu] texture pack exceeded %zu entries while scanning %s\n", kMaxPackVisited, directory.c_str());
             if (reported_error) *reported_error = true;
+            if (skipped_out) *skipped_out = skipped;
             files_.clear();
             return false;
         }
-        std::error_code entry_ec;
-        if (it->is_symlink(entry_ec) || entry_ec) continue;
-        if (!it->is_regular_file(entry_ec) || entry_ec) continue;
         const std::string file = os::utf8(it->path().filename());
-        if (file.size() <= 4) continue;
-        const std::string suffix = to_lower_ascii(file.substr(file.size() - 4));
-        if (suffix != ".dds" && suffix != ".png") continue;
+        const std::string suffix = file.size() > 4 ? to_lower_ascii(file.substr(file.size() - 4)) : std::string();
+        const bool is_tex_ext = (suffix == ".dds" || suffix == ".png");
+        std::error_code entry_ec;
+        if (it->is_symlink(entry_ec) || entry_ec) {
+            if (is_tex_ext) note_skip(it->path(), "symlink");
+            continue;
+        }
+        if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+        if (!is_tex_ext) continue;
         Name name;
         bool palette = false;
-        if (!parse_filename(file, name, palette)) continue;
+        if (!parse_filename(file, name, palette)) {
+            note_skip(it->path(), "unrecognized name");
+            continue;
+        }
 
         const std::filesystem::path canonical_entry = std::filesystem::weakly_canonical(it->path(), entry_ec);
-        if (entry_ec || !is_under_root(canonical_root, canonical_entry)) continue;
+        if (entry_ec || !is_under_root(canonical_root, canonical_entry)) {
+            note_skip(it->path(), "outside pack root");
+            continue;
+        }
 
         const std::string utf8_path = os::utf8(canonical_entry);
         const auto existing = files_.find(name);
@@ -469,6 +492,7 @@ bool Pack::load(const std::string &directory, bool *reported_error)
             if (path_bytes + utf8_path.size() > kMaxPackPathBytes) {
                 std::fprintf(stderr, "[gpu] texture pack path storage exceeded %zu bytes\n", kMaxPackPathBytes);
                 if (reported_error) *reported_error = true;
+                if (skipped_out) *skipped_out = skipped;
                 files_.clear();
                 return false;
             }
@@ -479,18 +503,21 @@ bool Pack::load(const std::string &directory, bool *reported_error)
         if (files_.size() >= kMaxPackFiles) {
             std::fprintf(stderr, "[gpu] texture pack exceeded %zu replacements in %s\n", kMaxPackFiles, directory.c_str());
             if (reported_error) *reported_error = true;
+            if (skipped_out) *skipped_out = skipped;
             files_.clear();
             return false;
         }
         if (path_bytes + utf8_path.size() > kMaxPackPathBytes) {
             std::fprintf(stderr, "[gpu] texture pack path storage exceeded %zu bytes\n", kMaxPackPathBytes);
             if (reported_error) *reported_error = true;
+            if (skipped_out) *skipped_out = skipped;
             files_.clear();
             return false;
         }
         files_.emplace(name, utf8_path);
         path_bytes += utf8_path.size();
     }
+    if (skipped_out) *skipped_out = skipped;
     if (ec) {
         files_.clear();  // a walk that stopped halfway leaves no half pack
         return false;
@@ -626,8 +653,13 @@ const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std
     };
 
     const std::string *matched = nullptr;
-    if (level_count == 1u || (fixed_lod && k_fixed <= 0)) {
+    if (level_count == 1u) {
         matched = try_cand(0u, 1u);
+    } else if (fixed_lod && k_fixed <= 0) {
+        // PCSX2 IsMipMapDraw() is false when fixed LOD <= 0 (hashes base level 0 alone);
+        // probe base (0, 1) first, then fall back to the Full chain (0..MXL) for packs dumped while minified.
+        matched = try_cand(0u, 1u);
+        if (!matched) matched = try_cand(0u, level_count);
     } else if (fixed_lod) {
         // PCSX2 GSRendererHW: when LCM=1 (or FST=1), m_lod.x = m_lod.y = clamp((K + 8) >> 4, 0, MXL).
         const std::uint32_t mxl = level_count - 1u;

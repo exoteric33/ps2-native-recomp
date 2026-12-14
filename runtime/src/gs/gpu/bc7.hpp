@@ -31,6 +31,24 @@ inline constexpr ModeInfo kModes[8] = {
     {2, 6, 0, 0, 5, 5, 1, 2, 0},  // mode 7
 };
 
+constexpr std::uint32_t mode_total_bits(std::uint32_t mode)
+{
+    const ModeInfo &m = kModes[mode];
+    const std::uint32_t endpoints = m.subsets * 2u;
+    const std::uint32_t pbits = m.pbit_kind == 1u ? endpoints : (m.pbit_kind == 2u ? m.subsets : 0u);
+    const std::uint32_t idx1 = 16u * m.idx1_bits - m.subsets;
+    const std::uint32_t idx2 = m.idx2_bits ? (16u * m.idx2_bits - m.subsets) : 0u;
+    return (mode + 1u) + m.part_bits + m.rot_bits + m.idx_mode_bits +
+           3u * endpoints * m.color_bits + endpoints * m.alpha_bits + pbits + idx1 + idx2;
+}
+
+static_assert(kModes[7].idx2_bits == 0u, "BC7 mode 7 has no secondary index plane");
+static_assert(mode_total_bits(0) == 128u && mode_total_bits(1) == 128u &&
+              mode_total_bits(2) == 128u && mode_total_bits(3) == 128u &&
+              mode_total_bits(4) == 128u && mode_total_bits(5) == 128u &&
+              mode_total_bits(6) == 128u && mode_total_bits(7) == 128u,
+              "Every BC7 mode must consume exactly 128 bits");
+
 // 2-subset partition masks: bit i is the subset (0 or 1) of texel i.
 inline constexpr std::uint16_t kPart2[64] = {
     0xccccu, 0x8888u, 0xeeeeu, 0xecc8u, 0xc880u, 0xfeecu, 0xfec8u, 0xec80u,
@@ -76,6 +94,18 @@ inline constexpr std::uint8_t kAnchor3b[64] = {
     15,  3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,  3, 15, 15,  8,
 };
 
+constexpr bool anchors_valid()
+{
+    for (std::uint32_t p = 0; p < 64u; ++p) {
+        if (kAnchor2[p] == 0u || kAnchor2[p] >= 16u) return false;
+        if (kAnchor3a[p] == 0u || kAnchor3a[p] >= 16u) return false;
+        if (kAnchor3b[p] == 0u || kAnchor3b[p] >= 16u) return false;
+        if (kAnchor3a[p] == kAnchor3b[p]) return false;
+    }
+    return true;
+}
+static_assert(anchors_valid(), "BC7 anchor tables must stay within 1..15 and remain distinct");
+
 inline constexpr std::uint8_t kWeights2[4] = {0, 21, 43, 64};
 inline constexpr std::uint8_t kWeights3[8] = {0, 9, 18, 27, 37, 46, 55, 64};
 inline constexpr std::uint8_t kWeights4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
@@ -86,6 +116,7 @@ inline std::uint32_t read_bits(const std::uint8_t block[16], std::uint32_t &pos,
     std::uint32_t value = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint32_t bit_pos = pos + i;
+        if (bit_pos >= 128u) break;
         const std::uint32_t bit = (block[bit_pos >> 3] >> (bit_pos & 7u)) & 1u;
         value |= bit << i;
     }

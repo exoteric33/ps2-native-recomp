@@ -2116,14 +2116,23 @@ void init_tex_overrides() {
     if (!pack_opt.empty() && pack_opt != "0") {
         std::error_code pack_ec;
         bool reported_error = false;
+        std::size_t skipped = 0;
         if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
             std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pack_opt.c_str());
-        else if (g_tex_pack.load(pack_opt, &reported_error)) {
+        else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
             g_state_vram_1x.assign(kMemorySize, 0);
             g_dump_clut.assign(kClutSlots, {});
-            std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_opt.c_str());
+            if (skipped > 0)
+                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped) from %s\n", g_tex_pack.size(), skipped, pack_opt.c_str());
+            else
+                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_opt.c_str());
+            if (hw::enabled())
+                std::fprintf(stderr, "[gpu] texture pack: inactive on the PS2_GPU_HW=1 card path (unset PS2_GPU_HW to use pack replacements)\n");
         } else if (!reported_error) {
-            std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_opt.c_str());
+            if (skipped > 0)
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped)\n", pack_opt.c_str(), skipped);
+            else
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_opt.c_str());
         }
     }
 
@@ -2713,12 +2722,13 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         w[19] >> 16,
     };
     const pcsx2tex::Setup setup = pcsx2tex::setup_for_mip_base(base_setup, clamp, 0u);
-    const std::uint32_t mip_top = mip ? mip_top_of(mip) : 0u;
+    const std::uint32_t mip_mxl = (mip && mip[0]) ? std::min<std::uint32_t>((mip[0] >> 1) & 7u, 6u) : 0u;
+    const std::uint32_t mip_mmin = (mip && mip[0]) ? ((mip[0] >> 5) & 7u) : 0u;
+    const bool has_mip_chain = mip && mip[0] && mip_mxl > 0u && mip_mmin >= 2u && mip_mmin <= 5u;
     const bool fixed_lod = mip && (((mip[0] & 1u) != 0u) || ((w[0] & 16u) != 0u));  // LCM=1 or FST=1 uses constant K LOD
     const std::int32_t k_fixed = mip ? (static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20) : 0;
-    const bool mip_active = mip_top > 0u && !(fixed_lod && k_fixed <= 0);
-    const std::uint32_t tex1_mxl = mip_active ? std::min<std::uint32_t>((mip[0] >> 1) & 7u, 6u) : 0u;
-    const std::uint32_t level_count = tex1_mxl + 1u;
+    const bool mip_active = has_mip_chain && !(fixed_lod && k_fixed <= 0);
+    std::uint32_t level_count = has_mip_chain ? mip_mxl + 1u : 1u;
     const std::uint32_t region_w = setup.region_maxx - setup.region_minx;
     const std::uint32_t region_h = setup.region_maxy - setup.region_miny;
     const int rx0 = static_cast<int>(setup.region_maxx > setup.region_minx ? setup.region_minx : 0u);
@@ -2732,7 +2742,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         }
         return 0xFFFFFFFFu;
     }
-    if (mip_active) {
+    if (has_mip_chain) {
         for (std::uint32_t n = 1; n < level_count; ++n) {
             const std::uint32_t lbp = mip[n] & 0x3FFFu, lbw = (mip[n] >> 14) & 0x3Fu;
             const pcsx2tex::Setup ls = pcsx2tex::setup_for_mip_base(base_setup, clamp, n);
@@ -2746,7 +2756,10 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                     ++dbg_rendered;
                     std::fprintf(stderr, "[gpu] pack skip: mip %u page rendered (tbp=%u tbw=%u psm=%u)\n", n, lbp, lbw, setup.psm);
                 }
-                return 0xFFFFFFFFu;
+                if (mip_active) return 0xFFFFFFFFu;
+                // Fixed-LOD K <= 0 samples base level 0 only; drop only the Full-chain fallback when a mip page is rendered.
+                level_count = 1u;
+                break;
             }
         }
     }
@@ -2767,7 +2780,8 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[18]) << 32) | w[19]);
         memo_key = mix64(memo_key, (static_cast<std::uint64_t>(setup.region_minx) << 32) |
                                    (static_cast<std::uint64_t>(setup.region_miny) << 16) | setup.region_maxy);
-        if (mip_active) {
+        memo_key = mix64(memo_key, level_count);
+        if (level_count > 1u) {
             for (std::uint32_t n = 0; n < level_count; ++n) memo_key = mix64(memo_key, mip[n]);
             for (std::uint32_t n = 1; n < level_count; ++n) {
                 const std::uint32_t lbp = mip[n] & 0x3FFFu, lbw = (mip[n] >> 14) & 0x3Fu;
@@ -2837,7 +2851,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         }
         pcsx2tex::Memory memories[7];
         memories[0] = memory;
-        if (mip_active) {
+        if (level_count > 1u) {
             for (std::uint32_t n = 1; n < level_count; ++n) {
                 std::uint32_t lf[5] = {};
                 fmt_words(setup.psm, mip[n] & 0x3FFFu, (mip[n] >> 14) & 0x3Fu, lf);
@@ -2851,7 +2865,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                 memories[n].swizzle_words = static_cast<std::uint32_t>(g_swizzle.size());
             }
         }
-        file = pcsx2tex::lookup_mip_pack(g_tex_pack, memories, mip_active ? level_count : 1u,
+        file = pcsx2tex::lookup_mip_pack(g_tex_pack, memories, level_count,
                                          base_setup, clamp, name.clut_hash, palette, fixed_lod, k_fixed,
                                          name, matched_level);
         if (!name.tex0_hash) {
@@ -2917,6 +2931,19 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                      decode_err.empty() ? "invalid image or over budget" : decode_err.c_str());
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
         return 0xFFFFFFFFu;
+    }
+    if (is_png) {
+        static bool warned_png_alpha = false;
+        if (!warned_png_alpha) {
+            for (std::uint32_t word : words) {
+                if ((word >> 24) > 0x80u) {
+                    warned_png_alpha = true;
+                    std::fprintf(stderr, "[gpu] texture pack: PNG replacement %s has alpha > 0x80 (pack PNGs use PCSX2's verbatim GS 0..128 alpha scale, unlike PS2_TEX_OVERRIDES)\n",
+                                 file->c_str());
+                    break;
+                }
+            }
+        }
     }
     const std::uint32_t target_w = region_w ? region_w : tex_w;
     const std::uint32_t target_h = region_h ? region_h : tex_h;

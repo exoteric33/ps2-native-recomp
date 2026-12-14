@@ -528,6 +528,7 @@ struct Next {
     std::uint32_t pc;    // Jump, Call: the target
     std::uint32_t ret;   // Call, IndirectCall: where the callee returns to
     std::uint32_t var;   // Return, Indirect, IndirectCall: the target
+    std::uint32_t from;  // PC of the branch/jump instruction that created this transfer
     bool known() const { return kind == Jump || kind == Call; }
 };
 
@@ -539,25 +540,29 @@ inline void call_direct(Cpu &c, std::uint32_t target, std::uint32_t from, std::u
     else call(c, target, depth);
 }
 
-Go transfer(Cpu &c, const Next &n, std::uint32_t from, std::uint32_t depth, std::uint32_t &pc) {
+Go transfer(Cpu &c, const Next &n, std::uint32_t depth, std::uint32_t &pc) {
     switch (n.kind) {
     case Next::Jump:
-        return jump(c, n.pc, from, pc);
+        return jump(c, n.pc, n.from, pc);
     case Next::Call:
-        call_direct(c, n.pc, from, depth + 1u);
+        call_direct(c, n.pc, n.from, depth + 1u);
         if (c.pc != n.ret) return Go::Return;
-        return jump(c, n.ret, from, pc);
+        return jump(c, n.ret, n.from, pc);
     case Next::Return:
         c.pc = n.var;
         return Go::Return;
     case Next::Indirect:
+        if (n.var <= n.from && c.budget < 0 && preempt(c)) {
+            c.pc = n.var | kUnwind;
+            return Go::Return;
+        }
         c.pc = n.var;
         return Go::Dispatch;
     case Next::IndirectCall:
         c.pc = n.var;
         call(c, n.var, depth + 1u);
         if (c.pc != n.ret) return Go::Return;
-        return jump(c, n.ret, from, pc);
+        return jump(c, n.ret, n.from, pc);
     }
     return Go::Return;
 }
@@ -583,13 +588,13 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
             syscall(c, p);
             if (c.pc != where) return Go::Return;
         }
-        return transfer(c, next, p, depth, pc);
+        return transfer(c, next, depth, pc);
     }
 
     const std::uint32_t ret = p + 8, target = x.branch_target_of();
     const bool likely = recomp::flow(x.op) == Flow::BranchLikely || x.op == Bltzall || x.op == Bgezall;
     bool has_condition = true, go = true;
-    Next to{Next::Jump, target, 0, 0};
+    Next to{Next::Jump, target, 0, 0, p};
     switch (x.op) {
     case J:
         has_condition = false;
@@ -597,25 +602,25 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     case Jal:
         has_condition = false;
         link(c, 31, ret);
-        to = Next{Next::Call, target, ret, 0};
+        to = Next{Next::Call, target, ret, 0, p};
         break;
     case Jr: {
         has_condition = false;
         const std::uint32_t dst = w(c, x.rs());
-        to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst};
+        to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst, p};
         break;
     }
     case Jalr: {
         has_condition = false;
         const std::uint32_t dst = w(c, x.rs());
         link(c, x.rd(), ret);
-        to = Next{Next::IndirectCall, 0, ret, dst};
+        to = Next{Next::IndirectCall, 0, ret, dst, p};
         break;
     }
     case Bltzal: case Bgezal: case Bltzall: case Bgezall:
         go = condition(c, x);
         link(c, 31, ret);
-        to = Next{Next::Call, target, ret, 0};
+        to = Next{Next::Call, target, ret, 0, p};
         break;
     default:
         go = condition(c, x);
@@ -627,11 +632,11 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
         // slot all the same (WRC 4: blez, blez in its slot, both to a jr ra).
         return slot_flow(c, next.known() ? next.pc : next.var, to, nesting + 1, depth, pc);
     }
-    if (!likely) return transfer(c, next, p, depth, pc);
+    if (!likely) return transfer(c, next, depth, pc);
     Next skipped = next;
     if (next.known()) skipped.pc += 4;
     else skipped.var += 4;
-    return transfer(c, skipped, p, depth, pc);
+    return transfer(c, skipped, depth, pc);
 }
 
 }  // namespace
@@ -676,7 +681,10 @@ std::uint32_t g_reported = 0;
 
 void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { [[clang::musttail]] return interpret_from(c, c.pc, depth); }
 
-void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
+void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
+    // A translated block interrupted by a code change passes its uncharged instruction count in place of an aligned PC.
+    std::uint32_t pending = (start & 1u) ? start >> 2 : 0u;
+    std::uint32_t pc = pending ? c.pc : start;
     ++g_entries;
     if (!g_verbose_known) {
         g_verbose_known = true;
@@ -689,7 +697,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
     const bool forced_any = interp_forced_any();
     const Labels *labels = labels_for(pc);
     std::uint32_t seen_epoch = modules_epoch();
-    std::uint32_t pending = 0;   // plain instructions run since the last charge
+    bool resumed = pending != 0;
     bool check = false;          // at the start of a block that a branch reached: look for translated code
     std::uint32_t from = pc;     // the branch that reached it
 
@@ -698,7 +706,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
         // (a module was added): a look into the modules costs about as much as a hundred instructions.
         if (check) {
             bool look = false;
-            if (forced_any) look = true;
+            if (forced_any || resumed) { look = true; resumed = false; }
             else if (const std::uint32_t epoch = modules_epoch(); epoch != seen_epoch) {
                 seen_epoch = epoch;
                 look = true;
@@ -755,7 +763,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
             from = pc;
             const Insn ds = fetch(pc + 4u);
             if (ds.op != Invalid && (recomp::has_delay_slot(ds.op) || ds.op == Syscall)) {
-                switch (slot_flow(c, pc, Next{Next::Jump, pc + 4u, 0, 0}, 0, depth, pc)) {
+                switch (slot_flow(c, pc, Next{Next::Jump, pc + 4u, 0, 0, pc}, 0, depth, pc)) {
                 case Go::Continue: check = true; break;
                 case Go::Return: return;
                 case Go::Dispatch: [[clang::musttail]] return dispatch(c, 0u, depth);
@@ -806,8 +814,15 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
             case Jr: {
                 const std::uint32_t target = w(c, i.rs());
                 if (!slot(c, ds)) return;
+                if (i.rs() == 31) {
+                    c.pc = target;
+                    return;
+                }
+                if (target <= i.pc && c.budget < 0 && preempt(c)) {
+                    c.pc = target | kUnwind;
+                    return;
+                }
                 c.pc = target;
-                if (i.rs() == 31) return;
                 // A jump through a register: a jump table, or a call that never comes back. Translated code where it lands, the
                 // dispatcher decides (it also starts the translation of what is missing); otherwise the interpreter goes on here.
                 if (!forced_any && !code_translated(target)) {

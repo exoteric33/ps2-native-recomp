@@ -9,8 +9,9 @@
 
 namespace ps2 {
 
-// Runs the code at `pc`, leaving c.pc as it is (see call_quiet).
-void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth);
+// An aligned start runs at that address leaving c.pc alone (call_quiet). A tagged start (pending << 2 | 1) resumes
+// at c.pc with pending plain instructions still to charge, so Count advances at the same point as in an uninterrupted block.
+void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth);
 
 // A call into the code at `target` that leaves c.pc alone, the way translated code calls the units of its own image: it does not set
 // c.pc, which therefore keeps its older value for as long as the callee does not set it. That value is part of a replay's checkpoint, so

@@ -73,13 +73,13 @@ struct ModuleInfo;
 // one of the higher rank runs. A quick library (rank 0) is followed by one made with the normal flags (rank 1) for the same window.
 //
 // `soft` (one entry per module, or null): the groups of check words a live library keeps for the entries that only a guess made
-// (recomp::HeadChecks): {entry offset, n, n * {offset, word}}. They do not decide whether the module is in place; the words of an entry
+// (see soft_ok in generated.hpp). They do not decide whether the module is in place; the words of an entry
 // are compared when that entry is entered, and an entry whose words differ is not served (the game misses it and a new library has it).
 struct SoftChecks {
     const std::uint32_t *words = nullptr;
     std::uint32_t count = 0;
 };
-void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft = nullptr);
+bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft = nullptr);
 
 // The rank of the module that serves pc as an entry (the one dispatch() would run), or -1 when none does. For tests and the log.
 int serving_rank(std::uint32_t pc);
@@ -87,16 +87,20 @@ int serving_rank(std::uint32_t pc);
 // Reuse of a translation for the same code under another image name (runtime/src/ee_live.cpp).
 //
 // The fixed base modules that cover pc, oldest first: those of the build and of live libraries, not the views made from them.
+struct SoftIndex;
 struct CoveringModule {
     const ModuleInfo *module;
     int rank;
+    const SoftIndex *soft;
+    bool soft_entry(std::uint32_t offset) const;
 };
 std::vector<CoveringModule> modules_covering(std::uint32_t pc);
 // Adds a view of a module: the same translated code (the same unit functions), but only the entries whose code is word for word what
 // memory holds now, and as check words only the words that code runs. The arrays `view` points at must stay alive for good. `covers`:
 // the view serves (nearly) all its module did, so window_covered() counts it and the window needs no translation of its own; a view that
-// serves only some functions does not count.
-void add_view_module(const ModuleInfo &view, int rank, bool covers);
+// serves only some functions does not count. `served`: the sorted offsets of the instructions the view runs on their own (its entries
+// and everything their code reaches, excluding delay-slot-only words), empty when a checked jump table bounds the view.
+void add_view_module(const ModuleInfo &view, int rank, bool covers, std::vector<std::uint32_t> served = {});
 // Is a view that covers its module (add_view_module with `covers`) in place for the window at `base` over its first `size` bytes?
 bool window_reused(std::uint32_t base, std::uint32_t size);
 // Are all check words of the fixed base module m (a module or a view) what memory holds now? A question only, like window_covered().

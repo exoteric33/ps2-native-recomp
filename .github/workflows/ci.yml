@@ -78,7 +78,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest chdunpack
-          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest
+          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -95,11 +95,14 @@ jobs:
           build/ci/ps2iopboundstest
           build/ci/ps2romdirtest
           build/ci/ps2cardfilestest
+          build/ci/ps2eeliveweaktest
+          build/ci/ps2eeliverelinktest
+          build/ci/ps2eelivereuse2test
           "$CXX_BIN" -std=c++20 -O2 tests/stretch_test.cpp host/stretch.cpp -o build/ci/stretchtest
           build/ci/stretchtest
           "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
           build/ci/switchfiletest
-          for t in analysis_tailcall elf_bss codegen_fallthrough codegen_labels; do
+          for t in analysis_tailcall analysis_weak_checks elf_bss codegen_fallthrough codegen_labels; do
             python3 tests/$t.py --recompiler build/tools/eerecomp
           done
           python3 tests/disc_boot.py --recompiler build/tools/eerecomp --runtime build/ci/libps2runtime.a --cxx "$CXX_BIN"

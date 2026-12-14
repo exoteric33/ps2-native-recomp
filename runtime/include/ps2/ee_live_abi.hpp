@@ -51,12 +51,14 @@ namespace ps2 {
     X(void, slow_st64, (std::uint32_t a, std::uint64_t v), (a, v))                                                             \
     X(void, slow_st128, (std::uint32_t a, const Reg128 &v), (a, v))                                                            \
     X(void, watch_hit, (std::uint32_t a, std::uint32_t v, const char *via), (a, v, via))                                       \
-    X(void, watch_span, (std::uint32_t a, std::uint32_t n, const char *via), (a, n, via))
+    X(void, watch_span, (std::uint32_t a, std::uint32_t n, const char *via), (a, n, via))                                      \
+    X(bool, view_in_place, (std::uint32_t pc, void (*unit)(Cpu &, std::uint32_t, std::uint32_t)), (pc, unit))
 
 struct EeLiveHost {
     std::uint64_t layout;            // sizeof(Cpu) and friends: a library built for another layout is refused
     std::uint8_t *ram;               // g_ram and g_spr, which do not move
     std::uint8_t *spr;
+    const std::uint64_t *soft_epoch; // monotonic epoch bumped on invalidations and frame ticks
     bool watch_on;                   // the write watch (memory.hpp), copied when the library is loaded
     std::uint32_t watch_base, watch_end;
     void (*dispatch)(Cpu &c, std::uint32_t entry, std::uint32_t depth);
@@ -74,6 +76,7 @@ namespace ps2 {
 const EeLiveHost *g_ee_host = nullptr;
 std::uint8_t *g_live_ram = nullptr;
 std::uint8_t *g_live_spr = nullptr;
+const std::uint64_t *g_live_soft_epoch = nullptr;
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::musttail]] return g_ee_host->dispatch(c, entry, depth); }

@@ -10,6 +10,10 @@
 
 namespace ps2 {
 
+#ifdef PS2_LIVE_EE
+extern const std::uint64_t *g_live_soft_epoch;
+#endif
+
 using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
 
 #ifdef __OPTIMIZE__
@@ -41,12 +45,37 @@ struct ModuleInfo {
     std::uint32_t count;
 };
 
+inline bool checks_ok(std::uint32_t base, const std::uint32_t *checks, std::uint32_t count) {
+    for (std::uint32_t k = 0; k < count; ++k)
+        if (ld32(base + checks[2 * k]) != checks[2 * k + 1]) return false;
+    return true;
+}
+
+inline bool span_ok(std::uint32_t base, std::uint32_t off, const std::uint32_t *expected, std::uint32_t count) {
+    for (std::uint32_t k = 0; k < count; ++k)
+        if (ld32(base + off + 4u * k) != expected[k]) return false;
+    return true;
+}
+
+// The live soft table starts with the index of its shared values. Before those values
+// come groups {entry offset, range count, ranges...}. Each range gives a byte offset,
+// a word count and the index of its first expected word relative to the group.
+inline bool soft_ok(std::uint32_t base, const std::uint32_t *group) {
+    for (std::uint32_t i = 0; i < group[1]; ++i) {
+        const auto *range = group + 2 + 3 * i;
+        if (!span_ok(base, range[0], group + range[2], range[1])) return false;
+    }
+    return true;
+}
+
 void register_units(const UnitInfo *units, std::uint32_t count);
 void register_modules(const ModuleInfo *modules, std::uint32_t count);
 // More modules while the game runs (runtime/src/ee_live.cpp): the table stays valid for as long as the game runs.
 void add_modules(const ModuleInfo *modules, std::uint32_t count);
 // True when some module of a code window is in place (its checked words are what the memory holds now) where pc is.
 bool window_module_in_place(std::uint32_t pc);
+// True when an active reused view (add_view_module) using `unit` covers `pc` and still matches memory in full.
+bool view_in_place(std::uint32_t pc, UnitFn unit);
 
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth);

@@ -5,7 +5,7 @@ The software reference (`runtime/src/gs/raster.cpp`), the GPU draw program (`run
 ## Registers and level selection
 
 - `TEX1` fields read per draw: `LCM` (constant LOD flag, bit 0), `MXL` (maximum level `0..6`, bits 2..4), `MMAG` (magnification linear flag, bit 5), `MMIN` (reduction filter/mode `0..7`, bits 6..8), `MTBA` (auto base address for levels `1..3`, bit 9), `L` (slope scale `0..3`, bits 19..20), and `K` (signed 7.4 bias, bits 32..43).
-- When `MXL == 0` or `MMIN` is outside `2..5` (`0`, `1`, or reserved `6`, `7`), mip level selection is inactive (`mip_top_of()` and shader `mip_levels()` return base level `0` only).
+- When `MXL == 0` or `MMIN` is outside `2..5` (`0`, `1`, or reserved `6`, `7`), mip level selection is inactive: `mip_top_of()` returns `0`, shader `mip_levels()` returns `false`, and `mip_pick()` / `pick_level()` stay on base level `0`.
 - Active mip selection uses `MMIN` `2..5` with `MXL > 0`:
   - `MMIN` `2` / `4` (`*_MIPMAP_NEAREST`): select `min(floor(lod + 0.5), MXL)`.
   - `MMIN` `3` / `5` (`*_MIPMAP_LINEAR`): blend `floor(lod)` and `floor(lod) + 1` by `lod - floor(lod)` up to `MXL`.
@@ -22,12 +22,12 @@ The software reference (`runtime/src/gs/raster.cpp`), the GPU draw program (`run
 ## Runtime pipeline and diagnostic override
 
 - `make_mip()` (`runtime/src/gs/gpu/gpu.cpp`) emits `kMipWords` when either `mmag != min_linear` or `mxl > 0 && mmin >= 2 && mmin <= 5`, and `mip_top_of()` bounds VRAM hazard tracking and snapshots.
-- `gs.wgsl` compiles two draw shaders via `override HAS_MIP`: `false` at startup for plain draws and `true` in the background for batches containing mipmap setups.
-- Set `PS2_MIPMAP=0` to disable mipmap level selection and reduction filter switching (falls back to level `0` using `MMAG` for A/B comparisons).
+- At startup, `gs.wgsl` compiles the plain draw pipeline (`HAS_MIP = false`) synchronously and builds the mipmap variant (`HAS_MIP = true`) once on a background thread (or after the plain pipelines on Emscripten); batches carrying a mipmap table wait on it in `pipeline_of()`. When strip or split-tile pipelines are enabled (`PS2_GPU_STRIPS=1`, `PS2_GPU_STRIPS=2`, or Intel split-tile default; `g_strips || g_split`), plain and `HAS_MIP` strip variants (`g_raster_strips`, `g_raster_strips_mip`) are compiled as well (four draw pipelines total).
+- Set `PS2_MIPMAP=0` to disable mipmap setups in `make_mip()` and `raster.cpp` (disables level selection and reduction filter switching, falling back to level `0` with `MMAG` and routing pack lookups through the single-level base path for A/B comparisons).
 
 ## PCSX2 texture pack lookup
 
-For draws with active mip levels (`mip_top > 0` and not fixed-LOD `K <= 0`), `pcsx2tex::lookup_mip_pack()` mirrors PCSX2 `GSRendererHW.cpp` and `GSTextureCache.cpp`:
+For draws with active mip levels (`mip_top > 0` and not fixed-LOD `K <= 0`), `pcsx2tex::lookup_mip_pack()` mirrors PCSX2's `GSRendererHW.cpp` and `GSTextureCache.cpp` (non-mip draws hash base level `0` alone; Z pixel formats `PSMZ32`/`24`/`16`/`16S` are skipped by `format_of()` and fall back to native VRAM sampling):
 
 - **Fixed LOD (`LCM=1` or `FST=1`):** selects single rounded level `b = clamp((K + 8) >> 4, 0, min(MXL, 6))` for both nearest and linear `MMIN`, probing Full (`b..min(MXL, 6)`) then Basic (single-level `b`), with fallbacks to `b = 0`.
 - **Variable LOD (`LCM=0`, `FST=0`):** searches Full (`b..min(MXL, 6)`) across `b = 0..min(MXL, 6)`, then Basic (single-level `b`) across `b = 0..min(MXL, 6) - 1`.

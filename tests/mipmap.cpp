@@ -169,10 +169,10 @@ void check_levels(const Case &c) {
             if (!cpu[y * kW + x] && (chip.empty() || !chip[y * kW + x])) continue;
             ++drawn;
             const float lod = lod_at(c, x);
-            const bool linear_between = c.mmin >= 2 && (c.mmin & 1u) && c.mxl > 0;
+            const bool linear_between = c.mmin >= 2 && c.mmin <= 5 && (c.mmin & 1u) && c.mxl > 0;
             std::uint32_t want;
             int tol = 0;
-            if (lod <= 0.0f || c.mmin < 2 || c.mxl == 0) {
+            if (lod <= 0.0f || c.mmin < 2 || c.mmin > 5 || c.mxl == 0) {
                 want = level_colour(0);
                 if (std::fabs(lod) < 0.01f) ++skipped;
             } else if (!linear_between) {
@@ -262,6 +262,11 @@ int main(int argc, char **argv) {
     check_agree({"agree: NEAREST_MIPMAP_NEAREST, patterned", 0, 6, 0, 2, 0, 0, 0, true});
     check_agree({"agree: no mipmaps, MMAG 1 MMIN 0, K -3", 0, 0, 1, 0, 0, 0, -48, true});
     check_agree({"agree: no mipmaps, both linear (as before)", 0, 0, 1, 1, 0, 0, 0, true});
+    check_levels({"LCM 0, MMIN 6 (reserved, MMAG 0): level 0", 0, 6, 0, 6, 0, 0, 0, true});
+    check_levels({"LCM 0, MMIN 6 (reserved, MMAG 1): level 0", 0, 6, 1, 6, 0, 0, 0, true});
+    check_levels({"LCM 0, MMIN 7 (reserved, MMAG 0): level 0", 0, 6, 0, 7, 0, 0, 0, true});
+    check_agree({"agree: MMIN 6 + MXL 6, patterned (nearest)", 0, 6, 1, 6, 0, 0, 0, true});
+    check_agree({"agree: MMIN 7 + MXL 6, patterned (linear)", 0, 6, 0, 7, 0, 0, 0, true});
     std::printf("mipmap test: %d failed\n", failed);
     return failed ? 1 : 0;
 }

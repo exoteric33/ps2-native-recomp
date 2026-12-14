@@ -1393,7 +1393,7 @@ void kept_drop(std::uint32_t i) {
 
 // The name of a pack texture, remembered per texture identity: the hash only changes when the texture's
 // pages or its palette are rewritten, which the identity tracks, so the walk of the video memory runs once.
-struct PackNameMemo { std::uint64_t tex0_hash = 0, clut_hash = 0; std::uint32_t bits = 0; bool has_file = false; };
+struct PackNameMemo { pcsx2tex::Name name; bool has_file = false; };
 std::unordered_map<std::uint64_t, PackNameMemo> g_pack_hash_memo;
 
 void dec_reset() {
@@ -1483,8 +1483,11 @@ std::vector<PendingVramCopy> g_pending_vram_copies;
 std::vector<std::uint8_t> g_pending_vram_bytes;
 std::vector<std::uint8_t> g_state_vram_1x;
 pcsx2tex::Pack g_tex_pack;
-std::unordered_map<std::string, std::uint32_t> g_pack_decoded;  // the pack file -> the offset of its decoded texture
+std::unordered_map<std::string, std::uint32_t> g_pack_decoded;  // the pack file (plus region offset when clamped) -> decoded buffer offset
+std::unordered_set<std::string> g_pack_failed;                  // pack files permanently rejected (decode failure or bad dimensions)
 std::uint32_t g_override_used = 0;
+bool g_override_reset_pending = false;
+bool g_override_full_logged = false;
 bool g_tex_overrides_enabled = false;
 bool g_tex_override_all = false;
 bool g_tex_hot_reload = false;
@@ -1492,6 +1495,7 @@ bool g_tex_dump_enabled = false;
 std::string g_tex_dump_dir;
 std::unordered_set<std::uint64_t> g_dumped_tex_keys;
 std::vector<std::array<std::uint32_t, kClutEntries>> g_dump_clut;
+inline bool track_ids() { return g_dec_on || !g_tex_pack.empty(); }
 
 // Canonical Huffman table construction (Huff::build, decode_huff) and RFC 1951 block
 // decoding in inflate_rfc1951 are derived from Mark Adler's puff.c / puff.h
@@ -1517,7 +1521,7 @@ std::vector<std::array<std::uint32_t, kClutEntries>> g_dump_clut;
 // 3. This notice may not be removed or altered from any source distribution.
 //
 // Mark Adler    madler@alumni.caltech.edu
-bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<std::uint8_t> &out) {
+bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<std::uint8_t> &out, std::size_t max_out) {
     std::size_t bit_pos = 0;
     const std::size_t total_bits = src_len * 8;
     const auto read_bits = [&](int n) -> std::uint32_t {
@@ -1572,6 +1576,7 @@ bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<s
             const std::uint16_t len = static_cast<std::uint16_t>(src[byte_pos] | (src[byte_pos + 1] << 8));
             bit_pos += 32;
             if ((bit_pos >> 3) + len > src_len) return false;
+            if (len > max_out - out.size()) return false;
             out.insert(out.end(), src + (bit_pos >> 3), src + (bit_pos >> 3) + len);
             bit_pos += static_cast<std::size_t>(len) * 8;
         } else if (btype == 1 || btype == 2) {
@@ -1620,6 +1625,7 @@ bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<s
                 const int sym = decode_huff(lit_huff);
                 if (sym < 0) return false;
                 if (sym < 256) {
+                    if (out.size() >= max_out) return false;
                     out.push_back(static_cast<std::uint8_t>(sym));
                 } else if (sym == 256) {
                     break;
@@ -1631,6 +1637,7 @@ bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<s
                     if (di < 0 || di >= 30) return false;
                     const std::size_t dist = static_cast<std::size_t>(kDistBase[di] + read_bits(kDistExtra[di]));
                     if (dist == 0 || dist > out.size()) return false;
+                    if (length < 0 || static_cast<std::size_t>(length) > max_out - out.size()) return false;
                     for (int k = 0; k < length; ++k) out.push_back(out[out.size() - dist]);
                 }
             }
@@ -1642,7 +1649,8 @@ bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<s
     return true;
 }
 
-bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words) {
+bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold_alpha,
+                     std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words) {
     std::ifstream f(os::path(path), std::ios::binary | std::ios::ate);
     if (!f) return false;
     const auto sz = f.tellg();
@@ -1683,16 +1691,18 @@ bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uin
         }
         pos += 12 + clen;
     }
-    if (!w || !h || bit_depth != 8 || interlace != 0 || idat.size() < 6) return false;
+    if (!w || !h || w > 8192u || h > 8192u || static_cast<std::uint64_t>(w) * h > max_words ||
+        bit_depth != 8 || interlace != 0 || idat.size() < 6) return false;
     const std::size_t bpp = (color_type == 6) ? 4 : (color_type == 2) ? 3 : (color_type == 4) ? 2 : (color_type == 0 || color_type == 3) ? 1 : 0;
     if (!bpp) return false;
     const std::size_t z_start = (idat[0] & 0x0Fu) == 8 && (idat[1] & 0x20u) ? 6 : 2;
     if (idat.size() <= z_start + 4) return false;
     std::vector<std::uint8_t> raw;
     const std::size_t stride = static_cast<std::size_t>(w) * bpp;
-    raw.reserve(static_cast<std::size_t>(h) * (1 + stride));
-    if (!inflate_rfc1951(idat.data() + z_start, idat.size() - z_start - 4, raw)) return false;
-    if (raw.size() < static_cast<std::size_t>(h) * (1 + stride)) return false;
+    const std::size_t expected_raw = static_cast<std::size_t>(h) * (1 + stride);
+    raw.reserve(expected_raw);
+    if (!inflate_rfc1951(idat.data() + z_start, idat.size() - z_start - 4, raw, expected_raw)) return false;
+    if (raw.size() < expected_raw) return false;
 
     std::vector<std::uint8_t> recon(static_cast<std::size_t>(h) * stride, 0);
     for (std::uint32_t y = 0; y < h; ++y) {
@@ -1719,8 +1729,9 @@ bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uin
     out_w = w;
     out_h = h;
     out_words.resize(static_cast<std::size_t>(w) * h);
+    const std::uint8_t opaque_alpha = fold_alpha ? 255u : 0x80u;
     for (std::size_t i = 0; i < static_cast<std::size_t>(w) * h; ++i) {
-        std::uint8_t r = 0, g = 0, b = 0, a = 255;
+        std::uint8_t r = 0, g = 0, b = 0, a = opaque_alpha;
         if (color_type == 6) {
             r = recon[i * 4]; g = recon[i * 4 + 1]; b = recon[i * 4 + 2]; a = recon[i * 4 + 3];
         } else if (color_type == 2) {
@@ -1736,11 +1747,15 @@ bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uin
         } else {
             r = g = b = recon[i];
         }
-        const std::uint32_t ps2_a = (static_cast<std::uint32_t>(a) * 128u + 127u) / 255u;
+        const std::uint32_t ps2_a = fold_alpha ? ((static_cast<std::uint32_t>(a) * 128u + 127u) / 255u) : static_cast<std::uint32_t>(a);
         out_words[i] = static_cast<std::uint32_t>(r) | (static_cast<std::uint32_t>(g) << 8) |
                        (static_cast<std::uint32_t>(b) << 16) | (ps2_a << 24);
     }
     return true;
+}
+
+bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words) {
+    return decode_png_rgba(path, kDecodedOverrideWords, true, out_w, out_h, out_words);
 }
 
 bool write_png_rgba(const std::string &path, std::uint32_t w, std::uint32_t h, const std::uint8_t *rgba) {
@@ -2061,7 +2076,7 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
 }
 
 static bool g_pack_debug = false;
-static unsigned g_pack_lookups = 0, g_pack_misses = 0;
+static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0;
 
 void init_tex_overrides() {
     g_tex_index.clear();
@@ -2074,6 +2089,8 @@ void init_tex_overrides() {
     g_pending_vram_bytes.clear();
     g_tracked_tex_keys.clear();
     g_override_used = 0;
+    g_override_reset_pending = false;
+    g_override_full_logged = false;
     g_tex_overrides_enabled = false;
     g_tex_override_all = os::env("PS2_TEX_OVERRIDE_ALL") == "1";
     g_tex_hot_reload = os::env("PS2_TEX_HOT_RELOAD") == "1";
@@ -2082,6 +2099,10 @@ void init_tex_overrides() {
     g_dumped_tex_keys.clear();
     g_tex_pack = pcsx2tex::Pack();
     g_pack_decoded.clear();
+    g_pack_failed.clear();
+    g_pack_lookups = 0;
+    g_pack_hits = 0;
+    g_pack_misses = 0;
 
     g_pack_debug = !os::env("PS2_PACK_DEBUG").empty();
     const std::string pack_opt = os::env("PS2_TEX_PACK");
@@ -2625,22 +2646,38 @@ void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint3
     }
 }
 
+namespace post { void drain(); }
+std::uint32_t mip_top_of(const std::uint32_t *mip);
+
+bool upload_override_words(const std::vector<std::uint32_t> &words, std::uint32_t &out_offset) {
+    const auto word_count = static_cast<std::uint32_t>(words.size());
+    if (!word_count || word_count > kDecodedOverrideWords) return false;
+    if (g_override_used + word_count > kDecodedOverrideWords || g_pack_decoded.size() >= 65536u) {
+        g_override_reset_pending = true;
+        if (!g_override_full_logged) {
+            g_override_full_logged = true;
+            std::fprintf(stderr, "[gpu] texture override buffer full (%u MiB); skipping remaining replacements until end of frame\n",
+                         static_cast<unsigned>(kDecodedOverrideWords >> 18));
+        }
+        return false;
+    }
+    post::drain();
+    out_offset = kCachedWords + kDecodedWords + g_override_used;
+    g_override_used += word_count;
+    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(out_offset) * 4, words.data(),
+                          static_cast<std::uint64_t>(word_count) * 4);
+    return true;
+}
+
 // Called during plan_decodes: never calls stat(); reads only in-memory flags updated at upload time and every 120 frames at frame end.
 // The replacement PCSX2 would use for the texture a draw samples: the pack names its files after the texture, the
 // way PCSX2 does, so the name is the hash of the texture's data and of its palette.
-std::uint32_t resolve_pack_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t *mip, std::uint32_t base_w, std::uint32_t base_h) {
     static unsigned dbg_guard = 0, dbg_rendered = 0, dbg_tw = 0, dbg_hash0 = 0;
     if (g_tex_pack.empty() || g_state_vram_1x.size() < kMemorySize || g_swizzle.empty()) {
         if (g_pack_debug && dbg_guard < 4) {
             ++dbg_guard;
             std::fprintf(stderr, "[gpu] pack skip: guard (mirror %zu words, swizzle %zu)\n", g_state_vram_1x.size() / 4, g_swizzle.size());
-        }
-        return 0xFFFFFFFFu;
-    }
-    if (rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) {
-        if (g_pack_debug && dbg_rendered < 4) {
-            ++dbg_rendered;
-            std::fprintf(stderr, "[gpu] pack skip: page rendered (tbp=%u tbw=%u psm=%u %ux%u)\n", w[12], w[13], w[14], base_w, base_h);
         }
         return 0xFFFFFFFFu;
     }
@@ -2658,44 +2695,96 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, std::uint32_t base_w
         }
         return 0xFFFFFFFFu;
     }
-    pcsx2tex::Memory memory;
-    memory.bytes = g_state_vram_1x.data();
-    memory.swizzle = g_swizzle.data();
-    const std::uint32_t *fmt = w + 25;
-    memory.base = fmt[0];
-    memory.row_pages = fmt[1];
-    memory.table = fmt[2];
-    memory.page_w = 1u << (fmt[3] & 0xFu);
-    memory.page_h = 1u << ((fmt[3] >> 4) & 0xFu);
-    memory.swizzle_words = static_cast<std::uint32_t>(g_swizzle.size());
-    pcsx2tex::Name name;
-    const std::string *file = nullptr;
-    const std::uint64_t ident = clut_tex_key(w, lookup_drawn_tex_key(w, base_w, base_h));
-    // The identity covers the texture's and the palette's pages; the name also depends on the setup words
-    // (the format, TEXA and the CLUT addressing), so they join the key of the memo.
-    std::uint64_t memo_key = mix64(ident, (static_cast<std::uint64_t>(w[14]) << 32) | w[15]);
-    memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[16]) << 32) | w[17]);
-    memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[20]) << 32) | w[22]);
-    memo_key = mix64(memo_key, w[0] & 32768u);
-    if (ident && ident != 1ull) {
-        const auto memo = g_pack_hash_memo.find(memo_key);
-        if (memo != g_pack_hash_memo.end()) {
-            if (!memo->second.has_file) return 0xFFFFFFFFu;
-            name = {memo->second.tex0_hash, memo->second.clut_hash, memo->second.bits};
-            file = g_tex_pack.find(name);
+    const std::uint32_t tex_w = 1u << setup.tw, tex_h = 1u << setup.th;
+    const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
+    const std::uint32_t minu = w[18] & 0x3FFu, maxu = w[18] >> 16;
+    const std::uint32_t minv = w[19] & 0x3FFu, maxv = w[19] >> 16;
+    if (mu == 2u && maxu >= minu) {
+        const std::uint32_t rw = maxu - minu + 1u;
+        if (rw < tex_w || maxu >= tex_w) {
+            setup.region_minx = minu;
+            setup.region_maxx = maxu + 1u;
+        }
+    } else if (mu == 3u && minu != 0u) {
+        const std::uint32_t rw = ((minu | maxu) - maxu) + 1u;
+        if (rw < tex_w || (maxu != 0u && rw <= tex_w)) {
+            setup.region_minx = maxu;
+            setup.region_maxx = (minu | maxu) + 1u;
         }
     }
+    if (mv == 2u && maxv >= minv) {
+        const std::uint32_t rh = maxv - minv + 1u;
+        if (rh < tex_h || maxv >= tex_h) {
+            setup.region_miny = minv;
+            setup.region_maxy = maxv + 1u;
+        }
+    } else if (mv == 3u && minv != 0u) {
+        const std::uint32_t rh = ((minv | maxv) - maxv) + 1u;
+        if (rh < tex_h || (maxv != 0u && rh <= tex_h)) {
+            setup.region_miny = maxv;
+            setup.region_maxy = (minv | maxv) + 1u;
+        }
+    }
+    const std::uint32_t region_w = setup.region_maxx - setup.region_minx;
+    const std::uint32_t region_h = setup.region_maxy - setup.region_miny;
+    const int rx0 = static_cast<int>(setup.region_maxx > setup.region_minx ? setup.region_minx : 0u);
+    const int ry0 = static_cast<int>(setup.region_maxy > setup.region_miny ? setup.region_miny : 0u);
+    const int rx1 = static_cast<int>(setup.region_maxx > setup.region_minx ? setup.region_maxx : base_w) - 1;
+    const int ry1 = static_cast<int>(setup.region_maxy > setup.region_miny ? setup.region_maxy : base_h) - 1;
+    if (rx1 >= rx0 && ry1 >= ry0 && rendered(pages(w[12], w[13], w[14], rx0, ry0, rx1, ry1))) {
+        if (g_pack_debug && dbg_rendered < 4) {
+            ++dbg_rendered;
+            std::fprintf(stderr, "[gpu] pack skip: page rendered (tbp=%u tbw=%u psm=%u %ux%u)\n", w[12], w[13], w[14], base_w, base_h);
+        }
+        return 0xFFFFFFFFu;
+    }
+
+    pcsx2tex::Name name;
+    const std::string *file = nullptr;
+    std::uint64_t tid = 0;
+    const bool tid_ok = texture_id(w, tid);
+    const std::uint64_t pal = palette_id(w);
+    const std::uint32_t mxl = mip ? mip_top_of(mip) : 0u;
+    std::uint64_t memo_key = 0;
+    if (tid_ok && tid) {
+        memo_key = mix64(tid, pal);
+        memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[14]) << 32) | w[15]);
+        memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[16]) << 32) | w[17]);
+        memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[20]) << 32) | (w[0] & 32768u));
+        memo_key = mix64(memo_key, (static_cast<std::uint64_t>(setup.region_minx) << 32) | setup.region_maxx);
+        memo_key = mix64(memo_key, (static_cast<std::uint64_t>(setup.region_miny) << 32) | setup.region_maxy);
+        if (mxl > 0u) {
+            for (std::uint32_t n = 0; n <= std::min(mxl, 6u); ++n) memo_key = mix64(memo_key, mip[n]);
+        }
+        const auto memo = g_pack_hash_memo.find(memo_key);
+        if (memo != g_pack_hash_memo.end()) {
+            ++g_pack_lookups;
+            if (!memo->second.has_file) {
+                ++g_pack_misses;
+                return 0xFFFFFFFFu;
+            }
+            name = memo->second.name;
+            file = g_tex_pack.find(name);
+            if (file) ++g_pack_hits;
+        }
+    }
+
     if (!file) {
         flush_pending_vram_copies();
-        name.tex0_hash = pcsx2tex::hash_texture(memory, setup);
-        if (!name.tex0_hash) {
-            if (g_pack_debug && dbg_hash0 < 4) {
-                ++dbg_hash0;
-                std::fprintf(stderr, "[gpu] pack skip: hash 0 (psm=%u tw=%u th=%u tbp=%u tbw=%u)\n", setup.psm, setup.tw, setup.th, w[12], w[13]);
-            }
-            return 0xFFFFFFFFu;
-        }
+        pcsx2tex::Memory memory;
+        memory.bytes = g_state_vram_1x.data();
+        memory.swizzle = g_swizzle.data();
+        const std::uint32_t *fmt = w + 25;
+        memory.base = fmt[0];
+        memory.row_pages = fmt[1];
+        memory.table = fmt[2];
+        memory.page_w = 1u << (fmt[3] & 0xFu);
+        memory.page_h = 1u << ((fmt[3] >> 4) & 0xFu);
+        memory.swizzle_words = static_cast<std::uint32_t>(g_swizzle.size());
+
         name.bits = pcsx2tex::name_bits(setup);
+        name.region_w = region_w;
+        name.region_h = region_h;
         const bool palette = setup.psm == PSMT8 || setup.psm == PSMT4 || setup.psm == PSMT8H ||
                              setup.psm == PSMT4HL || setup.psm == PSMT4HH;
         if (palette) {
@@ -2710,74 +2799,168 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, std::uint32_t base_w
                 if (cpsm == PSMCT16 || cpsm == PSMCT16S) {
                     const std::uint32_t alpha = (c & 0x8000u) ? setup.ta1 : ((!setup.aem || (c & 0x7FFFu)) ? setup.ta0 : 0u);
                     words[i] = (alpha << 24) | ((c & 0x7C00u) << 9) | ((c & 0x03E0u) << 6) | ((c & 0x001Fu) << 3);
-                } else if (cpsm == PSMCT24) {
-                    words[i] = ((!setup.aem || (c & 0xFFFFFFu)) ? setup.ta0 : 0u) << 24 | (c & 0xFFFFFFu);
                 } else {
                     words[i] = c;
                 }
             }
             name.clut_hash = pcsx2tex::hash_clut(words, entries);
         }
-        file = g_tex_pack.find(name);
+        const std::uint64_t saved_clut_hash = name.clut_hash;
+        const auto find_with_clut_fallback = [&](pcsx2tex::Name &n) -> const std::string * {
+            if (const std::string *f = g_tex_pack.find(n)) return f;
+            if (palette && n.clut_hash != 0) {
+                pcsx2tex::Name no_clut = n;
+                no_clut.clut_hash = 0;
+                if (const std::string *f = g_tex_pack.find(no_clut)) {
+                    n = no_clut;
+                    return f;
+                }
+            }
+            return nullptr;
+        };
+        if (mxl > 0u) {
+            pcsx2tex::Memory memories[7];
+            pcsx2tex::Setup setups[7];
+            memories[0] = memory;
+            setups[0] = setup;
+            const std::uint32_t level_count = std::min(mxl, 6u) + 1u;
+            for (std::uint32_t n = 1; n < level_count; ++n) {
+                std::uint32_t lf[5] = {};
+                fmt_words(setup.psm, mip[n] & 0x3FFFu, (mip[n] >> 14) & 0x3Fu, lf);
+                memories[n].bytes = g_state_vram_1x.data();
+                memories[n].swizzle = g_swizzle.data();
+                memories[n].base = lf[0];
+                memories[n].row_pages = lf[1];
+                memories[n].table = lf[2];
+                memories[n].page_w = 1u << (lf[3] & 0xFu);
+                memories[n].page_h = 1u << ((lf[3] >> 4) & 0xFu);
+                memories[n].swizzle_words = static_cast<std::uint32_t>(g_swizzle.size());
+                setups[n] = setup;
+                setups[n].tw = setup.tw > n ? setup.tw - n : 0u;
+                setups[n].th = setup.th > n ? setup.th - n : 0u;
+                if (setup.region_maxx > setup.region_minx) {
+                    const std::uint32_t rw = setup.region_maxx - setup.region_minx;
+                    setups[n].region_minx = setup.region_minx >> n;
+                    setups[n].region_maxx = setups[n].region_minx + std::max(rw >> n, 1u);
+                }
+                if (setup.region_maxy > setup.region_miny) {
+                    const std::uint32_t rh = setup.region_maxy - setup.region_miny;
+                    setups[n].region_miny = setup.region_miny >> n;
+                    setups[n].region_maxy = setups[n].region_miny + std::max(rh >> n, 1u);
+                }
+            }
+            name.tex0_hash = pcsx2tex::hash_texture_levels(memories, setups, level_count);
+            if (name.tex0_hash) file = find_with_clut_fallback(name);
+            if (!file) {
+                name.clut_hash = saved_clut_hash;
+                name.tex0_hash = pcsx2tex::hash_texture(memory, setup);
+                if (name.tex0_hash) file = find_with_clut_fallback(name);
+            }
+        } else {
+            name.tex0_hash = pcsx2tex::hash_texture(memory, setup);
+            if (name.tex0_hash) file = find_with_clut_fallback(name);
+        }
+        if (!name.tex0_hash) {
+            if (g_pack_debug && dbg_hash0 < 4) {
+                ++dbg_hash0;
+                std::fprintf(stderr, "[gpu] pack skip: hash 0 (psm=%u tw=%u th=%u tbp=%u tbw=%u)\n", setup.psm, setup.tw, setup.th, w[12], w[13]);
+            }
+            return 0xFFFFFFFFu;
+        }
         ++g_pack_lookups;
-        if (!file) {
+        if (file) {
+            ++g_pack_hits;
+        } else {
             ++g_pack_misses;
             static unsigned shown = 0;
             if (g_pack_debug && shown < 8) {
                 ++shown;
-                std::fprintf(stderr, "[gpu] pack miss: %016llx-%016llx-%08x psm=%u tw=%u th=%u\n",
-                             static_cast<unsigned long long>(name.tex0_hash), static_cast<unsigned long long>(name.clut_hash), name.bits,
+                std::fprintf(stderr, "[gpu] pack miss: %s psm=%u tw=%u th=%u\n",
+                             pcsx2tex::filename(name, palette).c_str(),
                              static_cast<unsigned>(setup.psm), static_cast<unsigned>(setup.tw), static_cast<unsigned>(setup.th));
             }
         }
-        if (ident && ident != 1ull) {
+        if (tid_ok && tid) {
+            // Safe: the rendered() guard above returns early, so rendered-page hashes never enter the memo.
             if (g_pack_hash_memo.size() >= 16384u) g_pack_hash_memo.clear();
-            g_pack_hash_memo[memo_key] = {name.tex0_hash, name.clut_hash, name.bits, file != nullptr};
+            g_pack_hash_memo[memo_key] = {name, file != nullptr};
         }
         if (!file) return 0xFFFFFFFFu;
     }
-    const auto cached = g_pack_decoded.find(*file);
+
+    if (g_pack_failed.find(*file) != g_pack_failed.end()) return 0xFFFFFFFFu;
+    // PCSX2 TextureName keys clamped regions by (region_w, region_h) without offset; our decode_key
+    // includes (region_minx, region_miny) so distinct offsets placement-cached into the arena never alias.
+    const std::string *decode_key_ptr = file;
+    std::string region_decode_key;
+    if (region_w || region_h) {
+        region_decode_key = *file + "@" + std::to_string(setup.region_minx) + "," + std::to_string(setup.region_miny);
+        decode_key_ptr = &region_decode_key;
+    }
+    const auto cached = g_pack_decoded.find(*decode_key_ptr);
     if (cached != g_pack_decoded.end()) return cached->second;
+
     std::uint32_t pack_w = 0, pack_h = 0;
     std::vector<std::uint32_t> words;
-    if (!pcsx2tex::decode_dds_rgba(*file, kDecodedOverrideWords, pack_w, pack_h, words)) {
-        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s\n", file->c_str());
-        g_pack_decoded[*file] = 0xFFFFFFFFu;
+    std::string decode_err;
+    const bool is_png = file->size() >= 4 &&
+                        std::tolower(static_cast<unsigned char>((*file)[file->size() - 4])) == '.' &&
+                        std::tolower(static_cast<unsigned char>((*file)[file->size() - 3])) == 'p' &&
+                        std::tolower(static_cast<unsigned char>((*file)[file->size() - 2])) == 'n' &&
+                        std::tolower(static_cast<unsigned char>((*file)[file->size() - 1])) == 'g';
+    const bool ok = is_png
+        ? decode_png_rgba(*file, kDecodedOverrideWords, false, pack_w, pack_h, words)
+        : pcsx2tex::decode_dds_rgba(*file, kDecodedOverrideWords, pack_w, pack_h, words, &decode_err);
+    if (!ok) {
+        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s (%s)\n", file->c_str(),
+                     decode_err.empty() ? "invalid image or over budget" : decode_err.c_str());
+        if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
         return 0xFFFFFFFFu;
     }
-    const std::uint32_t tex_w = 1u << setup.tw, tex_h = 1u << setup.th;
+    const std::uint32_t target_w = region_w ? region_w : tex_w;
+    const std::uint32_t target_h = region_h ? region_h : tex_h;
     std::uint32_t hd_shift = 0;
-    if (pack_w == tex_w * 2 && pack_h == tex_h * 2) hd_shift = 1;
-    else if (pack_w == tex_w * 4 && pack_h == tex_h * 4) hd_shift = 2;
-    else if (pack_w == tex_w * 8 && pack_h == tex_h * 8) hd_shift = 3;
-    else if (pack_w != tex_w || pack_h != tex_h) {
-        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, the texture is %ux%u\n", file->c_str(), pack_w, pack_h, tex_w, tex_h);
-        g_pack_decoded[*file] = 0xFFFFFFFFu;
+    if (pack_w == target_w * 2 && pack_h == target_h * 2) hd_shift = 1;
+    else if (pack_w == target_w * 4 && pack_h == target_h * 4) hd_shift = 2;
+    else if (pack_w == target_w * 8 && pack_h == target_h * 8) hd_shift = 3;
+    else if (pack_w != target_w || pack_h != target_h) {
+        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, expected %ux%u\n", file->c_str(), pack_w, pack_h, target_w, target_h);
+        if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
         return 0xFFFFFFFFu;
     }
-    const auto word_count = static_cast<std::uint32_t>(words.size());
-    if (g_override_used + word_count > kDecodedOverrideWords) {
-        // shortcut: the arena resets mid-submit and may overwrite words earlier setups of the same submit still
-        // point at; upgrade = double-buffer the decoded arena, or reset it at a frame the GPU has finished
-        g_override_used = 0;
-        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
-        g_pack_decoded.clear();
+    if (region_w || region_h) {
+        if (setup.region_minx + target_w > tex_w || setup.region_miny + target_h > tex_h) {
+            std::fprintf(stderr, "[gpu] texture pack: region %ux%u at (%u,%u) exceeds %ux%u for %s\n",
+                         target_w, target_h, setup.region_minx, setup.region_miny, tex_w, tex_h, file->c_str());
+            if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
+            return 0xFFFFFFFFu;
+        }
+        const std::uint32_t full_w = tex_w << hd_shift, full_h = tex_h << hd_shift;
+        if (static_cast<std::uint64_t>(full_w) * full_h > kDecodedOverrideWords) {
+            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", file->c_str(), full_w, full_h);
+            if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
+            return 0xFFFFFFFFu;
+        }
+        std::vector<std::uint32_t> full_words(static_cast<std::size_t>(full_w) * full_h, 0);
+        const std::uint32_t ox = setup.region_minx << hd_shift;
+        const std::uint32_t oy = setup.region_miny << hd_shift;
+        for (std::uint32_t y = 0; y < pack_h; ++y) {
+            std::memcpy(&full_words[static_cast<std::size_t>(oy + y) * full_w + ox],
+                        &words[static_cast<std::size_t>(y) * pack_w],
+                        static_cast<std::size_t>(pack_w) * sizeof(std::uint32_t));
+        }
+        words.swap(full_words);
     }
-    const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
-    g_override_used += word_count;
-    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, words.data(),
-                          static_cast<std::uint64_t>(word_count) * 4);
+
+    std::uint32_t dec_offset = 0;
+    if (!upload_override_words(words, dec_offset)) return 0xFFFFFFFFu;
     const std::uint32_t dec = dec_offset | (hd_shift << 28);
-    g_pack_decoded[*file] = dec;
-    std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", file->c_str(), pack_w, pack_h);  // on the draw that decodes it; again after a decoded-buffer reset
+    g_pack_decoded[*decode_key_ptr] = dec;
+    if (g_pack_debug) std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", file->c_str(), pack_w, pack_h);
     return dec;
 }
 
 std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
-    if (!g_tex_pack.empty()) {
-        const std::uint32_t pack_dec = resolve_pack_override(w, base_w, base_h);
-        if (pack_dec != 0xFFFFFFFFu) return pack_dec;
-    }
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     if (tw > 10 || th > 10 || !g_tex_size_in_index[tw][th]) return 0xFFFFFFFFu;
@@ -2813,23 +2996,14 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
         return 0xFFFFFFFFu;
     }
 
-    const auto word_count = static_cast<std::uint32_t>(words.size());
-    if (word_count > kDecodedOverrideWords) {
-        std::fprintf(stderr, "[gpu] live override: %s needs %u words, the decoded buffer holds %u\n",
-                     e.active_path.c_str(), static_cast<unsigned>(word_count), static_cast<unsigned>(kDecodedOverrideWords));
+    if (words.size() > kDecodedOverrideWords) {
+        std::fprintf(stderr, "[gpu] live override: %s needs %zu words, the decoded buffer holds %u\n",
+                     e.active_path.c_str(), words.size(), static_cast<unsigned>(kDecodedOverrideWords));
         e.dirty = false;
         return 0xFFFFFFFFu;
     }
-    if (g_override_used + word_count > kDecodedOverrideWords) {
-        // shortcut: the arena resets mid-submit and may overwrite words earlier setups of the same submit still
-        // point at; upgrade = double-buffer the decoded arena, or reset it at a frame the GPU has finished
-        g_override_used = 0;
-        for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
-        g_pack_decoded.clear();
-    }
-    const std::uint32_t dec_offset = kCachedWords + kDecodedWords + g_override_used;
-    g_override_used += word_count;
-    wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(dec_offset) * 4, words.data(), static_cast<std::uint64_t>(word_count) * 4);
+    std::uint32_t dec_offset = 0;
+    if (!upload_override_words(words, dec_offset)) return 0xFFFFFFFFu;
     e.cached_dec = dec_offset | (hd_shift << 28);
     e.dirty = false;
     std::fprintf(stderr, "[gpu] loaded live %ux .png texture override: %s (%ux%u)\n", 1u << hd_shift, e.active_path.c_str(), png_w, png_h);
@@ -2920,32 +3094,45 @@ void plan_decodes(std::uint32_t prims) {
             out_v1 = static_cast<std::uint32_t>(rr.v1);
         }
     };
+    const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
     if (g_tex_dump_enabled || g_tex_overrides_enabled || !g_tex_pack.empty()) {
         for (std::uint32_t i = 0; i < setups; ++i) {
             std::uint32_t *w = b.setups.data() + i * kSetupWords;
             if (!(w[0] & 2u)) continue;
             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
             const std::uint32_t bw = 1u << tw, bh = 1u << th;
-            // Large dynamic text/glyph pages (such as Silent Hill 2's 512x512 message pages) are drawn with only a few pixels per setup:
-            // skip them for both dumping and overriding so text pages are not snapshotted or frozen when loading a dumped folder back.
-            bool skip_sparse_page = false;
-            if (bw * bh >= 262144u) {
-                ensure_setup_taps();
-                const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0);
-                if (taps * 8.0 < static_cast<double>(bw * bh)) skip_sparse_page = true;
-            }
-    if (!skip_sparse_page) {
-                if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
-                if (g_tex_overrides_enabled || !g_tex_pack.empty()) {
-                    static unsigned probed = 0;
-                    if (g_pack_debug && probed < 4) {
-                        ++probed;
-                        std::fprintf(stderr, "[gpu] pack scan: psm=%u tw=%u th=%u tbp=%u tbw=%u tba=%u\n",
-                                     static_cast<unsigned>(w[15] >> 16), tw, th, w[12], w[13], w[14]);
-                    }
-                    const std::uint32_t ov = resolve_tex_override(w, bw, bh);
-                    if (ov != 0xFFFFFFFFu) w[24] = ov;
+            const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
+            const bool region_ok = inside(mu, w[18], tw) && inside(mv, w[19], th);
+            std::uint32_t *mip = b.any_mip && (i + 1) * kMipWords <= b.mips.size() ? b.mips.data() + i * kMipWords : nullptr;
+            std::uint32_t ov = 0xFFFFFFFFu;
+            if (!g_tex_pack.empty() && region_ok) {
+                static unsigned probed = 0;
+                if (g_pack_debug && probed < 4) {
+                    ++probed;
+                    std::fprintf(stderr, "[gpu] pack scan: psm=%u tw=%u th=%u tbp=%u tbw=%u cpsm=%u csa=%u\n",
+                                 static_cast<unsigned>(w[14]), tw, th, w[12], w[13], w[16], w[17]);
                 }
+                ov = resolve_pack_override(w, mip, bw, bh);
+            }
+            if (g_tex_dump_enabled || (g_tex_overrides_enabled && ov == 0xFFFFFFFFu)) {
+                // Large dynamic text/glyph pages (such as Silent Hill 2's 512x512 message pages) are drawn with only a few pixels per setup:
+                // skip them for both dumping and live PNG overrides so text pages are not snapshotted or frozen when loading a dumped folder back.
+                bool skip_sparse_page = false;
+                if (bw * bh >= 262144u) {
+                    ensure_setup_taps();
+                    const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0);
+                    if (taps * 8.0 < static_cast<double>(bw * bh)) skip_sparse_page = true;
+                }
+                if (!skip_sparse_page) {
+                    if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
+                    if (ov == 0xFFFFFFFFu && g_tex_overrides_enabled && region_ok) {
+                        ov = resolve_tex_override(w, bw, bh);
+                    }
+                }
+            }
+            if (ov != 0xFFFFFFFFu) {
+                w[24] = ov;
+                if (mip) mip[0] = 0u;  // read the HD replacement instead of original VRAM mip levels
             }
         }
     }
@@ -2959,7 +3146,6 @@ void plan_decodes(std::uint32_t prims) {
         if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue;
         const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
         const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
-        const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
         // every set-up checks its own clamp or repeat region against the texture, also one that would share a decode (it reads past it otherwise)
         if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
         const std::uint32_t full_v1 = (1u << th) - 1u;
@@ -3352,11 +3538,11 @@ void flush_batch() {
             if (g_scale > 1u) {  // subsequent texture reads can see different values in the samples of each word
                 const Range color = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);
                 mark_rendered(color);
-                if (g_dec_on) stamp_pages(color, true);
+                if (track_ids()) stamp_pages(color, true);
                 if (b.zwrite) {
                     const Range depth = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
                     mark_rendered(depth);
-                    if (g_dec_on) stamp_pages(depth, true);
+                    if (track_ids()) stamp_pages(depth, true);
                 }
             }
             reset_batch();
@@ -3441,7 +3627,7 @@ void flush_batch() {
     if (alias_serial && b.zwrite) dispatch_linear(kZMerge, alias_w * alias_h, push_params({setup_offset, alias_list, alias_serial, alias_x, alias_y, alias_w, alias_w * alias_h}));
     mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy));
     if (b.zwrite) mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
-    if (g_dec_on) {  // the decode cache: this batch's decodes saw memory as it was, its draws are writers
+    if (track_ids()) {  // the decode cache / pack memo: this batch's decodes saw memory as it was, its draws are writers
         stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true);
         if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true);
     }
@@ -3637,7 +3823,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     op.image = im.id;
     const Range pal_range_of_upload = op.range;
     queue_pre(op);
-    const bool upload_changed = g_dec_on ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
+    const bool upload_changed = track_ids() ? id_upload(op.rec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id()) : true;  // after queue_pre, as hwcache below
     if (g_tex_overrides_enabled || g_tex_dump_enabled || !g_tex_pack.empty()) {
         if (op.range.lo < op.range.hi) {
             const std::uint32_t b0 = static_cast<std::uint32_t>(op.range.lo >> 8) & 0x3FFFu;
@@ -5976,7 +6162,7 @@ void local_copy(const State &s) {
     mark_rendered(pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
                         static_cast<int>(pos >> 32) & 0x7FF, static_cast<int>(pos >> 48) & 0x7FF, (static_cast<int>(pos >> 32) & 0x7FF) + static_cast<int>(w) - 1,
                         (static_cast<int>(pos >> 48) & 0x7FF) + static_cast<int>(h) - 1));
-    if (g_dec_on)
+    if (track_ids())
         stamp_pages(pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
                           static_cast<int>(pos >> 32) & 0x7FF, static_cast<int>(pos >> 48) & 0x7FF, (static_cast<int>(pos >> 32) & 0x7FF) + static_cast<int>(w) - 1,
                           (static_cast<int>(pos >> 48) & 0x7FF) + static_cast<int>(h) - 1),
@@ -6041,7 +6227,7 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
             g_dump_clut[next][(start + k) & 511u] = read_pixel_1x(f, x, y);
         }
     }
-    if (g_dec_on) id_clut(op.rec);
+    if (track_ids()) id_clut(op.rec);
     if (g_live) hw::pal_clut(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, psm == PSMT8 || psm == PSMT8H);  // after queue_pre (a pending batch that overwrites the palette was flushed by it)
     if (hwcache::g_on) hwcache::clut_load(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, (psm == PSMT8 || psm == PSMT8H) ? 1u : 0u, cbw, cou, cov);
     g_clut_slot = next;
@@ -6050,10 +6236,13 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
 
 void texflush() { ++g_texflushes; }
 
+void maybe_recycle_override_arena();
+
 void flush() {
     if (g_mode == Mode::off) return;
     flush_all();
     submit();
+    maybe_recycle_override_arena();
     wt::frame();
     if (stat::g_on) stat::frame_end();
     dec_stat_frame();
@@ -6100,6 +6289,16 @@ void wait_idle() {
     cb.userdata1 = &done;
     wgpuQueueOnSubmittedWorkDone(g_queue, cb);
     wait_until(done);
+}
+
+void maybe_recycle_override_arena() {
+    if (!g_override_reset_pending) return;
+    wait_idle();
+    g_override_used = 0;
+    for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
+    g_pack_decoded.clear();
+    g_override_reset_pending = false;
+    g_override_full_logged = false;
 }
 
 // Downloads started ahead (download_async) whose bytes land in the emulation's copy of graphics memory later. Several can wait at once: a game
@@ -6273,7 +6472,7 @@ bool trip_restore(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes)
     if (g_scale == 1)
         for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = false;
     else mark_rendered(r);
-    if (g_dec_on) stamp_pages(r, g_scale != 1);
+    if (track_ids()) stamp_pages(r, g_scale != 1);
     return true;
 }
 
@@ -6366,6 +6565,11 @@ void stats() {
     std::fprintf(stderr, "[gpu] mipmaps: %llu setups (%llu shapes) read levels above 0, %llu setups (%llu shapes) only pick the filter per pixel\n",
                  static_cast<unsigned long long>(g_mip_setups), static_cast<unsigned long long>(g_mip_shapes), static_cast<unsigned long long>(g_filter_setups),
                  static_cast<unsigned long long>(g_filter_shapes));
+    if (!g_tex_pack.empty()) {
+        std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB)\n",
+                     g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
+                     static_cast<unsigned>(g_override_used >> 8), static_cast<unsigned>(kDecodedOverrideWords >> 8));
+    }
 }
 
 void configure_surface() {

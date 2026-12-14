@@ -115,12 +115,12 @@ fn wrap_coord(v: i32, size: i32, m: u32, mn: u32, mx: u32) -> i32 {
     }
 }
 
-// A decoded texture word: the offset keeps the HD scale in bits 28-30, and the clamp stands in for wgpu's own
-// run-time index check (PS2_GPU_TRUSTED), the way fetch_at in gs.wgsl does.
+// A decoded texture word in hwdraw (PS2_GPU_HW=1): hwdraw resets setup word 24 (hwdraw.cpp:1818, 4439) and samples only
+// its own 1x G.decoded buffer (never HD pack or PNG overrides, so bits 28-30 are always 0). The clamp stands in for
+// wgpu's run-time index check (PS2_GPU_TRUSTED), the way fetch_at in gs.wgsl does.
 fn decoded_at(dec: u32, y: u32, x: u32, tw: u32) -> u32 {
-    let hd = (dec >> 28u) & 7u;
     let base = dec & 0x0FFFFFFFu;
-    return decoded[min(base + (y << (tw + hd)) + x, arrayLength(&decoded) - 1u)];
+    return decoded[min(base + (y << tw) + x, arrayLength(&decoded) - 1u)];
 }
 
 fn unpack(c: u32) -> vec4<f32> {

@@ -202,12 +202,13 @@ bool parse_region_token(const std::string &token, std::uint32_t &out_w, std::uin
 std::string hex64(std::uint64_t value)
 {
     static const char *const digits = "0123456789abcdef";
-    std::string text(16, '0');
-    for (int i = 15; i >= 0; --i) {
-        text[static_cast<std::size_t>(i)] = digits[value & 0xFu];
+    char buf[16];
+    int pos = 16;
+    do {
+        buf[--pos] = digits[value & 0xFu];
         value >>= 4;
-    }
-    return text;
+    } while (value);
+    return std::string(buf + pos, static_cast<std::size_t>(16 - pos));
 }
 
 std::string hex32(std::uint32_t value)
@@ -424,8 +425,9 @@ bool parse_filename(const std::string &file, Name &name, bool &palette)
     return parse_region_token(tokens[2], name.region_w, name.region_h);
 }
 
-bool Pack::load(const std::string &directory)
+bool Pack::load(const std::string &directory, bool *reported_error)
 {
+    if (reported_error) *reported_error = false;
     files_.clear();  // load() == false always leaves the pack empty
     const std::filesystem::path root = os::path(directory);
     std::error_code ec;
@@ -439,6 +441,7 @@ bool Pack::load(const std::string &directory)
     for (const auto end = std::filesystem::recursive_directory_iterator(); !ec && it != end; it.increment(ec)) {
         if (++visited > kMaxPackVisited) {
             std::fprintf(stderr, "[gpu] texture pack exceeded %zu entries while scanning %s\n", kMaxPackVisited, directory.c_str());
+            if (reported_error) *reported_error = true;
             files_.clear();
             return false;
         }
@@ -464,6 +467,7 @@ bool Pack::load(const std::string &directory)
             path_bytes -= existing->second.size();
             if (path_bytes + utf8_path.size() > kMaxPackPathBytes) {
                 std::fprintf(stderr, "[gpu] texture pack path storage exceeded %zu bytes\n", kMaxPackPathBytes);
+                if (reported_error) *reported_error = true;
                 files_.clear();
                 return false;
             }
@@ -473,11 +477,13 @@ bool Pack::load(const std::string &directory)
         }
         if (files_.size() >= kMaxPackFiles) {
             std::fprintf(stderr, "[gpu] texture pack exceeded %zu replacements in %s\n", kMaxPackFiles, directory.c_str());
+            if (reported_error) *reported_error = true;
             files_.clear();
             return false;
         }
         if (path_bytes + utf8_path.size() > kMaxPackPathBytes) {
             std::fprintf(stderr, "[gpu] texture pack path storage exceeded %zu bytes\n", kMaxPackPathBytes);
+            if (reported_error) *reported_error = true;
             files_.clear();
             return false;
         }

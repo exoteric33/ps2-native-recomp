@@ -68,16 +68,28 @@ int main()
         name.tex0_hash = 0x0123456789ABCDEFULL;
         name.clut_hash = 0xFEDCBA9876543210ULL;
         name.bits = 0x12341678u;
-        check(pcsx2tex::filename(name, true) == "0123456789abcdef-fedcba9876543210-12341678", "the file name with a palette");
-        check(pcsx2tex::filename(name, false) == "0123456789abcdef-12341678", "the file name without a palette");
+        check(pcsx2tex::filename(name, true) == "123456789abcdef-fedcba9876543210-12341678", "the file name with a palette");
+        check(pcsx2tex::filename(name, false) == "123456789abcdef-12341678", "the file name without a palette");
         pcsx2tex::Name reg_name = name;
         reg_name.region_w = 64;
         reg_name.region_h = 32;
-        check(pcsx2tex::filename(reg_name, true) == "0123456789abcdef-fedcba9876543210-r64x32-12341678",
+        check(pcsx2tex::filename(reg_name, true) == "123456789abcdef-fedcba9876543210-r64x32-12341678",
               "the file name with a palette and region");
+
+        pcsx2tex::Name zero_name;
+        zero_name.tex0_hash = 0;
+        zero_name.bits = 0x00001dd3u;
+        check(pcsx2tex::filename(zero_name, false) == "0-00001dd3", "the file name with zero tex0 hash");
+        pcsx2tex::Name short_name;
+        short_name.tex0_hash = 0xAu;
+        short_name.clut_hash = 0xBu;
+        short_name.bits = 0x00001dd3u;
+        check(pcsx2tex::filename(short_name, true) == "a-b-00001dd3", "unpadded 1-digit hashes emitted without leading zeroes");
 
         pcsx2tex::Name parsed;
         bool palette = false;
+        check(pcsx2tex::parse_filename("0-00001dd3.dds", parsed, palette) && !palette && parsed == zero_name,
+              "zero tex0 hash roundtrip");
         check(pcsx2tex::parse_filename("0123456789abcdef-fedcba9876543210-12341678.dds", parsed, palette) && palette &&
                   parsed == name,
               "the file name with a palette, parsed");
@@ -222,6 +234,22 @@ int main()
         mip_bytes.insert(mip_bytes.end(), exp_vram.begin(), exp_vram.begin() + 4);   // level 1: 1 pixel (1x1)
         check(pcsx2tex::hash_texture_levels(lmems, lsetups, 2) == xxh3::hash(mip_bytes.data(), mip_bytes.size()),
               "multi-level mipmapped texture hash");
+        check(pcsx2tex::hash_texture_levels(lmems + 1, lsetups + 1, 1) == pcsx2tex::hash_texture(lmems[1], lsetups[1]),
+              "mip suffix hash starting above level 0");
+
+        // Large expanded texture (>1 MiB) exercises temporary scratch vector release after hashing.
+        std::vector<std::uint8_t> large_vram(0x400000u, 0x12u);
+        std::vector<std::uint32_t> large_sw(64u * 64u);
+        for (std::uint32_t y = 0; y < 64u; ++y)
+            for (std::uint32_t x = 0; x < 64u; ++x)
+                large_sw[y * 64u + x] = (y * 64u + x) * 2u;
+        pcsx2tex::Memory large_mem = {large_vram.data(), large_sw.data(), 0u, 8u, 0u, 64u, 64u, 4096u};
+        pcsx2tex::Setup large_s = {};
+        large_s.psm = 0x02u; large_s.tw = 9u; large_s.th = 9u;  // 512x512 * 4 = 1 MiB (+ suffix > 1 MiB)
+        pcsx2tex::Memory lm_big[2] = {large_mem, large_mem};
+        pcsx2tex::Setup ls_big[2] = {large_s, large_s};
+        ls_big[1].tw = 8u; ls_big[1].th = 8u;
+        check(pcsx2tex::hash_texture_levels(lm_big, ls_big, 2) != 0, "large (>1 MiB) mip hash succeeds and releases scratch");
     }
 
     // A block read at the end of the video memory wraps to its start, the way the guest's own reads do.
@@ -382,12 +410,73 @@ int main()
               "decode non-multiple-of-4 BC3 DDS with garbage masks");
         std::filesystem::remove(bc3_odd_path);
 
-        // DX10 BC7 (DXGI_FORMAT_BC7_UNORM = 98): Mode 6 constant color (0x10, 0x20, 0x30, 0x80) and reserved Mode 8
-        std::vector<std::uint8_t> dx10_bc7 = make_header(4, 4, 0x1007u, 0x04u);
-        std::memcpy(dx10_bc7.data() + 84, "DX10", 4);
-        dx10_bc7.resize(148 + 16, 0);
-        dx10_bc7[128] = 98; dx10_bc7[132] = 3; dx10_bc7[140] = 1;
-        // Mode 6: bits 0..6 = 0b1000000 = 0x40; endpoints R=0x08, G=0x10, B=0x18, A=0x40, pbit=0 -> unquantized (0x10, 0x20, 0x30, 0x80)
+        // DX10 uncompressed (RGBA8=28, BGRA8=87, BGRX8=88) and DX10 BC1/BC2/BC3 (71/74/77)
+        const auto make_dx10 = [&make_header](std::uint32_t dxgi, std::uint32_t width, std::uint32_t height,
+                                              const std::vector<std::uint8_t> &body) {
+            std::vector<std::uint8_t> dds = make_header(width, height, 0x1007u, 0x04u);
+            std::memcpy(dds.data() + 84, "DX10", 4);
+            dds.resize(148 + body.size(), 0);
+            dds[128] = static_cast<std::uint8_t>(dxgi);
+            dds[129] = static_cast<std::uint8_t>(dxgi >> 8);
+            dds[132] = 3;  // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+            dds[140] = 1;  // arraySize
+            if (!body.empty()) std::memcpy(dds.data() + 148, body.data(), body.size());
+            return dds;
+        };
+        {
+            const std::filesystem::path p28 = write("ps2pcstest_dx10_28.dds", make_dx10(28u, 1, 1, {0x11, 0x22, 0x33, 0x80}));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p28.string(), 64u, w, h, words) && words.size() == 1 && words[0] == 0x80332211u,
+                  "decode DX10 RGBA8 (28)");
+            std::filesystem::remove(p28);
+
+            const std::filesystem::path p87 = write("ps2pcstest_dx10_87.dds", make_dx10(87u, 1, 1, {0x33, 0x22, 0x11, 0x40}));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p87.string(), 64u, w, h, words) && words.size() == 1 && words[0] == 0x40332211u,
+                  "decode DX10 BGRA8 (87)");
+            std::filesystem::remove(p87);
+
+            const std::filesystem::path p88 = write("ps2pcstest_dx10_88.dds", make_dx10(88u, 1, 1, {0x33, 0x22, 0x11, 0x00}));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p88.string(), 64u, w, h, words) && words.size() == 1 && words[0] == 0x80332211u,
+                  "decode DX10 BGRX8 (88) defaults alpha to 0x80");
+            std::filesystem::remove(p88);
+
+            const std::vector<std::uint8_t> bc1_blk(bc1.begin() + 128, bc1.end());
+            const std::filesystem::path p71 = write("ps2pcstest_dx10_71.dds", make_dx10(71u, 4, 4, bc1_blk));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p71.string(), 64u, w, h, words) && words.size() == 16 &&
+                      words[0] == 0x800000FFu && words[3] == 0u,
+                  "decode DX10 BC1 (71)");
+            std::filesystem::remove(p71);
+
+            const std::vector<std::uint8_t> bc2_blk(bc2.begin() + 128, bc2.end());
+            const std::filesystem::path p74 = write("ps2pcstest_dx10_74.dds", make_dx10(74u, 4, 4, bc2_blk));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p74.string(), 64u, w, h, words) && words.size() == 16 &&
+                      words[0] == 0x0000FF00u && words[1] == 0x8800FF00u,
+                  "decode DX10 BC2 (74)");
+            std::filesystem::remove(p74);
+
+            const std::vector<std::uint8_t> bc3_blk(bc3.begin() + 128, bc3.end());
+            const std::filesystem::path p77 = write("ps2pcstest_dx10_77.dds", make_dx10(77u, 4, 4, bc3_blk));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p77.string(), 64u, w, h, words) && words.size() == 16 &&
+                      words[0] == 0x800000FFu,
+                  "decode DX10 BC3 (77)");
+            std::filesystem::remove(p77);
+        }
+
+        // DX10 BC7 (DXGI_FORMAT_BC7_UNORM = 98): Modes 0..7 (incl. Mode 2 partition 26, Modes 4/5 rotation/idx_mode) and reserved Mode 8
+        const auto push_bits = [](std::uint8_t blk[16], std::uint32_t &pos, std::uint32_t v, std::uint32_t count) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const std::uint32_t b = pos + i;
+                if ((v >> i) & 1u) blk[b >> 3] |= static_cast<std::uint8_t>(1u << (b & 7u));
+            }
+            pos += count;
+        };
+        std::vector<std::uint8_t> dx10_bc7 = make_dx10(98u, 4, 4, std::vector<std::uint8_t>(16, 0));
+        // Mode 6: constant (0x10, 0x20, 0x30, 0x80)
         std::uint64_t lo = 0x40ULL;
         const std::uint64_t ch[4] = {0x08, 0x10, 0x18, 0x40};
         std::uint32_t bit = 7;
@@ -402,6 +491,108 @@ int main()
                   words[0] == 0x80302010u && words[15] == 0x80302010u,
               "decode DX10 BC7 mode 6 DDS");
         std::filesystem::remove(bc7_path);
+
+        // Reserved Mode 8 (header byte == 0): decodes to transparent black
+        {
+            std::vector<std::uint8_t> m8 = make_dx10(98u, 4, 4, std::vector<std::uint8_t>(16, 0));
+            const std::filesystem::path p = write("ps2pcstest_bc7_m8.dds", m8);
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p.string(), 64u, w, h, words) && words.size() == 16 &&
+                      words[0] == 0u && words[15] == 0u,
+                  "decode DX10 BC7 reserved mode 8 to transparent black");
+            std::filesystem::remove(p);
+        }
+
+        // Mode 2 partition 26 (verifies kAnchor3a[26] = 8 and kAnchor3b[26] = 6)
+        {
+            std::uint8_t blk[16] = {};
+            std::uint32_t pos = 0;
+            push_bits(blk, pos, 0b100u, 3u);
+            push_bits(blk, pos, 26u, 6u);
+            const std::uint32_t ep[6][3] = {{0,0,0},{31,0,0}, {0,0,0},{0,31,0}, {0,0,0},{0,0,31}};
+            for (int c = 0; c < 3; ++c)
+                for (int e = 0; e < 6; ++e) push_bits(blk, pos, ep[e][c], 5u);
+            for (int i = 0; i < 16; ++i) {
+                const bool anchor = (i == 0 || i == 6 || i == 8);
+                push_bits(blk, pos, anchor ? 0u : 3u, anchor ? 1u : 2u);
+            }
+            const std::filesystem::path p = write("ps2pcstest_bc7_m2p26.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk, blk + 16)));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p.string(), 64u, w, h, words) && words.size() == 16 &&
+                      words[6] == 0xFF000000u && words[7] == 0xFF00FF00u &&
+                      words[8] == 0xFF000000u && words[9] == 0xFFFF0000u,
+                  "decode DX10 BC7 mode 2 partition 26 anchors");
+            std::filesystem::remove(p);
+        }
+
+        // Mode 4 with rotation=1 (R<->A), idx_mode=0 and idx_mode=1
+        for (std::uint32_t idx_mode = 0; idx_mode <= 1; ++idx_mode) {
+            std::uint8_t blk[16] = {};
+            std::uint32_t pos = 0;
+            push_bits(blk, pos, 0b10000u, 5u);
+            push_bits(blk, pos, 1u, 2u);        // rot=1 swaps R and A after decode
+            push_bits(blk, pos, idx_mode, 1u);
+            // ep0 RGB=(0, 0x10->0x84, 0x08->0x42), ep1 RGB=(0x1F->0xFF, 0x10->0x84, 0x08->0x42)
+            push_bits(blk, pos, 0u, 5u); push_bits(blk, pos, 31u, 5u);
+            push_bits(blk, pos, 16u, 5u); push_bits(blk, pos, 16u, 5u);
+            push_bits(blk, pos, 8u, 5u); push_bits(blk, pos, 8u, 5u);
+            push_bits(blk, pos, 0u, 6u); push_bits(blk, pos, 63u, 6u);  // alpha endpoints 0..255
+            for (int i = 0; i < 16; ++i) push_bits(blk, pos, (i == 0) ? 0u : (idx_mode ? 2u : 1u), i == 0 ? 1u : 2u);
+            for (int i = 0; i < 16; ++i) push_bits(blk, pos, (i == 0) ? 0u : (idx_mode ? 1u : 6u), i == 0 ? 2u : 3u);
+            const std::filesystem::path p = write("ps2pcstest_bc7_m4.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk, blk + 16)));
+            words.clear();
+            const bool dec_ok = pcsx2tex::decode_dds_rgba(p.string(), 64u, w, h, words) && words.size() == 16;
+            // Before rot=1: texel 1 at idx_mode=0 has color_idx=1 (R=84), alpha_idx=6 (A=219); swapped -> R=219, A=84.
+            // At idx_mode=1: texel 1 has color_idx=1 (R=36), alpha_idx=2 (A=171); swapped -> R=171, A=36.
+            const std::uint32_t expected1 = idx_mode ? ((36u << 24) | 0x428400u | 171u) : ((84u << 24) | 0x428400u | 219u);
+            check(dec_ok && words[1] == expected1,
+                  idx_mode ? "decode DX10 BC7 mode 4 rot=1 idx_mode=1" : "decode DX10 BC7 mode 4 rot=1 idx_mode=0");
+            std::filesystem::remove(p);
+        }
+
+        // Mode 5 with rotation=2 (G<->A), Mode 0, Mode 1, Mode 3, Mode 7 constant colors
+        {
+            std::uint8_t blk5[16] = {};
+            std::uint32_t pos = 0;
+            push_bits(blk5, pos, 0b100000u, 6u);
+            push_bits(blk5, pos, 2u, 2u);  // rot=2 swaps G and A
+            push_bits(blk5, pos, 0x10u, 7u); push_bits(blk5, pos, 0x10u, 7u);  // R=0x20
+            push_bits(blk5, pos, 0x40u, 7u); push_bits(blk5, pos, 0x40u, 7u);  // G=0x81
+            push_bits(blk5, pos, 0x20u, 7u); push_bits(blk5, pos, 0x20u, 7u);  // B=0x40
+            push_bits(blk5, pos, 0x60u, 8u); push_bits(blk5, pos, 0x60u, 8u);  // A=0x60 -> swapped with G: R=0x20, G=0x60, B=0x40, A=0x81
+            const std::filesystem::path p5 = write("ps2pcstest_bc7_m5.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk5, blk5 + 16)));
+            words.clear();
+            check(pcsx2tex::decode_dds_rgba(p5.string(), 64u, w, h, words) && words[0] == 0x81406020u,
+                  "decode DX10 BC7 mode 5 rot=2");
+            std::filesystem::remove(p5);
+
+            // Modes 0, 1, 3, 7
+            std::uint8_t blk0[16] = {}, blk1[16] = {}, blk3[16] = {}, blk7[16] = {};
+            pos = 0;
+            push_bits(blk0, pos, 1u, 1u); push_bits(blk0, pos, 0u, 4u);
+            for (int c = 0; c < 3; ++c) for (int e = 0; e < 6; ++e) push_bits(blk0, pos, 4u + c * 2u, 4u);  // R=8,G=12,B=16 (+pbit 1 -> 9,13,17 -> 0x4A,0x6B,0x8C)
+            for (int e = 0; e < 6; ++e) push_bits(blk0, pos, 1u, 1u);
+            pos = 0;
+            push_bits(blk1, pos, 2u, 2u); push_bits(blk1, pos, 0u, 6u);
+            for (int c = 0; c < 3; ++c) for (int e = 0; e < 4; ++e) push_bits(blk1, pos, 0x08u + c * 4u, 6u);  // +pbit 0 -> 0x20,0x30,0x40
+            pos = 0;
+            push_bits(blk3, pos, 8u, 4u); push_bits(blk3, pos, 0u, 6u);
+            for (int c = 0; c < 3; ++c) for (int e = 0; e < 4; ++e) push_bits(blk3, pos, 0x10u + c * 8u, 7u);  // +pbit 0 -> 0x20,0x30,0x40
+            pos = 0;
+            push_bits(blk7, pos, 0x80u, 8u); push_bits(blk7, pos, 0u, 6u);
+            for (int c = 0; c < 4; ++c) for (int e = 0; e < 4; ++e) push_bits(blk7, pos, (c == 3) ? 0x10u : (0x04u + c), 5u);
+            for (int e = 0; e < 4; ++e) push_bits(blk7, pos, 1u, 1u);  // R=9->0x24, G=11->0x2C, B=13->0x34, A=33->0x86
+
+            const std::filesystem::path p0 = write("ps2pcstest_bc7_m0.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk0, blk0 + 16)));
+            const std::filesystem::path p1 = write("ps2pcstest_bc7_m1.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk1, blk1 + 16)));
+            const std::filesystem::path p3 = write("ps2pcstest_bc7_m3.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk3, blk3 + 16)));
+            const std::filesystem::path p7 = write("ps2pcstest_bc7_m7.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk7, blk7 + 16)));
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p0.string(), 64u, w, h, words) && words[0] == 0xFF8C6B4Au, "decode DX10 BC7 mode 0");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p1.string(), 64u, w, h, words) && words[0] == 0xFF403020u, "decode DX10 BC7 mode 1");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p3.string(), 64u, w, h, words) && words[0] == 0xFF403020u, "decode DX10 BC7 mode 3");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p7.string(), 64u, w, h, words) && words[0] == 0x86342C24u, "decode DX10 BC7 mode 7");
+            std::filesystem::remove(p0); std::filesystem::remove(p1); std::filesystem::remove(p3); std::filesystem::remove(p7);
+        }
 
         // Validation guards
         auto rejected = [&write, &w, &h, &words, &check](const char *what, std::vector<std::uint8_t> bytes,
@@ -473,7 +664,16 @@ int main()
         check(pack.find({0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL, 0x00001dd3u}) != nullptr,
               "the pack clears legacy bit 14 when indexing");
         if (!sym_ec) check(pack.find({0x1111222233334444ULL, 0, 0x00002500u}) == nullptr, "symlink outside root ignored");
-        check(!pack.load("/no/such/folder") && pack.empty(), "a failed load leaves the pack empty");
+        bool reported = true;
+        check(!pack.load("/no/such/folder", &reported) && pack.empty() && !reported,
+              "a failed load leaves the pack empty without duplicate error flag");
+        const std::filesystem::path empty_dir = tmp / "ps2pcstest_pack_empty";
+        std::filesystem::remove_all(empty_dir);
+        std::filesystem::create_directories(empty_dir);
+        reported = true;
+        check(!pack.load(empty_dir.string(), &reported) && pack.empty() && !reported,
+              "empty pack dir returns false without reported_error");
+        std::filesystem::remove_all(empty_dir);
         std::filesystem::remove_all(dir);
         std::filesystem::remove(outside);
     }

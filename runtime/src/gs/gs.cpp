@@ -506,8 +506,7 @@ void swizzle_tables(std::vector<std::uint32_t> &out) {
 
 // The base pointer (in 256-byte blocks) and buffer width of mip levels 0 to 6 (GS User's Manual: TEX0, TEX1 MTBA, MIPTBP1/2; docs/mipmap.md).
 // MIPTBP1 holds levels 1 to 3 and MIPTBP2 levels 4 to 6, each as a 14-bit base pointer and a 6-bit width, 20 bits a level.
-// With MTBA = 1 the chip works out levels 1 to 3 itself; the rule used here (each level right after the one before, the buffer width halved)
-// is the natural packing and a guess in its details: the manual's restrictions on that mode are not checked.
+// With MTBA = 1, the GS derives levels 1 to 3 from TBP0 and TW (when color format and 5 <= TW <= maxTex), ignoring TH and TBW (matches PCSX2 GSState.cpp).
 void mip_levels(const Context &c, std::uint32_t bp[7], std::uint32_t bw[7]) {
     bp[0] = static_cast<std::uint32_t>(c.tex0) & 0x3FFFu;
     bw[0] = static_cast<std::uint32_t>(c.tex0 >> 14) & 0x3Fu;
@@ -519,12 +518,20 @@ void mip_levels(const Context &c, std::uint32_t bp[7], std::uint32_t bw[7]) {
     }
     if (!((c.tex1 >> 9) & 1u)) return;
     const std::uint32_t psm = static_cast<std::uint32_t>(c.tex0 >> 20) & 0x3Fu;
-    const std::uint32_t tw = std::min<std::uint32_t>(static_cast<std::uint32_t>(c.tex0 >> 26) & 0xFu, 10u), th = std::min<std::uint32_t>(static_cast<std::uint32_t>(c.tex0 >> 30) & 0xFu, 10u);
+    const std::uint32_t tw = static_cast<std::uint32_t>(c.tex0 >> 26) & 0xFu;
+    // Storage bpp per GSLocalMemory::m_psm[psm].bpp (24-bit and H/HL/HH textures occupy 32-bit storage blocks in VRAM).
+    const std::uint32_t bpp = (psm == 0x02u || psm == 0x0Au) ? 16u : (psm == 0x13u) ? 8u : (psm == 0x14u) ? 4u : 32u;
+    const std::uint32_t max_tex = (bpp < 32u) ? 10u : 9u;
+    if (tw < 5u || tw > max_tex || (psm & 0x30u) == 0x30u) return;
+    std::uint32_t cur_bp = bp[0];
+    std::uint32_t cur_bw = std::max(1u, (1u << tw) >> 6);
+    std::uint32_t tex_size = ((1u << tw) * (1u << tw) * (bpp >> 2)) >> 9;
     for (std::uint32_t n = 1; n <= 3; ++n) {
-        const std::uint32_t w = 1u << (tw > n - 1 ? tw - (n - 1) : 0u), h = 1u << (th > n - 1 ? th - (n - 1) : 0u);
-        const std::uint32_t bytes = w * h * bits_per_pixel(psm) / 8u;
-        bp[n] = (bp[n - 1] + std::max(1u, (bytes + 255u) / 256u)) & 0x3FFFu;
-        bw[n] = std::max(1u, bw[n - 1] / 2u);
+        cur_bp = (cur_bp + tex_size) & 0x3FFFu;
+        cur_bw = std::max(cur_bw >> 1, 1u);
+        bp[n] = cur_bp;
+        bw[n] = cur_bw;
+        tex_size = std::max(tex_size >> 2, 1u);
     }
 }
 
@@ -1360,7 +1367,7 @@ std::atomic<std::uint32_t> g_armed_count{0};  // slots that are not free
 std::uint32_t g_next_id = 0;
 
 struct Counts {
-    std::atomic<std::uint32_t> kept{0}, restored{0}, uploaded{0}, resolved{0}, touches{0};
+    std::atomic<std::uint32_t> kept{0}, restored{0}, uploaded{0}, resolved{0}, touches{0}, render_early{0};
 } g_counts;
 
 bool log_every() {  // PS2_DEPTH_TRIP_LOG=2: after every event (tests/depth_trip.py)
@@ -1372,6 +1379,8 @@ bool log_every() {  // PS2_DEPTH_TRIP_LOG=2: after every event (tests/depth_trip
 }
 
 void report() {
+    if (g_counts.render_early.exchange(0, std::memory_order_relaxed))
+        std::fprintf(stderr, "[depth-trip] the drawing thread touched a download it has not reached yet\n");
     if (!log_on()) return;
     static std::atomic<std::uint32_t> last{0};
     const std::uint32_t kept = g_counts.kept.load();
@@ -1440,7 +1449,8 @@ std::vector<std::uint8_t> fetch(std::uint32_t k, std::uint32_t id) {
             if (!s.have_real) decode(k);
             return s.real;
         }
-        std::fprintf(stderr, "[depth-trip] the drawing thread touched a download it has not reached yet\n");
+        // fetch() is reachable from the SIGSEGV guard handler, so record the diagnostic via an atomic flag rather than calling fprintf here.
+        g_counts.render_early.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
     if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download

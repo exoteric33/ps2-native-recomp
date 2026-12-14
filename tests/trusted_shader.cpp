@@ -13,14 +13,17 @@ static void check(bool got, bool want, const char *what) {
 int main() {
     check(trusted_shader(0x8086, true, ""), true, "Intel on Windows defaults on");
     check(trusted_shader(0x8086, false, ""), false, "Intel on Linux defaults off");
-    check(trusted_shader(0x10de, true, ""), false, "NVIDIA on Windows defaults off");
+    check(trusted_shader(0x10de, true, ""), true, "NVIDIA on Windows defaults on");
+    check(trusted_shader(0x10de, false, ""), false, "NVIDIA on Linux defaults off");
     check(trusted_shader(0x1002, true, ""), false, "AMD on Windows defaults off");
     check(trusted_shader(0, true, ""), false, "unknown vendor defaults off");
     check(trusted_shader(0x8086, true, "0"), false, "0 turns Intel on Windows off");
+    check(trusted_shader(0x10de, true, "0"), false, "0 turns NVIDIA on Windows off");
     check(trusted_shader(0x10de, false, "1"), true, "1 turns NVIDIA on Linux on");
     check(trusted_shader(0x8086, false, "1"), true, "1 turns Intel on Linux on");
     check(trusted_shader(0x8086, true, "yes"), true, "other text keeps the default (on)");
-    check(trusted_shader(0x10de, true, "yes"), false, "other text keeps the default (off)");
+    check(trusted_shader(0x10de, true, "yes"), true, "other text keeps the default (NVIDIA on Windows on)");
+    check(trusted_shader(0x1002, true, "yes"), false, "other text keeps the default (off)");
     std::printf(failed ? "trusted_shader: %d failed\n" : "trusted_shader: all passed\n", failed);
     return failed != 0;
 }

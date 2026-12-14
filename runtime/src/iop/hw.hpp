@@ -26,6 +26,14 @@ void dma_progress(unsigned channel, std::uint32_t madr);
 std::uint32_t read(std::uint32_t a, unsigned size);
 void write(std::uint32_t a, std::uint32_t v, unsigned size);
 
+// The device registers the IOP's own code read last (address, the instruction after the load as in the [iop-io] lines, when), for the F9 report: a driver that polls a register
+// that never changes shows here. Bookkeeping only, not in save states.
+struct RecentRead {
+    std::uint32_t address = 0, pc = 0, value = 0;
+    std::uint64_t at = 0, count = 0;
+};
+extern RecentRead g_recent_reads[4];
+
 std::uint16_t *spu2_ram();
 
 }

@@ -59,6 +59,16 @@ struct Interrupt {
 };
 
 std::vector<HleEntry> g_hle;
+
+// The library calls the IOP's own code made last (which, from where, by which thread), for the F9 report: a thread that asks the same
+// thing for ever shows here. Bookkeeping only, not in save states.
+struct RecentCall {
+    std::uint32_t id = 0, ra = 0;
+    int thread = 0;
+    std::uint64_t at = 0, count = 0;
+};
+RecentCall g_recent_calls[8];
+
 std::map<std::pair<std::string, std::uint32_t>, std::uint32_t> g_hle_ids;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_hle_stubs;
 std::map<std::uint32_t, std::uint32_t> g_replaced;  // a loaded state's word at each stub place, before relink_hle_imports wrote the stub there
@@ -595,6 +605,7 @@ void trace_hle(const char *library, const char *function, const Cpu &c) {
 
 void boot() {
     g_hle.clear();
+    for (RecentCall &r : g_recent_calls) r = RecentCall{};
     g_hle_ids.clear();
     g_hle_stubs.clear();
     g_hle_versions.clear();
@@ -650,6 +661,18 @@ void call_hle(Cpu &c, std::uint32_t id) {
     if (id >= kernel::g_hle.size()) {
         kernel::fault("bad HLE id");
         return;
+    }
+    {
+        using namespace kernel;
+        const int thread = g_nesting ? 0 : g_current;  // 0: an interrupt handler
+        RecentCall *slot = g_recent_calls;
+        for (RecentCall &r : g_recent_calls) {
+            if (r.id == id && r.ra == c.r[31] && r.thread == thread && r.count) { slot = &r; break; }
+            if (r.at < slot->at) slot = &r;
+        }
+        if (slot->id != id || slot->ra != c.r[31] || slot->thread != thread) *slot = RecentCall{id, c.r[31], thread};
+        slot->at = g_now;
+        ++slot->count;
     }
     kernel::g_hle[id].function(c);
 }
@@ -772,10 +795,33 @@ std::string thread_report() {
         std::snprintf(b, sizeof b, "    IOP thread %d%s%s%s, priority %d: ", id, module.empty() ? "" : " (", module.c_str(), module.empty() ? "" : ")", t.priority);
         out += b;
         out += wait_words(t);
-        std::snprintf(b, sizeof b, "; at 0x%08X\n", id == g_current ? g_cpu.pc : t.context.pc);
+        std::snprintf(b, sizeof b, "; at 0x%08X", id == g_current ? g_cpu.pc : t.context.pc);
         out += b;
+        if (id == g_current) {
+            std::snprintf(b, sizeof b, ", called from 0x%08X%s", g_cpu.r[31], g_suspended ? ", interrupts held off (CpuSuspendIntr)" : "");
+            out += b;
+        }
+        out += '\n';
     }
     if (dormant) out += "    (IOP threads that exist but are not started: " + std::to_string(dormant) + ")\n";
+    // What the IOP's code did in the last 2 seconds of its own time: the loop of a thread that never stops is in these lines.
+    constexpr std::uint64_t kSecond = 36864000;
+    std::vector<const RecentCall *> calls;
+    for (const RecentCall &r : g_recent_calls)
+        if (r.count && g_now - r.at < 2 * kSecond && g_hle[r.id].library != "kernel") calls.push_back(&r);
+    std::sort(calls.begin(), calls.end(), [](const RecentCall *x, const RecentCall *y) { return x->at > y->at; });
+    for (const RecentCall *r : calls) {
+        const std::string who = r->thread ? "thread " + std::to_string(r->thread) : std::string("no thread (an interrupt handler)");
+        std::snprintf(b, sizeof b, "    IOP last library calls: %s #%u from 0x%08X by %s, %llu times, %.3f s ago\n", g_hle[r->id].library.c_str(),
+                      g_hle[r->id].index, r->ra, who.c_str(), static_cast<unsigned long long>(r->count), static_cast<double>(g_now - r->at) / kSecond);
+        out += b;
+    }
+    for (const hw::RecentRead &r : hw::g_recent_reads) {
+        if (!r.count || g_now - r.at >= 2 * kSecond) continue;
+        std::snprintf(b, sizeof b, "    IOP last register reads: 0x%08X = 0x%X, next instruction 0x%08X, %llu times, %.3f s ago\n", r.address, r.value, r.pc,
+                      static_cast<unsigned long long>(r.count), static_cast<double>(g_now - r.at) / kSecond);
+        out += b;
+    }
     return out;
 }
 
@@ -929,6 +975,10 @@ namespace ps2::iop::kernel {
 
 void state(ps2::state::Stream &s) {
     s.tag("iopkern");
+    if (!s.saving()) {  // what ran before the load is not this machine's past
+        for (RecentCall &r : g_recent_calls) r = RecentCall{};
+        for (hw::RecentRead &r : hw::g_recent_reads) r = hw::RecentRead{};
+    }
     if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
     const auto thread_fields = [&s](Thread &t) {
         if (s.saving() && t.on_exit) throw std::runtime_error("an IOP module is still starting");

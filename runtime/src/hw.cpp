@@ -209,6 +209,7 @@ void reset() {
 }
 
 void vblank_start() {
+    dmac::flush_vif1();
     intc_raise(2);
     gs::vblank(true);
     std::uint32_t counts[4];
@@ -447,12 +448,18 @@ std::uint32_t read_intc_stat() {
 std::uint32_t read32(std::uint32_t a) {
     if (a == kIntcStat) return read_intc_stat();
     if (a == kIntcMask) return g_intc_mask;
-    if (a == kDmacStat) return g_dmac_stat;
+    if (a == kDmacStat) {
+        dmac::flush_vif1();
+        return g_dmac_stat;
+    }
     if (a >= 0x12000000u && a < 0x12002000u) return static_cast<std::uint32_t>(gs::read_privileged(a & ~7u) >> ((a & 4u) * 8));
     if (dmac::owns(a)) return dmac::read(a);
     if (a >= 0x10003000u && a < 0x10003800u) return gif::read(a);
     if (a >= 0x10003800u && a < 0x10003C00u) return vif::read(0, a & 0x3FFu);
-    if (a >= 0x10003C00u && a < 0x10004000u) return vif::read(1, a & 0x3FFu);
+    if (a >= 0x10003C00u && a < 0x10004000u) {
+        dmac::flush_vif1();
+        return vif::read(1, a & 0x3FFu);
+    }
     if (a >= 0x10002000u && a < 0x10002040u) return ipu::read32(a);
     if (is_timer(a)) {
         const int n = timer_index(a);
@@ -511,7 +518,11 @@ void write32(std::uint32_t a, std::uint32_t v) {
     if (a == 0x1000F590u) dmac::enable_write(v);  // D_ENABLEW: stored below, read back through 0x1000F520
     if (a >= 0x10003000u && a < 0x10003800u) { gif::write(a, v); return; }
     if (a >= 0x10003800u && a < 0x10003C00u) { vif::write(0, a & 0x3FFu, v); return; }
-    if (a >= 0x10003C00u && a < 0x10004000u) { vif::write(1, a & 0x3FFu, v); return; }
+    if (a >= 0x10003C00u && a < 0x10004000u) {
+        dmac::flush_vif1();
+        vif::write(1, a & 0x3FFu, v);
+        return;
+    }
     if ((a >= 0x10002000u && a < 0x10002040u) || (a >= 0x10007010u && a < 0x10007020u)) { ipu::write32(a, v); return; }
     if (is_timer(a)) {
         const int n = timer_index(a);
@@ -566,7 +577,11 @@ void read128(std::uint32_t a, Reg128 &out) {
 void write128(std::uint32_t a, const Reg128 &v) {
     const auto *bytes = reinterpret_cast<const std::uint8_t *>(&v);
     if (a >= 0x10004000u && a < 0x10005000u) { vif::transfer(0, bytes, 1); return; }
-    if (a >= 0x10005000u && a < 0x10006000u) { vif::transfer(1, bytes, 1); return; }
+    if (a >= 0x10005000u && a < 0x10006000u) {
+        dmac::flush_vif1();
+        vif::transfer(1, bytes, 1);
+        return;
+    }
     if (a >= 0x10006000u && a < 0x10007000u) { gif::transfer(3, bytes, 1); return; }
     if (a >= 0x10007010u && a < 0x10007020u) { ipu::write_fifo(bytes); return; }
     report("write128", a, v.d[0]);

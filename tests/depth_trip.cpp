@@ -28,7 +28,7 @@
 // platform's guard handler is installed then: the Windows vectored handler or the Linux SIGSEGV handler), reads the guarded buffer
 // (the guard handler makes it right and the read goes on), arms a trip again and then writes to address 0x10 on purpose. That fault
 // is not a trip, so the guard handler must pass it on and the crash report must be written as in the runner; the program ends with
-// the access violation (Windows) or SIGSEGV (Linux, exit 139).
+// the access violation (Windows) or SIGSEGV (Linux, exit 139 in a shell; Python's subprocess reports it as -11).
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"

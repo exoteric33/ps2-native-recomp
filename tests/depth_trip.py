@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def build(runtime, out, crash=False):
-    cxx = shutil.which('clang++')
+    cxx = shutil.which(os.environ.get('CXX') or 'clang++')
     if not cxx:
         sys.exit('no clang++ on PATH')
     wgpu = os.path.join(ROOT, 'third_party', 'wgpu-native')
@@ -76,7 +76,8 @@ def crash_check(runtime, scale):
     failed = 0
     reads = {}
     win = os.name == 'nt'
-    for trip in (0, None):
+    active = None if win else 1  # the run that actually arms the guard on this platform: the default (None) on Windows, an explicit =1 on Linux
+    for trip in (0, active):
         code, out, err = run(exe, trip, ['crash'], scale=scale)
         reads[trip] = [l for l in out if l.startswith('crash: the guarded buffer read')]
         report = [l for l in err if l.startswith('[crash] ')]
@@ -86,7 +87,7 @@ def crash_check(runtime, scale):
         wrote = 'access violation writing' in (report[0] if report else '') and 'address 0x10' in (report[0] if report else '')
         ok = died and report and wrote and hook and \
             not any('swallowed' in l for l in out) and 'a trip is armed' in ' '.join(out)
-        if trip is None and os.name == 'nt':  # the default: the trip ran (Windows only; Linux's default is off), the read stopped in the guard
+        if trip == active:  # the active run arms the guard on both platforms: the read must have stopped in it at least once
             ok = ok and stops and ' 0 guard stops' not in stops[-1]
         failed += not ok
         print(('same  ' if ok else 'DIFF  ') + 'crash (PS2_DEPTH_TRIP=%s): exit %s, %s%s' % (
@@ -96,8 +97,8 @@ def crash_check(runtime, scale):
         if not ok:
             for l in (out + err)[-12:]:
                 print('      ' + l)
-    if reads[0] != reads[None] or not reads[0]:
-        print('DIFF  crash: the guarded buffer read %s with the trip, %s without' % (reads[None], reads[0]))
+    if reads[0] != reads[active] or not reads[0]:
+        print('DIFF  crash: the guarded buffer read %s with the trip, %s without' % (reads[active], reads[0]))
         failed += 1
     return failed
 

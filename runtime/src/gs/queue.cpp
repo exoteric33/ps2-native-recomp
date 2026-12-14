@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <chrono>
 #include <ctime>
 
@@ -578,15 +579,23 @@ void guard_signal(int sig, siginfo_t *info, void *context) {
     // The handler does the unguard inline, mutex and all: the faulting access can only resume once the page is
     // readable again, so the work cannot be deferred to another thread. This mirrors the Windows VEH handler,
     // which runs the same gs.cpp on_fault (mutex + resolve + VirtualProtect) in the faulting thread upstream.
-    // Async-signal-safety is fine here: the fault is always a plain load/store or memcpy on guest BSS memory,
-    // never inside malloc or a lock the drawing thread needs, and g_mutex is recursive, so a faulting thread
-    // that already holds it re-enters instead of deadlocking.
-    if (info && g_guard_handler && g_guard_handler(reinterpret_cast<std::uintptr_t>(info->si_addr))) return;  // the access goes on
+    // Async-signal-safety and lock-hierarchy invariant: the fault is always a plain load/store or memcpy on guest
+    // BSS memory, never inside malloc or a lock the drawing thread needs. Re-entering on the same thread succeeds
+    // because g_mutex is recursive (gs.cpp:1358), and another thread holding g_mutex never waits while holding it
+    // (gs.cpp:1348, 1455-1479: resolve() releases g_mutex before calling fetch() / queue::wait()), so blocking
+    // briefly on g_mutex inside the handler cannot deadlock.
+    const int saved_errno = errno;  // the resume paths must not leak errno into the faulting thread
+    if (info && info->si_code == SEGV_ACCERR && g_guard_handler &&  // ACCERR: a PROT_NONE access violation; MAPERR or a synthetic signal is not ours
+        g_guard_handler(reinterpret_cast<std::uintptr_t>(info->si_addr))) {
+        errno = saved_errno;
+        return;  // the access goes on
+    }
     const bool chainable = (g_prev_action.sa_flags & SA_SIGINFO) ? g_prev_action.sa_sigaction != nullptr
                                                                  : g_prev_action.sa_handler != SIG_DFL && g_prev_action.sa_handler != SIG_IGN;
     if (chainable) {
         if (g_prev_action.sa_flags & SA_SIGINFO) g_prev_action.sa_sigaction(sig, info, context);
         else g_prev_action.sa_handler(sig);
+        errno = saved_errno;
         return;
     }
     struct sigaction die{};  // nothing to chain to: end the program the way the default handler would
@@ -595,7 +604,7 @@ void guard_signal(int sig, siginfo_t *info, void *context) {
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, sig);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);  // the signal is blocked while its handler runs
+    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);  // unblock defensively: SA_NODEFER mostly covers this, but a raised signal needs the mask clear regardless
     raise(sig);
     _exit(128 + sig);
 }
@@ -603,9 +612,12 @@ void guard_signal(int sig, siginfo_t *info, void *context) {
 bool install_guard_signal() {
     struct sigaction action{};
     action.sa_sigaction = guard_signal;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;  // ONSTACK as host/crash.cpp; NODEFER so a nested real fault re-enters, is not a trip, and still reaches the crash report instead of killing the process silently
+    action.sa_flags = SA_SIGINFO | SA_NODEFER;  // NODEFER so a nested real fault re-enters, is not a trip, and still reaches the crash report instead of killing the process silently
+    stack_t ss{};
+    if (sigaltstack(nullptr, &ss) == 0 && !(ss.ss_flags & SS_DISABLE)) action.sa_flags |= SA_ONSTACK;  // use host/crash.cpp's altstack only when one is active
     sigemptyset(&action.sa_mask);
-    return sigaction(SIGSEGV, &action, &g_prev_action) == 0;
+    if (sigaction(SIGSEGV, nullptr, &g_prev_action) != 0) return false;  // snapshot first: the guard must stay the LAST SIGSEGV handler installed, or it is silently replaced
+    return sigaction(SIGSEGV, &action, nullptr) == 0;
 }
 #endif
 }

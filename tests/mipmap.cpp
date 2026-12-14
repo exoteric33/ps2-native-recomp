@@ -229,6 +229,37 @@ void check_agree(const Case &c) {
     std::printf("%s %-44s drawn %d, software and chip differ on %d\n", ok ? "ok  " : "FAIL", c.name, drawn, off);
 }
 
+// Patterned levels: both software and chip renderers for `test` match `ref` and clearly differ from `anti_ref`.
+void check_matches_ref(const char *label, const Case &test, const Case &ref, const Case &anti_ref) {
+    write_levels(true);
+    std::vector<std::uint32_t> t_cpu, t_chip, r_cpu, r_chip, a_cpu, a_chip;
+    draw_both(test, t_cpu, t_chip);
+    draw_both(ref, r_cpu, r_chip);
+    draw_both(anti_ref, a_cpu, a_chip);
+    auto cmp = [](const std::vector<std::uint32_t> &x, const std::vector<std::uint32_t> &y, int &drawn, int &off) {
+        drawn = off = 0;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            if (!x[i] && !y[i]) continue;
+            ++drawn;
+            if (!close(x[i], y[i], 3)) ++off;
+        }
+    };
+    int d_sw = 0, off_sw = 0, d_anti_sw = 0, diff_anti_sw = 0;
+    cmp(t_cpu, r_cpu, d_sw, off_sw);
+    cmp(t_cpu, a_cpu, d_anti_sw, diff_anti_sw);
+    int d_gpu = d_sw, off_gpu = 0, d_anti_gpu = d_anti_sw, diff_anti_gpu = diff_anti_sw;
+    if (have_gpu) {
+        cmp(t_chip, r_chip, d_gpu, off_gpu);
+        cmp(t_chip, a_chip, d_anti_gpu, diff_anti_gpu);
+    }
+    const bool ok = d_sw > 4000 && off_sw == 0 && diff_anti_sw > 1000 &&
+                    (!have_gpu || (d_gpu > 4000 && off_gpu == 0 && diff_anti_gpu > 1000));
+    if (!ok) ++failed;
+    std::printf("%s %-44s drawn %d, ref diff sw %d gpu %s, vs anti sw %d gpu %s\n", ok ? "ok  " : "FAIL", label, d_sw,
+                off_sw, have_gpu ? std::to_string(off_gpu).c_str() : "-", diff_anti_sw,
+                have_gpu ? std::to_string(diff_anti_gpu).c_str() : "-");
+}
+
 void set_env(const char *name, const char *value) {
 #ifdef _WIN32
     _putenv_s(name, value);
@@ -262,11 +293,20 @@ int main(int argc, char **argv) {
     check_agree({"agree: NEAREST_MIPMAP_NEAREST, patterned", 0, 6, 0, 2, 0, 0, 0, true});
     check_agree({"agree: no mipmaps, MMAG 1 MMIN 0, K -3", 0, 0, 1, 0, 0, 0, -48, true});
     check_agree({"agree: no mipmaps, both linear (as before)", 0, 0, 1, 1, 0, 0, 0, true});
+    check_levels({"LCM 1, K 1.75, MMIN 5: blend levels 1 and 2", 1, 6, 0, 5, 0, 0, 28, true});
     check_levels({"LCM 0, MMIN 6 (reserved, MMAG 0): level 0", 0, 6, 0, 6, 0, 0, 0, true});
     check_levels({"LCM 0, MMIN 6 (reserved, MMAG 1): level 0", 0, 6, 1, 6, 0, 0, 0, true});
     check_levels({"LCM 0, MMIN 7 (reserved, MMAG 0): level 0", 0, 6, 0, 7, 0, 0, 0, true});
-    check_agree({"agree: MMIN 6 + MXL 6, patterned (nearest)", 0, 6, 1, 6, 0, 0, 0, true});
+    check_agree({"agree: MMIN 6 + MXL 6, patterned (linear)", 0, 6, 0, 6, 0, 0, 0, true});
     check_agree({"agree: MMIN 7 + MXL 6, patterned (linear)", 0, 6, 0, 7, 0, 0, 0, true});
+    check_matches_ref("ref: MMIN 6 matches plain LINEAR (not NEAREST)",
+                      {"test mmin6", 0, 6, 0, 6, 0, 0, 0, true},
+                      {"ref linear", 0, 0, 0, 1, 0, 0, 0, true},
+                      {"anti nearest", 0, 0, 0, 0, 0, 0, 0, true});
+    check_matches_ref("ref: MMIN 7 matches plain LINEAR (not NEAREST)",
+                      {"test mmin7", 0, 6, 0, 7, 0, 0, 0, true},
+                      {"ref linear", 0, 0, 0, 1, 0, 0, 0, true},
+                      {"anti nearest", 0, 0, 0, 0, 0, 0, 0, true});
     std::printf("mipmap test: %d failed\n", failed);
     return failed ? 1 : 0;
 }

@@ -578,14 +578,14 @@ LONG CALLBACK guard_fault(EXCEPTION_POINTERS *e) {
 struct sigaction g_prev_action{};
 
 void guard_signal(int sig, siginfo_t *info, void *context) {
-    // The handler does the unguard inline, mutex and all: the faulting access can only resume once the page is
-    // readable again, so the work cannot be deferred to another thread. This mirrors the Windows VEH handler,
-    // which runs the same gs.cpp on_fault (mutex + resolve + VirtualProtect) in the faulting thread upstream.
-    // Async-signal-safety and lock-hierarchy invariant: the fault is always a plain load/store or memcpy on guest
-    // BSS memory, never inside malloc or a lock the drawing thread needs. Re-entering on the same thread succeeds
-    // because g_mutex is recursive (gs.cpp:1358), and another thread holding g_mutex never waits while holding it
-    // (gs.cpp:1348, 1455-1479: resolve() releases g_mutex before calling fetch() / queue::wait()), so blocking
-    // briefly on g_mutex inside the handler cannot deadlock.
+    // The handler unguards inline because the faulting access can only resume once the page is readable again;
+    // the work cannot be deferred to another thread. This mirrors the Windows VEH handler, which runs the same
+    // gs.cpp on_fault() (mutex + resolve + VirtualProtect) on the faulting thread upstream.
+    // Signal-safety boundary: because resolve() allocates std::vector, locks std::recursive_mutex (gs.cpp:1358),
+    // and waits via queue::wait(), this path is NOT strictly POSIX async-signal-safe (though report()/fprintf
+    // are suppressed via allow_report = false). On Linux it is opt-in via PS2_DEPTH_TRIP=1 (default off) and
+    // relies on faults occurring on plain guest-BSS accesses outside libc/allocator locks while no thread waits
+    // inside queue::wait() holding g_mutex (gs.cpp:1474-1529 releases g_mutex before fetch() / queue::wait()).
     const int saved_errno = errno;  // the resume paths must not leak errno into the faulting thread
     if (info && info->si_code == SEGV_ACCERR && g_guard_handler &&  // ACCERR: a PROT_NONE access violation; MAPERR or a synthetic signal is not ours
         g_guard_handler(reinterpret_cast<std::uintptr_t>(info->si_addr))) {

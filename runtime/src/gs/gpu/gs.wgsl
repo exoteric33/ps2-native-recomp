@@ -1049,11 +1049,8 @@ fn mip_pick(s: Setup, q: f32) -> Pick {
     if (!(lod > 0.0)) {
         return Pick(0u, 0.0, (s.mip >> 4u) & 1u);
     }
-    if (mmin < 2u || mmin > 5u) {
-        return Pick(0u, 0.0, mmin & 1u);
-    }
-    let linear = select(0u, 1u, mmin >= 4u);
-    if (mxl == 0u) {
+    let linear = select(0u, 1u, mmin == 1u || mmin >= 4u);
+    if (mmin < 2u || mmin > 5u || mxl == 0u) {
         return Pick(0u, 0.0, linear);
     }
     if ((mmin & 1u) == 0u) {

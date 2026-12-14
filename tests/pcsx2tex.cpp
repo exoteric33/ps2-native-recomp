@@ -733,6 +733,168 @@ int main()
         check(bp[1] == 0x111u, "MTBA=1 Z format preserves MIPTBP1");
     }
 
+    // Mipmap and region-clamp pack lookup parity vs upstream PCSX2 (GSRendererHW.cpp / GSTextureCache.cpp):
+    // 1) LCM=1 / fixed-LOD rounds k = (K + 8) >> 4 for both NEAREST and LINEAR MMIN (K=1.75 -> level 2).
+    // 2) REGION_CLAMP / REGION_REPEAT shifts CLAMP by selected base level `b`, then child mip levels shrink relative to `b`.
+    // 3) Variable LOD searches Full mode (b..MXL) then Basic mode (single level b).
+    {
+        check(pcsx2tex::fixed_lod_level(28, 3) == 2u && pcsx2tex::fixed_lod_level(8, 3) == 1u &&
+                  pcsx2tex::fixed_lod_level(4, 3) == 0u && pcsx2tex::fixed_lod_level(-16, 3) == 0u &&
+                  pcsx2tex::fixed_lod_level(80, 3) == 3u,
+              "fixed_lod_level rounds (K + 8) >> 4 and clamps to 0..min(MXL, 6)");
+
+        // 4-level 128x128 mip chain (TW=7, TH=7) in PSMCT32; page_w=128, page_h=128, distinct texels per (level, x, y).
+        constexpr std::uint32_t kStride = 128u;
+        constexpr std::uint32_t kLevelBytes = kStride * kStride * 4u;  // 65536 bytes per level
+        std::vector<std::uint8_t> mip_vram(4u * kLevelBytes, 0);
+        std::vector<std::uint32_t> lin_swiz(kStride * kStride);
+        for (std::uint32_t i = 0; i < kStride * kStride; ++i) lin_swiz[i] = i * 4u;
+        const auto pixel_word = [](std::uint32_t lvl, std::uint32_t x, std::uint32_t y) -> std::uint32_t {
+            return ((lvl + 1u) << 24) | ((y & 0xFFu) << 8) | (x & 0xFFu) | 0x00800000u;
+        };
+        pcsx2tex::Memory lmems[4];
+        for (std::uint32_t lvl = 0; lvl < 4u; ++lvl) {
+            const std::uint32_t base = lvl * kLevelBytes;
+            const std::uint32_t sz = kStride >> lvl;
+            for (std::uint32_t y = 0; y < sz; ++y)
+                for (std::uint32_t x = 0; x < sz; ++x) {
+                    const std::uint32_t w = pixel_word(lvl, x, y);
+                    const std::size_t off = base + (y * kStride + x) * 4u;
+                    mip_vram[off + 0] = static_cast<std::uint8_t>(w);
+                    mip_vram[off + 1] = static_cast<std::uint8_t>(w >> 8);
+                    mip_vram[off + 2] = static_cast<std::uint8_t>(w >> 16);
+                    mip_vram[off + 3] = static_cast<std::uint8_t>(w >> 24);
+                }
+            lmems[lvl] = {mip_vram.data(), lin_swiz.data(), base, 1u, 0u, kStride, kStride, static_cast<std::uint32_t>(lin_swiz.size())};
+        }
+
+        pcsx2tex::Setup base_s{};
+        base_s.psm = 0x00u;  // PSMCT32
+        base_s.tw = 7u;
+        base_s.th = 7u;
+        pcsx2tex::Clamp no_clamp{};
+
+        // Test helper to write a minimal pack containing the given files and query lookup_mip_pack.
+        const std::filesystem::path tmp = std::filesystem::temp_directory_path();
+        const auto make_stub = [](const std::filesystem::path &path) {
+            std::vector<std::uint8_t> stub(132, 0);
+            std::memcpy(stub.data(), "DDS ", 4);
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(stub.data()), static_cast<std::streamsize>(stub.size()));
+        };
+
+        pcsx2tex::Name full_lvl1, full_lvl2, basic_lvl2, full_lvl0, basic_lvl1;
+        check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 1u, 3u, 0u, full_lvl1) != 0, "hash Full level 1..3");
+        check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 2u, 2u, 0u, full_lvl2) != 0, "hash Full level 2..3");
+        check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 2u, 1u, 0u, basic_lvl2) != 0, "hash Basic level 2");
+        check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 0u, 4u, 0u, full_lvl0) != 0, "hash Full level 0..3");
+        check(pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 1u, 1u, 0u, basic_lvl1) != 0, "hash Basic level 1");
+
+        const std::filesystem::path pdir = tmp / "ps2pcstest_mip_pack";
+        const auto reset_dir = [&pdir]() {
+            std::filesystem::remove_all(pdir);
+            std::filesystem::create_directories(pdir);
+        };
+        pcsx2tex::Pack mpack;
+        pcsx2tex::Name matched_name;
+        std::uint32_t matched_lvl = 99u;
+
+        // Blocker 1a: Fixed LOD K=1.75 (28) matches Full level 2..3 even if level 1..3 is also present.
+        reset_dir();
+        make_stub(pdir / (pcsx2tex::filename(full_lvl1, false) + ".dds"));
+        make_stub(pdir / (pcsx2tex::filename(full_lvl2, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load fixed-LOD Full pack");
+        const std::string *hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, true, 28,
+                                                           matched_name, matched_lvl);
+        check(hit && matched_lvl == 2u && matched_name == full_lvl2,
+              "fixed-LOD K=1.75 selects rounded base level 2 (Full 2..3), not level 1");
+
+        // Blocker 1b: Fixed LOD K=1.75 finds Basic level 2 when Full is absent, and ignores unrelated level 1..3.
+        reset_dir();
+        make_stub(pdir / (pcsx2tex::filename(full_lvl1, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load level-1-only pack");
+        hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, true, 28, matched_name, matched_lvl);
+        check(!hit, "fixed-LOD K=1.75 does not falsely bind floor level 1");
+        make_stub(pdir / (pcsx2tex::filename(basic_lvl2, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load fixed-LOD Basic pack");
+        hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, true, 28, matched_name, matched_lvl);
+        check(hit && matched_lvl == 2u && matched_name == basic_lvl2,
+              "fixed-LOD K=1.75 falls back to Basic single level 2");
+
+        // Blocker 4: Variable LOD (LCM=0) finds Basic single-level replacement for b=1..2, preferring Full when both exist.
+        reset_dir();
+        make_stub(pdir / (pcsx2tex::filename(basic_lvl1, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load variable-LOD Basic level 1 pack");
+        hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, false, 0, matched_name, matched_lvl);
+        check(hit && matched_lvl == 1u && matched_name == basic_lvl1,
+              "variable-LOD Basic mode matches single level b=1");
+        make_stub(pdir / (pcsx2tex::filename(basic_lvl2, false) + ".dds"));
+        make_stub(pdir / (pcsx2tex::filename(full_lvl0, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load mixed Full+Basic pack");
+        hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, false, 0, matched_name, matched_lvl);
+        check(hit && matched_lvl == 0u && matched_name == full_lvl0,
+              "variable-LOD lookup prefers Full mode over Basic mode");
+
+        // Blocker 3: REGION_CLAMP golden coordinate space at b=1 (MIP_CLAMP >>= 1, then child AdjustForMipmap(1)).
+        const pcsx2tex::Clamp reg_clamp{2u, 2u, 10u, 74u, 4u, 35u};  // minu=10,maxu=74 (rw_0=65); minv=4,maxv=35 (rh_0=32)
+        const pcsx2tex::Setup reg_b1 = pcsx2tex::setup_for_mip_base(base_s, reg_clamp, 1u);
+        const pcsx2tex::Setup reg_b1_c1 = pcsx2tex::setup_for_mip_child(reg_b1, 1u);
+        check(reg_b1.tw == 6u && reg_b1.th == 6u && reg_b1.region_minx == 5u && reg_b1.region_maxx == 38u &&
+                  reg_b1.region_miny == 2u && reg_b1.region_maxy == 18u,
+              "setup_for_mip_base shifts CLAMP >> b and applies SourceRegion::Create (rw=33, rh=16)");
+        check(reg_b1_c1.tw == 5u && reg_b1_c1.th == 5u && reg_b1_c1.region_minx == 2u && reg_b1_c1.region_maxx == 18u &&
+                  reg_b1_c1.region_miny == 1u && reg_b1_c1.region_maxy == 9u,
+              "setup_for_mip_child shrinks relative to selected base (rw=16, rh=8)");
+
+        // Independent golden XXH3-64 byte stream for selected base b=1 (levels 1..2):
+        // level 1 [5..37]x[2..17] (33x16) concatenated with level 2 [2..17]x[1..8] (16x8).
+        std::vector<std::uint8_t> golden_reg_bytes;
+        const auto append_rect = [&](std::uint32_t lvl, std::uint32_t x0, std::uint32_t x1, std::uint32_t y0, std::uint32_t y1) {
+            for (std::uint32_t y = y0; y < y1; ++y)
+                for (std::uint32_t x = x0; x < x1; ++x) {
+                    const std::uint32_t w = pixel_word(lvl, x, y);
+                    golden_reg_bytes.push_back(static_cast<std::uint8_t>(w));
+                    golden_reg_bytes.push_back(static_cast<std::uint8_t>(w >> 8));
+                    golden_reg_bytes.push_back(static_cast<std::uint8_t>(w >> 16));
+                    golden_reg_bytes.push_back(static_cast<std::uint8_t>(w >> 24));
+                }
+        };
+        append_rect(1u, 5u, 38u, 2u, 18u);
+        append_rect(2u, 2u, 18u, 1u, 9u);
+
+        pcsx2tex::Name reg_name;
+        const std::uint64_t reg_h = pcsx2tex::hash_mip_candidate(lmems, base_s, reg_clamp, 1u, 2u, 0u, reg_name);
+        check(reg_h == xxh3::hash(golden_reg_bytes.data(), golden_reg_bytes.size()) &&
+                  reg_name.region_w == 33u && reg_name.region_h == 16u &&
+                  pcsx2tex::filename(reg_name, false).find("-r33x16-00001980") != std::string::npos,
+              "REGION_CLAMP selected mip b=1 produces exact PCSX2 golden hash and -r33x16 filename");
+
+        reset_dir();
+        make_stub(pdir / (pcsx2tex::filename(reg_name, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load REGION_CLAMP golden mip pack");
+        hit = pcsx2tex::lookup_mip_pack(mpack, lmems + 0, 3u, base_s, reg_clamp, 0u, false, true, 16, matched_name, matched_lvl);
+        check(hit && matched_lvl == 1u && matched_name == reg_name,
+              "REGION_CLAMP mip pack lookup matches golden b=1 file (K=1.0)");
+
+        // Edge case: CLAMP (0..126 on 128-wide) is region-active at b=0 (rw=127), cleared at b=1 (63 covers 64).
+        const pcsx2tex::Clamp near_full{2u, 2u, 0u, 126u, 0u, 31u};
+        const pcsx2tex::Setup nf_b0 = pcsx2tex::setup_for_mip_base(base_s, near_full, 0u);
+        const pcsx2tex::Setup nf_b1 = pcsx2tex::setup_for_mip_base(base_s, near_full, 1u);
+        check(nf_b0.region_maxx - nf_b0.region_minx == 127u &&
+                  nf_b1.region_minx == 0u && nf_b1.region_maxx == 0u &&
+                  nf_b1.region_maxy - nf_b1.region_miny == 16u,
+              "setup_for_mip_base drops redundant axis region after MIN/MAX >> b");
+
+        // REGION_REPEAT (wms=3): minu=1,maxu=0 is active at b=0 but clears at b=1; minu=15,maxu=16 yields [8..16).
+        const pcsx2tex::Clamp rep_clamp{3u, 3u, 15u, 16u, 1u, 0u};
+        const pcsx2tex::Setup rep_b1 = pcsx2tex::setup_for_mip_base(base_s, rep_clamp, 1u);
+        check(rep_b1.region_minx == 8u && rep_b1.region_maxx == 16u &&
+                  rep_b1.region_miny == 0u && rep_b1.region_maxy == 0u,
+              "REGION_REPEAT shifts MIN/MAX before SourceRegion::Create check");
+
+        std::filesystem::remove_all(pdir);
+    }
+
     std::printf(failures ? "FAILURES %d\n" : "OK\n", failures);
     return failures ? 1 : 0;
 }

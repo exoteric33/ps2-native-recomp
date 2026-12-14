@@ -37,6 +37,13 @@ struct Setup {
     std::uint32_t region_maxx = 0, region_maxy = 0;  // exclusive upper bounds when region clamping is active
 };
 
+// CLAMP register fields used to build PCSX2 SourceRegion at any selected mip base level.
+struct Clamp {
+    std::uint32_t wms = 0, wmt = 0;
+    std::uint32_t minu = 0, maxu = 0;
+    std::uint32_t minv = 0, maxv = 0;
+};
+
 // The name of a texture: the hash of its contents, the hash of its palette, the format bits and any clamp region.
 struct Name {
     std::uint64_t tex0_hash = 0;
@@ -83,6 +90,29 @@ public:
 private:
     std::map<Name, std::string> files_;
 };
+
+// Build the Setup (including SourceRegion) for mip base level `b`, matching PCSX2
+// GSRendererHW (GetTex0Layer(b), MIP_CLAMP >>= b) + GSTextureCache::SourceRegion::Create.
+Setup setup_for_mip_base(const Setup &base, const Clamp &clamp, std::uint32_t b);
+
+// Adjust a selected-base Setup to child mip offset `relative_level` (i >= 1), matching
+// PCSX2 GSTextureCache::SourceRegion::AdjustForMipmap(i) relative to the selected base.
+Setup setup_for_mip_child(const Setup &selected_base, std::uint32_t relative_level);
+
+// Fixed-LOD base mip level matching PCSX2 GSRendererHW.cpp: clamp((K + 8) >> 4, 0, min(MXL, 6)).
+std::uint32_t fixed_lod_level(std::int32_t k_fixed, std::uint32_t mxl);
+
+// Hash a mipmap candidate starting at base level `b` across `count` levels (1 = Basic mode;
+// level_count - b = Full mode) in selected-base region coordinates. Populates `out_name`.
+std::uint64_t hash_mip_candidate(const Memory *memories, const Setup &base_setup, const Clamp &clamp,
+                                 std::uint32_t b, std::size_t count, std::uint64_t clut_hash, Name &out_name);
+
+// Search `pack` across PCSX2 Full and Basic mipmap candidates (with no-CLUT fallback for
+// palette textures). Populates `out_name` and `out_matched_level` and returns matched path or nullptr.
+const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std::uint32_t level_count,
+                                   const Setup &base_setup, const Clamp &clamp, std::uint64_t clut_hash,
+                                   bool palette, bool fixed_lod, std::int32_t k_fixed,
+                                   Name &out_name, std::uint32_t &out_matched_level);
 
 // Decode a DDS file into the words the GPU samples. Uncompressed 24/32-bit RGB(A), BC1 (DXT1), BC2 (DXT2/3),
 // BC3 (DXT4/5) and DX10 (RGBA8, BGRA8, BGRX8, BC1, BC2, BC3, BC7) are supported, preserving PCSX2's native

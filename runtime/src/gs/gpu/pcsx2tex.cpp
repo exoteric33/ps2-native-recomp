@@ -5,6 +5,7 @@
 #include "../gs.hpp"
 #include "ps2/os.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -501,6 +502,149 @@ const std::string *Pack::find(const Name &name) const
 {
     const auto it = files_.find(name);
     return it == files_.end() ? nullptr : &it->second;
+}
+
+Setup setup_for_mip_base(const Setup &base, const Clamp &clamp, std::uint32_t b)
+{
+    Setup out = base;
+    out.region_minx = out.region_maxx = 0u;
+    out.region_miny = out.region_maxy = 0u;
+    out.tw = base.tw > b ? base.tw - b : 0u;
+    out.th = base.th > b ? base.th - b : 0u;
+    const std::uint32_t tex_w = 1u << out.tw, tex_h = 1u << out.th;
+    const std::uint32_t minu = clamp.minu >> b, maxu = clamp.maxu >> b;
+    const std::uint32_t minv = clamp.minv >> b, maxv = clamp.maxv >> b;
+    if (clamp.wms == 2u && maxu >= minu) {
+        const std::uint32_t rw = maxu - minu + 1u;
+        if (rw < tex_w || maxu >= tex_w) {
+            out.region_minx = minu;
+            out.region_maxx = maxu + 1u;
+        }
+    } else if (clamp.wms == 3u && minu != 0u) {  // matches PCSX2 SourceRegion::Create (MINU != 0)
+        const std::uint32_t rw = ((minu | maxu) - maxu) + 1u;
+        if (rw < tex_w || (maxu != 0u && rw <= tex_w)) {
+            out.region_minx = maxu;
+            out.region_maxx = (minu | maxu) + 1u;
+        }
+    }
+    if (clamp.wmt == 2u && maxv >= minv) {
+        const std::uint32_t rh = maxv - minv + 1u;
+        if (rh < tex_h || maxv >= tex_h) {
+            out.region_miny = minv;
+            out.region_maxy = maxv + 1u;
+        }
+    } else if (clamp.wmt == 3u && minv != 0u) {  // matches PCSX2 SourceRegion::Create (MINV != 0)
+        const std::uint32_t rh = ((minv | maxv) - maxv) + 1u;
+        if (rh < tex_h || (maxv != 0u && rh <= tex_h)) {
+            out.region_miny = maxv;
+            out.region_maxy = (minv | maxv) + 1u;
+        }
+    }
+    return out;
+}
+
+Setup setup_for_mip_child(const Setup &selected_base, std::uint32_t relative_level)
+{
+    Setup out = selected_base;
+    out.tw = selected_base.tw > relative_level ? selected_base.tw - relative_level : 0u;
+    out.th = selected_base.th > relative_level ? selected_base.th - relative_level : 0u;
+    if (selected_base.region_maxx > selected_base.region_minx) {
+        const std::uint32_t rw = selected_base.region_maxx - selected_base.region_minx;
+        out.region_minx = selected_base.region_minx >> relative_level;
+        out.region_maxx = out.region_minx + std::max(rw >> relative_level, 1u);
+    }
+    if (selected_base.region_maxy > selected_base.region_miny) {
+        const std::uint32_t rh = selected_base.region_maxy - selected_base.region_miny;
+        out.region_miny = selected_base.region_miny >> relative_level;
+        out.region_maxy = out.region_miny + std::max(rh >> relative_level, 1u);
+    }
+    return out;
+}
+
+std::uint32_t fixed_lod_level(std::int32_t k_fixed, std::uint32_t mxl)
+{
+    const std::uint32_t max_l = std::min<std::uint32_t>(mxl, 6u);
+    return static_cast<std::uint32_t>(std::clamp<std::int32_t>((k_fixed + 8) >> 4, 0, static_cast<std::int32_t>(max_l)));
+}
+
+std::uint64_t hash_mip_candidate(const Memory *memories, const Setup &base_setup, const Clamp &clamp,
+                                 std::uint32_t b, std::size_t count, std::uint64_t clut_hash, Name &out_name)
+{
+    if (!memories || !count || b + count > 7u) return 0;
+    Setup cand_setups[7];
+    cand_setups[0] = setup_for_mip_base(base_setup, clamp, b);
+    for (std::size_t i = 1; i < count; ++i)
+        cand_setups[i] = setup_for_mip_child(cand_setups[0], static_cast<std::uint32_t>(i));
+    out_name.bits = name_bits(cand_setups[0]);
+    out_name.clut_hash = clut_hash;
+    out_name.region_w = cand_setups[0].region_maxx - cand_setups[0].region_minx;
+    out_name.region_h = cand_setups[0].region_maxy - cand_setups[0].region_miny;
+    out_name.tex0_hash = count > 1u
+        ? hash_texture_levels(memories + b, cand_setups, count)
+        : hash_texture(memories[b], cand_setups[0]);
+    return out_name.tex0_hash;
+}
+
+const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std::uint32_t level_count,
+                                   const Setup &base_setup, const Clamp &clamp, std::uint64_t clut_hash,
+                                   bool palette, bool fixed_lod, std::int32_t k_fixed,
+                                   Name &out_name, std::uint32_t &out_matched_level)
+{
+    out_name = Name{};
+    out_matched_level = 0u;
+    if (!memories || !level_count || level_count > 7u) return nullptr;
+
+    const auto find_with_clut_fallback = [&](Name &n) -> const std::string * {
+        if (const std::string *f = pack.find(n)) return f;
+        if (palette && n.clut_hash != 0) {
+            Name no_clut = n;
+            no_clut.clut_hash = 0;
+            if (const std::string *f = pack.find(no_clut)) {
+                n = no_clut;
+                return f;
+            }
+        }
+        return nullptr;
+    };
+
+    bool have_diag = false;
+    Name diag_name;
+    const auto try_cand = [&](std::uint32_t b, std::size_t count) -> const std::string * {
+        Name cand;
+        const std::uint64_t h = hash_mip_candidate(memories, base_setup, clamp, b, count, clut_hash, cand);
+        if (!have_diag) {
+            diag_name = cand;
+            have_diag = true;
+        }
+        if (!h) return nullptr;
+        if (const std::string *f = find_with_clut_fallback(cand)) {
+            out_name = cand;
+            out_matched_level = b;
+            return f;
+        }
+        return nullptr;
+    };
+
+    const std::string *matched = nullptr;
+    if (level_count == 1u || (fixed_lod && k_fixed <= 0)) {
+        matched = try_cand(0u, 1u);
+    } else if (fixed_lod) {
+        // PCSX2 GSRendererHW: when LCM=1 (or FST=1), m_lod.x = m_lod.y = clamp((K + 8) >> 4, 0, MXL).
+        const std::uint32_t mxl = level_count - 1u;
+        const std::uint32_t b_exact = fixed_lod_level(k_fixed, mxl);
+        matched = try_cand(b_exact, level_count - b_exact);
+        if (!matched && b_exact < mxl) matched = try_cand(b_exact, 1u);  // Basic mipmap mode (single selected level)
+        if (!matched && b_exact != 0u) matched = try_cand(0u, level_count);
+        if (!matched && b_exact != 0u) matched = try_cand(0u, 1u);
+    } else {
+        // Variable LOD (LCM=0, FST=0): try PCSX2 Full mode (b..MXL), then Basic mode (single level b).
+        for (std::uint32_t b = 0; b < level_count && !matched; ++b)
+            matched = try_cand(b, level_count - b);
+        for (std::uint32_t b = 0; b + 1u < level_count && !matched; ++b)
+            matched = try_cand(b, 1u);
+    }
+    if (!matched && have_diag) out_name = diag_name;
+    return matched;
 }
 
 bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint32_t &out_w, std::uint32_t &out_h,

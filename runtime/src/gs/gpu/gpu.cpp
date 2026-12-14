@@ -2709,7 +2709,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
             setup.region_minx = minu;
             setup.region_maxx = maxu + 1u;
         }
-    } else if (mu == 3u && minu != 0u) {
+    } else if (mu == 3u && minu != 0u) {  // matches PCSX2 SourceRegion::Create (MINU != 0)
         const std::uint32_t rw = ((minu | maxu) - maxu) + 1u;
         if (rw < tex_w || (maxu != 0u && rw <= tex_w)) {
             setup.region_minx = maxu;
@@ -2722,15 +2722,17 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
             setup.region_miny = minv;
             setup.region_maxy = maxv + 1u;
         }
-    } else if (mv == 3u && minv != 0u) {
+    } else if (mv == 3u && minv != 0u) {  // matches PCSX2 SourceRegion::Create (MINV != 0)
         const std::uint32_t rh = ((minv | maxv) - maxv) + 1u;
         if (rh < tex_h || (maxv != 0u && rh <= tex_h)) {
             setup.region_miny = maxv;
             setup.region_maxy = (minv | maxv) + 1u;
         }
     }
-    const std::uint32_t mxl = mip ? mip_top_of(mip) : 0u;
-    const std::uint32_t level_count = std::min(mxl, 6u) + 1u;
+    const std::uint32_t mip_top = mip ? mip_top_of(mip) : 0u;
+    const bool mip_active = mip_top > 0u;
+    const std::uint32_t tex1_mxl = mip_active ? std::min<std::uint32_t>((mip[0] >> 1) & 7u, 6u) : 0u;
+    const std::uint32_t level_count = tex1_mxl + 1u;
     const auto region_for_level = [&](std::uint32_t n, pcsx2tex::Setup &out_s) {
         out_s = setup;
         out_s.tw = setup.tw > n ? setup.tw - n : 0u;
@@ -2759,7 +2761,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         }
         return 0xFFFFFFFFu;
     }
-    if (mxl > 0u) {
+    if (mip_active) {
         for (std::uint32_t n = 1; n < level_count; ++n) {
             const std::uint32_t lbp = mip[n] & 0x3FFFu, lbw = (mip[n] >> 14) & 0x3Fu;
             pcsx2tex::Setup ls;
@@ -2793,7 +2795,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         memo_key = mix64(memo_key, (static_cast<std::uint64_t>(w[20]) << 32) | (w[0] & 32768u));
         memo_key = mix64(memo_key, (static_cast<std::uint64_t>(setup.region_minx) << 32) | setup.region_maxx);
         memo_key = mix64(memo_key, (static_cast<std::uint64_t>(setup.region_miny) << 32) | setup.region_maxy);
-        if (mxl > 0u) {
+        if (mip_active) {
             for (std::uint32_t n = 0; n < level_count; ++n) memo_key = mix64(memo_key, mip[n]);
             for (std::uint32_t n = 1; n < level_count; ++n) {
                 const std::uint32_t lbp = mip[n] & 0x3FFFu, lbw = (mip[n] >> 14) & 0x3Fu;
@@ -2874,7 +2876,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
             }
             return nullptr;
         };
-        if (mxl > 0u) {
+        if (mip_active) {
             pcsx2tex::Memory memories[7];
             pcsx2tex::Setup setups[7];
             memories[0] = memory;
@@ -2892,43 +2894,42 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                 memories[n].swizzle_words = static_cast<std::uint32_t>(g_swizzle.size());
                 region_for_level(n, setups[n]);
             }
-            std::uint32_t cand[7] = {};
-            std::uint32_t cand_n = 0;
-            if (mip[0] & 1u) {
-                const std::int32_t k_fixed = static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20;
-                const std::uint32_t b_exact = static_cast<std::uint32_t>(
-                    std::clamp<std::int32_t>((k_fixed + 8) >> 4, 0, static_cast<std::int32_t>(level_count - 1)));
-                cand[cand_n++] = b_exact;
-                if (b_exact != 0u) cand[cand_n++] = 0u;
-            } else {
-                for (std::uint32_t b = 0; b < level_count; ++b) cand[cand_n++] = b;
-            }
-            for (std::uint32_t ci = 0; ci < cand_n; ++ci) {
-                const std::uint32_t b = cand[ci];
+            const auto try_cand = [&](std::uint32_t b, std::size_t count) -> bool {
+                // setups[b] shrinks TW/TH by b (matching PCSX2 GSState::GetTex0Layer(m_lod.x)) for both suffix and single-level candidates.
                 pcsx2tex::Name cand_name;
                 cand_name.bits = pcsx2tex::name_bits(setups[b]);
                 cand_name.region_w = setups[b].region_maxx - setups[b].region_minx;
                 cand_name.region_h = setups[b].region_maxy - setups[b].region_miny;
                 cand_name.clut_hash = saved_clut_hash;
-                cand_name.tex0_hash = pcsx2tex::hash_texture_levels(memories + b, setups + b, level_count - b);
-                if (cand_name.tex0_hash) {
-                    if (const std::string *f = find_with_clut_fallback(cand_name)) {
-                        name = cand_name;
-                        file = f;
-                        matched_level = b;
-                        break;
-                    }
-                    if (b == 0u) name.tex0_hash = cand_name.tex0_hash;
+                cand_name.tex0_hash = count > 1u
+                    ? pcsx2tex::hash_texture_levels(memories + b, setups + b, count)
+                    : pcsx2tex::hash_texture(memories[b], setups[b]);
+                if (b == 0u && !file) name = cand_name;
+                if (!cand_name.tex0_hash) return false;
+                if (const std::string *f = find_with_clut_fallback(cand_name)) {
+                    name = cand_name;
+                    file = f;
+                    matched_level = b;
+                    return true;
                 }
-            }
-            if (!file) {
-                name.bits = pcsx2tex::name_bits(setups[0]);
-                name.region_w = region_w;
-                name.region_h = region_h;
-                name.clut_hash = saved_clut_hash;
-                name.tex0_hash = pcsx2tex::hash_texture(memories[0], setups[0]);
-                matched_level = 0;
-                if (name.tex0_hash) file = find_with_clut_fallback(name);
+                return false;
+            };
+            if (mip[0] & 1u) {
+                const std::uint32_t mmin = (mip[0] >> 5) & 7u;
+                const bool mip_linear = (mmin & 1u) != 0u;  // MMIN 3/5 blend floor(lod) and floor(lod) + 1
+                const std::int32_t k_fixed = static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20;
+                const std::int32_t raw_b = mip_linear ? (k_fixed >> 4) : ((k_fixed + 8) >> 4);
+                const std::uint32_t b_exact = static_cast<std::uint32_t>(
+                    std::clamp<std::int32_t>(raw_b, 0, static_cast<std::int32_t>(tex1_mxl)));
+                try_cand(b_exact, level_count - b_exact);
+                if (!file && !mip_linear && b_exact < tex1_mxl) try_cand(b_exact, 1u);
+                if (!file && b_exact != 0u) try_cand(0u, level_count);
+                if (!file && (mip_linear || b_exact != 0u)) try_cand(0u, 1u);
+            } else {
+                for (std::uint32_t b = 0; b < level_count; ++b) {
+                    if (try_cand(b, level_count - b)) break;
+                }
+                if (!file) try_cand(0u, 1u);
             }
         } else {
             name.tex0_hash = pcsx2tex::hash_texture(memory, setup);
@@ -2963,11 +2964,13 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     }
 
     // PCSX2 TextureName keys clamped regions by (region_w, region_h) without offset; our decode_key
-    // includes (region_minx, region_miny) and matched_level so distinct placements into the arena never alias.
+    // includes offset, region, base size, and matched_level so distinct placements into the arena never alias.
     const std::string *decode_key_ptr = file;
     std::string custom_decode_key;
     if (region_w || region_h || matched_level != 0u) {
-        custom_decode_key = *file + "@" + std::to_string(setup.region_minx) + "," + std::to_string(setup.region_miny);
+        custom_decode_key = *file + "@" + std::to_string(setup.region_minx) + "," + std::to_string(setup.region_miny) +
+                            ":" + std::to_string(region_w) + "x" + std::to_string(region_h) +
+                            "/" + std::to_string(tex_w) + "x" + std::to_string(tex_h);
         if (matched_level != 0u) custom_decode_key += "#" + std::to_string(matched_level);
         decode_key_ptr = &custom_decode_key;
     }
@@ -5192,7 +5195,8 @@ std::uint32_t make_mip(const State &st, std::uint64_t attr, std::uint32_t *m) {
     const Context &c = st.ctx[(attr >> 9) & 1u];
     const std::uint32_t lcm = c.tex1 & 1u, mxl = std::min<std::uint32_t>(static_cast<std::uint32_t>(c.tex1 >> 2) & 7u, 6u), mmag = static_cast<std::uint32_t>(c.tex1 >> 5) & 1u;
     const std::uint32_t mmin = static_cast<std::uint32_t>(c.tex1 >> 6) & 7u, l = static_cast<std::uint32_t>(c.tex1 >> 19) & 3u, kraw = static_cast<std::uint32_t>(c.tex1 >> 32) & 0xFFFu;
-    const bool min_linear = mmin == 1 || mmin >= 4, levels = mxl > 0 && mmin >= 2;
+    const bool levels = mxl > 0 && mmin >= 2 && mmin <= 5;
+    const bool min_linear = (mmin >= 2 && mmin <= 5) ? (mmin >= 4) : ((mmin & 1u) != 0);
     if (mmag == (min_linear ? 1u : 0u) && !levels) return 0;
     m[0] = 0x80000000u | lcm | (mxl << 1) | (mmag << 4) | (mmin << 5) | (l << 8) | (kraw << 16);
     std::uint32_t bp[7], bw[7];

@@ -1,6 +1,7 @@
 // The names PCSX2 gives the textures of a game and the hash of their contents (runtime/src/gs/gpu/pcsx2tex.cpp):
 // the xxHash values, the name of a texture, the hash of the data of a texture, the DDS decoder and the pack loader.
 // No game needed: ninja ps2pcstest
+#include "gs/gs.hpp"
 #include "gs/gpu/pcsx2tex.hpp"
 #include "gs/gpu/xxh3.hpp"
 
@@ -676,6 +677,60 @@ int main()
         std::filesystem::remove_all(empty_dir);
         std::filesystem::remove_all(dir);
         std::filesystem::remove(outside);
+    }
+
+    // MTBA mip-level address derivation (ps2::gs::mip_levels): matches PCSX2 GSState.cpp.
+    {
+        ps2::gs::Context c{};
+        c.tex0 = 0x1000ULL | (4ULL << 14) | (static_cast<std::uint64_t>(ps2::gs::PSMCT32) << 20) |
+                 (8ULL << 26) | (6ULL << 30);  // tbp=0x1000, tbw=4, psm=PSMCT32, tw=8 (256), th=6 (64, non-square)
+        c.miptbp1 = 0x111ULL | (3ULL << 14) | (0x222ULL << 20) | (2ULL << 34) | (0x333ULL << 40) | (1ULL << 54);
+        c.miptbp2 = 0x444ULL | (1ULL << 14);
+        std::uint32_t bp[7] = {}, bw[7] = {};
+
+        c.tex1 = 0;  // MTBA = 0: verbatim MIPTBP1/2
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[0] == 0x1000u && bw[0] == 4u && bp[1] == 0x111u && bw[1] == 3u &&
+                  bp[2] == 0x222u && bw[2] == 2u && bp[3] == 0x333u && bw[3] == 1u &&
+                  bp[4] == 0x444u && bw[4] == 1u,
+              "MTBA=0 preserves MIPTBP1/2");
+
+        c.tex1 = 1ULL << 9;  // MTBA = 1: derived from TBP0 and TW alone (+1024/+256/+64, bw=2/1/1)
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[1] == 0x1400u && bw[1] == 2u && bp[2] == 0x1500u && bw[2] == 1u &&
+                  bp[3] == 0x1540u && bw[3] == 1u && bp[4] == 0x444u,
+              "MTBA=1 PSMCT32 derives levels 1..3 from TBP0 and TW alone");
+
+        // PSMT4 tw=5 (32): tex_size=(32*32*1)>>9 = 2, then min 1 block, bw=1
+        c.tex0 = 0x100ULL | (1ULL << 14) | (static_cast<std::uint64_t>(ps2::gs::PSMT4) << 20) |
+                 (5ULL << 26) | (5ULL << 30);
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[1] == 0x102u && bw[1] == 1u && bp[2] == 0x103u && bw[2] == 1u && bp[3] == 0x104u && bw[3] == 1u,
+              "MTBA=1 PSMT4 tw=5 respects minimum 1-block spacing");
+
+        // PSMT8H uses 32-bit storage bpp: max_tex = 9 (tw=9 derives +4096/+1024/+256, tw=10 preserves MIPTBP1)
+        c.tex0 = 0x100ULL | (8ULL << 14) | (static_cast<std::uint64_t>(ps2::gs::PSMT8H) << 20) |
+                 (9ULL << 26) | (9ULL << 30);
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[1] == 0x1100u && bw[1] == 4u && bp[2] == 0x1500u && bw[2] == 2u && bp[3] == 0x1600u && bw[3] == 1u,
+              "MTBA=1 PSMT8H tw=9 uses 32-bit storage bpp");
+
+        c.tex0 = 0x100ULL | (16ULL << 14) | (static_cast<std::uint64_t>(ps2::gs::PSMT8H) << 20) |
+                 (10ULL << 26) | (10ULL << 30);
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[1] == 0x111u && bp[2] == 0x222u && bp[3] == 0x333u,
+              "MTBA=1 PSMT8H tw=10 (>maxTex=9) preserves MIPTBP1");
+
+        // tw=4 (<5) and Z formats preserve MIPTBP1
+        c.tex0 = 0x100ULL | (1ULL << 14) | (static_cast<std::uint64_t>(ps2::gs::PSMCT16) << 20) |
+                 (4ULL << 26) | (4ULL << 30);
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[1] == 0x111u, "MTBA=1 tw=4 (<5) preserves MIPTBP1");
+
+        c.tex0 = 0x100ULL | (1ULL << 14) | (static_cast<std::uint64_t>(ps2::gs::PSMZ32) << 20) |
+                 (8ULL << 26) | (8ULL << 30);
+        ps2::gs::mip_levels(c, bp, bw);
+        check(bp[1] == 0x111u, "MTBA=1 Z format preserves MIPTBP1");
     }
 
     std::printf(failures ? "FAILURES %d\n" : "OK\n", failures);

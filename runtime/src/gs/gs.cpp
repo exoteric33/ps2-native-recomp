@@ -1471,7 +1471,7 @@ bool share_pages(const Armed &a, const Armed &b) { return a.page_lo < b.page_hi 
 // released, then all of them are written into main memory and their guards dropped at once. A group another thread is making right
 // is waited for (on its count, not on the mutex). So no thread ever waits for the drawing thread while holding g_mutex.
 template <class Pick>
-void resolve(Pick pick) {
+void resolve(Pick pick, bool allow_report = true) {
     for (;;) {
         std::uint32_t mine[kSlots], ids[kSlots], n = 0, theirs = kSlots, seen = 0;
         {
@@ -1524,7 +1524,7 @@ void resolve(Pick pick) {
             Armed &a = g_armed[theirs];
             for (std::uint32_t f = a.freed.load(); f == seen; f = a.freed.load()) queue::wait(a.freed, f, queue::Wait::Download);
         }
-        report();
+        if (allow_report) report();
     }
 }
 
@@ -1537,7 +1537,7 @@ bool on_fault(std::uintptr_t address) {
     g_counts.touches.fetch_add(1);
     const auto covers = [&](const Armed &a) { return address >= reinterpret_cast<std::uintptr_t>(a.page_lo) && address < reinterpret_cast<std::uintptr_t>(a.page_hi); };
     for (;;) {
-        resolve(covers);
+        resolve(covers, false);  // never call report()/fprintf inside the SIGSEGV handler stack; deferred g_counts flush from normal callers
         std::lock_guard lock(g_mutex);
         bool held = false;
         for (const Armed &a : g_armed) held = held || (a.state.load() != kFree && covers(a));

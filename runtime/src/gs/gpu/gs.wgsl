@@ -1019,7 +1019,7 @@ fn mip_levels(s: Setup) -> bool {
     }
     let mxl = (s.mip >> 1u) & 7u;
     let mmin = (s.mip >> 5u) & 7u;
-    if (mxl == 0u || mmin < 2u) {
+    if (mxl == 0u || mmin < 2u || mmin > 5u) {
         return false;
     }
     if ((s.mip & 1u) != 0u) {
@@ -1049,7 +1049,7 @@ fn mip_pick(s: Setup, q: f32) -> Pick {
     if (!(lod > 0.0)) {
         return Pick(0u, 0.0, (s.mip >> 4u) & 1u);
     }
-    if (mmin < 2u) {
+    if (mmin < 2u || mmin > 5u) {
         return Pick(0u, 0.0, mmin & 1u);
     }
     let linear = select(0u, 1u, mmin >= 4u);

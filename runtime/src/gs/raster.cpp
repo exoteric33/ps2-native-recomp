@@ -116,7 +116,7 @@ struct Pick {
 Pick pick_level(const Setup &s, float q) {
     const float lod = s.lcm ? s.lodk : std::log2(1.0f / std::fabs(q)) * static_cast<float>(1 << s.lodl) + s.lodk;
     if (!(lod > 0.0f)) return {0, 0.0f, s.mmag != 0};
-    if (s.mmin < 2) return {0, 0.0f, (s.mmin & 1) != 0};
+    if (s.mmin < 2 || s.mmin > 5) return {0, 0.0f, (s.mmin & 1) != 0};
     const bool linear = s.mmin >= 4;
     if (s.mxl == 0) return {0, 0.0f, linear};
     if (!(s.mmin & 1)) return {static_cast<int>(std::min(std::floor(lod + 0.5f), static_cast<float>(s.mxl))), 0.0f, linear};
@@ -425,9 +425,10 @@ Setup make_setup(const State &st) {
     s.mmin = static_cast<int>(c.tex1 >> 6) & 7;
     s.lodl = static_cast<int>(c.tex1 >> 19) & 3;
     s.lodk = static_cast<float>(static_cast<std::int32_t>(static_cast<std::uint32_t>(c.tex1 >> 32) << 20) >> 20) / 16.0f;
-    const bool min_linear = s.mmin == 1 || s.mmin >= 4;
+    const bool levels = s.mxl > 0 && s.mmin >= 2 && s.mmin <= 5;
+    const bool min_linear = (s.mmin >= 2 && s.mmin <= 5) ? (s.mmin >= 4) : ((s.mmin & 1) != 0);
     static const bool off = std::getenv("PS2_MIPMAP") && std::getenv("PS2_MIPMAP")[0] == '0';  // as in gpu.cpp make_mip
-    s.mip = !off && (s.mmag != static_cast<int>(min_linear) || (s.mxl > 0 && s.mmin >= 2));
+    s.mip = !off && (s.mmag != static_cast<int>(min_linear) || levels);
     mip_levels(c, s.lbp, s.lbw);
     s.wms = static_cast<int>(c.clamp) & 3;
     s.wmt = static_cast<int>(c.clamp >> 2) & 3;

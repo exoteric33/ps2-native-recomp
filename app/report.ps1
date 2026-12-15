@@ -204,6 +204,7 @@ function New-ProblemReport([string]$gameDir, [string]$root, $system = $null) {
         $extras = @()
         if ([string]$game.widescreen) { $extras += 'widescreen' }
         if ($game.sections) { $extras += "$(@($game.sections).Count) PCSX2 patch section(s)" }
+        if ($game.PSObject.Properties['tex_pack'] -and [string]$game.tex_pack) { $extras += 'HD texture pack' }
         & $add 'Built:' ($(if ($game.built) { [string]$game.built } else { 'not finished' }) + $(if ($game.took) { ", took $($game.took) s" }))
         & $add 'Extras:' $(if ($extras.Count) { $extras -join ', ' } else { 'none' })
     } else {

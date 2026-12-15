@@ -1,0 +1,99 @@
+# Offline test of the Windows launcher's HD texture pack helpers (app\app.ps1): naming regex, replacements auto-detection,
+# switches.txt sync/preservation, app.json persistence, and HD textures chip label. Plain ASCII, CRLF.
+# Run: powershell -NoProfile -File tests\app-tex-pack.ps1   (prints "app tex-pack: 0 failed")
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+
+$appPath = Join-Path $PSScriptRoot '..\app\app.ps1'
+$app = Get-Content -LiteralPath $appPath -Raw
+$rxMatch = [regex]::Match($app, '(?ms)^\$TexPackNameRx = .*?\r?\n\s*\[Text\.RegularExpressions\.RegexOptions\]''CultureInvariant''\)')
+if (-not $rxMatch.Success) { throw 'TexPackNameRx not found in app.ps1' }
+Invoke-Expression $rxMatch.Value
+
+$helperNames = @(
+    'Test-GameName', 'Get-GameFile', 'Read-Game', 'New-GameRecord', 'Write-Game',
+    'Resolve-AppPath', 'Get-RootRelative', 'Get-SwitchFilePath', 'Resolve-SwitchLine',
+    'Read-TexturePackSwitch', 'Sync-TexturePackSwitch', 'Get-GameTexturePack', 'Set-GameTexturePack',
+    'Test-HasTextureFiles', 'Scan-TexturePack', 'Get-TexPackSummary', 'Get-ExtraKind', 'Get-ExtraLabels'
+)
+foreach ($name in $helperNames) {
+    $fn = [regex]::Match($app, '(?ms)^function ' + $name + '\b.*?^}\r?$')
+    if (-not $fn.Success) { throw "function $name not found in app.ps1" }
+    . ([scriptblock]::Create($fn.Value))
+}
+$WholeFile = '<the patch file as it is>'
+
+$Root = Join-Path ([IO.Path]::GetTempPath()) ('app-tex-pack-' + [Guid]::NewGuid().ToString('N'))
+$GamesDir = Join-Path $Root 'games'
+New-Item -ItemType Directory -Path $GamesDir | Out-Null
+
+$failed = 0
+function Check([string]$label, [bool]$ok) {
+    if (-not $ok) { $script:failed++; "FAIL: $label" }
+}
+
+try {
+    # 1. Valid and invalid PCSX2 pack file names
+    Check 'valid base dds' ($TexPackNameRx.IsMatch('b38682b8c6805173-00002500.dds'))
+    Check 'valid clut+region png' ($TexPackNameRx.IsMatch('fadd7f8038f3651-d1f464bbc4398814-r33x16-00006614.png'))
+    Check 'valid legacy region dds' ($TexPackNameRx.IsMatch('abcdef0123456789-r00100020-00001234.dds'))
+    Check 'reject dump mip suffix' (-not $TexPackNameRx.IsMatch('b38682b8c6805173-00002500-mip1.png'))
+    Check 'reject arbitrary png' (-not $TexPackNameRx.IsMatch('readme.png'))
+
+    # 2. Scan-TexturePack on parent serial folder auto-selects replacements\ (ignoring dumps\)
+    $packRoot = Join-Path $Root 'packs\SCUS-97142'
+    $repDir = Join-Path $packRoot 'replacements\UI'
+    $dumpDir = Join-Path $packRoot 'dumps'
+    New-Item -ItemType Directory -Force -Path $repDir, $dumpDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $repDir 'b38682b8c6805173-00002500.dds'), @(0, 1, 2, 3))
+    [IO.File]::WriteAllBytes((Join-Path $repDir 'bad_name.png'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $dumpDir 'fadd7f8038f3651-00002500.png'), @(0, 1))
+    $scan = Scan-TexturePack $packRoot
+    Check 'parent auto-detects replacements' ($scan.Ok -and $scan.AutoSub -and ($scan.Path -ieq (Join-Path $packRoot 'replacements')))
+    Check 'counts valid and skipped inside replacements' ($scan.Count -eq 1 -and $scan.Skipped -eq 1)
+
+    # 3. Archive-only and wrong-name folders fail with helpful messages
+    $zipDir = Join-Path $Root 'packs\zipped'
+    New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $zipDir 'pack.zip'), @(80, 75))
+    $zScan = Scan-TexturePack $zipDir
+    Check 'archive-only folder explains to extract' (-not $zScan.Ok -and $zScan.Error -match 'Extract')
+
+    $badDir = Join-Path $Root 'packs\renamed'
+    New-Item -ItemType Directory -Force -Path $badDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $badDir 'hero.png'), @(0))
+    $bScan = Scan-TexturePack $badDir
+    Check 'non-PCSX2 images explain naming' (-not $bScan.Ok -and $bScan.Error -match 'PCSX2')
+
+    # 4. Persistence in app.json and switches.txt (preserving comments and unrelated switches)
+    $gName = 'Primal'
+    Write-Game @{ name = $gName; source = 'H:\Games\Primal.iso'; built = '2026-12-15T12:00:00'; iso = 'disc.iso' }
+    $swFile = Get-GameFile $gName 'switches.txt'
+    [IO.File]::WriteAllText($swFile, "# user comment`r`nPS2_SCALE=3`r`nPS2_TEX_PACK=old\\path`r`n", (New-Object Text.UTF8Encoding($false)))
+    $targetPack = Join-Path $packRoot 'replacements'
+    Set-GameTexturePack $gName $targetPack
+    $swLines = @([IO.File]::ReadAllLines($swFile, [Text.Encoding]::UTF8))
+    Check 'keeps user comment' ($swLines -contains '# user comment')
+    Check 'keeps unrelated switch' ($swLines -contains 'PS2_SCALE=3')
+    Check 'replaces PS2_TEX_PACK cleanly' (@($swLines | Where-Object { $_ -like 'PS2_TEX_PACK=*' }).Count -eq 1 -and (Read-TexturePackSwitch $gName) -eq $targetPack)
+    Check 'Get-GameTexturePack resolves saved pack' ((Get-GameTexturePack $gName) -eq $targetPack)
+    Check 'Get-ExtraLabels adds HD textures chip' ((Get-ExtraLabels (Read-Game $gName)) -contains 'HD textures')
+
+    # 5. Clearing removes PS2_TEX_PACK without deleting other switches; clearing empty switches.txt deletes file
+    Set-GameTexturePack $gName ''
+    Check 'clear keeps unrelated switches' ((Get-Content -LiteralPath $swFile -Raw) -match 'PS2_SCALE=3' -and (Read-TexturePackSwitch $gName) -eq '')
+    [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=foo\r\n", (New-Object Text.UTF8Encoding($false)))
+    Sync-TexturePackSwitch $gName ''
+    Check 'empty switches.txt removed on clear' (-not (Test-Path -LiteralPath $swFile))
+
+    # 6. Quoted switch forms (set "...", PS2_TEX_PACK="...", trailing empty reset)
+    [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=`"C:\my pack\replacements`"`r`n", (New-Object Text.UTF8Encoding($false)))
+    Check 'reads quoted PS2_TEX_PACK value' ((Read-TexturePackSwitch $gName) -eq 'C:\my pack\replacements')
+    [IO.File]::WriteAllText($swFile, "set `"PS2_TEX_PACK=D:\other pack`"`r`nPS2_TEX_PACK=`r`n", (New-Object Text.UTF8Encoding($false)))
+    Check 'empty trailing PS2_TEX_PACK clears earlier switch' ((Read-TexturePackSwitch $gName) -eq '')
+} finally {
+    Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+"app tex-pack: $failed failed"
+exit $(if ($failed) { 1 } else { 0 })

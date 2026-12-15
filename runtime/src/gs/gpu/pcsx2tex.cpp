@@ -435,7 +435,12 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec) || ec) return false;
     const std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root, ec);
-    if (ec || canonical_root.empty()) return false;
+    if (ec || canonical_root.empty()) {
+        std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", directory.c_str(),
+                     ec ? ec.message().c_str() : "empty canonical path");
+        if (reported_error) *reported_error = true;
+        return false;
+    }
 
     std::size_t visited = 0;
     std::size_t path_bytes = 0;
@@ -464,11 +469,24 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
         const std::string suffix = file.size() > 4 ? to_lower_ascii(file.substr(file.size() - 4)) : std::string();
         const bool is_tex_ext = (suffix == ".dds" || suffix == ".png");
         std::error_code entry_ec;
-        if (it->is_symlink(entry_ec) || entry_ec) {
-            if (is_tex_ext) note_skip(it->path(), "symlink");
+        const bool sym = it->is_symlink(entry_ec);
+        if (entry_ec) {
+            note_skip(it->path(), "unreadable entry");
             continue;
         }
-        if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+        if (sym) {
+            note_skip(it->path(), "symlink");
+            continue;
+        }
+        const bool reg = it->is_regular_file(entry_ec);
+        if (entry_ec) {
+            if (is_tex_ext) note_skip(it->path(), "unreadable entry");
+            continue;
+        }
+        if (!reg) {
+            if (is_tex_ext) note_skip(it->path(), "not a regular file");
+            continue;
+        }
         if (!is_tex_ext) continue;
         Name name;
         bool palette = false;
@@ -478,7 +496,11 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
         }
 
         const std::filesystem::path canonical_entry = std::filesystem::weakly_canonical(it->path(), entry_ec);
-        if (entry_ec || !is_under_root(canonical_root, canonical_entry)) {
+        if (entry_ec) {
+            note_skip(it->path(), "cannot resolve path");
+            continue;
+        }
+        if (!is_under_root(canonical_root, canonical_entry)) {
             note_skip(it->path(), "outside pack root");
             continue;
         }
@@ -487,7 +509,16 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
         const auto existing = files_.find(name);
         if (existing != files_.end()) {
             const std::string prev_ext = existing->second.size() >= 4 ? to_lower_ascii(existing->second.substr(existing->second.size() - 4)) : std::string();
-            if (prev_ext == ".dds" && suffix == ".png") continue;  // prefer .dds when both exist
+            if (prev_ext == ".dds" && suffix == ".png") {
+                note_skip(it->path(), "shadowed by .dds");
+                continue;
+            }
+            const char *dup_reason = (prev_ext == ".png" && suffix == ".dds") ? "shadowed by .dds" : "duplicate name";
+            if (prev_ext == suffix && !(utf8_path < existing->second)) {
+                note_skip(it->path(), dup_reason);
+                continue;
+            }
+            note_skip(os::path(existing->second), dup_reason);
             path_bytes -= existing->second.size();
             if (path_bytes + utf8_path.size() > kMaxPackPathBytes) {
                 std::fprintf(stderr, "[gpu] texture pack path storage exceeded %zu bytes\n", kMaxPackPathBytes);
@@ -519,6 +550,8 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
     }
     if (skipped_out) *skipped_out = skipped;
     if (ec) {
+        std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", directory.c_str(), ec.message().c_str());
+        if (reported_error) *reported_error = true;
         files_.clear();  // a walk that stopped halfway leaves no half pack
         return false;
     }

@@ -118,7 +118,7 @@ int usage() {
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
-                 "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
+                 "              [--tex-pack dir] [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
 }
 
@@ -832,6 +832,19 @@ int main(int argc, char **argv) {
 #else
     ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());  // as in the block above, a runner without a window
 #endif
+    for (int i = from_disc ? 1 : 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--tex-pack") {
+            if (i + 1 >= argc) return usage();
+            ps2::os::set_env("PS2_TEX_PACK", argv[++i]);
+        } else if ((a == "--arg" || a == "--frames" || a == "--misses" || a == "--language" || a == "--patches" ||
+                    a == "--disc" || a == "--game-dir" || a == "--memcard" || a == "--frames-dir" || a == "--frame-every" ||
+                    a == "--frame-at" || a == "--press" || a == "--axis" || a == "--save-state" || a == "--load-state" ||
+                    a == "--record" || a == "--replay" || a == "--rtc" || a == "--quick-dir") &&
+                   i + 1 < argc) {
+            ++i;
+        }
+    }
     log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
     // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
     // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
@@ -873,6 +886,7 @@ int main(int argc, char **argv) {
         else if (a == "--patches" && i + 1 < argc) {
             if (!ps2::load_patches(argv[++i])) return usage();
         }
+        else if (a == "--tex-pack" && i + 1 < argc) ++i;
         else if (a == "--trace-io") ps2::g_options.trace_io = true;
         else if (a == "--trace-threads") ps2::g_options.trace_threads = true;
         else if (a == "--disc" && i + 1 < argc) ps2::g_options.disc_path = argv[++i];

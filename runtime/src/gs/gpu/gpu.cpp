@@ -2082,7 +2082,7 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
 }
 
 static bool g_pack_debug = false;
-static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0;
+static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0, g_pack_png_high_alpha = 0;
 
 void init_tex_overrides() {
     g_tex_index.clear();
@@ -2109,6 +2109,7 @@ void init_tex_overrides() {
     g_pack_lookups = 0;
     g_pack_hits = 0;
     g_pack_misses = 0;
+    g_pack_png_high_alpha = 0;
 
     const std::string dbg_opt = os::env("PS2_PACK_DEBUG");
     g_pack_debug = !dbg_opt.empty() && dbg_opt != "0";
@@ -2123,14 +2124,16 @@ void init_tex_overrides() {
             g_state_vram_1x.assign(kMemorySize, 0);
             g_dump_clut.assign(kClutSlots, {});
             if (skipped > 0)
-                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped) from %s\n", g_tex_pack.size(), skipped, pack_opt.c_str());
+                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped%s) from %s\n", g_tex_pack.size(), skipped,
+                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pack_opt.c_str());
             else
                 std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_opt.c_str());
             if (hw::enabled())
                 std::fprintf(stderr, "[gpu] texture pack: inactive on the PS2_GPU_HW=1 card path (unset PS2_GPU_HW to use pack replacements)\n");
         } else if (!reported_error) {
             if (skipped > 0)
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped)\n", pack_opt.c_str(), skipped);
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pack_opt.c_str(), skipped,
+                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details");
             else
                 std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_opt.c_str());
         }
@@ -2933,15 +2936,16 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         return 0xFFFFFFFFu;
     }
     if (is_png) {
-        static bool warned_png_alpha = false;
-        if (!warned_png_alpha) {
-            for (std::uint32_t word : words) {
-                if ((word >> 24) > 0x80u) {
-                    warned_png_alpha = true;
-                    std::fprintf(stderr, "[gpu] texture pack: PNG replacement %s has alpha > 0x80 (pack PNGs use PCSX2's verbatim GS 0..128 alpha scale, unlike PS2_TEX_OVERRIDES)\n",
+        for (std::uint32_t word : words) {
+            if ((word >> 24) > 0x80u) {
+                ++g_pack_png_high_alpha;
+                if (g_pack_png_high_alpha == 1u) {
+                    std::fprintf(stderr,
+                                 "[gpu] texture pack: PNG replacement %s has alpha > 0x80 and is applied verbatim "
+                                 "(pack PNGs use PCSX2's GS 0..128 alpha scale, unlike PS2_TEX_OVERRIDES; further files counted at shutdown)\n",
                                  file->c_str());
-                    break;
                 }
+                break;
             }
         }
     }
@@ -6640,9 +6644,11 @@ void stats() {
                  static_cast<unsigned long long>(g_mip_setups), static_cast<unsigned long long>(g_mip_shapes), static_cast<unsigned long long>(g_filter_setups),
                  static_cast<unsigned long long>(g_filter_shapes));
     if (!g_tex_pack.empty()) {
-        std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB)\n",
+        std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB)",
                      g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
                      static_cast<unsigned>(g_override_used >> 8), static_cast<unsigned>(kDecodedOverrideWords >> 8));
+        if (g_pack_png_high_alpha > 0u) std::fprintf(stderr, ", %u high-alpha PNGs", g_pack_png_high_alpha);
+        std::fprintf(stderr, "\n");
     }
 }
 

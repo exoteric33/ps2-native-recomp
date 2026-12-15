@@ -295,7 +295,7 @@ void spr_to_ram(Channel &c, std::uint32_t qwc) {
         std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 16)), 16);
         if (g_watch_on) [[unlikely]] {
             char via[48];
-            std::snprintf(via, sizeof via, "dma:spr_to_ram from 0x%08X", kScratchpadBase + ((c.sadr + i * 16) & (kScratchpadSize - 1)));
+            std::snprintf(via, sizeof via, "dma:spr_to_ram from 0x%08X", kScratchpadBase + ((c.sadr + i * 16) & (kScratchpadSize - 16)));
             watch_span(at, 16, via);
         }
     }
@@ -561,6 +561,7 @@ void run_chain(int ch) {
     finish(ch);
 }
 
+// Scans up to `words` (<=16) starting at `addr`; source(a)+(a&12u) intentionally wraps modulo RAM/SPR/VU windows so reads never go out of bounds.
 bool words_mask_path3(std::uint32_t addr, std::uint32_t words) {
     for (std::uint32_t i = 0; i < words; ++i) {
         const std::uint32_t a = addr + i * 4u;

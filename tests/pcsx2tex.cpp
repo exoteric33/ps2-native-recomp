@@ -641,6 +641,11 @@ int main()
         std::filesystem::remove_all(dir);
         std::filesystem::remove(outside);
         std::filesystem::create_directories(dir / "sub");
+        std::filesystem::create_directories(dir / "dup_a");
+        std::filesystem::create_directories(dir / "dup_b");
+        const std::filesystem::path outside_dir = tmp / "ps2pcstest_outside_dir";
+        std::filesystem::remove_all(outside_dir);
+        std::filesystem::create_directories(outside_dir);
         std::vector<std::uint8_t> stub(129, 0);
         std::memcpy(stub.data(), "DDS ", 4);
         const auto write_file = [&stub](const std::filesystem::path &path) {
@@ -648,26 +653,34 @@ int main()
             out.write(reinterpret_cast<const char *>(stub.data()), static_cast<std::streamsize>(stub.size()));
         };
         write_file(outside);
+        write_file(outside_dir / "2222333344445555-00002500.dds");
         write_file(dir / "0123456789abcdef-12341678.dds");
-        write_file(dir / "0123456789abcdef-12341678.png");   // .dds wins over .png
+        write_file(dir / "0123456789abcdef-12341678.png");   // shadowed by .dds
         write_file(dir / "fadd7f8038f3651-8080a202.png");    // unpadded .png supported
         write_file(dir / "nothex-12345678.dds");             // ignored
         write_file(dir / "0123456789abcdef-123456789.dds");  // nine digits, ignored
         write_file(dir / "sub" / "0123456789abcdef-fedcba9876543210-00005dd3.dds");  // bit 14 cleared to 00001dd3
-        std::error_code sym_ec;
+        write_file(dir / "dup_a" / "3333444455556666-00002500.dds");  // deterministic lexicographical winner
+        write_file(dir / "dup_b" / "3333444455556666-00002500.dds");  // losing duplicate
+        std::error_code sym_ec, sym_dir_ec;
         std::filesystem::create_symlink(outside, dir / "1111222233334444-00002500.dds", sym_ec);
+        std::filesystem::create_directory_symlink(outside_dir, dir / "sub_link", sym_dir_ec);
 
         pcsx2tex::Pack pack;
         std::size_t skipped = 99u;
-        check(pack.load(dir.string(), nullptr, &skipped, false) && pack.size() == 3 &&
-                  skipped == (sym_ec ? 2u : 3u),
-              "the pack directory is walked (symlinks rejected, skipped files counted)");
+        const std::size_t expected_skipped = 4u + (sym_ec ? 0u : 1u) + (sym_dir_ec ? 0u : 1u);
+        check(pack.load(dir.string(), nullptr, &skipped, false) && pack.size() == 4 &&
+                  skipped == expected_skipped,
+              "the pack directory is walked (symlinks, duplicates, and skipped files counted)");
         const std::string *found = pack.find({0x0123456789ABCDEFULL, 0, 0x12341678u});
         check(found && found->find("12341678.dds") != std::string::npos, "the pack finds .dds over .png");
+        const std::string *dup_win = pack.find({0x3333444455556666ULL, 0, 0x00002500u});
+        check(dup_win && dup_win->find("dup_a") != std::string::npos, "duplicate pack names pick lexicographically first path");
         check(pack.find({0x0fadd7f8038f3651ULL, 0, 0x8080a202u}) != nullptr, "the pack finds unpadded .png");
         check(pack.find({0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL, 0x00001dd3u}) != nullptr,
               "the pack clears legacy bit 14 when indexing");
         if (!sym_ec) check(pack.find({0x1111222233334444ULL, 0, 0x00002500u}) == nullptr, "symlink outside root ignored");
+        if (!sym_dir_ec) check(pack.find({0x2222333344445555ULL, 0, 0x00002500u}) == nullptr, "symlinked subdirectory ignored");
         bool reported = true;
         check(!pack.load("/no/such/folder", &reported) && pack.empty() && !reported,
               "a failed load leaves the pack empty without duplicate error flag");
@@ -679,6 +692,7 @@ int main()
               "empty pack dir returns false without reported_error");
         std::filesystem::remove_all(empty_dir);
         std::filesystem::remove_all(dir);
+        std::filesystem::remove_all(outside_dir);
         std::filesystem::remove(outside);
     }
 

@@ -596,8 +596,119 @@ int main(int argc, char **argv) {
         put(fmand_pc + 8u, nop, unop | end);
         std::string name;
         const std::string text = generate(p, name);
-        if (early_read && !text.empty()) { std::fprintf(stderr, "VU1 JR with early target flag read was compiled\n"); return 1; }
-        if (!early_read && text.empty()) { std::fprintf(stderr, "VU1 JR with late target flag read was unnecessarily rejected\n"); return 1; }
+        if (text.empty()) { std::fprintf(stderr, "VU1 JR program was unexpectedly rejected (early_read=%d)\n", early_read ? 1 : 0); return 1; }
+        const bool uses_pipe = text.find("vu::interpret_pipe(") != std::string::npos;
+        if (early_read && !uses_pipe) { std::fprintf(stderr, "VU1 JR with early target flag read did not use vu::interpret_pipe\n"); return 1; }
+        if (!early_read && uses_pipe) { std::fprintf(stderr, "VU1 JR with late target flag read unnecessarily used vu::interpret_pipe\n"); return 1; }
+    }
+
+    // End-to-end runtime tests for vu::interpret_pipe across VU1 JR hops: early MAC read, early STATUS read,
+    // and a pending VF register stall crossing the jump into a target that reads MAC in the stalling cycle.
+    {
+        std::ofstream ph(out / "pipe_hop_test.cpp");
+        ph << "#include <atomic>\n#include <cstdio>\n#include <cstring>\n#include <string>\n#include <vector>\n"
+           << "#include \"cases.h\"\n#include \"hw.hpp\"\n#include \"gs/gif.hpp\"\n#include \"gs/queue.hpp\"\n"
+           << "#include \"ps2/system.hpp\"\n#include \"ps2/vu_live.hpp\"\n#include \"ps2/vu_ops.hpp\"\n#include \"vu_micro.hpp\"\n"
+           << "namespace ps2 { alignas(64) std::uint8_t g_vu0_code[4096], g_vu0_mem[4096], g_vu1_code[16384], g_vu1_mem[16384];\n"
+           << "Cpu g_cpu; Options g_options; std::uint64_t frame_count() { return 0; } bool halted() { return false; }\n"
+           << "namespace gif { void transfer(int, const std::uint8_t *, std::uint32_t) {} void end_runaway_kick(std::uint32_t) {} }\n"
+           << "namespace gs::queue { Ring &vu() { static Ring ring; return ring; } Role &role() { static Role r = Role::Emulation; return r; } bool vu_active() { return false; } void Ring::post(Type, std::uint32_t, std::uint32_t, const void *, std::uint32_t) {} }\n"
+           << "namespace vif { std::uint32_t itop(int) { return 0; } void describe_vu1() {} bool lost_stream(int) { return false; } }\n"
+           << "namespace vu::live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n"
+           << "using namespace ps2; using namespace ps2::vuops;\n";
+        const auto subf = [](unsigned fd, unsigned fs, unsigned ft) { return (15u << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2Cu; };
+        const auto fmand = [](unsigned it, unsigned is) { return (0x1Au << 25) | (it << 16) | (is << 11); };
+        const auto fsand = [](unsigned it, unsigned imm) { return (0x16u << 25) | (it << 16) | (imm & 0x7FFu); };
+        const auto make_prog = [&](std::uint64_t key, auto &&fill) {
+            Program p{key, 0, std::vector<std::uint8_t>(16384)};
+            const auto put = [&](unsigned pc, std::uint32_t lo, std::uint32_t hi = unop) {
+                std::memcpy(p.code.data() + pc, &lo, 4);
+                std::memcpy(p.code.data() + pc + 4, &hi, 4);
+            };
+            for (unsigned pc = 0; pc < 128; pc += 8) put(pc, nop);
+            fill(put);
+            return p;
+        };
+        struct PipeCase { const char *name; Program prog; std::uint16_t want_vi5; std::uint16_t want_vi6; };
+        std::vector<PipeCase> pcases;
+        // 1. Early MAC read after JR: ADD (positive, MAC=0) in JR pair, SUB (negative, MAC=0xF0) in delay slot.
+        // Target reads FMAND at cycle +3 (must see ADD's 0x0000) and cycle +4 (must see SUB's 0x00F0).
+        pcases.push_back({"jr_early_mac", make_prog(920u, [&](auto &&put) {
+            put(0, (0x08u << 25) | (10u << 16) | 6u);
+            put(16, (0x24u << 25) | (10u << 11), addf(3, 1, 2));
+            put(24, nop, subf(4, 0, 1));
+            put(64, fmand(5, 7));
+            put(72, fmand(6, 8));
+            put(80, nop, unop | end);
+        }), 0x0000u, 0x00F0u});
+        // 2. Early STATUS read after JR: ADD (vf1 + vf2 == 0, STATUS Z=1) in JR pair, SUB (negative, STATUS S=1) in delay slot.
+        // Target reads FSAND at cycle +3 (must see Z=1, S=0 -> 0x0001) and cycle +4 (must see Z=0, S=1 -> 0x0002).
+        pcases.push_back({"jr_early_status", make_prog(921u, [&](auto &&put) {
+            put(0, (0x08u << 25) | (10u << 16) | 6u);
+            put(16, (0x24u << 25) | (10u << 11), addf(3, 1, 5));
+            put(24, nop, subf(4, 0, 1));
+            put(64, fsand(5, 0x03u));
+            put(72, fsand(6, 0x03u));
+            put(80, nop, unop | end);
+        }), 0x0001u, 0x0002u});
+        // 3. Pending VF register stall crossing JR: SUB writes vf3 at cycle 2 (ready at cycle 6, MAC=0xF0 ready at cycle 6),
+        // JR at cycle 3, NOP delay slot at cycle 4. Target PC 0x30 reads vf3 in upper ADD (stalling from cycle 5 to cycle 6)
+        // and reads FMAND in the same cycle, which must observe SUB's MAC=0x00F0 (without vf_ready preservation it would see 0x0000).
+        pcases.push_back({"jr_pending_stall", make_prog(922u, [&](auto &&put) {
+            put(0, (0x08u << 25) | (10u << 16) | 6u);
+            put(8, nop, subf(3, 0, 1));
+            put(16, (0x24u << 25) | (10u << 11));
+            put(24, nop);
+            put(48, fmand(5, 7), addf(4, 3, 2));
+            put(56, fsand(6, 0x03u), unop | end);
+        }), 0x00F0u, 0x0002u});
+        std::vector<std::string> fnames;
+        for (const auto &c : pcases) {
+            std::string name;
+            const std::string text = generate(c.prog, name);
+            if (text.empty() || text.find("vu::interpret_pipe(") == std::string::npos) {
+                std::fprintf(stderr, "pipe_hop case %s did not generate vu::interpret_pipe\n", c.name);
+                return 1;
+            }
+            ph << text;
+            fnames.push_back(name);
+        }
+        ph << "int main() {\n"
+           << "    struct C { const char *name; void (*fn)(Vu0Regs &, std::uint8_t *); std::uint16_t w5, w6; std::uint32_t code[32]; };\n"
+           << "    const C cases[] = {\n";
+        for (std::size_t i = 0; i < pcases.size(); ++i) {
+            ph << "        {\"" << pcases[i].name << "\", " << fnames[i] << ", " << pcases[i].want_vi5 << "u, " << pcases[i].want_vi6 << "u, {";
+            for (unsigned w = 0; w < 32; ++w) {
+                std::uint32_t v = 0;
+                std::memcpy(&v, pcases[i].prog.code.data() + w * 4, 4);
+                ph << (w ? "," : "") << v << "u";
+            }
+            ph << "}},\n";
+        }
+        ph << "    };\n"
+           << "    const auto init = [](Vu0Regs &r) {\n"
+           << "        r = Vu0Regs{}; r.vf[0].w[3] = 0x3F800000u;\n"
+           << "        for (int i = 0; i < 4; ++i) { r.vf[1].w[i] = 0x40000000u; r.vf[2].w[i] = 0x40000000u; r.vf[5].w[i] = 0xC0000000u; }\n"
+           << "        r.vi[7] = 0xFFFFu; r.vi[8] = 0xFFFFu;\n"
+           << "    };\n"
+           << "    for (const auto &c : cases) {\n"
+           << "        std::memset(g_vu1_code, 0, sizeof g_vu1_code);\n"
+           << "        std::memcpy(g_vu1_code, c.code, sizeof c.code);\n"
+           << "        vu::code_changed(1);\n"
+           << "        std::memset(g_vu1_mem, 0, sizeof g_vu1_mem);\n"
+           << "        init(vu::regs(1)); vu::run(1, 0);\n"
+           << "        const Vu0Regs ref_r = vu::regs(1); std::uint8_t ref_m[4096]; std::memcpy(ref_m, g_vu1_mem, 4096);\n"
+           << "        std::memset(g_vu1_mem, 0, sizeof g_vu1_mem);\n"
+           << "        init(vu::regs(1)); c.fn(vu::regs(1), g_vu1_mem);\n"
+           << "        const Vu0Regs got_r = vu::regs(1); std::uint8_t got_m[4096]; std::memcpy(got_m, g_vu1_mem, 4096);\n"
+           << "        if (tc::describe(got_r, got_m) != tc::describe(ref_r, ref_m) || got_r.vi[5] != c.w5 || got_r.vi[6] != c.w6) {\n"
+           << "            std::fprintf(stderr, \"FAIL pipe_hop %s: got vi5=%04X vi6=%04X ref vi5=%04X vi6=%04X want %04X/%04X\\n\", c.name, got_r.vi[5], got_r.vi[6], ref_r.vi[5], ref_r.vi[6], c.w5, c.w6);\n"
+           << "            return 1;\n"
+           << "        }\n"
+           << "        std::printf(\"ok   pipe_hop %s: vi5=%04X vi6=%04X\\n\", c.name, got_r.vi[5], got_r.vi[6]);\n"
+           << "    }\n"
+           << "    return 0;\n"
+           << "}\n";
     }
 
     // The pipeline stall cases: compiled here, run by the interpreter harness, the native main and node.
@@ -1048,11 +1159,17 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         jobs = [pool.submit(compile_, CXX, '-std=c++20', '-O2' if os.environ.get('VU_BENCH') else '-O1', '-w', *flags, '-Iruntime/include', f'-I{tmp}', str(tmp / 'native.cpp'), '-o', str(tmp / name))
                 for name, flags in variants.items()]
-        for job in jobs:
+        pipe_hop_job = pool.submit(compile_, *base, '-O1', '-w', '-Iruntime/src', str(tmp / 'pipe_hop_test.cpp'), 'runtime/src/vu_micro.cpp', 'runtime/src/vu_jit_web.cpp', '-o', str(tmp / 'pipe_hop_test'))
+        for job in jobs + [pipe_hop_job]:
             try:
                 job.result()
             except subprocess.CalledProcessError as e:
                 sys.exit(e.stderr or str(e))
+    ph_done = subprocess.run([str(tmp / 'pipe_hop_test')], cwd=ROOT, capture_output=True, text=True)
+    sys.stdout.write(ph_done.stdout)
+    sys.stderr.write(ph_done.stderr)
+    if ph_done.returncode:
+        sys.exit('pipe_hop_test failed')
     for name in variants:
         done = subprocess.run([str(tmp / name)], cwd=ROOT, capture_output=True, text=True)
         sys.stdout.write(done.stdout)

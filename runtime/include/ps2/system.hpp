@@ -58,6 +58,11 @@ struct Options {
     std::vector<Press> presses;
     std::vector<AxisPress> axis_presses;
     std::vector<Patch> patches;
+    // --widescreen-patches <file>: the words a game's widescreen patch changes (same lines as --patches). While widescreen is on they
+    // hold the patch's values, while it is off the values they had at boot (taken just before the first patches are written). Both are
+    // written whenever patches are (every frame, after a state load), whatever the line's place, so a state saved in either mode loads
+    // right in either mode. set_widescreen() switches the picture's 16:9 stretch and these words together, at a frame boundary.
+    std::vector<Patch> wide_patches;
     std::function<void()> on_vblank;
     // Called about every 20 ms by the game's own thread while it waits for something long (a live translation, ee_live.cpp). Set by a window run
     // that has the game on the window thread (--frames-dir, PS2_ONE_THREAD): that thread must go on taking window messages, or Windows marks the
@@ -178,6 +183,11 @@ bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uin
 bool parse_press(const std::string &spec, Press &press);
 bool parse_axis(const std::string &spec, AxisPress &press);
 bool load_patches(const std::string &path);
+bool load_widescreen_patches(const std::string &path);
+// Widescreen on or off, from any thread: the emulation thread makes the switch at its next frame boundary (Options::wide_patches).
+// widescreen_wanted() is the latest choice, which may not have reached the picture yet.
+void set_widescreen(bool on);
+bool widescreen_wanted();
 double gpu_busy_ms();
 void browser_yield();
 std::uint64_t frames_run();

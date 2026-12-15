@@ -168,6 +168,8 @@ const char *sharp_2d_word(int sharp) {
 
 std::string with_sharp_2d(const std::string &file_text, int sharp) { return with_line(file_text, "sharp2d", std::string("sharp_2d = ") + sharp_2d_word(sharp)); }
 
+std::string with_widescreen(const std::string &file_text, bool on) { return with_line(file_text, "widescreen", std::string("widescreen = ") + (on ? "on" : "off")); }
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -292,6 +294,13 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else config.sharp_2d = found;
             continue;
         }
+        if (name == "widescreen") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "1" || v == "169") config.widescreen = 1;
+            else if (v == "off" || v == "0" || v == "43") config.widescreen = 0;
+            else bad("widescreen is on or off, ignored");
+            continue;
+        }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
             else bad("pace is 30, 20, 15, 60 or off (30 copy for a game with one shown buffer), ignored");
@@ -398,7 +407,10 @@ std::string default_file_text() {
         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
         "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line. When the log's last [pace] line says the game\n"
         "# copies its pictures into one buffer, write 'copy' after the number (pace = 30 copy).\n"
-        "# pace = 30\n";
+        "# pace = 30\n"
+        "\n# Widescreen: on shows a 16:9 picture (with the game's widescreen patch, when it has one), off the console's 4:3. The quick\n"
+        "# menu (F1) switches it while the game runs and writes it here. Without this line the game's own setting is used.\n"
+        "# widescreen = on\n";
     return t;
 }
 

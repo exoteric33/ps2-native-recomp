@@ -281,17 +281,50 @@ void time_frames() {
 bool g_other_program = false;
 void program_after_load();
 
+void write_patch_word(std::uint32_t address, std::uint8_t bytes, std::uint64_t value) {
+    switch (bytes) {
+    case 1: st8(address, static_cast<std::uint8_t>(value)); break;
+    case 2: st16(address, static_cast<std::uint16_t>(value)); break;
+    case 4: st32(address, static_cast<std::uint32_t>(value)); break;
+    default: st64(address, value); break;
+    }
+}
+
+std::uint64_t read_patch_word(std::uint32_t address, std::uint8_t bytes) {
+    switch (bytes) {
+    case 1: return ld8(address);
+    case 2: return ld16(address);
+    case 4: return ld32(address);
+    default: return ld64(address);
+    }
+}
+
+// The widescreen switch (Options::wide_patches). The window thread only sets the request; the emulation thread takes it in
+// apply_patches, so the picture's stretch and the game's words change between the same two frames.
+std::atomic<int> g_wide_request{-1};             // -1 nothing asked, 0 off, 1 on
+std::vector<std::uint64_t> g_wide_original;      // per line of wide_patches: the word at boot, before any patch
+
 void apply_patches(bool boot) {
+    const int wide = g_wide_request.exchange(-1);
+    if (wide >= 0 && (wide != 0) != g_options.widescreen) {
+        g_options.widescreen = wide != 0;
+        std::fprintf(stderr, "[wide] frame %llu: widescreen %s\n", static_cast<unsigned long long>(g_frames), wide ? "on" : "off");
+    }
     if (g_other_program) return;   // the patches are for the boot program's memory
+    if (boot && g_wide_original.size() != g_options.wide_patches.size()) {
+        g_wide_original.clear();
+        for (const Patch &p : g_options.wide_patches) g_wide_original.push_back(read_patch_word(p.address, p.bytes));
+    }
     for (const Patch &p : g_options.patches) {
         if (boot ? p.place == 1 : p.place == 0) continue;
-        switch (p.bytes) {
-        case 1: st8(p.address, static_cast<std::uint8_t>(p.value)); break;
-        case 2: st16(p.address, static_cast<std::uint16_t>(p.value)); break;
-        case 4: st32(p.address, static_cast<std::uint32_t>(p.value)); break;
-        default: st64(p.address, p.value); break;
-        }
+        write_patch_word(p.address, p.bytes, p.value);
     }
+    // after the plain patches, so a widescreen word wins over a plain patch of the same word (an old patches.txt with the 16:9 line)
+    if (g_wide_original.size() == g_options.wide_patches.size())
+        for (std::size_t i = 0; i < g_options.wide_patches.size(); ++i) {
+            const Patch &p = g_options.wide_patches[i];
+            write_patch_word(p.address, p.bytes, g_options.widescreen ? p.value : g_wide_original[i]);
+        }
 }
 
 // PS2_TRACK=address,length (hex, bytes of main memory): at every frame print the words of that range that changed since the
@@ -1474,6 +1507,25 @@ bool load_patches(const std::string &path) {
         g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
     std::fclose(f);
     return true;
+}
+
+bool load_widescreen_patches(const std::string &path) {
+    std::FILE *f = os::open(path, "r");
+    if (!f) return false;
+    unsigned place = 0, bytes = 0;
+    unsigned long address = 0;
+    unsigned long long value = 0;
+    while (std::fscanf(f, "%u %lx %u %llx", &place, &address, &bytes, &value) == 4)
+        g_options.wide_patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+    std::fclose(f);
+    return true;
+}
+
+void set_widescreen(bool on) { g_wide_request.store(on ? 1 : 0); }
+
+bool widescreen_wanted() {
+    const int asked = g_wide_request.load();
+    return asked >= 0 ? asked != 0 : g_options.widescreen;
 }
 
 bool parse_axis(const std::string &spec, AxisPress &press) {

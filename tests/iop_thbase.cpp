@@ -116,6 +116,11 @@ int main() {
     const std::uint32_t spin = g_base + 0x1C0;
     const int A = kernel::create_thread(spin, 0x1000, 20, 0, 0, 0);
     const int B = kernel::create_thread(spin, 0x1000, 30, 0, 0, 0);
+    // Real PS2 IOP THREADMAN fills every new thread stack with 0xFF (issue #256).
+    if (const kernel::Thread *tb = kernel::thread(B)) {
+        check_eq(iop::ram32(tb->stack), 0xFFFFFFFFu, "new thread stack bottom filled with 0xFF");
+        check_eq(iop::ram32(tb->stack + tb->stack_size - 4u), 0xFFFFFFFFu, "new thread stack top filled with 0xFF");
+    }
     kernel::start_thread(A, 0);
     run();
     check_eq(status(A), kernel::kRun, "thread A runs");

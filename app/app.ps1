@@ -414,6 +414,8 @@ function Resolve-GameTexturePackPath([string]$name, [string]$raw) {
 
 function Get-GameTexturePack([string]$name) {
     $st = Read-TexturePackSwitchState $name
+    # switches.txt is what the game reads; an unreadable one is surfaced by Resolve-LaunchTexturePack, never replaced by app.json
+    if ($st.State -eq 'error') { return '' }
     if ($st.State -eq 'disabled') { return '' }
     if ($st.State -eq 'path') { return Resolve-GameTexturePackPath $name $st.Value }
     $game = Read-Game $name
@@ -423,11 +425,17 @@ function Get-GameTexturePack([string]$name) {
 
 function Set-GameTexturePack([string]$name, [string]$folder) {
     $game = Read-Game $name
+    $prev = if ($game) { $game.tex_pack } else { '' }
     if ($game) {
         $game.tex_pack = if ($folder) { Get-RootRelative $folder } else { '' }
         Write-Game $game
     }
-    [void](Sync-TexturePackSwitch $name $folder)
+    if (-not (Sync-TexturePackSwitch $name $folder)) {
+        # both stores stay on the old pack: app.json is restored, and the caller shows the failure
+        if ($game) { $game.tex_pack = $prev; Write-Game $game }
+        return $false
+    }
+    $true
 }
 
 function Test-HasTextureFiles([string]$folder, [int]$MaxVisited = 262144) {
@@ -571,6 +579,9 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
 
 function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216) {
     $swState = Read-TexturePackSwitchState $name
+    if ($swState.State -eq 'error') {
+        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name' (it is in use by another program). Close that program and try again."; NeedSync = $false }
+    }
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
     if (-not $packDir) {
@@ -1910,7 +1921,10 @@ function Start-Game([string]$name) {
     $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
     try { $launchPack = Resolve-LaunchTexturePack $name } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
     $extraArgs = ' --tex-pack 0'
-    if ($launchPack.Status -eq 'missing' -or $launchPack.Status -eq 'invalid') {
+    if ($launchPack.Status -eq 'error') {
+        [void][Windows.Forms.MessageBox]::Show($launchPack.Error, $AppTitle, 'OK', 'Error')
+        return $false
+    } elseif ($launchPack.Status -eq 'missing' -or $launchPack.Status -eq 'invalid') {
         $answer = [Windows.Forms.MessageBox]::Show("$($launchPack.Error)`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
         if ($answer -ne 'Yes') { return $false }
     } elseif ($launchPack.Status -eq 'ok') {
@@ -2239,7 +2253,10 @@ $U.texChoose.Add_Click({
         $State.TexPackCurrentValid = $true
         $State.TexPackTouched = $true
         if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
-            Set-GameTexturePack $State.TexPackGame $scan.Path
+            if (-not (Set-GameTexturePack $State.TexPackGame $scan.Path)) {
+                $State.TexPack = Get-GameTexturePack $State.TexPackGame
+                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt is in use by another program.`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
+            }
         }
     } else {
         $State.TexPackCandidateScan = $scan
@@ -2254,7 +2271,10 @@ $U.texClear.Add_Click({
     $State.TexPack = ''
     $State.TexPackTouched = $true
     if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
-        Set-GameTexturePack $State.TexPackGame ''
+        if (-not (Set-GameTexturePack $State.TexPackGame '')) {
+            $State.TexPack = Get-GameTexturePack $State.TexPackGame
+            [void][Windows.Forms.MessageBox]::Show("The change could not be saved: switches.txt is in use by another program.`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
+        }
     }
     Update-TexPackScreen
 })

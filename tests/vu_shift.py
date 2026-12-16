@@ -223,8 +223,10 @@ int main(int argc, char **argv) {
 STUBS = ('#include <atomic>\n#include <vector>\n#include "ps2/vu_live.hpp"\n'
          'namespace ps2 { std::uint64_t frame_count() { return 0; } bool halted() { return false; } '
          'namespace vif { std::uint32_t itop(int) { return 0; } void describe_vu1() {} } '
-         'namespace vu::live { std::atomic<bool> g_ready{false}; bool active() { return false; } void note_call(std::uint64_t) {} '
-         'std::vector<Program> take() { return {}; } void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n')
+         'namespace vu::live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } '
+         'void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } '
+         'void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} '
+         'void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n')
 
 
 def run(*args, **kwargs):

@@ -185,46 +185,54 @@ function Get-RootRelative([string]$file) {
 }
 
 function Test-RegionToken([string]$token) {
-    if ($token.Length -lt 2 -or $token[0] -cne 'r') { return $false }
-    $body = $token.Substring(1)
-    $sep = $body.IndexOf('x')
-    if ($sep -ge 0) {
-        $wStr = $body.Substring(0, $sep)
-        $hStr = $body.Substring($sep + 1)
-        if ($wStr -notmatch '^\d{1,5}$' -or $hStr -notmatch '^\d{1,5}$') { return $false }
-        $rw = [int]$wStr
-        $rh = [int]$hStr
+    try {
+        if (-not $token -or $token.Length -lt 2 -or $token[0] -cne 'r') { return $false }
+        $body = $token.Substring(1)
+        $sep = $body.IndexOf('x', [StringComparison]::Ordinal)
+        if ($sep -ge 0) {
+            $wStr = $body.Substring(0, $sep)
+            $hStr = $body.Substring($sep + 1)
+            if ($wStr -notmatch '^[0-9]{1,5}$' -or $hStr -notmatch '^[0-9]{1,5}$') { return $false }
+            $rw = [int]::Parse($wStr, [Globalization.CultureInfo]::InvariantCulture)
+            $rh = [int]::Parse($hStr, [Globalization.CultureInfo]::InvariantCulture)
+            return (($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192)
+        }
+        if ($body -notmatch '^[0-9a-fA-F]{1,16}$') { return $false }
+        $hex16 = $body.PadLeft(16, '0')
+        $maxy = [int][Convert]::ToUInt16($hex16.Substring(0, 4), 16); if ($maxy -ge 32768) { $maxy -= 65536 }
+        $miny = [int][Convert]::ToUInt16($hex16.Substring(4, 4), 16); if ($miny -ge 32768) { $miny -= 65536 }
+        $maxx = [int][Convert]::ToUInt16($hex16.Substring(8, 4), 16); if ($maxx -ge 32768) { $maxx -= 65536 }
+        $minx = [int][Convert]::ToUInt16($hex16.Substring(12, 4), 16); if ($minx -ge 32768) { $minx -= 65536 }
+        if ($maxx -lt $minx -or $maxy -lt $miny) { return $false }
+        $rw = $maxx - $minx
+        $rh = $maxy - $miny
         return (($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192)
+    } catch {
+        return $false
     }
-    if ($body -notmatch '^[0-9a-fA-F]{1,16}$') { return $false }
-    $hex16 = $body.PadLeft(16, '0')
-    $maxy = [int][Convert]::ToInt16($hex16.Substring(0, 4), 16)
-    $miny = [int][Convert]::ToInt16($hex16.Substring(4, 4), 16)
-    $maxx = [int][Convert]::ToInt16($hex16.Substring(8, 4), 16)
-    $minx = [int][Convert]::ToInt16($hex16.Substring(12, 4), 16)
-    if ($maxx -lt $minx -or $maxy -lt $miny) { return $false }
-    $rw = $maxx - $minx
-    $rh = $maxy - $miny
-    ($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192
 }
 
 function Test-TexturePackFileName([string]$file) {
-    if (-not $file) { return $false }
-    $dot = $file.LastIndexOf('.')
-    if ($dot -le 0) { return $false }
-    $ext = $file.Substring($dot).ToLowerInvariant()
-    if ($ext -ne '.dds' -and $ext -ne '.png') { return $false }
-    $parts = $file.Substring(0, $dot).Split('-')
-    if ($parts.Length -lt 2 -or $parts.Length -gt 4) { return $false }
-    foreach ($p in $parts) { if (-not $p) { return $false } }
-    if ($parts[0] -notmatch '^[0-9a-fA-F]{1,16}$') { return $false }
-    if ($parts[$parts.Length - 1] -notmatch '^[0-9a-fA-F]{8}$') { return $false }
-    if ($parts.Length -eq 2) { return $true }
-    if ($parts.Length -eq 3) {
-        if ($parts[1][0] -ceq 'r') { return (Test-RegionToken $parts[1]) }
-        return ($parts[1] -match '^[0-9a-fA-F]{1,16}$')
+    try {
+        if (-not $file) { return $false }
+        $dot = $file.LastIndexOf('.')
+        if ($dot -le 0) { return $false }
+        $ext = $file.Substring($dot).ToLowerInvariant()
+        if ($ext -ne '.dds' -and $ext -ne '.png') { return $false }
+        $parts = $file.Substring(0, $dot).Split('-')
+        if ($parts.Length -lt 2 -or $parts.Length -gt 4) { return $false }
+        foreach ($p in $parts) { if (-not $p) { return $false } }
+        if ($parts[0] -notmatch '^[0-9a-fA-F]{1,16}$') { return $false }
+        if ($parts[$parts.Length - 1] -notmatch '^[0-9a-fA-F]{8}$') { return $false }
+        if ($parts.Length -eq 2) { return $true }
+        if ($parts.Length -eq 3) {
+            if ($parts[1][0] -ceq 'r') { return (Test-RegionToken $parts[1]) }
+            return ($parts[1] -match '^[0-9a-fA-F]{1,16}$')
+        }
+        ($parts[1] -match '^[0-9a-fA-F]{1,16}$') -and (Test-RegionToken $parts[2])
+    } catch {
+        return $false
     }
-    ($parts[1] -match '^[0-9a-fA-F]{1,16}$') -and (Test-RegionToken $parts[2])
 }
 
 function Get-SwitchFilePath([string]$name) {
@@ -361,6 +369,7 @@ function Test-HasTextureFiles([string]$folder) {
         try {
             foreach ($f in $di.EnumerateFiles()) {
                 if (++$visited -gt 1024) { return $false }
+                if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
                 if (Test-TexturePackFileName $f.Name) { return $true }
             }
             foreach ($sub in $di.EnumerateDirectories()) {
@@ -371,9 +380,9 @@ function Test-HasTextureFiles([string]$folder) {
     $false
 }
 
-function Scan-TexturePack([string]$folder) {
+function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144) {
     if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
-        return @{ Ok = $false; Path = $folder; AutoSub = $false; Count = 0; Skipped = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
+        return @{ Ok = $false; Path = $folder; AutoSub = $false; MultiGame = $false; Count = 0; Skipped = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
     }
     $clean = $folder.TrimEnd('\', '/')
     if ($clean -match '^[A-Za-z]:$') { $clean += '\' }
@@ -385,6 +394,7 @@ function Scan-TexturePack([string]$folder) {
             $autoSub = $true
         }
     }
+    $insideRep = ((Split-Path -Leaf $clean) -ieq 'replacements')
     $stack = New-Object 'Collections.Generic.Stack[string]'
     $stack.Push($clean)
     $visited = 0
@@ -392,32 +402,44 @@ function Scan-TexturePack([string]$folder) {
     $otherImg = 0
     $symlinks = 0
     $archives = 0
-    $truncated = $false
+    $repDirs = 0
+    $tooManyFiles = $false
+    $tooManyEntries = $false
     while ($stack.Count -gt 0) {
         $cur = $stack.Pop()
         $di = New-Object IO.DirectoryInfo($cur)
         try {
             foreach ($f in $di.EnumerateFiles()) {
-                if (++$visited -gt 65536) { $truncated = $true; break }
+                if (++$visited -gt $MaxVisited) { $tooManyEntries = $true; break }
                 if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $symlinks++; continue }
                 $ext = $f.Extension.ToLowerInvariant()
                 if ($ext -eq '.dds' -or $ext -eq '.png') {
-                    if (Test-TexturePackFileName $f.Name) { $valid++ } else { $otherImg++ }
+                    if (Test-TexturePackFileName $f.Name) {
+                        if (++$valid -gt $MaxFiles) { $tooManyFiles = $true; break }
+                    } else {
+                        $otherImg++
+                    }
                 } elseif ($ext -eq '.zip' -or $ext -eq '.7z' -or $ext -eq '.rar') {
                     $archives++
                 }
             }
-            if ($truncated) { break }
+            if ($tooManyEntries -or $tooManyFiles) { break }
             foreach ($sub in $di.EnumerateDirectories()) {
-                if (++$visited -gt 65536) { $truncated = $true; break }
+                if (++$visited -gt $MaxVisited) { $tooManyEntries = $true; break }
                 if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $symlinks++; continue }
+                if (-not $insideRep -and $sub.Name -ieq 'replacements' -and $repDirs -lt 2 -and (Test-HasTextureFiles $sub.FullName)) { $repDirs++ }
                 $stack.Push($sub.FullName)
             }
-            if ($truncated) { break }
+            if ($tooManyEntries -or $tooManyFiles) { break }
         } catch { }
     }
+    $truncated = $tooManyEntries -or $tooManyFiles
     $err = ''
-    if ($valid -eq 0) {
+    if ($tooManyEntries) {
+        $err = "This folder has more than $MaxVisited entries. The runtime ignores packs above $MaxVisited entries; choose a single game's replacements folder."
+    } elseif ($tooManyFiles) {
+        $err = "Found more than $MaxFiles replacement textures. The runtime ignores packs above $MaxFiles replacements; choose a single game's replacements folder."
+    } elseif ($valid -eq 0) {
         if ($otherImg -gt 0) {
             $err = "Found $otherImg image file(s), but none use PCSX2 texture pack names (<hash>-<bits>.dds or .png)."
         } elseif ($archives -gt 0) {
@@ -426,7 +448,7 @@ function Scan-TexturePack([string]$folder) {
             $err = 'No .dds or .png texture pack files were found in this folder.'
         }
     }
-    @{ Ok = ($valid -gt 0); Path = $clean; AutoSub = $autoSub; Count = $valid; Skipped = ($otherImg + $symlinks); Archives = $archives; Truncated = $truncated; Error = $err }
+    @{ Ok = ($valid -gt 0 -and -not $truncated); Path = $clean; AutoSub = $autoSub; MultiGame = ($repDirs -gt 1); Count = $valid; Skipped = ($otherImg + $symlinks); Archives = $archives; Truncated = $truncated; Error = $err }
 }
 
 function Get-TexPackSummary([string]$folder) {
@@ -450,9 +472,10 @@ function ConvertTo-PosixPath([string]$path) {
     $path
 }
 
-# One argument of a Windows command line, quoted so that bash.exe (the MSYS runtime parses the line itself) gets it back exactly:
-# the rules of CommandLineToArgvW (a " becomes \", backslashes before a " are doubled). Plain words stay bare. Section names of
-# patch files have spaces, colons and now and then quotes, ampersands, brackets or an apostrophe; all of them survive this.
+# One argument of a Windows command line, quoted using the rules of CommandLineToArgvW (a " becomes \", backslashes before
+# a " or a closing quote are doubled so both bash.exe and ps2run.exe get the argument intact, including trailing backslashes on
+# drive roots like C:\). Plain words stay bare. Section names of patch files have spaces, colons and now and then quotes,
+# ampersands, brackets or an apostrophe; all of them survive this.
 function ConvertTo-Arg([string]$text) {
     if ($text -ne '' -and $text -match '^[A-Za-z0-9_./:=+-]+$') { return $text }
     $quoted = New-Object Text.StringBuilder
@@ -1741,14 +1764,6 @@ function Format-Built([string]$built) {
 $InstallProblem = Get-InstallProblem
 $Tip = New-Object Windows.Forms.ToolTip
 
-function Format-CliArg([string]$val) {
-    if (-not $val) { return '""' }
-    $clean = $val.TrimEnd('\', '/')
-    if ($clean -match '^[A-Za-z]:$') { $clean += '\.' }
-    elseif ($clean -eq '') { $clean = '\.' }
-    '"' + ($clean -replace '"', '\"') + '"'
-}
-
 function Start-Game([string]$name) {
     $play = Get-PlayCommand $name
     if (-not $play) { [void][Windows.Forms.MessageBox]::Show("The game '$name' is not built yet (or its files are gone). Please build it again.", $AppTitle, 'OK', 'Information'); return $false }
@@ -1765,7 +1780,7 @@ function Start-Game([string]$name) {
             $answer = [Windows.Forms.MessageBox]::Show("The HD texture pack folder for '$name' was moved or deleted:`n$packDir`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
             if ($answer -ne 'Yes') { return $false }
         } else {
-            $extraArgs = ' --tex-pack ' + (Format-CliArg $packDir)
+            $extraArgs = ' --tex-pack ' + (ConvertTo-Arg $packDir)
             if ($swState.State -eq 'absent' -and $game -and $game.tex_pack) {
                 Sync-TexturePackSwitch $name $packDir
             }
@@ -2011,9 +2026,9 @@ function Update-TexPackScreen {
     $scan = $State.TexPackScan
     Set-ButtonEnabled $U.texClear ([bool]$current -or ($null -ne $scan))
     Set-ButtonEnabled $U.texOpen ([bool]$current -and (Test-Path -LiteralPath $current -PathType Container))
-    if ($null -ne $scan -and -not $scan.Ok) {
+    if ($null -ne $scan -and -not $scan.Ok -and ($scan.Path -ine $current)) {
         $U.texStatus.ForeColor = $C.Warn
-        $U.texStatus.Text = 'No usable texture pack in that folder.'
+        $U.texStatus.Text = if ($scan.Truncated) { 'That folder is too large for a texture pack.' } else { 'No usable texture pack in that folder.' }
         $U.texPath.Text = $scan.Error + "`r`nChecked: $($scan.Path)"
         $U.texNote.Text = if ($current) { "Previous pack kept: $current" } else { 'Nothing was changed. Choose another folder or press Done.' }
         return
@@ -2030,20 +2045,30 @@ function Update-TexPackScreen {
         if ($scan.Ok) {
             $U.texStatus.ForeColor = $C.Good
             $extra = if ($scan.Skipped -gt 0) { " ($($scan.Skipped) other files skipped)" } else { '' }
-            $more = if ($scan.Truncated) { '+' } else { '' }
-            $U.texStatus.Text = "$($scan.Count)$more replacement texture(s) ready$extra."
+            $U.texStatus.Text = "$($scan.Count) replacement texture(s) ready$extra."
+            $prefix = if ($scan.AutoSub) { 'Using replacements subfolder: ' } else { 'Folder: ' }
+            $U.texPath.Text = $prefix + $current
+            if ($scan.MultiGame) {
+                $U.texNote.Text = "Multiple replacements folders found; pick one game's replacements folder to avoid mixing games."
+            } else {
+                $U.texNote.Text = if ($State.TexPackFrom -eq 'choose') { 'Saved to switches.txt when you press Build.' } else { 'Saved immediately. Press Play without rebuilding.' }
+            }
         } else {
             $U.texStatus.ForeColor = $C.Warn
-            $U.texStatus.Text = 'Folder has no valid PCSX2 replacement textures.'
+            $U.texStatus.Text = if ($scan.Truncated) { 'Pack exceeds the runtime size limit.' } else { 'Folder has no valid PCSX2 replacement textures.' }
+            $U.texPath.Text = $scan.Error + "`r`nFolder: $current"
+            $U.texNote.Text = "Choose a single game's replacements folder, or press Clear."
         }
-        $prefix = if ($scan.AutoSub) { 'Using replacements subfolder: ' } else { 'Folder: ' }
-        $U.texPath.Text = $prefix + $current
-        $U.texNote.Text = if ($State.TexPackFrom -eq 'choose') { 'Saved to switches.txt when you press Build.' } else { 'Saved immediately. Press Play without rebuilding.' }
     } else {
         $U.texStatus.ForeColor = $C.Ink
         $U.texStatus.Text = 'No HD texture pack chosen.'
-        $U.texPath.Text = 'Choose an unpacked PCSX2 replacements folder (or a game serial folder containing replacements).'
-        $U.texNote.Text = 'Nothing is active. Optional: you can set or clear a pack any time.'
+        if ($env:PS2_TEX_PACK -and $env:PS2_TEX_PACK -ne '0') {
+            $U.texPath.Text = "Choose an unpacked PCSX2 replacements folder (or a game serial folder containing replacements).`r`nIgnored env PS2_TEX_PACK: $($env:PS2_TEX_PACK)"
+            $U.texNote.Text = 'Env PS2_TEX_PACK is ignored by this launcher; choose a folder above to use it.'
+        } else {
+            $U.texPath.Text = 'Choose an unpacked PCSX2 replacements folder (or a game serial folder containing replacements).'
+            $U.texNote.Text = 'Nothing is active. Optional: you can set or clear a pack any time.'
+        }
     }
 }
 

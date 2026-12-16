@@ -131,11 +131,24 @@ int main()
         check(pcsx2tex::parse_filename("b38682b8c6805173-r16x0-00002500.png", parsed, palette) && !palette &&
                   parsed.region_w == 16 && parsed.region_h == 0,
               "one-zero region r16x0 parsed");
+        check(pcsx2tex::parse_filename("b38682b8c6805173-r800000000000000-00002500.dds", parsed, palette) && !palette &&
+                  parsed.region_w == 0 && parsed.region_h == 2048,
+              "15-digit legacy region r800000000000000 parsed");
+        check(pcsx2tex::parse_filename("b38682b8c6805173-r001000000000fff0-00002500.dds", parsed, palette) && !palette &&
+                  parsed.region_w == 16 && parsed.region_h == 16,
+              "negative-minx legacy region r001000000000fff0 parsed");
+        check(pcsx2tex::parse_filename("b38682b8c6805173-r8010800080108000-00002500.dds", parsed, palette) && !palette &&
+                  parsed.region_w == 16 && parsed.region_h == 16,
+              "negative-range legacy region r8010800080108000 parsed");
         check(!pcsx2tex::parse_filename("0123456789abcdef-123456789.dds", parsed, palette) &&
                   !pcsx2tex::parse_filename("0123456789abcdef-fedcba9876543210-123456789.dds", parsed, palette) &&
                   !pcsx2tex::parse_filename("0123456789abcdef-r0x0-12345678.dds", parsed, palette) &&
                   !pcsx2tex::parse_filename("b38682b8c6805173-r9000x9000-00002500.png", parsed, palette) &&
                   !pcsx2tex::parse_filename("b38682b8c6805173-r0000000000050010-00002500.dds", parsed, palette) &&
+                  !pcsx2tex::parse_filename("b38682b8c6805173-rffffffffffffffff-00002500.dds", parsed, palette) &&
+                  !pcsx2tex::parse_filename("b38682b8c6805173-r0000000000008000-00002500.dds", parsed, palette) &&
+                  !pcsx2tex::parse_filename("b38682b8c6805173-r8000000000000000-00002500.dds", parsed, palette) &&
+                  !pcsx2tex::parse_filename("b38682b8c6805173-r\xd9\xa1" "6x16-00002500.png", parsed, palette) &&
                   !pcsx2tex::parse_filename("-12345678.dds", parsed, palette),
               "invalid filenames rejected");
     }

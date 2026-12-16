@@ -13,7 +13,7 @@ $helperNames = @(
     'Read-TexturePackSwitchState', 'Read-TexturePackSwitch', 'Get-GameRelativePackPath',
     'Sync-TexturePackSwitch', 'Resolve-GameTexturePackPath', 'Get-GameTexturePack', 'Set-GameTexturePack',
     'Test-RegionToken', 'Test-TexturePackFileName', 'Test-HasTextureFiles', 'Scan-TexturePack',
-    'Get-TexPackSummary', 'Format-CliArg', 'Get-PinnedWgpuVersion', 'Test-SetupNeeded',
+    'Get-TexPackSummary', 'ConvertTo-Arg', 'Get-PinnedWgpuVersion', 'Test-SetupNeeded',
     'Get-ExtraKind', 'Get-ExtraLabels'
 )
 foreach ($name in $helperNames) {
@@ -40,23 +40,46 @@ try {
     Check 'valid one-zero region r0x16' (Test-TexturePackFileName 'b38682b8c6805173-r0x16-00002500.png')
     Check 'valid one-zero region r16x0' (Test-TexturePackFileName 'b38682b8c6805173-r16x0-00002500.png')
     Check 'valid legacy packed region' (Test-TexturePackFileName '0123456789abcdef-r00250005004a000a-00001234.dds')
+    Check 'valid 15-digit legacy region r800000000000000' (Test-TexturePackFileName 'b38682b8c6805173-r800000000000000-00002500.dds')
+    Check 'valid negative-minx legacy region r001000000000fff0' (Test-TexturePackFileName 'b38682b8c6805173-r001000000000fff0-00002500.dds')
+    Check 'valid negative-range legacy region r8010800080108000' (Test-TexturePackFileName 'b38682b8c6805173-r8010800080108000-00002500.dds')
     Check 'reject r0x0 region' (-not (Test-TexturePackFileName 'b38682b8c6805173-r0x0-00002500.png'))
     Check 'reject over-8192 region' (-not (Test-TexturePackFileName 'b38682b8c6805173-r9000x9000-00002500.png'))
     Check 'reject legacy region maxx < minx' (-not (Test-TexturePackFileName 'b38682b8c6805173-r0000000000050010-00002500.dds'))
+    Check 'reject legacy region all-ones without throwing' (-not (Test-TexturePackFileName 'b38682b8c6805173-rffffffffffffffff-00002500.dds'))
+    Check 'reject legacy region high-bit overflow width without throwing' (-not (Test-TexturePackFileName 'b38682b8c6805173-r0000000000008000-00002500.dds'))
+    Check 'reject legacy region maxy=-32768 < miny=0 without throwing' (-not (Test-TexturePackFileName 'b38682b8c6805173-r8000000000000000-00002500.dds'))
+    Check 'reject non-ASCII digit in region' (-not (Test-TexturePackFileName ("b38682b8c6805173-r$([char]0x0661)6x16-00002500.png")))
     Check 'reject dump mip suffix' (-not (Test-TexturePackFileName 'b38682b8c6805173-00002500-mip1.png'))
     Check 'reject arbitrary png' (-not (Test-TexturePackFileName 'readme.png'))
 
     # 2. Scan-TexturePack on parent serial folder auto-selects replacements\ (ignoring dumps\)
     $packRoot = Join-Path $Root 'packs\SCUS-97142'
     $repDir = Join-Path $packRoot 'replacements\UI'
+    $repSub = Join-Path $repDir 'sub'
     $dumpDir = Join-Path $packRoot 'dumps'
-    New-Item -ItemType Directory -Force -Path $repDir, $dumpDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $repSub, $dumpDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $repDir '0000000000000001-rffffffffffffffff-00002500.dds'), @(0, 1))
     [IO.File]::WriteAllBytes((Join-Path $repDir 'b38682b8c6805173-00002500.dds'), @(0, 1, 2, 3))
     [IO.File]::WriteAllBytes((Join-Path $repDir 'bad_name.png'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $repSub 'a-00002500.png'), @(0, 1))
     [IO.File]::WriteAllBytes((Join-Path $dumpDir 'fadd7f8038f3651-00002500.png'), @(0, 1))
     $scan = Scan-TexturePack $packRoot
     Check 'parent auto-detects replacements' ($scan.Ok -and $scan.AutoSub -and ($scan.Path -ieq (Join-Path $packRoot 'replacements')))
-    Check 'counts valid and skipped inside replacements' ($scan.Count -eq 1 -and $scan.Skipped -eq 1)
+    Check 'junk high-bit legacy name does not abort sibling or subdir scan' ($scan.Count -eq 2 -and $scan.Skipped -eq 2 -and -not $scan.MultiGame)
+    $overFiles = Scan-TexturePack $packRoot -MaxFiles 1
+    Check 'Scan-TexturePack rejects pack over MaxFiles' (-not $overFiles.Ok -and $overFiles.Truncated -and $overFiles.Error -match 'replacement textures')
+    $overEntries = Scan-TexturePack $packRoot -MaxVisited 1
+    Check 'Scan-TexturePack rejects pack over MaxVisited' (-not $overEntries.Ok -and $overEntries.Truncated -and $overEntries.Error -match 'entries')
+
+    $multiRoot = Join-Path $Root 'packs\multi'
+    $m1 = Join-Path $multiRoot 'SCUS-97142\replacements'
+    $m2 = Join-Path $multiRoot 'SLUS-20001\replacements'
+    New-Item -ItemType Directory -Force -Path $m1, $m2 | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $m1 'a-00002500.dds'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $m2 'b-00002500.dds'), @(0, 1))
+    $mScan = Scan-TexturePack $multiRoot
+    Check 'multi-game parent flags MultiGame' ($mScan.Ok -and -not $mScan.AutoSub -and $mScan.MultiGame -and $mScan.Count -eq 2)
 
     # 3. Archive-only and wrong-name folders fail with helpful messages
     $zipDir = Join-Path $Root 'packs\zipped'
@@ -113,7 +136,7 @@ try {
     } finally {
         Remove-Item -LiteralPath $movedRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Check 'Format-CliArg handles drive root and trailing slash' ((Format-CliArg 'C:\') -eq '"C:\."' -and (Format-CliArg 'C:\my pack\') -eq '"C:\my pack"')
+    Check 'ConvertTo-Arg quotes drive root, trailing slash, UNC, and embedded quote' ((ConvertTo-Arg 'C:\') -eq '"C:\\"' -and (ConvertTo-Arg 'C:\my pack\') -eq '"C:\my pack\\"' -and (ConvertTo-Arg 'C:\my pack') -eq '"C:\my pack"' -and (ConvertTo-Arg '\\server\share\pack') -eq '"\\server\share\pack"' -and (ConvertTo-Arg 'a\"b') -eq '"a\\\"b"' -and (ConvertTo-Arg '0') -eq '0')
     $overridePack = Join-Path $Root 'packs\hand_edited'
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=$overridePack`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'hand-edited switches.txt overrides app.json tex_pack' ((Get-GameTexturePack $gName) -eq $overridePack)

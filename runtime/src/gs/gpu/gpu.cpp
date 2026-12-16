@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -386,6 +387,82 @@ struct Range {
     }
 };
 
+struct PageMask {
+    std::uint64_t bits[8] = {};
+};
+
+void set_page_run(PageMask &m, std::uint32_t start, std::uint32_t count) {
+    if (!count) return;
+    if (count >= 512u) {
+        for (std::uint64_t &w : m.bits) w = ~0ull;
+        return;
+    }
+    const auto set_span = [&](std::uint32_t lo, std::uint32_t hi) {
+        const std::uint32_t w0 = lo >> 6, w1 = (hi - 1u) >> 6;
+        for (std::uint32_t w = w0; w <= w1; ++w) {
+            const std::uint32_t b0 = w == w0 ? (lo & 63u) : 0u;
+            const std::uint32_t b1 = w == w1 ? ((hi - 1u) & 63u) : 63u;
+            const std::uint64_t mask = (b1 - b0 == 63u) ? ~0ull : (((1ull << (b1 - b0 + 1u)) - 1ull) << b0);
+            m.bits[w] |= mask;
+        }
+    };
+    start &= 511u;
+    if (start + count <= 512u) {
+        set_span(start, start + count);
+    } else {
+        set_span(start, 512u);
+        set_span(0u, start + count - 512u);
+    }
+}
+
+void page_size(std::uint32_t psm, std::uint32_t &pw, std::uint32_t &ph);
+
+void add_pages(PageMask &m, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
+    if (x0 > x1 || y0 > y1) return;
+    std::uint32_t pw, ph;
+    page_size(psm, pw, ph);
+    const std::uint32_t per_row = std::max<std::uint32_t>(1u, bw * 64u / pw);
+    const std::uint32_t px0 = static_cast<std::uint32_t>(std::max(x0, 0)) / pw;
+    const std::uint32_t px1 = static_cast<std::uint32_t>(std::max(x1, 0)) / pw;
+    const std::uint32_t py0 = static_cast<std::uint32_t>(std::max(y0, 0)) / ph;
+    const std::uint32_t py1 = static_cast<std::uint32_t>(std::max(y1, 0)) / ph;
+    const std::uint32_t base_page = bp / 32u;
+    const std::uint32_t width = (px1 - px0 + 1u) + ((bp & 31u) ? 1u : 0u);
+    if (py0 == py1 && width == 1u) {
+        const std::uint32_t p = (base_page + px0 + py0 * per_row) & 511u;
+        m.bits[p >> 6] |= 1ull << (p & 63u);
+        return;
+    }
+    for (std::uint32_t py = py0; py <= py1; ++py) set_page_run(m, base_page + px0 + py * per_row, width);
+}
+
+PageMask page_mask(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
+    PageMask m;
+    add_pages(m, bp, bw, psm, x0, y0, x1, y1);
+    return m;
+}
+
+bool overlaps_pages(const PageMask &a, const PageMask &b) {
+    std::uint64_t hit = 0;
+    for (int i = 0; i < 8; ++i) hit |= a.bits[i] & b.bits[i];
+    return hit != 0;
+}
+
+Range shared_page_range(const PageMask &a, const PageMask &b) {
+    int lo = 512, hi = -1;
+    for (int i = 0; i < 8; ++i) {
+        const std::uint64_t common = a.bits[i] & b.bits[i];
+        if (!common) continue;
+        const int first = i * 64 + std::countr_zero(common);
+        const int last = i * 64 + (63 - std::countl_zero(common));
+        if (first < lo) lo = first;
+        if (last > hi) hi = last;
+    }
+    Range r;
+    if (lo <= hi) r.add(static_cast<std::uint64_t>(lo) * 8192ull, static_cast<std::uint64_t>(hi + 1) * 8192ull);
+    return r;
+}
+
 using tiles::Words;
 
 // The shape records of the frame, in the order the batches were flushed, followed by the records of the open batch. draw() writes a record here once
@@ -516,6 +593,7 @@ struct Batch {
     std::uint32_t shape_count = 0;  // shapes in the open batch (avoids a 64-bit modulo by 28 * kStreamStep on every shape)
     int rx0 = 0, ry0 = 0, rx1 = -2, ry1 = -2;
     Range fb_range, z_range;
+    PageMask zpages;
 } g_batch;
 
 struct SetupCache {
@@ -3085,6 +3163,7 @@ void reset_batch() {
     b.key = ~0ull;
     b.minx = b.miny = 1 << 30;
     b.maxx = b.maxy = -1;
+    b.zpages = {};
 }
 
 // Workgroups of the raster program for a batch's lists: one per tile, or one per strip (PS2_GPU_STRIPS, STRIPS in gs.wgsl).
@@ -3191,8 +3270,8 @@ void flush_batch() {
     // one pixel's colour and another's depth no longer depends on which thread comes last. Its list of depths follows the copy in `scratch`.
     Range shared_depth;
     if (b.zte) {
-        const Range fbr = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), zr = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
-        if (fbr.overlaps(zr.lo, zr.hi)) shared_depth = {std::max(fbr.lo, zr.lo), std::min(fbr.hi, zr.hi)};
+        shared_depth = shared_page_range(page_mask(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy),
+                                         page_mask(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
     }
     std::uint32_t snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run;
     const std::uint32_t snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, shared_depth);
@@ -5534,11 +5613,39 @@ void draw(const State &st, const Vertex *v, int count) {
     }
 
     Batch &b = g_batch;
+    const auto note = [&](Why why) {
+        if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
+    };
     const bool zte = flags & 512u;
+    const std::uint32_t atst = setup[7] & 7u, afail = (setup[7] >> 4) & 3u, ztst = (setup[7] >> 8) & 3u;
+    const bool ate = flags & 64u;
+    const bool z_possible = !(zte && ztst == 0u);
+    const bool base_z = zte && !(flags & 32u);
+    const bool can_pass = !ate || atst != 0u;
+    const bool can_fail = ate && atst != 1u;
+    const auto fb_writes = [&](std::uint32_t mask) {
+        return setup[3] == PSMCT24 ? (mask & 0x00FFFFFFu) != 0x00FFFFFFu
+             : (setup[3] == PSMCT16 || setup[3] == PSMCT16S) ? (mask & 0x80F8F8F8u) != 0x80F8F8F8u
+             : mask != 0xFFFFFFFFu;
+    };
+    const bool may_write_z = z_possible && base_z && (can_pass || (can_fail && afail == 2u));
+    const bool pass_fb_no_z = can_pass && !base_z && fb_writes(setup[4]);
+    const bool fail_fb_no_z = can_fail && (afail == 1u || afail == 3u) &&
+                              fb_writes(setup[4] | (afail == 3u ? 0xFF000000u : 0u));
+    const bool may_write_colour_without_z = z_possible && (pass_fb_no_z || fail_fb_no_z);
     const std::uint64_t key = cache.key;
     if (b.key != ~0ull && b.key != key) {
         g_why = kWhyKey;
         emit_all();
+    }
+    // When frame and depth buffers alias, flush_batch defers depth writes to kZMerge after rasterisation. Flush pending depth writes
+    // before a shape that may write colour without depth into physical pages holding pending depth writes so kZMerge does not overwrite the new colour.
+    if (!b.prims.empty() && b.zwrite && may_write_colour_without_z) {
+        if (overlaps_pages(page_mask(b.fbp, b.fbw, b.fpsm, minx, miny, maxx, maxy), b.zpages)) {
+            g_why = kWhyZ;
+            note(kWhyZ);
+            emit_all();
+        }
     }
     int sroute = 0;
     if (g_live) {  // a batch is wholly card or wholly painter, cut at a switch; lines and points are the painter's, a shape the chip draws nothing for goes with the batch it is in
@@ -5564,9 +5671,6 @@ void draw(const State &st, const Vertex *v, int count) {
             const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
-            const auto note = [&](Why why) {
-                if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
-            };
             if (cache.mip_top) {
                 // Check each mip level individually so disjoint levels do not falsely overlap fb/z.
                 // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
@@ -5636,11 +5740,15 @@ void draw(const State &st, const Vertex *v, int count) {
         b.zpsm = setup[6];
         b.zte = false;
         b.zwrite = false;
+        b.zpages = {};
         b.route = sroute;
         b.rx1 = -2;
     }
     b.zte = b.zte || zte;
-    b.zwrite = b.zwrite || (zte && !(flags & 32u));
+    if (may_write_z) {
+        b.zwrite = true;
+        add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
+    }
     const std::size_t setups = b.setups.size() / kSetupWords;
     std::uint32_t setup_index;
     bool new_setup = false;

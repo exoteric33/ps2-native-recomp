@@ -133,6 +133,35 @@ struct Hold {
     std::uint64_t copied(std::uint64_t frame) { return picture(frame + 1); }
 };
 
+// Which thread a hold is for. The thread that showed the picture: the
+// current one when it is running; in an interrupt handler, the thread that runs after it (-1). The copy sign can also come while no
+// thread runs: the game waits in the idle loop (current 0) while a transfer it started is still drawing, e.g. one that goes on from a
+// timed event, or VU1's drawing handed on when the processor idles. A hold for "thread 0" is never served (no thread has that id), so
+// the game was never held: Ghost Recon 2 (#141) was held 115 times in 8020 refreshes and still showed half its pictures one
+// refresh apart. Then the hold is for the thread that ran the most lately (Busy below), the game's own main thread; -1 when none ran.
+inline int hold_thread(bool in_handler, int current, bool current_runs, int busiest) {
+    if (in_handler) return -1;
+    if (current > 0 && current_runs) return current;
+    return busiest > 0 ? busiest : -1;
+}
+
+// How much each thread ran lately: one mark per safe point (kernel service(), at most one time slice apart) of the running thread,
+// halved at every vertical blank, so the thread that does the game's work stands out over a few refreshes. Kept only while a game
+// is held by the copy sign; not saved in states (empty after a load, so the first hold then goes to the thread that runs next).
+struct Busy {
+    std::uint32_t marks[256] = {};
+    void ran(int thread) { ++marks[static_cast<unsigned>(thread) & 255u]; }
+    void refresh() {
+        for (std::uint32_t &m : marks) m >>= 1;
+    }
+    int busiest() const {
+        int best = 0;
+        for (int i = 1; i < 256; ++i)
+            if (marks[i] > marks[best]) best = i;
+        return marks[best] ? best : 0;
+    }
+};
+
 // Counters for the end-of-run line of every game (cheap: touched only when the shown buffer changes and once a refresh).
 struct Count {
     std::uint64_t refreshes = 0;   // vertical blanks of this run

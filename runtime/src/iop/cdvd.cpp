@@ -50,6 +50,7 @@ struct CdState {
     std::uint32_t read_sectors = 0;
     std::uint32_t read_lsn = 0;   // PS2_TRACE_CD only (not in save states either)
     int read_thread = 0;
+    std::uint32_t read_next = 0xFFFFFFFFu;   // PS2_CD_SEEK_MS only: the sector after the last read (not in save states either)
     // What sceCdSC (#50) keeps for its callers, with the values cdvdman starts with (ps2sdk cdvdman.c, AFL-2.0).
     std::uint32_t stream_flag = 0;
     std::int32_t sync_timeout = 15000;    // milliseconds
@@ -100,6 +101,20 @@ std::uint64_t read_cycles(std::uint32_t sectors) {
     return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(250);
 }
 
+// PS2_CD_SEEK_MS=<n> (a test switch, off by default): a read of an IOP module (sceCdRead) that does not go on where the last one ended takes
+// n milliseconds longer, as a drive that has to move its head does (tens of ms on the console, where a read here is done in under 1 ms).
+// A game's own driver that starts a read and only then sets up what the read's end uses works with the console's drive and loses the race
+// here; with the switch a tester's run shows whether that is what is wrong (issue #258).
+std::uint64_t seek_cycles(std::uint32_t lsn) {
+    static const int ms = [] {
+        const char *s = std::getenv("PS2_CD_SEEK_MS");
+        const int n = s ? std::clamp(std::atoi(s), 0, 1000) : 0;
+        if (n) std::fprintf(stderr, "[cd] PS2_CD_SEEK_MS: a disc read of an IOP module that starts somewhere else takes %d ms longer\n", n);
+        return n;
+    }();
+    return ms && lsn != g_cd.read_next ? usec_to_cycles(static_cast<std::uint64_t>(ms) * 1000) : 0;
+}
+
 bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, std::uint32_t mode, bool ee_memory);
 
 // The drive's clock as the S command 0x08 answers it (ps2sdk sceCdCLOCK): status 0 (read fine), second, minute, hour, 0, day, month,
@@ -144,12 +159,13 @@ bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, 
     sectors = iop_sectors("sceCdRead", buffer, sectors);
     g_cd.busy = true;
     g_cd.error = 0;
-    g_cd.read_start = now();
+    g_cd.read_start = now() + seek_cycles(lsn);
     g_cd.read_sectors = sectors;
     g_cd.read_lsn = lsn;
     g_cd.read_thread = trace_thread();
+    g_cd.read_next = lsn + sectors;
     disc::ready(lsn, sectors);
-    schedule(now() + read_cycles(sectors), Job{kJobCdRead, lsn, sectors, buffer});
+    schedule(g_cd.read_start + read_cycles(sectors), Job{kJobCdRead, lsn, sectors, buffer});
     return true;
 }
 

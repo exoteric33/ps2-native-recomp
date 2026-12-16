@@ -638,7 +638,13 @@ bool run_command() {
         const bool ok = atomic([&] {
             skip(cmd & 0x3Fu);
             std::int16_t raw[384];
-            decode_macroblock(raw, (cmd >> 27) & 1u, (cmd >> 25) & 1u, (cmd >> 26) & 1u, (cmd >> 16) & 0x1Fu);
+            const bool intra = (cmd >> 27) & 1u;
+            decode_macroblock(raw, intra, (cmd >> 25) & 1u, (cmd >> 26) & 1u, (cmd >> 16) & 0x1Fu);
+            // An intra macroblock comes out as pixels, saturated to 0..255 (as IDEC does before its colour conversion); only a
+            // non-intra one is a signed difference. Games that pack BDEC's intra output straight to bytes got the IDCT's small
+            // negative ringing as large values (Ace Combat 04's briefing video, its "VERSION" text: -28 packed as 228; PCSX2 gives 0).
+            if (intra)
+                for (std::int16_t &v : raw) v = static_cast<std::int16_t>(std::clamp<int>(v, 0, 255));
             emit_raw16(raw);
         });
         if (!ok) return false;

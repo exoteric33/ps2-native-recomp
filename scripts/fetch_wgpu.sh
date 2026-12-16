@@ -49,5 +49,9 @@ for entry in lib include wgpu-native-meta; do
   [ ! -e "$stage/$entry" ] || mv "$stage/$entry" "$target/$entry"
 done
 rm -rf "$stage" "$target/wgpu.zip"
-printf '%s %s\n' "$os-$arch" "$version" > "$target/.platform"
+if [ "$version" = "$pinned" ]; then
+  printf '%s %s\n' "$os-$arch" "$version" > "$target/.platform"
+else
+  printf '%s %s custom\n' "$os-$arch" "$version" > "$target/.platform"
+fi
 echo "wgpu-native $version in $target"

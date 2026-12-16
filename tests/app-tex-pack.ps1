@@ -1,22 +1,20 @@
-# Offline test of the Windows launcher's HD texture pack helpers (app\app.ps1): naming regex, replacements auto-detection,
-# switches.txt sync/preservation, app.json persistence, and HD textures chip label. Plain ASCII, CRLF.
+# Offline test of the Windows launcher's HD texture pack helpers (app\app.ps1): naming grammar, replacements auto-detection,
+# switches.txt sync/preservation, portability, Test-SetupNeeded, and HD textures chip label. Plain ASCII, CRLF.
 # Run: powershell -NoProfile -File tests\app-tex-pack.ps1   (prints "app tex-pack: 0 failed")
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
 $appPath = Join-Path $PSScriptRoot '..\app\app.ps1'
 $app = Get-Content -LiteralPath $appPath -Raw
-$rxMatch = [regex]::Match($app, '(?ms)^\$TexPackNameRx = .*?\r?\n\s*\[Text\.RegularExpressions\.RegexOptions\]''CultureInvariant''\)')
-if (-not $rxMatch.Success) { throw 'TexPackNameRx not found in app.ps1' }
-Invoke-Expression $rxMatch.Value
 
 $helperNames = @(
     'Test-GameName', 'Get-GameFile', 'Read-Game', 'New-GameRecord', 'Write-Game',
     'Resolve-AppPath', 'Get-RootRelative', 'Get-SwitchFilePath', 'Resolve-SwitchLine',
-    'Read-TexturePackSwitchState', 'Read-TexturePackSwitch', 'Sync-TexturePackSwitch',
-    'Resolve-GameTexturePackPath', 'Get-GameTexturePack', 'Set-GameTexturePack',
-    'Test-HasTextureFiles', 'Scan-TexturePack', 'Get-TexPackSummary',
-    'Get-PinnedWgpuVersion', 'Test-SetupNeeded', 'Get-ExtraKind', 'Get-ExtraLabels'
+    'Read-TexturePackSwitchState', 'Read-TexturePackSwitch', 'Get-GameRelativePackPath',
+    'Sync-TexturePackSwitch', 'Resolve-GameTexturePackPath', 'Get-GameTexturePack', 'Set-GameTexturePack',
+    'Test-RegionToken', 'Test-TexturePackFileName', 'Test-HasTextureFiles', 'Scan-TexturePack',
+    'Get-TexPackSummary', 'Format-CliArg', 'Get-PinnedWgpuVersion', 'Test-SetupNeeded',
+    'Get-ExtraKind', 'Get-ExtraLabels'
 )
 foreach ($name in $helperNames) {
     $fn = [regex]::Match($app, '(?ms)^function ' + $name + '\b.*?^}\r?$')
@@ -35,12 +33,18 @@ function Check([string]$label, [bool]$ok) {
 }
 
 try {
-    # 1. Valid and invalid PCSX2 pack file names
-    Check 'valid base dds' ($TexPackNameRx.IsMatch('b38682b8c6805173-00002500.dds'))
-    Check 'valid clut+region png' ($TexPackNameRx.IsMatch('fadd7f8038f3651-d1f464bbc4398814-r33x16-00006614.png'))
-    Check 'valid legacy region dds' ($TexPackNameRx.IsMatch('abcdef0123456789-r00100020-00001234.dds'))
-    Check 'reject dump mip suffix' (-not $TexPackNameRx.IsMatch('b38682b8c6805173-00002500-mip1.png'))
-    Check 'reject arbitrary png' (-not $TexPackNameRx.IsMatch('readme.png'))
+    # 1. Valid and invalid PCSX2 pack file names (mirrors runtime/src/gs/gpu/pcsx2tex.cpp parse_filename)
+    Check 'valid base dds' (Test-TexturePackFileName 'b38682b8c6805173-00002500.dds')
+    Check 'valid uppercase extension PNG' (Test-TexturePackFileName 'b38682b8c6805173-00002500.PNG')
+    Check 'valid clut+region png' (Test-TexturePackFileName 'fadd7f8038f3651-d1f464bbc4398814-r33x16-00006614.png')
+    Check 'valid one-zero region r0x16' (Test-TexturePackFileName 'b38682b8c6805173-r0x16-00002500.png')
+    Check 'valid one-zero region r16x0' (Test-TexturePackFileName 'b38682b8c6805173-r16x0-00002500.png')
+    Check 'valid legacy packed region' (Test-TexturePackFileName '0123456789abcdef-r00250005004a000a-00001234.dds')
+    Check 'reject r0x0 region' (-not (Test-TexturePackFileName 'b38682b8c6805173-r0x0-00002500.png'))
+    Check 'reject over-8192 region' (-not (Test-TexturePackFileName 'b38682b8c6805173-r9000x9000-00002500.png'))
+    Check 'reject legacy region maxx < minx' (-not (Test-TexturePackFileName 'b38682b8c6805173-r0000000000050010-00002500.dds'))
+    Check 'reject dump mip suffix' (-not (Test-TexturePackFileName 'b38682b8c6805173-00002500-mip1.png'))
+    Check 'reject arbitrary png' (-not (Test-TexturePackFileName 'readme.png'))
 
     # 2. Scan-TexturePack on parent serial folder auto-selects replacements\ (ignoring dumps\)
     $packRoot = Join-Path $Root 'packs\SCUS-97142'
@@ -77,7 +81,7 @@ try {
     $swLines = @([IO.File]::ReadAllLines($swFile, [Text.Encoding]::UTF8))
     Check 'keeps user comment' ($swLines -contains '# user comment')
     Check 'keeps unrelated switch' ($swLines -contains 'PS2_SCALE=3')
-    Check 'replaces PS2_TEX_PACK cleanly' (@($swLines | Where-Object { $_ -like 'PS2_TEX_PACK=*' }).Count -eq 1 -and (Read-TexturePackSwitch $gName) -eq $targetPack)
+    Check 'replaces PS2_TEX_PACK cleanly' (@($swLines | Where-Object { $_ -like 'PS2_TEX_PACK=*' }).Count -eq 1 -and (Read-TexturePackSwitch $gName) -eq '..\..\packs\SCUS-97142\replacements')
     Check 'Get-GameTexturePack resolves saved pack' ((Get-GameTexturePack $gName) -eq $targetPack)
     $labels = @(Get-ExtraLabels (Read-Game $gName))
     Check 'Get-ExtraLabels adds HD textures chip and patch chips' (($labels -contains 'HD textures') -and ($labels -contains '60 fps') -and ($labels -contains 'Patch file'))
@@ -89,10 +93,27 @@ try {
     Sync-TexturePackSwitch $gName ''
     Check 'empty switches.txt removed on clear' (-not (Test-Path -LiteralPath $swFile))
 
-    # 6. Switch parsing parity with host/switch_file.cpp, 3-state disable, and game-relative paths
+    # 6. Switch parsing parity with host/switch_file.cpp, UTF-16LE preservation, portability, and 3-state disable
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=`"C:\my pack\replacements`"`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'reads quoted PS2_TEX_PACK value' ((Read-TexturePackSwitch $gName) -eq 'C:\my pack\replacements')
+    [IO.File]::WriteAllText($swFile, "# utf16 comment`r`nPS2_SCALE=3`r`nPS2_TEX_PACK=old\\path`r`n", [Text.Encoding]::Unicode)
     Set-GameTexturePack $gName $targetPack
+    $swAfterUtf16 = @([IO.File]::ReadAllLines($swFile, [Text.Encoding]::UTF8))
+    Check 'UTF-16LE switches.txt preserves comments and switches without mojibake' (($swAfterUtf16 -contains '# utf16 comment') -and ($swAfterUtf16 -contains 'PS2_SCALE=3') -and (Read-TexturePackSwitch $gName) -eq '..\..\packs\SCUS-97142\replacements')
+    $movedRoot = Join-Path ([IO.Path]::GetTempPath()) ('app-tex-pack-moved-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        Copy-Item -LiteralPath $Root -Destination $movedRoot -Recurse -Force
+        $origRoot = $Root; $origGames = $GamesDir
+        $Root = $movedRoot; $GamesDir = Join-Path $movedRoot 'games'
+        try {
+            Check 'moving app folder preserves portable root pack path' ((Get-GameTexturePack $gName) -eq (Join-Path $movedRoot 'packs\SCUS-97142\replacements'))
+        } finally {
+            $Root = $origRoot; $GamesDir = $origGames
+        }
+    } finally {
+        Remove-Item -LiteralPath $movedRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Check 'Format-CliArg handles drive root and trailing slash' ((Format-CliArg 'C:\') -eq '"C:\."' -and (Format-CliArg 'C:\my pack\') -eq '"C:\my pack"')
     $overridePack = Join-Path $Root 'packs\hand_edited'
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=$overridePack`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'hand-edited switches.txt overrides app.json tex_pack' ((Get-GameTexturePack $gName) -eq $overridePack)
@@ -107,7 +128,7 @@ try {
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=my_pack`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'relative switch path resolves against games\<name> rather than app root' ((Get-GameTexturePack $gName) -eq [IO.Path]::GetFullPath($gameOnlyRel))
 
-    # 7. Test-SetupNeeded detects missing Windows binaries, missing/stale .platform, or foreign wgpu-native
+    # 7. Test-SetupNeeded detects missing Windows binaries, missing/stale .platform, custom stamp, or foreign wgpu-native
     $setupRoot = Join-Path $Root 'setup_root'
     $savedRoot = $Root
     $Root = $setupRoot
@@ -121,11 +142,16 @@ try {
         $stampPath = Join-Path $setupRoot 'third_party\wgpu-native\.platform'
         [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v28.0.0.0`n", (New-Object Text.UTF8Encoding($false)))
         Check 'Test-SetupNeeded true on wgpu version mismatch' (Test-SetupNeeded)
+        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v30.0.0.1 custom`n", (New-Object Text.UTF8Encoding($false)))
+        Check 'Test-SetupNeeded false on custom wgpu stamp' (-not (Test-SetupNeeded))
         [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v29.0.1.1`n", (New-Object Text.UTF8Encoding($false)))
         Check 'Test-SetupNeeded false when stamped Windows tools present' (-not (Test-SetupNeeded))
         $soPath = Join-Path $setupRoot 'third_party\wgpu-native\lib\libwgpu_native.so'
         [IO.File]::WriteAllBytes($soPath, @(0))
         Check 'Test-SetupNeeded true on Linux wgpu .so even with stamp' (Test-SetupNeeded)
+        Remove-Item -LiteralPath $soPath -Force
+        Remove-Item -LiteralPath (Join-Path $setupRoot 'scripts\fetch_wgpu.sh') -Force
+        Check 'Test-SetupNeeded true when fetch_wgpu.sh missing' (Test-SetupNeeded)
     } finally {
         $Root = $savedRoot
     }

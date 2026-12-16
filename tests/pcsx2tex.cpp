@@ -122,9 +122,20 @@ int main()
                   parsed.clut_hash == 0xFEDCBA9876543210ULL,
               "legacy packed region filename with palette, parsed");
 
+        check(pcsx2tex::parse_filename("b38682b8c6805173-00002500.PNG", parsed, palette) && !palette &&
+                  parsed.tex0_hash == 0xB38682B8C6805173ULL && parsed.bits == 0x00002500u,
+              "uppercase extension stem parses");
+        check(pcsx2tex::parse_filename("b38682b8c6805173-r0x16-00002500.png", parsed, palette) && !palette &&
+                  parsed.region_w == 0 && parsed.region_h == 16,
+              "one-zero region r0x16 parsed");
+        check(pcsx2tex::parse_filename("b38682b8c6805173-r16x0-00002500.png", parsed, palette) && !palette &&
+                  parsed.region_w == 16 && parsed.region_h == 0,
+              "one-zero region r16x0 parsed");
         check(!pcsx2tex::parse_filename("0123456789abcdef-123456789.dds", parsed, palette) &&
                   !pcsx2tex::parse_filename("0123456789abcdef-fedcba9876543210-123456789.dds", parsed, palette) &&
                   !pcsx2tex::parse_filename("0123456789abcdef-r0x0-12345678.dds", parsed, palette) &&
+                  !pcsx2tex::parse_filename("b38682b8c6805173-r9000x9000-00002500.png", parsed, palette) &&
+                  !pcsx2tex::parse_filename("b38682b8c6805173-r0000000000050010-00002500.dds", parsed, palette) &&
                   !pcsx2tex::parse_filename("-12345678.dds", parsed, palette),
               "invalid filenames rejected");
     }

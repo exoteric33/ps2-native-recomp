@@ -184,9 +184,48 @@ function Get-RootRelative([string]$file) {
     $file
 }
 
-$TexPackNameRx = New-Object Text.RegularExpressions.Regex(
-    '^[0-9a-fA-F]{1,16}(?:-[0-9a-fA-F]{1,16})?(?:-r(?:[1-9]\d*x[1-9]\d*|[0-9a-fA-F]{1,16}))?-[0-9a-fA-F]{8}\.(?:dds|png)$',
-    [Text.RegularExpressions.RegexOptions]'CultureInvariant')
+function Test-RegionToken([string]$token) {
+    if ($token.Length -lt 2 -or $token[0] -cne 'r') { return $false }
+    $body = $token.Substring(1)
+    $sep = $body.IndexOf('x')
+    if ($sep -ge 0) {
+        $wStr = $body.Substring(0, $sep)
+        $hStr = $body.Substring($sep + 1)
+        if ($wStr -notmatch '^\d{1,5}$' -or $hStr -notmatch '^\d{1,5}$') { return $false }
+        $rw = [int]$wStr
+        $rh = [int]$hStr
+        return (($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192)
+    }
+    if ($body -notmatch '^[0-9a-fA-F]{1,16}$') { return $false }
+    $hex16 = $body.PadLeft(16, '0')
+    $maxy = [int][Convert]::ToInt16($hex16.Substring(0, 4), 16)
+    $miny = [int][Convert]::ToInt16($hex16.Substring(4, 4), 16)
+    $maxx = [int][Convert]::ToInt16($hex16.Substring(8, 4), 16)
+    $minx = [int][Convert]::ToInt16($hex16.Substring(12, 4), 16)
+    if ($maxx -lt $minx -or $maxy -lt $miny) { return $false }
+    $rw = $maxx - $minx
+    $rh = $maxy - $miny
+    ($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192
+}
+
+function Test-TexturePackFileName([string]$file) {
+    if (-not $file) { return $false }
+    $dot = $file.LastIndexOf('.')
+    if ($dot -le 0) { return $false }
+    $ext = $file.Substring($dot).ToLowerInvariant()
+    if ($ext -ne '.dds' -and $ext -ne '.png') { return $false }
+    $parts = $file.Substring(0, $dot).Split('-')
+    if ($parts.Length -lt 2 -or $parts.Length -gt 4) { return $false }
+    foreach ($p in $parts) { if (-not $p) { return $false } }
+    if ($parts[0] -notmatch '^[0-9a-fA-F]{1,16}$') { return $false }
+    if ($parts[$parts.Length - 1] -notmatch '^[0-9a-fA-F]{8}$') { return $false }
+    if ($parts.Length -eq 2) { return $true }
+    if ($parts.Length -eq 3) {
+        if ($parts[1][0] -ceq 'r') { return (Test-RegionToken $parts[1]) }
+        return ($parts[1] -match '^[0-9a-fA-F]{1,16}$')
+    }
+    ($parts[1] -match '^[0-9a-fA-F]{1,16}$') -and (Test-RegionToken $parts[2])
+}
 
 function Get-SwitchFilePath([string]$name) {
     $plain = Get-GameFile $name 'switches.txt'
@@ -237,22 +276,42 @@ function Read-TexturePackSwitch([string]$name) {
     ''
 }
 
+function Get-GameRelativePackPath([string]$name, [string]$folder) {
+    if (-not $folder) { return '' }
+    $full = (Resolve-AppPath $folder).TrimEnd('\', '/')
+    if ($full -match '^[A-Za-z]:$') { $full += '\' }
+    $gamePrefix = (Join-Path $GamesDir $name).TrimEnd('\', '/') + '\'
+    if ($full.StartsWith($gamePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        return $full.Substring($gamePrefix.Length)
+    }
+    $rootPrefix = $Root.TrimEnd('\', '/') + '\'
+    if ($full.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        return '..\..\' + $full.Substring($rootPrefix.Length)
+    }
+    $full
+}
+
 function Sync-TexturePackSwitch([string]$name, [string]$folder) {
     $file = Get-SwitchFilePath $name
     $kept = New-Object 'Collections.Generic.List[string]'
     $existed = Test-Path -LiteralPath $file -PathType Leaf
     if ($existed) {
         try {
-            foreach ($raw in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
-                $inner = Resolve-SwitchLine $raw
-                if ($inner -and $inner -cmatch '^PS2_TEX_PACK\s*=') { continue }
-                $kept.Add($raw)
+            $sr = New-Object IO.StreamReader($file, $true)
+            try {
+                while ($null -ne ($raw = $sr.ReadLine())) {
+                    $inner = Resolve-SwitchLine $raw
+                    if ($inner -and $inner -cmatch '^PS2_TEX_PACK\s*=') { continue }
+                    $kept.Add($raw)
+                }
+            } finally {
+                $sr.Dispose()
             }
         } catch { }
     }
     if ($folder) {
-        $full = Resolve-AppPath $folder
-        $formatted = if ($full -match '^\s|\s$') { '"' + $full + '"' } else { $full }
+        $stored = Get-GameRelativePackPath $name $folder
+        $formatted = if ($stored -match '^\s|\s$') { '"' + $stored + '"' } else { $stored }
         $kept.Add("PS2_TEX_PACK=$formatted")
     }
     $hasContent = @($kept | Where-Object { $_.Trim() -ne '' }).Count -gt 0
@@ -302,8 +361,7 @@ function Test-HasTextureFiles([string]$folder) {
         try {
             foreach ($f in $di.EnumerateFiles()) {
                 if (++$visited -gt 1024) { return $false }
-                $ext = $f.Extension.ToLowerInvariant()
-                if ($ext -eq '.dds' -or $ext -eq '.png') { return $true }
+                if (Test-TexturePackFileName $f.Name) { return $true }
             }
             foreach ($sub in $di.EnumerateDirectories()) {
                 if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { $stack.Push($sub.FullName) }
@@ -344,7 +402,7 @@ function Scan-TexturePack([string]$folder) {
                 if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $symlinks++; continue }
                 $ext = $f.Extension.ToLowerInvariant()
                 if ($ext -eq '.dds' -or $ext -eq '.png') {
-                    if ($TexPackNameRx.IsMatch($f.Name)) { $valid++ } else { $otherImg++ }
+                    if (Test-TexturePackFileName $f.Name) { $valid++ } else { $otherImg++ }
                 } elseif ($ext -eq '.zip' -or $ext -eq '.7z' -or $ext -eq '.rar') {
                     $archives++
                 }
@@ -607,7 +665,7 @@ function Get-PinnedWgpuVersion {
             }
         } catch { }
     }
-    'v29.0.1.1'
+    ''
 }
 
 function Test-SetupNeeded {
@@ -617,11 +675,15 @@ function Test-SetupNeeded {
     foreach ($foreign in 'third_party\wgpu-native\lib\libwgpu_native.so', 'third_party\wgpu-native\lib\libwgpu_native.dylib') {
         if (Test-Path -LiteralPath (Join-Path $Root $foreign)) { return $true }
     }
+    $pinned = Get-PinnedWgpuVersion
+    if (-not $pinned) { return $true }
     $wgpuStamp = Join-Path $Root 'third_party\wgpu-native\.platform'
     if (-not (Test-Path -LiteralPath $wgpuStamp -PathType Leaf)) { return $true }
-    $pinned = Get-PinnedWgpuVersion
     try {
-        if (([IO.File]::ReadAllText($wgpuStamp)).Trim() -notmatch ('^windows-\S+\s+' + [regex]::Escape($pinned) + '$')) { return $true }
+        $text = ([IO.File]::ReadAllText($wgpuStamp)).Trim()
+        $pinnedOk = $text -match ('^windows-\S+\s+' + [regex]::Escape($pinned) + '$')
+        $customOk = $text -match '^windows-\S+\s+\S+\s+custom$'
+        if (-not $pinnedOk -and -not $customOk) { return $true }
     } catch { return $true }
     $false
 }
@@ -1679,6 +1741,14 @@ function Format-Built([string]$built) {
 $InstallProblem = Get-InstallProblem
 $Tip = New-Object Windows.Forms.ToolTip
 
+function Format-CliArg([string]$val) {
+    if (-not $val) { return '""' }
+    $clean = $val.TrimEnd('\', '/')
+    if ($clean -match '^[A-Za-z]:$') { $clean += '\.' }
+    elseif ($clean -eq '') { $clean = '\.' }
+    '"' + ($clean -replace '"', '\"') + '"'
+}
+
 function Start-Game([string]$name) {
     $play = Get-PlayCommand $name
     if (-not $play) { [void][Windows.Forms.MessageBox]::Show("The game '$name' is not built yet (or its files are gone). Please build it again.", $AppTitle, 'OK', 'Information'); return $false }
@@ -1689,14 +1759,16 @@ function Start-Game([string]$name) {
     $swState = Read-TexturePackSwitchState $name
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
-    $extraArgs = ''
+    $extraArgs = ' --tex-pack 0'
     if ($packDir) {
         if (-not (Test-Path -LiteralPath $packDir -PathType Container)) {
             $answer = [Windows.Forms.MessageBox]::Show("The HD texture pack folder for '$name' was moved or deleted:`n$packDir`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
             if ($answer -ne 'Yes') { return $false }
-            $extraArgs = ' --tex-pack 0'
-        } elseif ($swState.State -eq 'absent' -and $game -and $game.tex_pack) {
-            Sync-TexturePackSwitch $name $packDir
+        } else {
+            $extraArgs = ' --tex-pack ' + (Format-CliArg $packDir)
+            if ($swState.State -eq 'absent' -and $game -and $game.tex_pack) {
+                Sync-TexturePackSwitch $name $packDir
+            }
         }
     }
     $psi = New-Object Diagnostics.ProcessStartInfo

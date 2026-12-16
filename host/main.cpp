@@ -118,7 +118,7 @@ int usage() {
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--patches file]\n"
-                 "              [--tex-pack dir] [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
+                 "              [--tex-pack dir|0] [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
 }
 
@@ -665,12 +665,18 @@ static std::vector<std::string> g_switch_lines;
     for (std::size_t got; text.size() < (1u << 16) && (got = std::fread(buffer, 1, sizeof buffer, f)) > 0;) text.append(buffer, got);
     std::fclose(f);
     const switch_file::Parsed parsed = switch_file::parse(text);
+    const std::filesystem::path base_dir = file.parent_path();
     std::string taken, ignored;
     const auto add = [](std::string &list, const std::string &item) { list += (list.empty() ? "" : "; ") + item; };
     for (const auto &[name, value] : parsed.switches) {
+        std::string resolved = value;
+        if (name == "PS2_TEX_PACK" && !value.empty() && value != "0" && !base_dir.empty()) {
+            const std::filesystem::path raw_path = ps2::os::path(value);
+            if (raw_path.is_relative()) resolved = ps2::os::utf8((base_dir / raw_path).lexically_normal());
+        }
         if (!ps2::os::env(name.c_str()).empty()) add(ignored, name + " (also set outside the file: that one counts)");
-        else if (!ps2::os::set_env(name.c_str(), value)) add(ignored, name + " (the system refused it)");
-        else taken += (taken.empty() ? "" : " ") + name + "=" + for_log(short_path(value));
+        else if (!ps2::os::set_env(name.c_str(), resolved)) add(ignored, name + " (the system refused it)");
+        else taken += (taken.empty() ? "" : " ") + name + "=" + for_log(short_path(resolved));
     }
     for (const std::string &note : parsed.ignored) add(ignored, note);
     g_switch_lines.push_back(taken.empty() ? "[switches] " + shown + " sets no switch" : "[switches] from " + shown + ": " + taken);

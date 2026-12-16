@@ -173,9 +173,10 @@ public class VuVariants
             bool stepped = false;
             for (int guard = 0; guard < 4096; ++guard)
             {
-                if (seen[pc >> 3] != 0) break;
-                seen[pc >> 3] = 1;
-                outp.Add(pc);
+                byte need = (byte)(stopAfter == 0 ? 1 : 2);
+                if ((seen[pc >> 3] & need) != 0) break;
+                if ((seen[pc >> 3] & 1) == 0) outp.Add(pc);
+                seen[pc >> 3] |= (byte)(stopAfter == 0 ? 1 : 3);
                 if (stepped && pc == 0) w.WrapSeq++;     // fell from 3FF8 to 0000
                 if (stopAfter == 0) break;
                 if (stopAfter > 0) --stopAfter;

@@ -588,6 +588,7 @@ struct Batch {
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
     bool zte = false, zwrite = false;
+    bool fb_writes_upper = false;  // true if any shape in the batch can modify bits 24..31 of its frame buffer words
     int route = 0;  // 1 when the card path draws this batch, else the painter
     std::uint32_t texflushes = 0;
     std::uint32_t shape_count = 0;  // shapes in the open batch (avoids a 64-bit modulo by 28 * kStreamStep on every shape)
@@ -2997,6 +2998,10 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
         if (!(setup[0] & 2u) || (!top && reads_own_word(rec, setup))) continue;
+        const std::uint32_t tpsm = setup[14];
+        const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
+        const bool fb_untouched = upper_byte && !b.fb_writes_upper;
+        const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
         int u0, v0, u1, v1;
         if (top) {  // a shape that reads mip levels: the whole of every level it can reach (mip_range), never a rectangle of pages
             u0 = v0 = 0;
@@ -3012,13 +3017,13 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
             bool any_hit = false;
             for (std::uint32_t n = 0; n <= top; ++n) {
                 const Range lvl = n == 0 ? rectangle : mip_level_range(setup, mip, n);
-                if (b.zwrite && lvl.overlaps(z.lo, z.hi)) {
+                if (b.zwrite && !z_untouched && lvl.overlaps(z.lo, z.hi)) {
                     shared.add(std::max(lvl.lo, z.lo), std::min(lvl.hi, z.hi));
                     rect = false;
                     reads_z = true;
                     any_hit = true;
                 }
-                if (lvl.overlaps(fb.lo, fb.hi)) {
+                if (!fb_untouched && lvl.overlaps(fb.lo, fb.hi)) {
                     shared.add(std::max(lvl.lo, fb.lo), std::min(lvl.hi, fb.hi));
                     rect = false;
                     any_hit = true;
@@ -3030,12 +3035,12 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const bool repeat = (rec[1] & kKindMask) == 1 && region_repeat(setup);
         const bool listed = repeat && g_exact.state == 1 && g_exact.reads_ok;  // the word sets know what such sprites read (exact_reads)
         const Range t = listed ? g_exact.reads : repeat ? repeat_range(rec, setup, rectangle) : rectangle;
-        if (b.zwrite && t.overlaps(z.lo, z.hi)) {
+        if (b.zwrite && !z_untouched && t.overlaps(z.lo, z.hi)) {
             shared.add(std::max(t.lo, z.lo), std::min(t.hi, z.hi));
             rect = false;
             reads_z = true;
         }
-        if (!t.overlaps(fb.lo, fb.hi)) continue;
+        if (fb_untouched || !t.overlaps(fb.lo, fb.hi)) continue;
         shared.add(std::max(t.lo, fb.lo), std::min(t.hi, fb.hi));
         std::uint32_t tpw, tph;
         page_size(setup[14], tpw, tph);
@@ -5704,9 +5709,12 @@ void draw(const State &st, const Vertex *v, int count) {
             const std::uint32_t tpsm = setup[14];
             const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
             const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
-            // The same holds for a 24-bit colour buffer: write_frame (gs.wgsl) keeps bits 24 to 31 of a PSMCT24 word. Gundam vs. Zeta Gundam
-            // keeps its font in the upper byte of its 24-bit colour buffer and reads it in thousands of small draws per menu frame (docs/gvz.md).
-            const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
+            // The same holds for a 24-bit colour buffer (PSMCT24) or a 32-bit colour buffer whose FBMSK
+            // masks out bits 24 to 31 (0xFF000000): write_frame (gs.wgsl) keeps bits 24 to 31 untouched.
+            // Gundam vs. Zeta Gundam keeps its font in PSMCT24's upper byte (docs/gvz.md), and Harry Potter
+            // and the Chamber of Secrets reads a PSMT8H alpha texture from its PSMCT32 render target while
+            // writing RGB with fbmsk 0xFF000000 in 47 strips per frame.
+            const bool fb_untouched = upper_byte && !b.fb_writes_upper;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
             if (cache.mip_top) {
@@ -5741,7 +5749,7 @@ void draw(const State &st, const Vertex *v, int count) {
                     const bool small = rect[2] - rect[0] < 64 && rect[3] - rect[1] < 64;
                     const bool cached = b.texflushes == g_texflushes && small && shares_frame(setup, b);
                     const bool same = shares_frame(setup, b);
-                    bool frame = !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
+                    bool frame = !fb_untouched && !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
                     // A sprite in the frame's own layout that the spare texel of texel_rect alone puts over an earlier shape: what it really reads (sprite_rect) decides.
                     // Its reads come from the batch's snapshot (snapshot_batch takes read_rect, which still spares the texel), so a later shape writing them changes nothing.
                     int taps[4] = {-1, -1, -1, -1};
@@ -5779,6 +5787,7 @@ void draw(const State &st, const Vertex *v, int count) {
         b.zte = false;
         b.zwrite = false;
         b.zpages = {};
+        b.fb_writes_upper = false;
         b.route = sroute;
         b.rx1 = -2;
     }
@@ -5787,6 +5796,7 @@ void draw(const State &st, const Vertex *v, int count) {
         b.zwrite = true;
         add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
     }
+    b.fb_writes_upper = b.fb_writes_upper || (b.fpsm != PSMCT24 && !(b.fpsm == PSMCT32 && (setup[4] & 0xFF000000u) == 0xFF000000u));
     const std::size_t setups = b.setups.size() / kSetupWords;
     std::uint32_t setup_index;
     bool new_setup = false;

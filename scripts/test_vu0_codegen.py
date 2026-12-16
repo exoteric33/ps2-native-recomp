@@ -229,7 +229,7 @@ namespace ps2 {
 std::uint64_t frame_count() { return 0; } bool test_halted = false; bool halted() { return test_halted; }
 namespace vif {
 std::uint32_t test_itop[2] = {};
-std::uint32_t itop(int unit) { return test_itop[unit]; } void describe_vu1() {}
+std::uint32_t itop(int unit) { return test_itop[unit]; } void describe_vu1() {} bool lost_stream(int) { return false; }
 }
 namespace vu::live {
 std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; }

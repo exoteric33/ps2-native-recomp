@@ -150,8 +150,16 @@ function Get-ReportVersion([string]$root) {
     'unknown (a copy from the zip that was never updated)'
 }
 
+# The lines of a file that a running game may still be writing to (its log): ReadAllLines lets no other program write and so fails on such
+# a file, and a report sent while the game runs said "the log is empty".
 function Read-ReportLines([string]$file) {
-    try { return [IO.File]::ReadAllLines($file, (New-Object Text.UTF8Encoding($false))) } catch { return @() }
+    $stream = $null
+    try {
+        $stream = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $text = (New-Object IO.StreamReader($stream, (New-Object Text.UTF8Encoding($false)))).ReadToEnd()
+        if (-not $text) { return @() }
+        return ($text -replace '\r\n?', "`n" -replace '\n\z', '').Split("`n")
+    } catch { return @() } finally { if ($stream) { $stream.Dispose() } }
 }
 
 # The report of one game. $gameDir is games\<name>, $root the app folder. Returns a table: Text (the report), and Name, Code, Region, Os,

@@ -43,9 +43,11 @@ void frame_tick() {}
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 // The headers the generated code includes, embedded in the runner (cmake/embed.cmake) so the library is compiled against exactly the
@@ -169,7 +171,7 @@ struct State {
     std::map<std::string, std::string> overlay_kept;   // image name -> the image in overlays\ that stands for it (itself, or a near copy that was there before)
     bool overlay_limit_said = false;      // the log line about the overlay limits was written
     std::set<std::string> whole;          // window images that were translated as a whole (marker files in the cache): later misses translate only what they reach
-    std::set<std::uint32_t> flat_started; // bases of loaded-code runs (memory the program never mentions) that were translated as a whole in this run
+    std::unordered_set<const UnitInfo *> whole_units;  // units pointers of modules loaded from whole (non-focused) libraries; excludes focused libraries sharing an image name
     std::unique_ptr<recomp::StaticProgram> program_analysis;   // built at the first translation, for the calls into a window (under prep_mutex)
     // A program the boot program started (LoadExecPS2, ExecPS2) is "the program" from then on. The boot program's ELF is
     // kept to switch back; an analysis of a program left behind is kept alive (another thread may still read it) but not used.
@@ -251,7 +253,7 @@ EeLiveHost &host() {
 }
 
 // Loads one library of the cache and adds its modules to the ones the game has. False when it is not usable.
-bool load_library(const fs::path &path, std::size_t &modules, int rank, std::vector<const ModuleInfo *> *loaded = nullptr) {
+bool load_library(const fs::path &path, std::size_t &modules, int rank, bool whole = false, std::vector<const ModuleInfo *> *loaded = nullptr) {
     void *library = lb::open_library(path);
     if (!library) return false;
     using StampFn = std::uint64_t (*)();
@@ -272,6 +274,8 @@ bool load_library(const fs::path &path, std::size_t &modules, int rank, std::vec
     ps2::add_modules_ranked(table, n, rank, soft.data());
     if (loaded)
         for (std::uint32_t k = 0; k < n; ++k) loaded->push_back(&table[k]);
+    if (whole)
+        for (std::uint32_t k = 0; k < n; ++k) g->whole_units.insert(table[k].units);
     modules += n;
     ++g->libraries;
     return true;
@@ -619,7 +623,7 @@ void add_window_entries(recomp::LiveRequest &request, std::size_t &static_calls,
 Built build_library(recomp::LiveRequest request, const std::string &what, bool background, const std::atomic<bool> *urgent, const std::atomic<bool> *cancel, bool quick = false, bool upgrade = false) {
     Built b;
     const std::string id = lb::hex(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()), 11) +
-                           (background ? "b" : "") + (quick ? "q" : "");
+                           (background ? "b" : "") + (request.focused ? "" : "w") + (quick ? "q" : "");
     request.prefix = "m_" + request.name + "_" + id + "_";
     request.stamp = g->stamp;
     b.work = g->cache / ("work-" + id);
@@ -1559,7 +1563,7 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         // The window need not be the same any more: the library is of this content, serves it whenever it is in place (the check words say)
         // and is taken in like the others. It runs instead of the quick one from now on.
         std::size_t modules = 0;
-        if (!load_library(job->library, modules, 1)) {
+        if (!load_library(job->library, modules, 1, !job->focused)) {
             say("the library made in the background does not load (%s)", ps2::os::utf8(job->library.filename()).c_str());
             if (++g->bg_failures >= 2) g->background = false;
             return;
@@ -1584,6 +1588,7 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
             return;
         }
         if (!job->focused) {
+            g->whole.insert(job->name);
             g->fast.erase(job->name);
             write_marker(job->name, false);
             refresh_views(job->name);
@@ -1606,7 +1611,7 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         return;
     }
     std::size_t modules = 0;
-    if (!load_library(job->library, modules, job->quick ? 0 : 1)) {
+    if (!load_library(job->library, modules, job->quick ? 0 : 1, true)) {
         say("the library made in the background does not load (%s)", ps2::os::utf8(job->library.filename()).c_str());
         if (++g->bg_failures >= 2) g->background = false;
         return;
@@ -1986,9 +1991,8 @@ void set_program(std::span<const std::uint8_t> elf, const std::string &module) {
         for (const auto &[address, size] : g->segments) g->program_base = std::min(g->program_base, address & ~3u);
     }
     g->watch.assign(g->windows.size(), Watch{});
-    // What was tried or translated whole for the memory of the old program says nothing about the new one.
+    // What was tried for the memory of the old program says nothing about the new one.
     g->failed.clear();
-    g->flat_started.clear();
 }
 
 }  // namespace
@@ -2089,10 +2093,11 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
         std::sort(libraries.begin(), libraries.end());
         std::vector<const ps2::ModuleInfo *> quick_modules, normal_modules;
         for (const fs::path &p : libraries) {
-            // A quick library has a q after the dash; it runs only where no better one of the same content has the function.
-            const std::string name = ps2::os::utf8(p.filename());
-            const bool normal = name.find('q', 9) == std::string::npos;
-            if (load_library(p, modules, normal ? 1 : 0, normal ? &normal_modules : &quick_modules)) ++files;
+            // Suffix flags after the stamp dash: 'q' marks a quick build (rank 0), 'w' marks a whole (non-focused) build.
+            const std::string stem = ps2::os::utf8(p.stem());
+            const int rank = stem.find('q', 9) == std::string::npos ? 1 : 0;
+            const bool whole = stem.find('w', 9) != std::string::npos;
+            if (load_library(p, modules, rank, whole, rank ? &normal_modules : &quick_modules)) ++files;
             else fs::remove(p, error);
         }
         // A loaded image whose quick library is gone has nothing to upgrade.
@@ -2420,7 +2425,44 @@ bool translate_missing(std::uint32_t pc) {
     // translating all of it again for that costs seconds. One that was not (the build has a module of the same code, made from the
     // entry points it knew) is looked through completely this time.
     // A view that serves nearly all of an earlier translation of this window is in place: what is missing is new code, translated alone.
-    const bool whole_done = g->whole.count(name) != 0 || (flat && g->flat_started.count(base) != 0) || (!region && ps2::window_reused(base, size));
+    // A loaded-code region (flat) whose earlier whole translation at the same base still matches enough of its check words
+    // (all words for tiny modules < 8 checks, at least half for larger ones) only needs the missed entry translated; once a
+    // different overlay replaces it or a split region starts at a new base, the new overlay is translated as a whole.
+    const auto flat_whole_present = [&]() {
+        if (size < 4) return false;
+        const std::vector<ps2::CoveringModule> covering = ps2::modules_covering(pc);
+        std::unordered_set<std::string_view> seen_names;
+        for (auto it = covering.rbegin(); it != covering.rend(); ++it) {
+            const ps2::ModuleInfo &m = *it->module;
+            if (!g->whole_units.count(m.units) || m.fixed_base != base || !m.check_count || m.size < 4 ||
+                m.fixed_base >= kRamSize || m.size > kRamSize - m.fixed_base || m.check_count > m.size / 4)
+                continue;
+            if (!seen_names.insert(m.name).second) continue;
+            const std::uint32_t need = m.check_count < 8 ? m.check_count : (m.check_count + 1) / 2;
+            const std::uint32_t max_miss = m.check_count - need;
+            std::uint32_t same = 0, miss = 0;
+            bool valid = true;
+            for (std::uint32_t k = 0; k < m.check_count; ++k) {
+                const std::uint32_t off = m.checks[2 * k];
+                if (off > m.size - 4) { valid = false; break; }
+                // Words outside the current flat region [base, base + size) cannot confirm that the region still holds this overlay.
+                if (off > size - 4) {
+                    if (++miss > max_miss) break;
+                    continue;
+                }
+                std::uint32_t word;
+                std::memcpy(&word, g_ram + m.fixed_base + off, 4);
+                if (word == m.checks[2 * k + 1]) {
+                    if (++same >= need) break;
+                } else if (++miss > max_miss) {
+                    break;
+                }
+            }
+            if (valid && same >= need) return true;
+        }
+        return false;
+    };
+    const bool whole_done = g->whole.count(name) != 0 || (flat && flat_whole_present()) || (!region && !flat && ps2::window_reused(base, size));
     static const bool force_focus = !ps2::os::env("PS2_EE_LIVE_FOCUS").empty();   // debugging: every miss translates only what it reaches
     // Most of the window is code translated before (a view serves at least half of a whole translation of it): what is missing is translated,
     // and calls to what is served stay calls through the dispatcher.
@@ -2476,7 +2518,7 @@ bool translate_missing(std::uint32_t pc) {
     }
     std::size_t modules = 0;
     const auto load_began = Clock::now();
-    if (!load_library(built.library, modules, quick ? 0 : 1)) {
+    if (!load_library(built.library, modules, quick ? 0 : 1, !request.focused)) {
         say("the library made just now does not load (%s)", ps2::os::utf8(built.library.filename()).c_str());
         return fail("the game stops");
     }
@@ -2494,7 +2536,6 @@ bool translate_missing(std::uint32_t pc) {
     if (quick && flat) marker = mark_image(built.library, request, built.generated.accepted);
     std::vector<CallsUpgrade> calls_upgrades;
     if (!region) calls_upgrades = translate_program_calls(image, base);
-    if (flat) g->flat_started.insert(base);
     if (!request.focused) {
         g->whole.insert(name);
         if (quick) g->fast.insert(name);

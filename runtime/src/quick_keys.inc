@@ -662,6 +662,10 @@ void load() {
         }
         return;
     }
+    // As load_state() does: the state's memory may come from a build with other patches (a cave's data words, a switch table), and
+    // the emulation goes on from this point at once, not at the next frame boundary where the patches would be put back.
+    program_after_load();
+    apply_patches(false);
     g_resumed = true;
     record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));

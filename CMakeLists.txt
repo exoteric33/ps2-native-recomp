@@ -232,6 +232,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eelivereuse2test PRIVATE synchronization)
     endif()
+    # A loaded image whose quick library a run left without its optimised one gets it on a later start, from its marker or (an older
+    # cache) from memory, a made-up program and loaded code, needs a C++ compiler: ninja ps2eeliveimagetest
+    add_executable(ps2eeliveimagetest EXCLUDE_FROM_ALL tests/ee_live_image.cpp)
+    target_link_libraries(ps2eeliveimagetest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eeliveimagetest PRIVATE synchronization)
+    endif()
 endif()
 # the IOP thread manager tested through a synthetic module, no game needed: ninja ps2thbasetest
 if(NOT EMSCRIPTEN)

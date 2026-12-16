@@ -712,6 +712,19 @@ bool sprite_taps(const std::uint32_t *rec, const std::uint32_t *setup, int minx,
     std::memcpy(f, rec + 4, sizeof f);
     std::memcpy(uv, rec + 15, sizeof uv);
     const double samples = static_cast<double>(g_scale);
+    // Upscaled, a bilinear copy a little smaller than one to one (rt_copy in gs.wgsl) blurs over a whole texel each way: up to one texel further out.
+    bool blurred = false;
+    if (g_scale > 1 && bilinear) {
+        const double q = fst || uv[5] == 0.0f ? 1.0 : uv[5];
+        bool near_both = true, exact_both = true;
+        for (int axis = 0; axis < 2; ++axis) {
+            const double size = static_cast<double>(1u << (axis ? (setup[15] >> 8) : (setup[15] & 0xFFu)));
+            const double du = std::fabs((uv[3 + axis] - uv[axis]) * (fst ? 1.0 / 16.0 : size / q)), dx = std::fabs(f[2 + axis]);
+            near_both = near_both && std::fabs(du - dx) <= dx * 0.051;
+            exact_both = exact_both && du >= dx * 0.9991;
+        }
+        blurred = near_both && !exact_both;
+    }
     for (int axis = 0; axis < 2; ++axis) {
         const double origin = f[axis], d = f[2 + axis], a = uv[axis], b = uv[3 + axis];
         const int from = axis ? miny : minx, to = axis ? maxy : maxx;
@@ -736,6 +749,10 @@ bool sprite_taps(const std::uint32_t *rec, const std::uint32_t *setup, int minx,
         if (bilinear) {
             l = std::min(l, static_cast<int>(std::floor(u0 - 0.5 - m)));
             h = std::max(h, static_cast<int>(std::floor(u1 - 0.5 + m)) + 1);
+        }
+        if (blurred) {
+            --l;
+            ++h;
         }
         lo[axis] = l;
         hi[axis] = h;
@@ -3009,7 +3026,7 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
             v1 = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1) - 1;
         } else {
             int taps[4];
-            if ((rec[1] & kKindMask) == 1u && sprite_rect(rec, setup, static_cast<int>(rec[2] & 0xFFFFu), static_cast<int>(rec[2] >> 16), static_cast<int>(rec[3] & 0xFFFFu), static_cast<int>(rec[3] >> 16), taps)) {
+            if ((rec[1] & kKindMask) == 1u && !(mip && mip[0] && !(setup[0] & 16384u)) && sprite_rect(rec, setup, static_cast<int>(rec[2] & 0xFFFFu), static_cast<int>(rec[2] >> 16), static_cast<int>(rec[3] & 0xFFFFu), static_cast<int>(rec[3] >> 16), taps)) {
                 u0 = taps[0];
                 v0 = taps[1];
                 u1 = taps[2];
@@ -5719,7 +5736,7 @@ void draw(const State &st, const Vertex *v, int count) {
             const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
             // The same holds for a 24-bit colour buffer (PSMCT24) or a 32-bit colour buffer whose FBMSK
             // masks out bits 24 to 31 (0xFF000000): write_frame (gs.wgsl) keeps bits 24 to 31 untouched.
-            // Gundam vs. Zeta Gundam keeps its font in PSMCT24's upper byte (docs/gvz.md), and Harry Potter
+            // Gundam vs. Zeta Gundam keeps its font in PSMCT24's upper byte, and Harry Potter
             // and the Chamber of Secrets reads a PSMT8H alpha texture from its PSMCT32 render target while
             // writing RGB with fbmsk 0xFF000000 in 47 strips per frame.
             const bool fb_untouched = upper_byte && !b.fb_writes_upper;
@@ -5740,7 +5757,9 @@ void draw(const State &st, const Vertex *v, int count) {
             } else if (written(tex)) {
                 // The tests below are page and box tests. A sprite that reads the memory of the frame in another layout (indices of 8 bits read as the pixels of 32 bits, a
                 // texture window with wrap mode 3) is cut off by them although it often touches no word that an earlier shape wrote: exact_clear looks at the words.
-                const bool exact_ok = prim == 6 && !shares_frame(setup, b);
+                // MMAG nearest with another reduction filter: a pixel may read bilinear although the setup's flag (what sprite_taps goes by) says nearest.
+                const bool wider = cache.mip[0] && !(flags & 16384u);
+                const bool exact_ok = prim == 6 && !wider && !shares_frame(setup, b);
                 const auto exact_join = [&]() {
                     Range reads;
                     // the depth words the batch writes are in the word sets too (exact_add): a sprite whose reads only share pages with them joins
@@ -5761,7 +5780,7 @@ void draw(const State &st, const Vertex *v, int count) {
                     // A sprite that the spare texel of texel_rect alone puts over an earlier shape (same layout) or an adjacent frame buffer (different layout):
                     // what it really reads (sprite_rect) decides.
                     int taps[4] = {-1, -1, -1, -1};
-                    if (frame && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps)) {
+                    if (frame && prim == 6 && !wider && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps)) {
                         if (same ? !drawn_under(b, taps) : !region(setup[12], setup[13], setup[14], taps[0], taps[1], taps[2], taps[3]).overlaps(b.fb_range.lo, b.fb_range.hi))
                             frame = false;
                     }

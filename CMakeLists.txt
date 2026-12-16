@@ -305,6 +305,9 @@ if(NOT EMSCRIPTEN)
     # triangle texel read bounds (runtime/src/gs/gpu/texel_bounds.hpp) against random UV and STQ triangles sampled like gs.wgsl: ninja ps2triangletexeltest
     add_executable(ps2triangletexeltest EXCLUDE_FROM_ALL tests/triangle_texel_bounds.cpp)
     target_include_directories(ps2triangletexeltest PRIVATE runtime/src)
+    # the mip levels a shape can read (runtime/src/gs/gpu/mip_span.hpp) against random and awkward shapes sampled like gs.wgsl: ninja ps2mipspantest
+    add_executable(ps2mipspantest EXCLUDE_FROM_ALL tests/mip_span.cpp)
+    target_include_directories(ps2mipspantest PRIVATE runtime/src runtime/include)
     # the home folder shown as ~ in logs and reports (runtime/include/ps2/hide_home.hpp), no game and no runtime: ninja ps2hidehometest
     add_executable(ps2hidehometest EXCLUDE_FROM_ALL tests/hide_home.cpp)
     target_include_directories(ps2hidehometest PRIVATE runtime/include)

@@ -1470,6 +1470,7 @@ function Get-ExitCodeText([int]$code) {
         'C000007B' { 'a file of the game program does not fit this Windows (32 and 64 bit mixed)' }
         'C0000142' { 'a file of the game program could not start' }
         'C0000005' { 'the program used a wrong memory address' }
+        'C000001D' { 'this PC''s processor cannot run an instruction of the program' }
         'C00000FD' { 'the program ran out of stack memory' }
         'C0000409' { 'the program stopped itself after a failed check' }
         '00000003' { 'the program stopped itself after a failed check' }
@@ -1478,6 +1479,12 @@ function Get-ExitCodeText([int]$code) {
         default { '' }
     }
     if ($why) { "code $hex, $why" } else { "code $hex" }
+}
+
+# Whether a game that stopped did so because it was built on a PC with a newer processor (a copied app folder; scripts\cxx.sh uses AVX2 when
+# the PC that builds has it). Newer builds check that themselves (host\cpu_check.cpp) and end with the same code as the crash of older ones.
+function Test-WrongProcessor([int]$code, [bool]$hasAvx2) {
+    ('{0:X8}' -f [BitConverter]::ToUInt32([BitConverter]::GetBytes($code), 0)) -eq 'C000001D' -and -not $hasAvx2
 }
 
 # While a game that this app started is open: when it ends, look again whether it recorded vector programs (Make it faster). A game
@@ -1495,6 +1502,15 @@ $playTimer.Add_Tick({
                 $meaning = Get-ExitCodeText $code
                 $log = Find-GameLog $State.PlayingName $State.PlayStarted
                 Write-AppLog "the game '$($State.PlayingName)' ended with $meaning; log: $(if ($log) { $log.FullName } else { 'none was written' })"
+                if (Test-WrongProcessor $code ([Ps2Ui.Cpu]::HasAvx2)) {
+                    Write-AppLog "the game '$($State.PlayingName)' was built for a processor with AVX2 and this one has none: it has to be built again here"
+                    $sentence = "The game '$($State.PlayingName)' was built on a PC with a newer processor, so it cannot run on this one. Build it again here, then it runs."
+                    if ($P['welcome'].Visible -or $P['done'].Visible) {
+                        $answer = [Windows.Forms.MessageBox]::Show("$sentence`n`nDo you want to build it again now? It takes about as long as the first build.", $AppTitle, 'YesNo', 'Information')
+                        if ($answer -eq 'Yes') { Start-Faster $State.PlayingName }
+                    } else { [void][Windows.Forms.MessageBox]::Show($sentence, $AppTitle, 'OK', 'Information') }
+                    return
+                }
                 # Send a report is offered only where the app can leave the screen it shows (not during a build or an update)
                 $offer = $P['welcome'].Visible -or $P['done'].Visible
                 $ask = if ($offer) { "`n`nDo you want to send a report about it? You see everything in it before anything is sent." } else { '' }

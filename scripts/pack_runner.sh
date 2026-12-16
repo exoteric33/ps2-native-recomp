@@ -51,3 +51,6 @@ fi
 ps2_ninja "$pack" ps2run || exit 1
 [ -f "$pack/ps2run.exe" ] || [ -f "$pack/ps2run" ] || { echo "the runner was not made" >&2; exit 1; }
 echo "== runner ready: build/pack-$name/ps2run.exe"
+case " ${cxx_flags[*]} " in
+  *"-mavx2"*) echo "   it needs a processor with AVX2, like this PC's (most since 2013 to 2015); on an older one it says so and ends. PS2_AVX2=0 builds one for any PC" ;;
+esac

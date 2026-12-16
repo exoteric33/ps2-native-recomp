@@ -55,6 +55,20 @@ void clear() {
     gpu::write_state(words, 1, clut);
 }
 
+// A line strip with a doubled point: the pieces are drawn one pair of points at a time, as the strip's vertex queue hands them over (gs.cpp, kick),
+// so the piece whose two ends are the same point draws nothing and the pieces next to it are untouched.
+struct Strip {
+    const char *name;
+    int points;
+    double xy[4][2];
+    int expect;
+};
+const Strip kStrips[] = {
+    {"strip with a doubled point in the middle", 4, {{40, 40}, {50, 40}, {50, 40}, {50, 50}}, 20},
+    {"strip that starts with a doubled point",   3, {{40, 40}, {40, 40}, {50, 40}}, 10},
+    {"strip that ends with a doubled point",     3, {{40, 40}, {50, 40}, {50, 40}}, 10},
+};
+
 int cases_failed = 0;
 void report(const char *renderer, const Case &c, long pixels) {
     const bool ok = pixels == c.expect;
@@ -119,6 +133,44 @@ int main() {
             report(" (card)", c, n);
         }
     }
+    // the pieces of a strip next to a doubled point
+    for (const Strip &st : kStrips) {
+        const Case c{st.name, 0, 0, 0, 0, st.expect};
+        clear();
+        const State s = make_state();
+        for (int i = 0; i + 1 < st.points; ++i) {
+            Vertex v[2] = {vtx(st.xy[i][0], st.xy[i][1]), vtx(st.xy[i + 1][0], st.xy[i + 1][1])};
+            raster::draw(s, v, 2);
+        }
+        long n = 0;
+        for (std::uint32_t y = 0; y < kH; ++y)
+            for (std::uint32_t x = 0; x < kW; ++x) n += (read_pixel(PSMCT32, 0, kW / 64, x, y) & 0xFFFFFFu) != 0;
+        report(" (software)", c, n);
+    }
+    if (gpu::mode() == gpu::Mode::primary)
+        for (const Strip &st : kStrips) {
+            const Case c{st.name, 0, 0, 0, 0, st.expect};
+            clear();
+            const State s = make_state();
+            ++g_setup_generation;
+            for (int i = 0; i + 1 < st.points; ++i) {
+                Vertex v[2] = {vtx(st.xy[i][0], st.xy[i][1]), vtx(st.xy[i + 1][0], st.xy[i + 1][1])};
+                gpu::draw(s, v, 2);
+            }
+            std::vector<std::uint32_t> vram, clut;
+            std::uint32_t scale = 1;
+            gpu::read_state(vram, scale, clut);
+            const std::uint32_t n2 = scale * scale;
+            long n = 0;
+            for (std::uint32_t y = 0; y < kH; ++y)
+                for (std::uint32_t x = 0; x < kW; ++x) {
+                    const std::uint32_t w = address32(0, kW / 64, x, y) / 4;
+                    bool any = false;
+                    for (std::uint32_t k = 0; k < n2; ++k) any |= (vram[static_cast<std::size_t>(w) * n2 + k] & 0xFFFFFFu) != 0;
+                    n += any;
+                }
+            report(" (card)", c, n);
+        }
     std::printf("gs zero line: %d failed\n", cases_failed);
     return cases_failed ? 1 : 0;
 }

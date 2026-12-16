@@ -1128,7 +1128,14 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
         bump(g_totals.uploads[core]);
         stamp(g_totals.last_upload[core]);
     }
-    if (channel >= 0) kernel::schedule(kernel::now() + 64 + words / 4, kernel::Job{kernel::kJobDmaDone, static_cast<std::uint32_t>(channel)});
+    // Real PS2 SPU2 manual DMA drains its 64-byte (16-word) FIFO at ~1 block per 48 kHz SPU2 sample
+    // (768 IOP cycles / 16 words = 48 IOP cycles/word, ~3.07 MB/s). Completing much faster (e.g.
+    // words/4 or words*8 cycles) lets the DMA IRQ fire before drivers like Sony's EZADPCM.IRX
+    // return from sceSdVoiceTrans and install their completion handler with
+    // sceSdSetTransIntrHandler (especially when another IOP thread or IRQ preempts EZADPCM in
+    // that window), either leaving libsd's transfer-ready flag stuck at 0 (-201 "over ERROR_RETRY")
+    // or missing EZADPCM's WaitSema wakeup so the 4 KB ADPCM ring buffer loops forever.
+    if (channel >= 0) kernel::schedule(kernel::now() + 64 + static_cast<std::uint64_t>(words) * 48, kernel::Job{kernel::kJobDmaDone, static_cast<std::uint32_t>(channel)});
 }
 
 // The game stopped the DMA channel of the core (the start bit written as 0): the auto-DMA blocks that were still waiting to go into the

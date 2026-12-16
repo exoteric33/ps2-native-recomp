@@ -78,6 +78,7 @@ struct Job {
 using JobHandler = void (*)(const Job &);
 void register_job(std::uint32_t kind, JobHandler handler);
 void schedule(std::uint64_t at, const Job &job);
+void cancel(std::uint32_t kind, std::uint32_t a);  // drops the jobs of this kind with this first argument that have not run yet
 
 Thread *current();
 Thread *thread(int id);

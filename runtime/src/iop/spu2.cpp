@@ -1128,13 +1128,11 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
         bump(g_totals.uploads[core]);
         stamp(g_totals.last_upload[core]);
     }
-    // Real PS2 SPU2 manual DMA drains its 64-byte (16-word) FIFO at ~1 block per 48 kHz SPU2 sample
-    // (768 IOP cycles / 16 words = 48 IOP cycles/word, ~3.07 MB/s). Completing much faster (e.g.
-    // words/4 or words*8 cycles) lets the DMA IRQ fire before drivers like Sony's EZADPCM.IRX
-    // return from sceSdVoiceTrans and install their completion handler with
-    // sceSdSetTransIntrHandler (especially when another IOP thread or IRQ preempts EZADPCM in
-    // that window), either leaving libsd's transfer-ready flag stuck at 0 (-201 "over ERROR_RETRY")
-    // or missing EZADPCM's WaitSema wakeup so the 4 KB ADPCM ring buffer loops forever.
+    // The end of the transfer comes late enough for the driver to be ready for it. Sony's EZADPCM.IRX starts a transfer and only then puts
+    // in the handler that wakes it; with a quick end (words / 4, also words * 8) the wake-up was lost and Atelier Iris repeated the last
+    // syllable of a voice line for good (#258). 48 cycles a word is one 64-byte block (the size of the chip's input queue) per
+    // sample of the chip. The real rate is not documented here (psx-spx measures 4 cycles a word for the first console's bus and doubts
+    // that the sound chip keeps up with it), so this figure rests on the game.
     if (channel >= 0) kernel::schedule(kernel::now() + 64 + static_cast<std::uint64_t>(words) * 48, kernel::Job{kernel::kJobDmaDone, static_cast<std::uint32_t>(channel)});
 }
 
@@ -1148,6 +1146,7 @@ void dma_stop(int core) {
         std::fprintf(stderr, "[adma] core %d dma stopped at %.4f s, %zu transfers dropped, %u frames waiting\n", core,
                      g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0, k.transfers.size(), k.input_count);
     k.transfers.clear();
+    kernel::cancel(kernel::kJobDmaDone, core == 0 ? 4u : 7u);  // its end must not end the transfer the driver starts next
     bump(g_totals.adma_stops[core]);
     stamp(g_totals.last_stop[core]);
 }

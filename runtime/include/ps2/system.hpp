@@ -44,6 +44,11 @@ struct Options {
     bool trace_threads = false;
     bool pal = true;
     bool widescreen = false;
+    // True when the 16:9 picture is part of the build and cannot be switched back to 4:3: --widescreen together with --patches and no
+    // --widescreen-patches (what port.sh and the app pass for a game built with a 16:9 patch section: its code is compiled into the
+    // game and its data words are in the patches file, so the runner has no 4:3 values for them and a 4:3 stretch would squeeze the
+    // picture). set_widescreen() and the keys.ini line then leave widescreen as it is.
+    bool widescreen_built = false;
     unsigned language = 0;  // --language: the console's language the game reads (1 English ... 7 Portuguese); 0 leaves PS2_LANGUAGE in charge
     bool rate_forced = false;
     std::uint64_t max_frames = 0;

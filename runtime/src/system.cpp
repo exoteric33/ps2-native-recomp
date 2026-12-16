@@ -1521,7 +1521,10 @@ bool load_widescreen_patches(const std::string &path) {
     return true;
 }
 
-void set_widescreen(bool on) { g_wide_request.store(on ? 1 : 0); }
+void set_widescreen(bool on) {
+    if (g_options.widescreen_built) return;   // the 16:9 patch is part of the game: only the picture would change
+    g_wide_request.store(on ? 1 : 0);
+}
 
 bool widescreen_wanted() {
     const int asked = g_wide_request.load();

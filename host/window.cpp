@@ -925,6 +925,7 @@ void menu_paint(bool show_again = true) {
         v.sharp_locked = g_sharp_locked;
         v.overscan = g_overscan;
         v.widescreen = ps2::widescreen_wanted();
+        v.widescreen_built = ps2::g_options.widescreen_built;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
         if (g_menu.on_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
@@ -1130,6 +1131,10 @@ void menu_command(quickmenu::Command c, int step) {
     }
     case Command::widescreen: {
         // takes effect at the game's next frame (the 16:9 stretch and the game's widescreen words together; ps2::set_widescreen)
+        if (ps2::g_options.widescreen_built) {
+            set_notice("Widescreen: 16:9 is built into this game");
+            break;
+        }
         const bool on = !ps2::widescreen_wanted();
         ps2::set_widescreen(on);
         g_keys.widescreen = on ? 1 : 0;
@@ -1915,7 +1920,9 @@ bool open_window(bool fullscreen) {
     }
     load_keys();
     // Widescreen: the 'widescreen' line of keys.ini (the quick menu writes it) wins over --widescreen, so the player's last choice stays.
-    if (g_keys.widescreen >= 0) {
+    if (g_keys.widescreen >= 0 && ps2::g_options.widescreen_built) {
+        std::fprintf(stderr, "[video] widescreen = %s in %s is ignored: this game's 16:9 patch is built in\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());
+    } else if (g_keys.widescreen >= 0) {
         ps2::g_options.widescreen = g_keys.widescreen != 0;
         std::fprintf(stderr, "[video] widescreen %s from %s\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());
     }

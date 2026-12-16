@@ -161,7 +161,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
         static const char *const kCrop[] = {"off", "3%", "5%", "7%", "10%"};
         return std::string("Overscan crop:  < ") + kCrop[v.overscan >= 0 && v.overscan <= 4 ? v.overscan : 0] + " >";
     }
-    case Command::widescreen: return std::string("Widescreen:  < ") + (v.widescreen ? "16:9" : "4:3") + " >";
+    case Command::widescreen:
+        if (v.widescreen_built) return "Widescreen: 16:9 (built into this game)";
+        return std::string("Widescreen:  < ") + (v.widescreen ? "16:9" : "4:3") + " >";
     case Command::fullscreen: return std::string("Full screen: ") + (v.fullscreen ? "on" : "off");
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";

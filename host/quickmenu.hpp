@@ -29,6 +29,7 @@ struct Values {
     bool sharp_locked = false;  // PS2_SHARP_2D is set
     int overscan = 0;           // overscan crop preset (0 off, 1 3%, 2 5%, 3 7%, 4 10%)
     bool widescreen = false;    // 16:9 picture (and the game's widescreen patch words, when the run has them)
+    bool widescreen_built = false;  // the 16:9 picture is built into the game (its patch): the row cannot switch it
     bool fullscreen = false;
     // the keys page: one row per button (label and its keys, in the order of keys.ini) and a message line (what the last change did)
     struct KeyRow {

@@ -55,7 +55,7 @@ MAGIC = b"Sony PS2 Memory Card Format "
 VERSION = b"1.2.0.0"
 FAT_ALLOCATED_BIT = 0x80000000
 FAT_CHAIN_END = 0xFFFFFFFF            # in use, last cluster of its chain
-FAT_FREE = 0x7FFFFFFF                 # [mymc] PS2MC_FAT_CLUSTER_MASK; [mcman] mcman_format2: "marking free cluster" ~0x80000000
+FAT_FREE = 0x7FFFFFFF                 # [mymc] PS2MC_FAT_CLUSTER_MASK; mcman writes the same value for an unused cluster
 MAX_INDIRECT_FAT_CLUSTERS = 32
 INDIRECT_FAT_OFFSET = 0x2000
 ENTRIES_PER_CLUSTER = CLUSTER_SIZE // 4
@@ -68,7 +68,7 @@ MODE_DOT = DF_READ | DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_EXISTS   # 0x
 MODE_DOTDOT = DF_WRITE | DF_EXECUTE | DF_DIR | DF_0400 | DF_HIDDEN | DF_EXISTS  # 0xA426 for the root directory's ".."
 SUPERBLOCK_FORMAT = "<28s12sHHHHLLLLLL8x128s128sbbxx"  # [mymc] pack_superblock; 340 bytes, [mcman] MCDevInfo up to cardtype/cardflags
 SUPERBLOCK_BYTES = struct.calcsize(SUPERBLOCK_FORMAT)
-CARD_TYPE_PS2 = 2      # [mymc] write_superblock; [mcman] "Memory card type. Must be 2"
+CARD_TYPE_PS2 = 2      # [mymc] write_superblock; the only type a PS2 card may have
 CARD_FLAGS = 0x2B      # [mymc] write_superblock; the card reports the same byte for command 0x26 ([mcman] McGetCardSpec: flags = p[2])
 
 

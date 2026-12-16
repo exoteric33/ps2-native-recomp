@@ -286,7 +286,7 @@ void install_cdvd() {
         c.r[2] = 1;
     });
     // #64 sceCdRM(name, status) reads the console's model name, e.g. "SCPH-39001", into 16 bytes (two S commands 0x17 of 8 bytes each),
-    // sets *status to 0 and returns 1 (ps2sdk iop/cdvd/cdvdman exports.tab, cdvdman.c, libcdvd-common.h; AFL-2.0). Unreal Tournament's
+    // clears the caller's status word and returns 1 (call number and commands after ps2sdk's cdvdman). Unreal Tournament's
     // i.LINK module PSX2ILI calls it when it starts (public issue 91). The answer is one fixed retail model.
     def("cdvdman", 64, "sceCdRM", [](Cpu &c) {
         static const char kModel[16] = "SCPH-39001";

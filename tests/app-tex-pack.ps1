@@ -85,6 +85,38 @@ try {
     $mScan = Scan-TexturePack $multiRoot
     Check 'multi-game parent is rejected cleanly' (-not $mScan.Ok -and -not $mScan.AutoSub -and $mScan.MultiGame -and ($mScan.Error -match 'multiple replacements'))
 
+    $nestedRoot = Join-Path $Root 'packs\nested'
+    $nestedLeaf = Join-Path $nestedRoot 'SCUS-97142\replacements\sub\replacements'
+    New-Item -ItemType Directory -Force -Path $nestedLeaf | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $nestedLeaf 'c-00002500.dds'), @(0, 1))
+    $nScan = Scan-TexturePack $nestedRoot
+    Check 'nested replacements inside single game replacements is not treated as MultiGame' ($nScan.Ok -and -not $nScan.MultiGame -and $nScan.Count -eq 1)
+
+    $overBytes = Scan-TexturePack $packRoot -MaxPathBytes 1
+    Check 'Scan-TexturePack rejects pack exceeding MaxPathBytes' (-not $overBytes.Ok -and $overBytes.Truncated -and ($overBytes.Error -match 'path storage'))
+
+    $byteTest = Join-Path $Root 'packs\byte_dup'
+    $ddsSub = Join-Path $byteTest 'longer_subdir'
+    New-Item -ItemType Directory -Force -Path $ddsSub | Out-Null
+    $pngPath = Join-Path $byteTest 'a-00002500.png'
+    $ddsPath = Join-Path $ddsSub 'a-00002500.dds'
+    [IO.File]::WriteAllBytes($pngPath, @(0, 1))
+    [IO.File]::WriteAllBytes($ddsPath, @(0, 1))
+    $pngBytes = [Text.Encoding]::UTF8.GetByteCount($pngPath)
+    $bRep = Scan-TexturePack $byteTest -MaxPathBytes $pngBytes
+    Check 'Scan-TexturePack rejects when winning .dds pushes path storage over MaxPathBytes' (-not $bRep.Ok -and $bRep.Truncated -and ($bRep.Error -match 'path storage'))
+
+    $byteTest2 = Join-Path $Root 'packs\byte_dup2'
+    $pngSub2 = Join-Path $byteTest2 'longer_subdir'
+    New-Item -ItemType Directory -Force -Path $pngSub2 | Out-Null
+    $ddsPath2 = Join-Path $byteTest2 'a-00002500.dds'
+    $pngPath2 = Join-Path $pngSub2 'a-00002500.png'
+    [IO.File]::WriteAllBytes($ddsPath2, @(0, 1))
+    [IO.File]::WriteAllBytes($pngPath2, @(0, 1))
+    $ddsBytes2 = [Text.Encoding]::UTF8.GetByteCount($ddsPath2)
+    $bKeep = Scan-TexturePack $byteTest2 -MaxPathBytes $ddsBytes2
+    Check 'Scan-TexturePack ignores shadowed .png path bytes when .dds wins under MaxPathBytes' ($bKeep.Ok -and $bKeep.Count -eq 1 -and $bKeep.Duplicates -eq 1)
+
     # 2b. Unique runtime Name counting (ignores .dds/.png/TCC-bit-14 duplicates) and >1024-file replacements auto-detection
     $dupDir = Join-Path $Root 'packs\dups\replacements'
     New-Item -ItemType Directory -Force -Path $dupDir | Out-Null
@@ -141,7 +173,7 @@ try {
     Set-GameTexturePack $gName ''
     Check 'clear keeps unrelated switches' ((Get-Content -LiteralPath $swFile -Raw) -match 'PS2_SCALE=3' -and (Read-TexturePackSwitch $gName) -eq '')
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=foo\r\n", (New-Object Text.UTF8Encoding($false)))
-    Sync-TexturePackSwitch $gName ''
+    [void](Sync-TexturePackSwitch $gName '')
     Check 'empty switches.txt removed on clear' (-not (Test-Path -LiteralPath $swFile))
 
     # 6. Switch parsing parity with host/switch_file.cpp, UTF-16LE preservation, portability, and 3-state disable
@@ -178,6 +210,22 @@ try {
     New-Item -ItemType Directory -Force -Path $rootOnlyRel | Out-Null
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=my_pack`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'relative switch path resolves against games\<name> rather than app root' ((Get-GameTexturePack $gName) -eq [IO.Path]::GetFullPath($gameOnlyRel))
+
+    # 6b. switches.txt locked I/O safety and 64 KB read cap
+    [IO.File]::WriteAllText($swFile, "# keep me`r`nPS2_SCALE=3`r`nPS2_TEX_PACK=old\\path`r`n", (New-Object Text.UTF8Encoding($false)))
+    $lockFs = [IO.File]::Open($swFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $lockedState = Read-TexturePackSwitchState $gName
+        $syncOk = Sync-TexturePackSwitch $gName $targetPack
+        Check 'locked switches.txt read returns error state and aborts sync without truncating' ($lockedState.State -eq 'error' -and -not $syncOk)
+    } finally {
+        $lockFs.Dispose()
+    }
+    $afterLock = Get-Content -LiteralPath $swFile -Raw
+    Check 'locked switches.txt keeps original comments and switches intact' ($afterLock -match '# keep me' -and $afterLock -match 'PS2_SCALE=3' -and (Read-TexturePackSwitch $gName) -eq 'old\\path')
+    $bigPad = ('# ' + ('x' * 78) + "`r`n") * 850
+    [IO.File]::WriteAllText($swFile, $bigPad + "PS2_TEX_PACK=C:\beyond_64k`r`n", (New-Object Text.UTF8Encoding($false)))
+    Check 'switches.txt read ignores lines past 64 KB like host/main.cpp' ((Read-TexturePackSwitchState $gName).State -eq 'absent')
 
     # 7. Test-SetupNeeded detects missing Windows binaries, missing/stale .platform, custom stamp, or foreign wgpu-native
     $setupRoot = Join-Path $Root 'setup_root'
@@ -217,7 +265,9 @@ try {
     Check 'Resolve-LaunchTexturePack accepts valid saved pack' ($lpOk.Status -eq 'ok' -and ($lpOk.Path -ieq $launchDir))
     $lpCap = Resolve-LaunchTexturePack $gName -MaxFiles 1
     Check 'Resolve-LaunchTexturePack rejects saved pack over cap' ($lpCap.Status -eq 'invalid' -and ($lpCap.Error -match 'replacement textures'))
-    Remove-Item -LiteralPath (Join-Path $launchDir '*.dds') -Force
+    $lpPathCap = Resolve-LaunchTexturePack $gName -MaxPathBytes 1
+    Check 'Resolve-LaunchTexturePack rejects saved pack over MaxPathBytes' ($lpPathCap.Status -eq 'invalid' -and ($lpPathCap.Error -match 'path storage'))
+    Remove-Item -LiteralPath (Join-Path $launchDir 'a-00002500.dds'), (Join-Path $launchDir 'b-00002500.dds') -Force
     $lpEmpty = Resolve-LaunchTexturePack $gName
     Check 'Resolve-LaunchTexturePack rejects emptied saved pack' ($lpEmpty.Status -eq 'invalid' -and ($lpEmpty.Error -match 'no longer usable'))
     Remove-Item -LiteralPath $launchDir -Recurse -Force

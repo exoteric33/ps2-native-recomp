@@ -1679,7 +1679,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
         const std::uint32_t clen = be32(data.data() + pos);
         const char *ctype = reinterpret_cast<const char *>(data.data() + pos + 4);
         const std::uint8_t *cdata = data.data() + pos + 8;
-        if (pos + 12 + clen > data.size()) break;
+        if (clen > data.size() - pos - 12) break;
         if (std::memcmp(ctype, "IHDR", 4) == 0 && clen >= 13) {
             w = be32(cdata);
             h = be32(cdata + 4);
@@ -2081,6 +2081,23 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
     }
 }
 
+static std::string pack_log_name(const std::string &text) {
+    const auto sep = [](char c) { return c == '/' || c == '\\'; };
+    std::string rest = text;
+    while (rest.size() > 1 && sep(rest.back())) rest.pop_back();
+    const auto cut = std::find_if(rest.rbegin(), rest.rend(), sep);
+    std::string last = (cut == rest.rend()) ? rest : std::string(cut.base(), rest.end());
+    if (last.empty()) last = rest;
+    std::string user = os::env("USERNAME");
+    if (user.empty()) user = os::env("USER");
+    if (!user.empty() && user.size() == last.size() &&
+        std::equal(user.begin(), user.end(), last.begin(),
+                   [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
+        return "<user>";
+    }
+    return last;
+}
+
 static bool g_pack_debug = false;
 static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0;
 static std::unordered_set<std::string> g_pack_png_high_alpha;
@@ -2120,23 +2137,23 @@ void init_tex_overrides() {
         bool reported_error = false;
         std::size_t skipped = 0;
         if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
-            std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pack_opt.c_str());
+            std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pack_log_name(pack_opt).c_str());
         else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
             g_state_vram_1x.assign(kMemorySize, 0);
             g_dump_clut.assign(kClutSlots, {});
             if (skipped > 0)
                 std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped%s) from %s\n", g_tex_pack.size(), skipped,
-                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pack_opt.c_str());
+                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pack_log_name(pack_opt).c_str());
             else
-                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_opt.c_str());
+                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_log_name(pack_opt).c_str());
             if (hw::enabled())
                 std::fprintf(stderr, "[gpu] texture pack: inactive on the PS2_GPU_HW=1 card path (unset PS2_GPU_HW to use pack replacements)\n");
         } else if (!reported_error) {
             if (skipped > 0)
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pack_opt.c_str(), skipped,
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pack_log_name(pack_opt).c_str(), skipped,
                              g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details");
             else
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_opt.c_str());
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_log_name(pack_opt).c_str());
         }
     }
 
@@ -2931,7 +2948,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         ? decode_png_rgba(*file, kDecodedOverrideWords, false, pack_w, pack_h, words)
         : pcsx2tex::decode_dds_rgba(*file, kDecodedOverrideWords, pack_w, pack_h, words, &decode_err);
     if (!ok) {
-        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s (%s)\n", file->c_str(),
+        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s (%s)\n", pack_log_name(*file).c_str(),
                      decode_err.empty() ? "invalid image or over budget" : decode_err.c_str());
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
         return 0xFFFFFFFFu;
@@ -2944,7 +2961,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                     std::fprintf(stderr,
                                  "[gpu] texture pack: PNG replacement %s has alpha > 0x80 and is applied verbatim "
                                  "(pack PNGs use PCSX2's GS 0..128 alpha scale, unlike PS2_TEX_OVERRIDES; further files counted at shutdown)\n",
-                                 file->c_str());
+                                 pack_log_name(*file).c_str());
                 }
                 break;
             }
@@ -2962,7 +2979,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         (pack_w == expected_w * 4u && pack_h == expected_h * 4u) ||
         (pack_w == expected_w * 8u && pack_h == expected_h * 8u);
     if (!pack_dim_ok) {
-        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, expected %ux%u\n", file->c_str(), pack_w, pack_h, expected_w, expected_h);
+        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, expected %ux%u\n", pack_log_name(*file).c_str(), pack_w, pack_h, expected_w, expected_h);
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
         return 0xFFFFFFFFu;
     }
@@ -2982,7 +2999,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         // Direct fit at 1x..8x relative to base level 0.
     } else if (matched_level > 0u) {
         if (static_cast<std::uint64_t>(target_w) * target_h > kDecodedOverrideWords) {
-            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", file->c_str(), target_w, target_h);
+            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", pack_log_name(*file).c_str(), target_w, target_h);
             if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
             return 0xFFFFFFFFu;
         }
@@ -3001,20 +3018,20 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         pack_h = target_h;
         hd_shift = 0u;
     } else {
-        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, incompatible with %ux%u base\n", file->c_str(), pack_w, pack_h, target_w, target_h);
+        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, incompatible with %ux%u base\n", pack_log_name(*file).c_str(), pack_w, pack_h, target_w, target_h);
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
         return 0xFFFFFFFFu;
     }
     if (region_w || region_h) {
         if (setup.region_minx + target_w > tex_w || setup.region_miny + target_h > tex_h) {
             std::fprintf(stderr, "[gpu] texture pack: region %ux%u at (%u,%u) exceeds %ux%u for %s\n",
-                         target_w, target_h, setup.region_minx, setup.region_miny, tex_w, tex_h, file->c_str());
+                         target_w, target_h, setup.region_minx, setup.region_miny, tex_w, tex_h, pack_log_name(*file).c_str());
             if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
             return 0xFFFFFFFFu;
         }
         const std::uint32_t full_w = tex_w << hd_shift, full_h = tex_h << hd_shift;
         if (static_cast<std::uint64_t>(full_w) * full_h > kDecodedOverrideWords) {
-            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", file->c_str(), full_w, full_h);
+            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", pack_log_name(*file).c_str(), full_w, full_h);
             if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
             return 0xFFFFFFFFu;
         }
@@ -3033,7 +3050,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     if (!upload_override_words(words, dec_offset)) return 0xFFFFFFFFu;
     const std::uint32_t dec = dec_offset | (hd_shift << 28);
     g_pack_decoded[*decode_key_ptr] = dec;
-    if (g_pack_debug) std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", file->c_str(), pack_w, pack_h);
+    if (g_pack_debug) std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", pack_log_name(*file).c_str(), pack_w, pack_h);
     return dec;
 }
 

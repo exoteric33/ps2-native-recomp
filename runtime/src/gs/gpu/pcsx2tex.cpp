@@ -239,6 +239,24 @@ bool is_under_root(const std::filesystem::path &root, const std::filesystem::pat
     return ci != candidate.end();
 }
 
+std::string pack_log_name(const std::string &text)
+{
+    const auto sep = [](char c) { return c == '/' || c == '\\'; };
+    std::string rest = text;
+    while (rest.size() > 1 && sep(rest.back())) rest.pop_back();
+    const auto cut = std::find_if(rest.rbegin(), rest.rend(), sep);
+    std::string last = (cut == rest.rend()) ? rest : std::string(cut.base(), rest.end());
+    if (last.empty()) last = rest;
+    std::string user = os::env("USERNAME");
+    if (user.empty()) user = os::env("USER");
+    if (!user.empty() && user.size() == last.size() &&
+        std::equal(user.begin(), user.end(), last.begin(),
+                   [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
+        return "<user>";
+    }
+    return last;
+}
+
 void unpack_rgb565(std::uint32_t c, std::uint8_t *rgb)
 {
     const std::uint32_t r = (c >> 11) & 0x1Fu, g = (c >> 5) & 0x3Fu, b = c & 0x1Fu;
@@ -436,7 +454,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
     if (!std::filesystem::is_directory(root, ec) || ec) return false;
     const std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root, ec);
     if (ec || canonical_root.empty()) {
-        std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", directory.c_str(),
+        std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", pack_log_name(directory).c_str(),
                      ec ? ec.message().c_str() : "empty canonical path");
         if (reported_error) *reported_error = true;
         return false;
@@ -450,7 +468,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
         ++skipped;
         if (!log_skipped) return;
         if (logged_skipped < 16u) {
-            std::fprintf(stderr, "[gpu] texture pack skip (%s): %s\n", reason, os::utf8(p).c_str());
+            std::fprintf(stderr, "[gpu] texture pack skip (%s): %s\n", reason, pack_log_name(os::utf8(p)).c_str());
         } else if (logged_skipped == 16u) {
             std::fprintf(stderr, "[gpu] texture pack skip: further skipped files suppressed\n");
         }
@@ -459,7 +477,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
     std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec);
     for (const auto end = std::filesystem::recursive_directory_iterator(); !ec && it != end; it.increment(ec)) {
         if (++visited > kMaxPackVisited) {
-            std::fprintf(stderr, "[gpu] texture pack exceeded %zu entries while scanning %s\n", kMaxPackVisited, directory.c_str());
+            std::fprintf(stderr, "[gpu] texture pack exceeded %zu entries while scanning %s\n", kMaxPackVisited, pack_log_name(directory).c_str());
             if (reported_error) *reported_error = true;
             if (skipped_out) *skipped_out = skipped;
             files_.clear();
@@ -532,7 +550,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
             continue;
         }
         if (files_.size() >= kMaxPackFiles) {
-            std::fprintf(stderr, "[gpu] texture pack exceeded %zu replacements in %s\n", kMaxPackFiles, directory.c_str());
+            std::fprintf(stderr, "[gpu] texture pack exceeded %zu replacements in %s\n", kMaxPackFiles, pack_log_name(directory).c_str());
             if (reported_error) *reported_error = true;
             if (skipped_out) *skipped_out = skipped;
             files_.clear();
@@ -550,7 +568,7 @@ bool Pack::load(const std::string &directory, bool *reported_error, std::size_t 
     }
     if (skipped_out) *skipped_out = skipped;
     if (ec) {
-        std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", directory.c_str(), ec.message().c_str());
+        std::fprintf(stderr, "[gpu] texture pack scan failed for %s: %s\n", pack_log_name(directory).c_str(), ec.message().c_str());
         if (reported_error) *reported_error = true;
         files_.clear();  // a walk that stopped halfway leaves no half pack
         return false;

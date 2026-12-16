@@ -356,6 +356,13 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.entry = entry;
     t.stack_size = (stack_size + 0xFFu) & ~0xFFu;
     t.stack = alloc(t.stack_size, 1);
+    // Real PS2 IOP THREADMAN fills every newly created thread's stack with 0xFF (used by
+    // CheckThreadStack to measure free stack space). Some retail IOP drivers (e.g. Rayman 2:
+    // Revolution's UBISOUND.IRX, issue #256) read an uninitialized boolean on the thread stack
+    // that evaluates true with 0xFF-filled stacks and false (muting Core 1 MVOLL/MVOLR) with zeros.
+    if (t.stack && t.stack_size) {
+        for (std::uint32_t i = 0; i < t.stack_size; ++i) write8(t.stack + i, 0xFFu);
+    }
     t.priority = t.init_priority = priority;
     t.gp = gp;
     t.attr = attr;

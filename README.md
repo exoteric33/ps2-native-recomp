@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 83 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 86 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -184,6 +184,9 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Crash Nitro Kart (USA) | runs, not played through yet: first it stopped at the intro film; since a fix the intro and the films in the game play (Windows 11, an RTX 2060; [#199](https://github.com/exoteric33/ps2-native-recomp/issues/199)) | paralhama, ripsnortntear |
 | Bloody Roar 4 (USA) | **played from start to end**, with a game controller (Windows 11, an i7-3770K and a GTX 750 Ti; [#254](https://github.com/exoteric33/ps2-native-recomp/issues/254)) | udha19 |
 | Ape Escape 3 (USA) | runs, not played through yet: a new game a third of the way in at a steady 60 fps with a game controller, small glitches in the pause menu (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti; [#248](https://github.com/exoteric33/ps2-native-recomp/issues/248)) | BleedWeed |
+| 007: Quantum of Solace (USA) | runs, not played through yet: first a black screen; since a fix the first mission played to its end with no problems (Windows 10, an RTX 4070 Ti Super; [#87](https://github.com/exoteric33/ps2-native-recomp/issues/87)) | 2r1zt-byte, Rello00 |
+| Harry Potter and the Prisoner of Azkaban (USA) | runs, not played through yet: first a crash at the opening film; since a fix the game plays, early parts only so far; some textures look too rough and the speed dips now and then (Windows 10, an RTX 4070 Ti Super; [#146](https://github.com/exoteric33/ps2-native-recomp/issues/146)) | 2r1zt-byte |
+| XGIII: Extreme G Racing (Europe) | runs, not played through yet: first it froze at the main menu; now the menus and a lap of a race, with some slowdown (Windows, a Ryzen 9 5900X and an RTX 3080 Ti) | Treman Buss |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

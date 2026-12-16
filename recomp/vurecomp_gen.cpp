@@ -1211,6 +1211,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         if (const auto kb = keep_bk.find(pc); kb != keep_bk.end()) body += std::format("next_bk = r.vi[{}]; ", kb->second);
         body += u.pre;
         std::string lcode = l.code;
+        // DIV where the body's MXCSR (rounding toward zero) holds for certain: the processor's divide in line (vdivz, ps2/vu_ops.hpp).
+        if (lazy && any_arith && daz_in.count(pc) && daz_in[pc]) replace_all(lcode, "vu::div(r, ", "vdivz(r, ");
         if (const auto d = delay.find(pc); d != delay.end()) {
             for (int reg = 1; reg < 16; ++reg) {
                 if (d->second == 2) replace_all(lcode, std::format("r.vi[{}]", reg), std::format("(bi == {} ? bk : r.vi[{}])", reg, reg));
@@ -1404,7 +1406,8 @@ namespace ps2::vurecomp {
 // 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
 // 23: adds, subtracts and multiplies round toward zero as the console does (#128).
 // 24: XGKICK executes after a 1-instruction delay so a store in its delay slot completes first.
-const char *const kGeneratorVersion = "vurecomp 24";
+// 25: DIV inside a body that rounds toward zero is the processor's single-precision divide in line (vdivz), exact as vu::div.
+const char *const kGeneratorVersion = "vurecomp 25";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

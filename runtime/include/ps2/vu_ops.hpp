@@ -1433,6 +1433,27 @@ PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a - (v
 PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a * (v4f)b)); }
 PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vaddd(acc, vclamp_result((v4f)a * (v4f)b)); }
 PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_result((v4f)a * (v4f)b)); }
+// DIV in a body, at a pair where MXCSR is the body's for certain (the generator's `daz_in`): the processor's own single-precision
+// divide, a few instructions in line instead of the call to vu::div (the biggest single piece of the vector-unit thread in the
+// God of War fights: about 12 %). With the rounding toward zero, the quotient of two normal numbers comes out cut to 24 bits, as
+// fp::div gives it: that divides in double precision and cuts the result, and no quotient of two 24-bit mantissas lies close enough
+// to a 24-bit value for the double rounding to land on it (the distance is at least 2^-48 of the quotient, a double's step at most
+// 2^-52), so both are the exact quotient cut. That holds while both operands have an exponent from 1 to 254 and the quotient's
+// exponent (es - et + 126 or es - et + 127) stays from 1 to 254: no zero, no denormal, nothing the console has above a PC float's
+// range, no overflow and no result below the smallest normal number. All of that goes to vu::div, as before. Such a division sets
+// neither I nor D: both are cleared, the sticky bits stay. The operands go through an empty asm, so that the compiler can never
+// divide two constants itself with its own rounding (to nearest). tests/test_vu_cleanup.cpp part 3 compares it with vu::div.
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) {
+    const std::uint32_t es = (s >> 23) & 0xFFu, et = (t >> 23) & 0xFFu;
+    if (es - 1u < 254u && et - 1u < 254u && es - et + 125u <= 252u) [[likely]] {
+        float a = std::bit_cast<float>(s), b = std::bit_cast<float>(t);
+        __asm__("" : "+x"(a), "+x"(b));
+        r.q = std::bit_cast<std::uint32_t>(a / b);
+        r.status &= ~0x30u;
+    } else {
+        vu::div(r, s, t);
+    }
+}
 // MXCSR as the caller of a program has it. Reading it (STMXCSR) costs far more than the instruction: it has to wait until every float
 // instruction before it has left the processor, and with the value coming out of it the program's own float instructions cannot start
 // before that either (measured on a Zen 3: about 50 cycles per program call, more than the late clean-up saves in a short program).
@@ -1506,6 +1527,7 @@ PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vsubn(a, b); }
 PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vmuln(a, b); }
 PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vmaddn(acc, a, b); }
 PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vmsubn(acc, a, b); }
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) { vu::div(r, s, t); }  // no rounding control to rely on
 // No DAZ here, but the same rounding as above: toward zero for the body, the caller's (round to nearest, which nothing in the runtime
 // changes) for XGKICK and the elementary-function unit. Through <cfenv>, which also reaches the rounding mode of other processors.
 #if defined(FE_TOWARDZERO) && defined(FE_TONEAREST)

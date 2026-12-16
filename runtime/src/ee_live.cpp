@@ -63,7 +63,7 @@ namespace {
 
 // Bump when recomp/codegen.cpp or recomp/analysis.cpp change what they write for the same code in a way the headers do not show: an
 // old library would otherwise still be loaded (the cache also drops libraries of another runner version by the stamp).
-constexpr const char *kGeneratorVersion = "ee-live 5";
+constexpr const char *kGeneratorVersion = "ee-live 6";   // 6: a delay slot where a register points runs
 
 using Clock = lb::Clock;
 

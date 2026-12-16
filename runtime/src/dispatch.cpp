@@ -513,7 +513,13 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
     [[clang::musttail]] return interpret_from(c, target, depth);
 }
 
-void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+void delay_slot_at(Cpu &c, std::uint32_t to);   // interp.cpp
+
+void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
+    // Every other caller passes 0. Translated code passes `to | 2` to have the instruction at c.pc run as a delay slot whose address it
+    // only has at run time (a jr in a chain of branches in delay slots, codegen.cpp runtime_slot): no new function for the code to call,
+    // so the headers it is built against and the builds of every game stay as they are.
+    if (entry & 2u) [[unlikely]] return delay_slot_at(c, entry & ~3u);
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
     if (pc == kHandlerReturn || pc == kIdle) return;

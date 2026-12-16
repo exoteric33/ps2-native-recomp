@@ -270,7 +270,7 @@ private:
             } else {
                 const Insn ds = p_.is_code(a + 4) ? at(a + 4) : Insn{a + 4, 0, Invalid};
                 control(i, ds);
-                falls = !complex_slot(ds) && fl != Flow::Jump && fl != Flow::JumpRegister;
+                falls = !complex_slot(ds) && !(ds.op == Invalid && slot_outside(a + 4)) && fl != Flow::Jump && fl != Flow::JumpRegister;
                 skip = true;
                 if (falls && (labels_.count(a + 4) || !in_unit(a + 4))) {
                     if (in_unit(a + 8) && p_.is_code(a + 8) && have_label(a + 8)) line("goto " + label(a + 8) + ";");
@@ -405,6 +405,12 @@ private:
     // any more: what follows depends on the branch outcome, so slot_flow() writes the code of every path.
     static bool complex_slot(const Insn &ds) { return has_delay_slot(ds.op) || ds.op == Syscall; }
 
+    // A delay slot past the bytes this translation has: the jump is the last word of a code window the game put in memory and its slot is
+    // the first word after it (Tourist Trophy at 0x00500000). The instruction is read from memory when it runs.
+    bool slot_outside(std::uint32_t a) const {
+        return (a & 3u) == 0 && !p_.is_code(a) && !(a >= p_.base && a < p_.end && image_.word(a));
+    }
+
     // Where the flow of control goes once the instruction in hand has run.
     struct Next {
         enum Kind { Jump, Call, Return, Indirect, IndirectCall };
@@ -466,6 +472,10 @@ private:
     void slot_flow(std::uint32_t p, const Next &next, unsigned depth) {
         const std::string unsupported = std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(p));
         const Insn x = fetch(p);
+        if (x.op == Invalid && depth > 0 && slot_outside(p)) {
+            runtime_slot(pc(p), next, p);
+            return;
+        }
         if (x.op == Invalid || depth > kMaxNesting || dynamic_jump(p)) {
             line(unsupported);
             return;
@@ -520,28 +530,38 @@ private:
         if (!cond.empty()) line(std::format("if ({}) {{", go));
         if (x.op == Bc1f || x.op == Bc1t) slot_flow(p + 4, to, depth + 1);
         else if (next.known()) slot_flow(next.pc, to, depth + 1);
-        else line(unsupported);
+        else runtime_slot(next.var, to, p);
         if (!cond.empty()) {
             line("} else {");
             if (!likely) {
                 transfer(next, p);
-            } else if (next.known()) {
-                Next skipped = next;
-                skipped.pc += 4;
-                transfer(skipped, p);
             } else {
-                line(unsupported);
+                Next skipped = next;
+                if (next.known()) skipped.pc += 4;
+                else skipped.var = std::format("({} + 4u)", next.var);
+                transfer(skipped, p);
             }
             line("}");
         }
         line("}");
     }
 
+    // The delay slot of `to` lies where a register points: the pending transfer was a jr or jalr whose slot held a branch (WRC 4: blez,
+    // blez in its slot, both to a jr ra; that jr ra then has the caller's instruction after the call as its slot).
+    // The instruction is not known here, so the dispatcher runs it (dispatch.cpp: an entry with bit 1 set) and the transfer follows; a
+    // c.pc other than the destination afterwards means the game was stopped or a syscall there went elsewhere.
+    void runtime_slot(const std::string &at, const Next &to, std::uint32_t p) {
+        const std::string dst = where(to);
+        line(std::format("c.pc = {}; dispatch(c, {} | 2u, depth); if (c.pc != {}) [[unlikely]] return;", at, dst, dst));
+        transfer(to, p);
+    }
+
     // A delay loop: the branch at i goes back to t over nothing but one `addiu rX, rX, -1` and nops, its delay slot is a nop,
     // and it loops while rX is not zero. Returns X, or 0 when the branch is anything else. Such a loop only counts down and
     // uses up cycles; games wait in them (God of War: 2000 turns between two looks at a counter that an interrupt raises).
     std::uint32_t countdown_register(const Insn &i, const Insn &ds) {
-        if (countdown_off_ || i.op != Bne || ds.word != 0u) return 0;
+        // An unread slot (slot_outside) has word 0 too, but what runs there is not known to be a nop.
+        if (countdown_off_ || i.op != Bne || ds.word != 0u || ds.op == Invalid) return 0;
         const std::uint32_t x = i.rt() == 0 ? i.rs() : i.rs() == 0 ? i.rt() : 0u;
         const std::uint32_t t = i.branch_target(), a = i.pc;
         if (x == 0 || t >= a || !in_unit(t) || !have_label(t)) return 0;
@@ -570,7 +590,7 @@ private:
                              "s = n - 1u < q ? n - 1u : q; set32(c.r[{0}], n - s); c.budget -= static_cast<std::int32_t>(s * {1}u); }} }}",
                              x, cost));
         pending_ = 0;
-        if (complex_slot(ds)) {
+        if (complex_slot(ds) || (ds.op == Invalid && slot_outside(ds.pc))) {
             slot_flow(a, Next{Next::Jump, a + 4, 0, {}}, 0);
             return;
         }

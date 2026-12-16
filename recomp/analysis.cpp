@@ -11,10 +11,19 @@ constexpr std::size_t kTentativeLimit = 16384;
 
 class Explorer {
 public:
-    Explorer(const Image &image, Program &program, const std::set<std::uint32_t> &served) : image_(image), p_(program), served_(served) {}
+    Explorer(const Image &image, Program &program, const std::set<std::uint32_t> &served,
+             const std::vector<std::pair<std::uint32_t, std::uint32_t>> &extra_exec)
+        : image_(image), p_(program), served_(served), extra_exec_(extra_exec) {}
+
+    bool is_executable(std::uint32_t address) const {
+        if (image_.executable(address)) return true;
+        for (const auto &[lo, hi] : extra_exec_)
+            if (address >= lo && address < hi) return true;
+        return false;
+    }
 
     bool valid_target(std::uint32_t address) const {
-        return (address & 3u) == 0 && address >= p_.base && address < p_.end && image_.executable(address);
+        return (address & 3u) == 0 && address >= p_.base && address < p_.end && is_executable(address);
     }
 
     void strong(std::uint32_t address, bool function) {
@@ -165,6 +174,7 @@ private:
     const Image &image_;
     Program &p_;
     const std::set<std::uint32_t> &served_;
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> &extra_exec_;
     std::deque<std::uint32_t> queue_;
     std::vector<std::uint32_t> seen_;      // per word: the last walk of tentative() that came through it
     std::vector<std::uint8_t> dead_;       // per word: goes straight on into something that is no code
@@ -276,15 +286,32 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
     Program p;
     p.dynamic = dynamic;
     p.base = UINT32_MAX;
+    // Some PS2 executables (e.g. Indiana Jones and the Staff of Kings, #142) place executable code
+    // such as C++ static constructors inside a RW PT_LOAD segment without PF_X. Because the EE has
+    // no NX bit, allow an initialized non-PF_X segment to be explored when an explicit entry points into it.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> extra_exec;
     for (const auto &segment : image.segments()) {
-        if (!segment.executable) continue;
-        p.base = std::min(p.base, segment.address & ~3u);
-        p.end = std::max<std::uint32_t>(p.end, segment.address + static_cast<std::uint32_t>(segment.bytes.size()));
+        if (segment.executable) {
+            p.base = std::min(p.base, segment.address & ~3u);
+            p.end = std::max<std::uint32_t>(p.end, segment.address + static_cast<std::uint32_t>(segment.bytes.size()));
+            continue;
+        }
+        if (!segment.initialized_size) continue;
+        const std::uint32_t lo = segment.address, hi = segment.address + segment.initialized_size;
+        bool reached = (image.entry() >= lo && image.entry() < hi);
+        if (!reached)
+            for (const std::uint32_t addr : extra_entries)
+                if (addr >= lo && addr < hi) { reached = true; break; }
+        if (reached) {
+            extra_exec.emplace_back(lo, hi);
+            p.base = std::min(p.base, lo & ~3u);
+            p.end = std::max<std::uint32_t>(p.end, hi);
+        }
     }
     p.end &= ~3u;
     p.code.assign((p.end - p.base) >> 2, 0);
 
-    Explorer explorer(image, p, search.served);
+    Explorer explorer(image, p, search.served, extra_exec);
     explorer.strong(image.entry(), true);
     for (const auto &[address, name] : image.symbols()) explorer.strong(address, true);
     for (std::uint32_t address : extra_entries) explorer.strong(address, true);
@@ -300,6 +327,10 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
     if (image.text().second > image.text().first) {
         text_begin = std::min(text_begin, image.text().first);
         text_end = std::max(text_end, image.text().second);
+    }
+    for (const auto &[lo, hi] : extra_exec) {
+        text_begin = std::min(text_begin, lo);
+        text_end = std::max(text_end, hi);
     }
 
     for (int round = 0; round < 8; ++round) {

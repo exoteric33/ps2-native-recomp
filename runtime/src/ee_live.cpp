@@ -2372,6 +2372,16 @@ bool translate_missing(std::uint32_t pc) {
                 found = region = true;
                 break;
             }
+    // Some PS2 executables (e.g. Indiana Jones and the Staff of Kings, #142) place executable code
+    // such as C++ static constructors inside a RW PT_LOAD segment without PF_X. Because the EE has
+    // no NX bit, fall back to initialized file segments before giving up.
+    if (!found)
+        for (const auto &[address, bytes] : g->file_segments)
+            if (pc - address < bytes) {
+                segment_image(address, bytes, pc, base, size);
+                found = region = true;
+                break;
+            }
     bool flat = false;
     if (!found && loaded_run(pc, base, size)) found = flat = true;
     if (!found) {

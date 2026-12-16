@@ -1133,6 +1133,7 @@ void menu_command(quickmenu::Command c, int step) {
         // takes effect at the game's next frame (the 16:9 stretch and the game's widescreen words together; ps2::set_widescreen)
         if (ps2::g_options.widescreen_built) {
             set_notice("Widescreen: 16:9 is built into this game");
+            std::fprintf(stderr, "[menu] widescreen: 16:9 is built into this game, not switched\n");
             break;
         }
         const bool on = !ps2::widescreen_wanted();

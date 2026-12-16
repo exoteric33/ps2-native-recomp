@@ -12,7 +12,8 @@ $helperNames = @(
     'Resolve-AppPath', 'Get-RootRelative', 'Get-SwitchFilePath', 'Resolve-SwitchLine',
     'Read-TexturePackSwitchState', 'Read-TexturePackSwitch', 'Get-GameRelativePackPath',
     'Sync-TexturePackSwitch', 'Resolve-GameTexturePackPath', 'Get-GameTexturePack', 'Set-GameTexturePack',
-    'Test-RegionToken', 'Test-TexturePackFileName', 'Test-HasTextureFiles', 'Scan-TexturePack',
+    'Get-RegionTokenSize', 'Test-RegionToken', 'Get-TexturePackFileKey', 'Test-TexturePackFileName',
+    'Test-HasTextureFiles', 'Scan-TexturePack', 'Resolve-LaunchTexturePack',
     'Get-TexPackSummary', 'ConvertTo-Arg', 'Get-PinnedWgpuVersion', 'Test-SetupNeeded',
     'Get-ExtraKind', 'Get-ExtraLabels'
 )
@@ -52,6 +53,9 @@ try {
     Check 'reject non-ASCII digit in region' (-not (Test-TexturePackFileName ("b38682b8c6805173-r$([char]0x0661)6x16-00002500.png")))
     Check 'reject dump mip suffix' (-not (Test-TexturePackFileName 'b38682b8c6805173-00002500-mip1.png'))
     Check 'reject arbitrary png' (-not (Test-TexturePackFileName 'readme.png'))
+    Check 'runtime Name key normalizes padded/TCC-bit-14 .dds and .png' ((Get-TexturePackFileKey '000000000000000A-00005dd3.dds') -eq 'a|0|00001dd3|0,0' -and (Get-TexturePackFileKey '000000000000000A-00005dd3.dds') -eq (Get-TexturePackFileKey 'a-00001dd3.png'))
+    Check 'runtime Name key clears TCC bit 14 when bits high bit is set' ((Get-TexturePackFileKey 'ffffffffffffffff-ffffffff.dds') -eq 'ffffffffffffffff|0|ffffbfff|0,0')
+    Check 'runtime Name key aligns legacy packed region and modern WxH' ((Get-TexturePackFileKey '0123456789abcdef-r00250005004a000a-00001554.dds') -eq (Get-TexturePackFileKey '123456789abcdef-r64x32-00001554.png'))
 
     # 2. Scan-TexturePack on parent serial folder auto-selects replacements\ (ignoring dumps\)
     $packRoot = Join-Path $Root 'packs\SCUS-97142'
@@ -79,7 +83,31 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $m1 'a-00002500.dds'), @(0, 1))
     [IO.File]::WriteAllBytes((Join-Path $m2 'b-00002500.dds'), @(0, 1))
     $mScan = Scan-TexturePack $multiRoot
-    Check 'multi-game parent flags MultiGame' ($mScan.Ok -and -not $mScan.AutoSub -and $mScan.MultiGame -and $mScan.Count -eq 2)
+    Check 'multi-game parent is rejected cleanly' (-not $mScan.Ok -and -not $mScan.AutoSub -and $mScan.MultiGame -and ($mScan.Error -match 'multiple replacements'))
+
+    # 2b. Unique runtime Name counting (ignores .dds/.png/TCC-bit-14 duplicates) and >1024-file replacements auto-detection
+    $dupDir = Join-Path $Root 'packs\dups\replacements'
+    New-Item -ItemType Directory -Force -Path $dupDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $dupDir '000000000000000A-00005dd3.dds'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $dupDir 'a-00001dd3.png'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $dupDir 'b-00002500.dds'), @(0, 1))
+    $dupOk = Scan-TexturePack $dupDir -MaxFiles 2
+    Check 'unique Name key deduplicates shadows and respects MaxFiles' ($dupOk.Ok -and $dupOk.Count -eq 2 -and $dupOk.Duplicates -eq 1 -and $dupOk.Skipped -eq 0)
+    $dupOver = Scan-TexturePack $dupDir -MaxFiles 1
+    Check 'unique Name key rejects packs exceeding MaxFiles' (-not $dupOver.Ok -and $dupOver.Truncated)
+
+    $noisyRoot = Join-Path $Root 'packs\noisy'
+    $noisyRep = Join-Path $noisyRoot 'replacements'
+    $noisySub = Join-Path $noisyRep 'zzzz'
+    $noisyDump = Join-Path $noisyRoot 'dumps'
+    New-Item -ItemType Directory -Force -Path $noisySub, $noisyDump | Out-Null
+    for ($i = 0; $i -lt 1030; $i++) {
+        [IO.File]::WriteAllBytes((Join-Path $noisyRep ('note_{0:D4}.txt' -f $i)), @(0))
+    }
+    [IO.File]::WriteAllBytes((Join-Path $noisySub 'a-00002500.dds'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $noisyDump 'b-00002500.png'), @(0, 1))
+    $noisyScan = Scan-TexturePack $noisyRoot
+    Check 'replacements auto-detect survives >1024 unrelated files without falling back to dumps' ($noisyScan.Ok -and $noisyScan.AutoSub -and ($noisyScan.Path -ieq $noisyRep) -and $noisyScan.Count -eq 1)
 
     # 3. Archive-only and wrong-name folders fail with helpful messages
     $zipDir = Join-Path $Root 'packs\zipped'
@@ -178,6 +206,32 @@ try {
     } finally {
         $Root = $savedRoot
     }
+
+    # 8. Resolve-LaunchTexturePack validates saved packs before launch
+    $launchDir = Join-Path $Root 'packs\launch_check'
+    New-Item -ItemType Directory -Force -Path $launchDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $launchDir 'a-00002500.dds'), @(0, 1))
+    [IO.File]::WriteAllBytes((Join-Path $launchDir 'b-00002500.dds'), @(0, 1))
+    Set-GameTexturePack $gName $launchDir
+    $lpOk = Resolve-LaunchTexturePack $gName
+    Check 'Resolve-LaunchTexturePack accepts valid saved pack' ($lpOk.Status -eq 'ok' -and ($lpOk.Path -ieq $launchDir))
+    $lpCap = Resolve-LaunchTexturePack $gName -MaxFiles 1
+    Check 'Resolve-LaunchTexturePack rejects saved pack over cap' ($lpCap.Status -eq 'invalid' -and ($lpCap.Error -match 'replacement textures'))
+    Remove-Item -LiteralPath (Join-Path $launchDir '*.dds') -Force
+    $lpEmpty = Resolve-LaunchTexturePack $gName
+    Check 'Resolve-LaunchTexturePack rejects emptied saved pack' ($lpEmpty.Status -eq 'invalid' -and ($lpEmpty.Error -match 'no longer usable'))
+    Remove-Item -LiteralPath $launchDir -Recurse -Force
+    $lpMiss = Resolve-LaunchTexturePack $gName
+    Check 'Resolve-LaunchTexturePack detects missing saved pack' ($lpMiss.Status -eq 'missing')
+    Set-GameTexturePack $gName $multiRoot
+    $lpMulti = Resolve-LaunchTexturePack $gName
+    Check 'Resolve-LaunchTexturePack rejects multi-game saved pack' ($lpMulti.Status -eq 'invalid' -and ($lpMulti.Error -match 'multiple replacements'))
+    Set-GameTexturePack $gName ''
+    $lpNone = Resolve-LaunchTexturePack $gName
+    Check 'Resolve-LaunchTexturePack returns none when cleared' ($lpNone.Status -eq 'none')
+    [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=0`r`n", (New-Object Text.UTF8Encoding($false)))
+    $lpOff = Resolve-LaunchTexturePack $gName
+    Check 'Resolve-LaunchTexturePack returns none when disabled' ($lpOff.Status -eq 'none')
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
 }

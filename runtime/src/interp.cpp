@@ -623,19 +623,40 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     }
     if (!has_condition || go) {
         if (x.op == Bc1f || x.op == Bc1t) return slot_flow(c, p + 4, to, nesting + 1, depth, pc);
-        if (next.known()) return slot_flow(c, next.pc, to, nesting + 1, depth, pc);
-        stop(c, p, "unsupported delay slot");
-        return Go::Return;
+        // When the pending transfer is a jump through a register (jr, jalr), its target is only known now; the instruction there is the
+        // slot all the same (WRC 4: blez, blez in its slot, both to a jr ra).
+        return slot_flow(c, next.known() ? next.pc : next.var, to, nesting + 1, depth, pc);
     }
     if (!likely) return transfer(c, next, p, depth, pc);
-    if (next.known()) {
-        Next skipped = next;
-        skipped.pc += 4;
-        return transfer(c, skipped, p, depth, pc);
-    }
-    stop(c, p, "unsupported delay slot");
-    return Go::Return;
+    Next skipped = next;
+    if (next.known()) skipped.pc += 4;
+    else skipped.var += 4;
+    return transfer(c, skipped, p, depth, pc);
 }
+
+}  // namespace
+
+// The delay slot of a chain of branches in delay slots that lies where a register points (codegen.cpp, runtime_slot): the translated code
+// cannot know the instruction, so it asks the dispatcher (dispatch.cpp) to run the one at c.pc here, and makes the transfer to `to` itself
+// when c.pc is `to` afterwards. A syscall there resumes at `to`, as in slot_flow; a branch there (a third level of the chain at an address
+// only known at run time) is not done, as before this existed.
+void delay_slot_at(Cpu &c, std::uint32_t to) {
+    const std::uint32_t p = c.pc;
+    const Insn x = fetch(p);
+    if (x.op == Invalid || recomp::has_delay_slot(x.op)) {
+        stop(c, p, "unsupported delay slot");
+        return;
+    }
+    if (x.op == Syscall) {
+        c.pc = to;
+        syscall(c, p);
+        return;
+    }
+    if (!simple(c, x)) return;
+    c.pc = to;
+}
+
+namespace {
 
 // The delay slot of a branch whose slot is not a branch or a syscall: one plain instruction.
 inline bool slot(Cpu &c, const Insn &ds) {

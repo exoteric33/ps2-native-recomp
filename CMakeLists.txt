@@ -141,6 +141,7 @@ else()
         runtime/src/gs/queue.cpp
         runtime/src/gs/raster.cpp
         runtime/src/iop/cpu.cpp
+        runtime/src/iop/iop_live.cpp
         runtime/src/iop/kernel.cpp
         runtime/src/iop/libs.cpp
         runtime/src/iop/hw.cpp
@@ -191,6 +192,20 @@ if(NOT EMSCRIPTEN)
     endif()
 endif()
 if(NOT EMSCRIPTEN)
+    # the live translator's check of pointers into a loaded program: its verdicts, and that it is quick (no game needed): ninja ps2liveguesstest
+    add_executable(ps2liveguesstest EXCLUDE_FROM_ALL tests/live_guess.cpp)
+    target_include_directories(ps2liveguesstest PRIVATE ${CMAKE_SOURCE_DIR})
+    target_link_libraries(ps2liveguesstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2liveguesstest PRIVATE synchronization)
+    endif()
+    # a boot program that unpacks the game over itself: its own translated units stop serving those addresses (issue 127, no game needed): ninja ps2programunitstest
+    add_executable(ps2programunitstest EXCLUDE_FROM_ALL tests/program_units.cpp)
+    target_include_directories(ps2programunitstest PRIVATE runtime/src)
+    target_link_libraries(ps2programunitstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2programunitstest PRIVATE synchronization)
+    endif()
     # A relocatable module's missing entry, cold and warm lookup, made-up SNR2 and xff2 images, no game needed: ninja ps2dispatchmoduletest
     add_executable(ps2dispatchmoduletest EXCLUDE_FROM_ALL tests/dispatch_module_entry.cpp)
     target_link_libraries(ps2dispatchmoduletest PRIVATE ps2runtime)
@@ -231,6 +246,21 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2eelivereuse2test PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2eelivereuse2test PRIVATE synchronization)
+    endif()
+    # A loaded image whose quick library a run left without its optimised one gets it on a later start, from its marker or (an older
+    # cache) from memory, a made-up program and loaded code, needs a C++ compiler: ninja ps2eeliveimagetest
+    add_executable(ps2eeliveimagetest EXCLUDE_FROM_ALL tests/ee_live_image.cpp)
+    target_link_libraries(ps2eeliveimagetest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eeliveimagetest PRIVATE synchronization)
+    endif()
+    # Replacing a flat loaded-code overlay at the same base address translates the new overlay as a whole again once the old one
+    # is no longer in place, while misses in the same overlay stay focused: ninja ps2eeliveflattest
+    add_executable(ps2eeliveflattest EXCLUDE_FROM_ALL tests/ee_live_flat.cpp)
+    target_include_directories(ps2eeliveflattest PRIVATE runtime/src)
+    target_link_libraries(ps2eeliveflattest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eeliveflattest PRIVATE synchronization)
     endif()
 endif()
 # the IOP thread manager tested through a synthetic module, no game needed: ninja ps2thbasetest
@@ -674,6 +704,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2cdvdsctest PRIVATE synchronization)
     endif()
+    # PS2_CD_SEEK_MS makes an IOP module's disc read that starts somewhere else take longer (issue 258, no game needed): ninja ps2cdvdseektest
+    add_executable(ps2cdvdseektest EXCLUDE_FROM_ALL tests/cdvd_seek.cpp)
+    target_include_directories(ps2cdvdseektest PRIVATE runtime/src)
+    target_link_libraries(ps2cdvdseektest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2cdvdseektest PRIVATE synchronization)
+    endif()
     # a two-layer disc's plain search reads layer 0, cdvdman sceCdRM (#64), the i.LINK link chip with no cable (issues 57 and 91, no game needed): ninja ps2disclayerstest
     add_executable(ps2disclayerstest EXCLUDE_FROM_ALL tests/disc_layers_ilink.cpp)
     target_include_directories(ps2disclayerstest PRIVATE runtime/src)
@@ -736,6 +773,13 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2viftest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2viftest PRIVATE synchronization)
+    endif()
+    # VIF1 reads other data as commands: programs that never end no longer stop the game for minutes (no game needed): ninja ps2viflosttest
+    add_executable(ps2viflosttest EXCLUDE_FROM_ALL tests/vif_lost.cpp)
+    target_include_directories(ps2viflosttest PRIVATE runtime/src)
+    target_link_libraries(ps2viflosttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2viflosttest PRIVATE synchronization)
     endif()
     # VIF1 GS-to-RAM DMA completes separately from a pending upload (TimeSplitters 2, no game needed): ninja ps2vifreadbacktest
     add_executable(ps2vifreadbacktest EXCLUDE_FROM_ALL tests/vif_readback_dma.cpp)
@@ -835,6 +879,12 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+        # says it in one sentence when this PC lacks the AVX2 the rest was compiled for; itself compiled for any x86-64, whatever
+        # $CXXFLAGS and scripts/cxx.sh ask for (these options come behind CMAKE_CXX_FLAGS)
+        target_sources(ps2run PRIVATE host/cpu_check.cpp)
+        set_source_files_properties(host/cpu_check.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64;-mno-avx")
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)

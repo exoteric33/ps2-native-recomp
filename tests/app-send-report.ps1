@@ -216,6 +216,18 @@ try {
     $r2 = New-ProblemReport $gameDir $scratch $fakeSystem
     Check 'a huge log stays under the cap' ($r2.Text.Length -le $ReportMaxChars) "($($r2.Text.Length))"
 
+    # a game that still runs: its log is open for writing (the runner opens it with fopen, which lets others read and write)
+    $open = Join-Path $games 'StillOpen'
+    New-Item -ItemType Directory -Force -Path (Join-Path $open 'logs') | Out-Null
+    $writer = New-Object IO.FileStream((Join-Path $open 'logs\ps2run_2026-12-03_00-00-00.log'), [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes("[run] the first line`r`n[gs] a second line`n`n[cpu] the last line`n")
+        $writer.Write($bytes, 0, $bytes.Length); $writer.Flush()
+        $r6 = New-ProblemReport $open $scratch $fakeSystem
+    } finally { $writer.Dispose() }
+    Check 'the log of a running game is read' ($r6.Text.Contains('(4 lines;') -and $r6.Text.Contains('[run] the first line') -and $r6.Text.Contains('[cpu] the last line'))
+    Check 'it is not called empty' (-not $r6.Text.Contains('the log is empty'))
+
     # a game that never wrote a log
     $empty = Join-Path $games 'NoLog'
     New-Item -ItemType Directory -Force -Path $empty | Out-Null

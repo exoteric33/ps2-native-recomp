@@ -42,17 +42,20 @@ def is_branch(lo):
 
 def reach(code, entry):
     """reachable(): the sorted pairs, how often the walk fell from 3FF8 to 0000, and how often a target wrapped"""
-    seen, out, work = set(), [], [entry & MASK]
+    seen, out, work = {}, [], [entry & MASK]
     fell_over = wrapped = 0
     while work:
         pc = work.pop()
         stop = -1
         stepped = False
         for _ in range(4096):
-            if pc in seen:
+            need = 1 if stop == 0 else 2
+            prev = seen.get(pc, 0)
+            if prev & need:
                 break
-            seen.add(pc)
-            out.append(pc)
+            if not (prev & 1):
+                out.append(pc)
+            seen[pc] = prev | (1 if stop == 0 else 3)
             if stepped and pc == 0:
                 fell_over += 1
             if stop == 0:

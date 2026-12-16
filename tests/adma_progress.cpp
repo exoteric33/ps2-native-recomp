@@ -101,6 +101,28 @@ int main() {
     check(ram[0x8000] == 0x100 && ram[0x8000 + 127] == 0x17F, "a plain upload copies its data at once", ram[0x8000 + 127]);
     check((hw::read(kChcr4, 4) & 0x01000000u) == 0, "a plain upload finishes", hw::read(kChcr4, 4));
 
+    // 4096 bytes take 64 samples (one 64-byte block each): a driver that puts its end-of-transfer handler in after the start has time to
+    // (#258). A transfer that is stopped half way does not end the next one early.
+    const auto upload = [] {
+        hw::write(kBcr4, (64u << 16) | 16u, 4);
+        hw::write(kMadr4, kBuffer, 4);
+        hw::write(kChcr4, 0x01000201u, 4);
+    };
+    const auto runs = [] { return (hw::read(kChcr4, 4) & 0x01000000u) != 0; };
+    upload();
+    run_samples(56);
+    check(runs(), "a 4096-byte upload still runs after 56 samples", hw::read(kChcr4, 4));
+    run_samples(16);
+    check(!runs(), "a 4096-byte upload is done after 72 samples", hw::read(kChcr4, 4));
+    upload();
+    run_samples(40);
+    hw::write(kChcr4, 0x00000201u, 4);
+    upload();
+    run_samples(40);
+    check(runs(), "a stopped upload does not end the next one", hw::read(kChcr4, 4));
+    run_samples(32);
+    check(!runs(), "the upload after a stopped one ends in its own time", hw::read(kChcr4, 4));
+
     // The other half of the driver's clock: a quiet noise voice (core 1, voice 23, noise clock 30, as GTA Vice City sets it up) whose
     // sound the driver watches change at the start of the core's dry-left output ring (SPU2 0x1800). The noise generator replaces the
     // voice's sound data; with none, the voice plays the zeros at its start address and the ring never changes.

@@ -10,6 +10,15 @@ using System.Windows.Forms;
 
 namespace Ps2Ui
 {
+    // What this PC's processor can do. 40 is PF_AVX2_INSTRUCTIONS_AVAILABLE; a Windows older than that number answers "no" for it, so a
+    // "no" alone proves nothing (Test-WrongProcessor in app.ps1 asks only after a game stopped with "illegal instruction").
+    public static class Cpu
+    {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern bool IsProcessorFeaturePresent(uint feature);
+        public static bool HasAvx2 { get { return IsProcessorFeaturePresent(40); } }
+    }
+
     public static class Pal
     {
         // Set by app.ps1 from its colour table $C (the one place the colours are written down).

@@ -926,6 +926,7 @@ ProgramFn lookup_vu0(std::uint32_t address) {
     }
     const auto it = g_vu0_programs.find(e.key);
     e.function = it == g_vu0_programs.end() || g_vu0_rejected.count(e.key) ? nullptr : it->second;
+    if (!e.function) live::unknown_vu0(e.key, address, g_vu0_code);
     static const std::string record = ps2::os::env("PS2_VU0_RECORD");
     // Each program is looked for on disk once per run: a window run records by default, and a game that uploads its VU0 code often
     // (Silent Hill 2) asked the file system on every upload, about 14 % of the emulation thread on Windows. A known
@@ -975,10 +976,19 @@ bool same_vu0_regs(const Vu0Regs &a, const Vu0Regs &b) {
 
 bool stopped() { return ps2::halted(); }
 
+void install_live_vu0() {
+    for (const Program &p : live::take_vu0()) g_vu0_programs.emplace(p.key, p.function);
+    for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
+}
+
 bool run_compiled_vu0(std::uint32_t address) {
-    const ProgramFn fn = lookup_vu0(address);
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
-    if (!fn || interpret_only) return false;
+    if (!interpret_only && live::ready_vu0()) install_live_vu0();
+    const ProgramFn fn = lookup_vu0(address);
+    if (!fn || interpret_only) {
+        if (!fn && !interpret_only && live::active()) live::note_call(g_vu0_entries[(address & 4095u) >> 3].key, 0);
+        return false;
+    }
     static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
     if (!verify) {
         g_cpu.vu0.tpc = address & 4095u;
@@ -1474,6 +1484,33 @@ ProgramFn lookup(std::uint32_t address) {
     return e.function;
 }
 
+// How many instructions a program may run before it counts as one that does not end. A real one needs a few thousand, so the limit is
+// far off. But when the VIF has lost its place in the stream it reads other data as commands, and a piece of game code holds an MSCAL
+// every few words (the MIPS branch bne has the same top byte): thousands of starts at random addresses, and at the full limit every one
+// that does not end takes milliseconds, so the game stood still for a long time (SingStar, #276). After four such programs the
+// limit is lower until the VIF is reset, still several times what a real program needs.
+constexpr std::uint32_t kStepLimit = 1'000'000, kLostStepLimit = 32'768, kLostFullRuns = 4;
+std::uint32_t g_unended[2] = {};  // programs that did not end since the unit's VIF lost its place
+
+std::uint32_t step_limit(int n) {
+    if (!vif::lost_stream(n)) [[likely]] {
+        g_unended[n] = 0;
+        return kStepLimit;
+    }
+    return g_unended[n] < kLostFullRuns ? kStepLimit : kLostStepLimit;
+}
+
+// Says that a program did not end; false once the log has said it often enough for a lost stream.
+bool note_unended(int n, std::uint32_t address) {
+    const bool lost = vif::lost_stream(n);
+    if (lost && ++g_unended[n] > kLostFullRuns) return false;
+    std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+    if (lost && g_unended[n] == kLostFullRuns)
+        std::fprintf(stderr, "[vu%d] VIF%d lost its place in the stream, so it starts programs the game never asked for: from here on each is stopped after %u instructions and not "
+                             "named, until the game resets VIF%d\n", n, n, kLostStepLimit, n);
+    return true;
+}
+
 void run_fast(int n, std::uint32_t address) {
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
@@ -1493,7 +1530,8 @@ void run_fast(int n, std::uint32_t address) {
     static const bool record_jumps = !ps2::os::env("PS2_VU_RECORD").empty() || static_cast<bool>(g_options.on_vu_program);
     if (count && ++calls % 20000 == 0) std::fprintf(stderr, "[vu1] %llu calls, %llu instructions\n", (unsigned long long)calls, (unsigned long long)total);
     BranchView view;
-    for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
+    const std::uint32_t limit = step_limit(n);
+    for (std::uint32_t steps = 0; steps < limit; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
@@ -1570,7 +1608,7 @@ void run_fast(int n, std::uint32_t address) {
         }
         if (hi & 0x40000000u) ending = true;
     }
-    std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+    if (!note_unended(n, address)) return;
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
         std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);
         for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %04X", r.vi[i]);
@@ -1646,7 +1684,8 @@ void run_reference(int n, std::uint32_t address) {
     bool ending = false;
     BranchView view;
     std::uint32_t last_poll = ~0u, last_poll_step = 0;
-    for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
+    const std::uint32_t limit = step_limit(n);
+    for (std::uint32_t steps = 0; steps < limit; ++steps) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
@@ -1734,7 +1773,7 @@ void run_reference(int n, std::uint32_t address) {
         }
         if (hi & 0x40000000u) ending = true;
     }
-    std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+    if (!note_unended(n, address)) return;
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
         std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);
         for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %04X", r.vi[i]);

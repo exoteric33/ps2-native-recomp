@@ -804,8 +804,44 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         if (p.unit == 0 && (!l.supported || (l.jump && !dyn) || l.kick)) return {};
         lowers[pc] = l;
     }
+    // If an instruction cannot run in generated code (unsupported lower or branch_in_delay_slot) and sits
+    // immediately after a pending E-bit, branch, jump, or XGKICK (including an XGKICK in a branch's delay slot
+    // whose branch targets a handoff instruction), propagate handoff back to a fixed point so the interpreter
+    // observes the pending state instead of dropping or reordering it.
+    std::set<std::uint32_t> e_handoff;
+    const auto hops_interp = [&](std::uint32_t pc) {
+        return e_handoff.count(pc) != 0 || (!(word(p.code, pc + 4) & 0x80000000u) && !lowers[pc].supported);
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::uint32_t pc : pcs) {
+            if (hops_interp(pc)) continue;
+            const std::uint32_t hi = word(p.code, pc + 4);
+            const bool has_e = (hi & 0x40000000u) != 0u;
+            const bool has_lower = !(hi & 0x80000000u);
+            const bool has_kick = has_lower && lowers[pc].kick;
+            const bool has_pending_lower = has_lower && (lowers[pc].branch || lowers[pc].jump || has_kick);
+            if (!has_e && !has_pending_lower) continue;
+            const std::uint32_t slot = (pc + 8u) & kMask;
+            bool hop_next = in.count(slot) && hops_interp(slot);
+            if (!hop_next && has_kick) {
+                const std::uint32_t prev = (pc - 8u) & kMask;
+                if (in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch) {
+                    const std::uint32_t tgt = lowers[prev].target & kMask;
+                    hop_next = in.count(tgt) && hops_interp(tgt);
+                }
+            }
+            if (!hop_next) continue;
+            if (p.unit == 0) return {};
+            e_handoff.insert(pc);
+            changed = true;
+        }
+    }
+    // Reject programs whose entry is pulled into e_handoff (prevents self-chaining deadlock in vu_micro.cpp).
+    if (e_handoff.count(p.entry & kMask)) return {};
     std::map<std::uint32_t, bool> live_in;
     const auto successors = [&](std::uint32_t pc) {
+        if (hops_interp(pc)) return std::vector<std::int64_t>{-1};
         std::vector<std::int64_t> s{static_cast<std::int64_t>((pc + 8u) & kMask)};
         const std::uint32_t prev = (pc - 8u) & kMask;
         if (in.count(prev)) {
@@ -890,8 +926,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const std::uint32_t q = (pc + 8u * k) & kMask;
                 if (in.count(q) && (lowers[q].reads_flags || lowers[q].branch || lowers[q].jump)) reader_near = true;
             }
-            const bool kills = upper_sets_flags(hi) && !reader_near;
-            const bool v = lowers[pc].reads_flags || (!kills && out);
+            const bool kills = !hops_interp(pc) && upper_sets_flags(hi) && !reader_near;
+            const bool v = hops_interp(pc) || lowers[pc].reads_flags || (!kills && out);
             if (v != live_in[pc]) {
                 live_in[pc] = v;
                 changed = true;
@@ -972,7 +1008,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (p.unit != 0)
         for (std::uint32_t pc : pcs) {
             const std::uint32_t hi = word(p.code, pc + 4);
-            if (!(hi & 0x80000000u) && !lowers[pc].supported) continue;
+            if (hops_interp(pc)) continue;
             if (upper(hi, true, false).arith) {
                 lazy = true;
                 break;
@@ -988,7 +1024,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             const Lower &l = lowers[pc];
             const bool has_lower = !(hi & 0x80000000u);
             Effect e;
-            if (has_lower && !l.supported) {
+            if (hops_interp(pc)) {
                 // the pair is handed to the interpreter as it is: everything is read, nothing is done here
                 e.observed.fill(0xF);
                 e.stops = true;
@@ -1063,7 +1099,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         for (std::uint32_t pc : pcs) {
             const std::uint32_t hi = word(p.code, pc + 4);
             const bool has_lower = !(hi & 0x80000000u);
-            daz_use[pc] = upper(hi, true, false).arith || (has_lower && lowers[pc].code.find("efu(r, ") != std::string::npos);
+            daz_use[pc] = !hops_interp(pc) && (upper(hi, true, false).arith || (has_lower && lowers[pc].code.find("efu(r, ") != std::string::npos));
             daz_in[pc] = daz_out[pc] = false;
         }
         for (bool changed = true; changed;) {
@@ -1096,7 +1132,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     bool any_kick = false;
     std::set<std::uint32_t> kick_next;
     for (std::uint32_t pc : pcs) {
-        if (lowers[pc].kick) {
+        if (!hops_interp(pc) && lowers[pc].kick) {
             any_kick = true;
             for (std::int64_t s : successors(pc))
                 if (s >= 0 && in.count(static_cast<std::uint32_t>(s))) kick_next.insert(static_cast<std::uint32_t>(s));
@@ -1105,7 +1141,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // What has to be flushed where a pair leaves for the interpreter or ends the program, and on the way from one pair to another.
     const auto leave = [&](std::uint32_t pc) {
         std::string text = lazy ? flush(a_out[pc], pc) : std::string();
-        if (any_kick) text += "if (pendk) { pendk = false; vu::kick(1, kaddr); } ";
+        if (any_kick) {
+            text += (lazy && any_arith) ? "if (pendk) { pendk = false; vkick_last(daz, 1, kaddr); } "
+                                        : "if (pendk) { pendk = false; vu::kick(1, kaddr); } ";
+        }
         return text;
     };
     const auto meet = [&](std::uint32_t from, std::uint32_t to) {
@@ -1155,10 +1194,60 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // (give_up), which writes the registers back like every other way out and flushes the lanes of the site that came (`site`).
     const auto back = [&](std::uint32_t pc) {
         const std::uint32_t prev = (pc - 8u) & kMask;
-        return p.unit == 1 && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch && (lowers[prev].target & kMask) <= pc;
+        return p.unit == 1 && !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
+               in.count(lowers[prev].target & kMask) && (lowers[prev].target & kMask) <= pc;
+    };
+    const bool wrap_cycle = [&]() {
+        const std::uint32_t last = kMask - 7u;
+        if (p.unit != 1 || !in.count(last) || hops_interp(last) || !in.count(0u)) return false;
+        const auto falls_through = [&](std::uint32_t u, bool from_prev) {
+            if (!from_prev) return true;
+            const std::uint32_t pr = (u - 8u) & kMask;
+            if (!in.count(pr) || hops_interp(pr)) return true;
+            const std::uint32_t phi = word(p.code, pr + 4);
+            if (phi & 0x40000000u) return false;
+            if (!(phi & 0x80000000u)) {
+                if (lowers[pr].jump) return false;
+                if (lowers[pr].branch && ps2::vu::is_unconditional(word(p.code, pr)) && in.count(lowers[pr].target & kMask)) return false;
+            }
+            return true;
+        };
+        std::vector<std::uint8_t> seen(((kMask + 1u) / 8u) * 2u, 0);
+        std::vector<std::pair<std::uint32_t, bool>> work{{0u, true}};
+        seen[1] = 1;
+        while (!work.empty()) {
+            const auto [u, from_prev] = work.back();
+            work.pop_back();
+            if (!in.count(u) || hops_interp(u)) continue;
+            const bool ft = falls_through(u, from_prev);
+            if (u == last && ft) return true;
+            const auto push = [&](std::uint32_t v, bool fp) {
+                if (!in.count(v) || hops_interp(v)) return;
+                const std::size_t idx = (v >> 3) * 2u + (fp ? 1u : 0u);
+                if (!seen[idx]) {
+                    seen[idx] = 1;
+                    work.push_back({v, fp});
+                }
+            };
+            if (from_prev) {
+                const std::uint32_t pr = (u - 8u) & kMask;
+                if (in.count(pr) && !hops_interp(pr)) {
+                    const std::uint32_t phi = word(p.code, pr + 4);
+                    if (!(phi & 0x40000000u) && !(phi & 0x80000000u) && lowers[pr].branch) {
+                        const std::uint32_t t = lowers[pr].target & kMask;
+                        if (in.count(t)) push(t, false);
+                    }
+                }
+            }
+            if (ft) push((u + 8u) & kMask, true);
+        }
+        return false;
+    }();
+    const auto wrap_back = [&](std::uint32_t pc) {
+        return wrap_cycle && ((pc + 8u) & kMask) < pc;
     };
     bool any_back = false;
-    for (std::uint32_t pc : pcs) any_back = any_back || back(pc);
+    for (std::uint32_t pc : pcs) any_back = any_back || back(pc) || wrap_back(pc);
     if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
     if (any_kick) o += "    bool pendk = false;\n    std::uint32_t kaddr = 0;\n    (void)pendk;\n    (void)kaddr;\n";
     // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
@@ -1190,9 +1279,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     }
     std::set<std::uint32_t> split_slot;
     for (std::uint32_t pc : pcs) {
-        if (!lowers[pc].branch) continue;
+        const bool has_e = (word(p.code, pc + 4) & 0x40000000u) != 0u;
+        if (!has_e && !lowers[pc].branch && !lowers[pc].jump) continue;
         const std::uint32_t slot = (pc + 8u) & kMask;
-        if (targets.count(slot) && in.count(slot)) split_slot.insert(slot);
+        if (in.count(slot) && (targets.count(slot) || slot == (p.entry & kMask))) split_slot.insert(slot);
     }
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
@@ -1208,29 +1298,39 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             for (int reg = 1; reg <= 32; ++reg) lanes[reg] = a_in[pc][reg] & effect[pc].observed[reg];
             body += flush(lanes, pc);
         }
-        if (const auto kb = keep_bk.find(pc); kb != keep_bk.end()) body += std::format("next_bk = r.vi[{}]; ", kb->second);
-        body += u.pre;
-        std::string lcode = l.code;
-        if (const auto d = delay.find(pc); d != delay.end()) {
-            for (int reg = 1; reg < 16; ++reg) {
-                if (d->second == 2) replace_all(lcode, std::format("r.vi[{}]", reg), std::format("(bi == {} ? bk : r.vi[{}])", reg, reg));
-                else if (reg == def[(pc - 8u) & kMask]) replace_all(lcode, std::format("r.vi[{}]", reg), "bk");
+        const bool hop_here = hops_interp(pc);
+        if (hop_here) {
+            if (any_kick) {
+                body += (lazy && any_arith) ? "if (pendk) { pendk = false; vkick_last(daz, 1, kaddr); } "
+                                            : "if (pendk) { pendk = false; vu::kick(1, kaddr); } ";
             }
-        }
-        if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
-        else if (!l.supported) body += "vu::interpret(1, " + addr(pc) + "); return; ";
-        else {
-            if (kick_next.count(pc) && l.kick) body += "const bool k_now = pendk; const std::uint32_t k_a = kaddr; if (k_now) pendk = false; ";
-            body += lcode;
-        }
-        if (keep_bk.count(pc)) body += "bk = next_bk; ";
-        if (set_bi.count(pc)) body += std::format("bi = {}u; ", std::max(def[pc], 0));
-        body += u.post;
-        if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
-        if (kick_next.count(pc)) {
-            const char *kc = (lazy && any_arith && !daz_in[pc]) ? "vkick_last(daz, 1, " : "vu::kick(1, ";
-            if (!(hi & 0x80000000u) && l.supported && l.kick) body += std::format("if (k_now) {{ {}k_a); }} ", kc);
-            else body += std::format("if (pendk) {{ pendk = false; {}kaddr); }} ", kc);
+            body += "vu::interpret(1, " + addr(pc) + "); return; ";
+        } else {
+            if (const auto kb = keep_bk.find(pc); kb != keep_bk.end()) body += std::format("next_bk = r.vi[{}]; ", kb->second);
+            body += u.pre;
+            std::string lcode = l.code;
+            // DIV where the body's MXCSR (rounding toward zero) holds for certain: the processor's divide in line (vdivz, ps2/vu_ops.hpp).
+            if (lazy && any_arith && daz_in.count(pc) && daz_in[pc]) replace_all(lcode, "vu::div(r, ", "vdivz(r, ");
+            if (const auto d = delay.find(pc); d != delay.end()) {
+                for (int reg = 1; reg < 16; ++reg) {
+                    if (d->second == 2) replace_all(lcode, std::format("r.vi[{}]", reg), std::format("(bi == {} ? bk : r.vi[{}])", reg, reg));
+                    else if (reg == def[(pc - 8u) & kMask]) replace_all(lcode, std::format("r.vi[{}]", reg), "bk");
+                }
+            }
+            if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
+            else {
+                if (kick_next.count(pc) && l.kick) body += "const bool k_now = pendk; const std::uint32_t k_a = kaddr; if (k_now) pendk = false; ";
+                body += lcode;
+            }
+            if (keep_bk.count(pc)) body += "bk = next_bk; ";
+            if (set_bi.count(pc)) body += std::format("bi = {}u; ", std::max(def[pc], 0));
+            body += u.post;
+            if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
+            if (kick_next.count(pc)) {
+                const char *kc = (lazy && any_arith && !daz_in[pc]) ? "vkick_last(daz, 1, " : "vu::kick(1, ";
+                if (!(hi & 0x80000000u) && l.supported && l.kick) body += std::format("if (k_now) {{ {}k_a); }} ", kc);
+                else body += std::format("if (pendk) {{ pendk = false; {}kaddr); }} ", kc);
+            }
         }
         std::string stop;
         if (p.unit == 0) {
@@ -1254,23 +1354,40 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (kind == ps2::vu::kQNew) qread = "fl.flush_q(r); ";
             else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
         }
+        const auto back_check = [&]() -> std::string {
+            std::string to = "goto give_up;";
+            if (const std::string f = leave(pc); !f.empty()) {
+                to = std::format("site = {}u; goto give_up;", give_up_flush.size());
+                give_up_flush.push_back(f);
+            }
+            return std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
+        };
         const std::uint32_t next_pc = (pc + 8u) & kMask;
         if (split_slot.count(pc)) {
             o += std::format("{}: {{ {}{}{}{}", label(pc), stop, pro, qread, body);
-            const int lw = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
-            if (lw >= 0 && shadowed.count(lw)) o += std::format("{} = vshadow({}); ", shadow(lw), raw(lw));
-            if (u.target >= 0 && u.target != lw && shadowed.count(u.target)) {
-                if (!u.normalized) o += std::format("{} = vshadow({}); ", shadow(u.target), raw(u.target));
-                else if (u.mask == 0xF) o += std::format("{} = uv; ", shadow(u.target));
-                else o += std::format("{0} = vsel({0}, uv, {1}); ", shadow(u.target), lane_mask(u.mask));
+            if (hop_here) {
+                o += "}\n";
+            } else {
+                const int lw = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
+                if (lw >= 0 && shadowed.count(lw)) o += std::format("{} = vshadow({}); ", shadow(lw), raw(lw));
+                if (u.target >= 0 && u.target != lw && shadowed.count(u.target)) {
+                    if (!u.normalized) o += std::format("{} = vshadow({}); ", shadow(u.target), raw(u.target));
+                    else if (u.mask == 0xF) o += std::format("{} = uv; ", shadow(u.target));
+                    else o += std::format("{0} = vsel({0}, uv, {1}); ", shadow(u.target), lane_mask(u.mask));
+                }
+                if (hi & 0x40000000u) o += "ending = true; ";
+                const std::uint32_t resume = ((hi & 0x40000000u) || lowers[pc].branch || lowers[pc].jump) ? pc : next_pc;
+                const std::string next_lbl = split_slot.count(next_pc) ? std::format("LF_{:04X}", next_pc) : label(next_pc);
+                if (!in.count(next_pc)) o += std::format("}}{}vu::interpret(1, {});\n    return;\n", leave(pc), addr(resume));
+                else o += std::format("}}{}{}{}goto {};\n", wrap_back(pc) ? back_check() : std::string(), meet(pc, next_pc), edge(next_pc), next_lbl);
             }
-            if (hi & 0x40000000u) o += "ending = true; ";
-            const std::uint32_t resume = (lowers[pc].branch || lowers[pc].jump) ? pc : next_pc;
-            if (!in.count(next_pc)) o += std::format("}}{}vu::interpret(1, {});\n    return;\n", meet(pc, next_pc), addr(resume));
-            else o += std::format("}}{}{}goto {};\n", meet(pc, next_pc), edge(next_pc), label(next_pc));
         }
         o += std::format("{}: {{ {}{}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), stop, pro, qread);
         o += body;
+        if (hop_here) {
+            o += "}\n";
+            continue;
+        }
         const int lower_write = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
         if (lower_write >= 0 && shadowed.count(lower_write)) o += std::format("{} = vshadow({}); ", shadow(lower_write), raw(lower_write));
         if (u.target >= 0 && u.target != lower_write && shadowed.count(u.target)) {
@@ -1289,7 +1406,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const std::string tpc = pl.branch ? std::format("pend ? {} : {}", addr(pl.target & kMask), after) : pl.jump ? "pendj ? jpc : " + after : after;
                 o += std::format("    if (ending) {{ {}r.tpc = {}; return; }}\n", leave(pc), tpc);
             }
-            if (pl.branch) {
+            if (pl.branch && in.count(pl.target & kMask)) {
                 if (const auto pit = poll_back.find(pc); pit != poll_back.end()) {
                     const std::uint32_t loop_pc = pit->second.first;
                     const unsigned pmask = pit->second.second;
@@ -1297,15 +1414,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                     o += std::format("    if (pend) {{ pend = false; if (last_poll == {}u) {{ {}r.tpc = {}u; vu::vu0_yield({}u); return; }} last_poll = {}u; {}{}goto {}; }}\n",
                                      loop_pc, leave(pc), loop_pc, pmask, loop_pc, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
                 } else {
-                    std::string count;
-                    if (back(pc)) {
-                        std::string to = "goto give_up;";
-                        if (const std::string f = leave(pc); !f.empty()) {
-                            to = std::format("site = {}u; goto give_up;", give_up_flush.size());
-                            give_up_flush.push_back(f);
-                        }
-                        count = std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
-                    }
+                    const std::string count = back(pc) ? back_check() : std::string();
                     o += std::format("    if (pend) {{ pend = false; {}{}{}goto {}; }}\n", count, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
                 }
             }
@@ -1321,8 +1430,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             }
         }
         const std::uint32_t next = (pc + 8u) & kMask;
+        const std::string wrap_count = wrap_back(pc) ? back_check() : std::string();
         if (!in.count(next)) o += std::format("    {}vu::interpret(1, {});\n    return;\n", leave(pc), addr(next));
-        else if (split_slot.count(next)) o += std::format("    {}{}goto LF_{:04X};\n", meet(pc, next), edge(next), next);
+        else if (split_slot.count(next)) o += std::format("    {}{}{}goto LF_{:04X};\n", wrap_count, meet(pc, next), edge(next), next);
+        else if (next < pc) o += std::format("    {}{}{}goto {};\n", wrap_count, meet(pc, next), edge(next), label(next));
         else if (const std::string e = meet(pc, next) + edge(next); !e.empty()) o += "    " + e + "\n";
     }
     if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
@@ -1404,7 +1515,10 @@ namespace ps2::vurecomp {
 // 22: VU1 programs count the rounds of their loops and give up after 1000000 like the interpreter (#177).
 // 23: adds, subtracts and multiplies round toward zero as the console does (#128).
 // 24: XGKICK executes after a 1-instruction delay so a store in its delay slot completes first.
-const char *const kGeneratorVersion = "vurecomp 24";
+// 25: DIV inside a body that rounds toward zero is the processor's single-precision divide in line (vdivz), exact as vu::div.
+// 26: Live VU0 compilation via LiveHost.
+// 27: walk directly-targeted stopping delay slots, split E-bit/jump slots, and propagate handoff/wrap-around guards (#263).
+const char *const kGeneratorVersion = "vurecomp 27";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
@@ -1429,8 +1543,8 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
     for (Input &in : inputs) {
         Program p{in.key, in.entry, std::move(in.code), in.unit, in.order};
         const std::uint32_t kMask = p.unit == 0 ? 4095u : 16383u;
-        if ((p.unit != 0 && p.unit != 1) || p.entry > kMask || (p.entry & 7u) || p.code.size() != kMask + 1u || (live_stamp && p.unit == 0)) {
-            std::fprintf(stderr, "vu%d %016llX at %04X: invalid input or unsupported VU0 live-library request, skipped\n", p.unit, static_cast<unsigned long long>(p.key), p.entry);
+        if ((p.unit != 0 && p.unit != 1) || p.entry > kMask || (p.entry & 7u) || p.code.size() != kMask + 1u) {
+            std::fprintf(stderr, "vu%d %016llX at %04X: invalid input, skipped\n", p.unit, static_cast<unsigned long long>(p.key), p.entry);
             continue;
         }
         const std::uint64_t key = key_of(p.unit, p.code, p.entry);
@@ -1552,7 +1666,12 @@ void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
 void kick(int unit, std::uint32_t address) {{ g_host.kick(unit, address); }}
 std::uint32_t top() {{ return g_host.top(); }}
 std::uint32_t itop() {{ return g_host.itop(); }}
+std::uint32_t itop(int unit) {{ return g_host.itop_unit(unit); }}
 std::uint32_t entry() {{ return g_host.entry(); }}
+bool stopped() {{ return g_host.stopped(); }}
+std::uint64_t vu0_key(std::uint32_t entry) {{ return g_host.vu0_key(entry); }}
+void vu0_restart(std::uint32_t entry) {{ g_host.vu0_restart(entry); }}
+void vu0_yield(std::uint32_t mask) {{ g_host.vu0_yield(mask); }}
 }}
 
 PS2_LIVE_EXPORT std::uint64_t ps2_vu_live_stamp() {{ return 0x{:016X}ull; }}

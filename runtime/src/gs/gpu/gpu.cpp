@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -391,6 +392,82 @@ struct Range {
     }
 };
 
+struct PageMask {
+    std::uint64_t bits[8] = {};
+};
+
+void set_page_run(PageMask &m, std::uint32_t start, std::uint32_t count) {
+    if (!count) return;
+    if (count >= 512u) {
+        for (std::uint64_t &w : m.bits) w = ~0ull;
+        return;
+    }
+    const auto set_span = [&](std::uint32_t lo, std::uint32_t hi) {
+        const std::uint32_t w0 = lo >> 6, w1 = (hi - 1u) >> 6;
+        for (std::uint32_t w = w0; w <= w1; ++w) {
+            const std::uint32_t b0 = w == w0 ? (lo & 63u) : 0u;
+            const std::uint32_t b1 = w == w1 ? ((hi - 1u) & 63u) : 63u;
+            const std::uint64_t mask = (b1 - b0 == 63u) ? ~0ull : (((1ull << (b1 - b0 + 1u)) - 1ull) << b0);
+            m.bits[w] |= mask;
+        }
+    };
+    start &= 511u;
+    if (start + count <= 512u) {
+        set_span(start, start + count);
+    } else {
+        set_span(start, 512u);
+        set_span(0u, start + count - 512u);
+    }
+}
+
+void page_size(std::uint32_t psm, std::uint32_t &pw, std::uint32_t &ph);
+
+void add_pages(PageMask &m, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
+    if (x0 > x1 || y0 > y1) return;
+    std::uint32_t pw, ph;
+    page_size(psm, pw, ph);
+    const std::uint32_t per_row = std::max<std::uint32_t>(1u, bw * 64u / pw);
+    const std::uint32_t px0 = static_cast<std::uint32_t>(std::max(x0, 0)) / pw;
+    const std::uint32_t px1 = static_cast<std::uint32_t>(std::max(x1, 0)) / pw;
+    const std::uint32_t py0 = static_cast<std::uint32_t>(std::max(y0, 0)) / ph;
+    const std::uint32_t py1 = static_cast<std::uint32_t>(std::max(y1, 0)) / ph;
+    const std::uint32_t base_page = bp / 32u;
+    const std::uint32_t width = (px1 - px0 + 1u) + ((bp & 31u) ? 1u : 0u);
+    if (py0 == py1 && width == 1u) {
+        const std::uint32_t p = (base_page + px0 + py0 * per_row) & 511u;
+        m.bits[p >> 6] |= 1ull << (p & 63u);
+        return;
+    }
+    for (std::uint32_t py = py0; py <= py1; ++py) set_page_run(m, base_page + px0 + py * per_row, width);
+}
+
+PageMask page_mask(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y0, int x1, int y1) {
+    PageMask m;
+    add_pages(m, bp, bw, psm, x0, y0, x1, y1);
+    return m;
+}
+
+bool overlaps_pages(const PageMask &a, const PageMask &b) {
+    std::uint64_t hit = 0;
+    for (int i = 0; i < 8; ++i) hit |= a.bits[i] & b.bits[i];
+    return hit != 0;
+}
+
+Range shared_page_range(const PageMask &a, const PageMask &b) {
+    int lo = 512, hi = -1;
+    for (int i = 0; i < 8; ++i) {
+        const std::uint64_t common = a.bits[i] & b.bits[i];
+        if (!common) continue;
+        const int first = i * 64 + std::countr_zero(common);
+        const int last = i * 64 + (63 - std::countl_zero(common));
+        if (first < lo) lo = first;
+        if (last > hi) hi = last;
+    }
+    Range r;
+    if (lo <= hi) r.add(static_cast<std::uint64_t>(lo) * 8192ull, static_cast<std::uint64_t>(hi + 1) * 8192ull);
+    return r;
+}
+
 using tiles::Words;
 
 // The shape records of the frame, in the order the batches were flushed, followed by the records of the open batch. draw() writes a record here once
@@ -516,11 +593,13 @@ struct Batch {
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
     bool zte = false, zwrite = false;
+    bool fb_writes_upper = false;  // true if any shape in the batch can modify bits 24..31 of its frame buffer words
     int route = 0;  // 1 when the card path draws this batch, else the painter
     std::uint32_t texflushes = 0;
     std::uint32_t shape_count = 0;  // shapes in the open batch (avoids a 64-bit modulo by 28 * kStreamStep on every shape)
     int rx0 = 0, ry0 = 0, rx1 = -2, ry1 = -2;
     Range fb_range, z_range;
+    PageMask zpages;
 } g_batch;
 
 struct SetupCache {
@@ -638,6 +717,19 @@ bool sprite_taps(const std::uint32_t *rec, const std::uint32_t *setup, int minx,
     std::memcpy(f, rec + 4, sizeof f);
     std::memcpy(uv, rec + 15, sizeof uv);
     const double samples = static_cast<double>(g_scale);
+    // Upscaled, a bilinear copy a little smaller than one to one (rt_copy in gs.wgsl) blurs over a whole texel each way: up to one texel further out.
+    bool blurred = false;
+    if (g_scale > 1 && bilinear) {
+        const double q = fst || uv[5] == 0.0f ? 1.0 : uv[5];
+        bool near_both = true, exact_both = true;
+        for (int axis = 0; axis < 2; ++axis) {
+            const double size = static_cast<double>(1u << (axis ? (setup[15] >> 8) : (setup[15] & 0xFFu)));
+            const double du = std::fabs((uv[3 + axis] - uv[axis]) * (fst ? 1.0 / 16.0 : size / q)), dx = std::fabs(f[2 + axis]);
+            near_both = near_both && std::fabs(du - dx) <= dx * 0.051;
+            exact_both = exact_both && du >= dx * 0.9991;
+        }
+        blurred = near_both && !exact_both;
+    }
     for (int axis = 0; axis < 2; ++axis) {
         const double origin = f[axis], d = f[2 + axis], a = uv[axis], b = uv[3 + axis];
         const int from = axis ? miny : minx, to = axis ? maxy : maxx;
@@ -662,6 +754,10 @@ bool sprite_taps(const std::uint32_t *rec, const std::uint32_t *setup, int minx,
         if (bilinear) {
             l = std::min(l, static_cast<int>(std::floor(u0 - 0.5 - m)));
             h = std::max(h, static_cast<int>(std::floor(u1 - 0.5 + m)) + 1);
+        }
+        if (blurred) {
+            --l;
+            ++h;
         }
         lo[axis] = l;
         hi[axis] = h;
@@ -3416,13 +3512,25 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
         if (!(setup[0] & 2u) || (!top && reads_own_word(rec, setup))) continue;
+        const std::uint32_t tpsm = setup[14];
+        const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
+        const bool fb_untouched = upper_byte && !b.fb_writes_upper;
+        const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
         int u0, v0, u1, v1;
         if (top) {  // a shape that reads mip levels: the whole of every level it can reach (mip_range), never a rectangle of pages
             u0 = v0 = 0;
             u1 = std::max(1 << (setup[15] & 0xFFu), static_cast<int>(setup[18] >> 16) + 1) - 1;
             v1 = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1) - 1;
         } else {
-            read_rect(rec, setup, u0, v0, u1, v1);
+            int taps[4];
+            if ((rec[1] & kKindMask) == 1u && !(mip && mip[0] && !(setup[0] & 16384u)) && sprite_rect(rec, setup, static_cast<int>(rec[2] & 0xFFFFu), static_cast<int>(rec[2] >> 16), static_cast<int>(rec[3] & 0xFFFFu), static_cast<int>(rec[3] >> 16), taps)) {
+                u0 = taps[0];
+                v0 = taps[1];
+                u1 = taps[2];
+                v1 = taps[3];
+            } else {
+                read_rect(rec, setup, u0, v0, u1, v1);
+            }
         }
         const Range rectangle = region(setup[12], setup[13], setup[14], u0, v0, u1, v1);  // the whole texture when read_rect cannot say
         if (top) {
@@ -3431,13 +3539,13 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
             bool any_hit = false;
             for (std::uint32_t n = 0; n <= top; ++n) {
                 const Range lvl = n == 0 ? rectangle : mip_level_range(setup, mip, n);
-                if (b.zwrite && lvl.overlaps(z.lo, z.hi)) {
+                if (b.zwrite && !z_untouched && lvl.overlaps(z.lo, z.hi)) {
                     shared.add(std::max(lvl.lo, z.lo), std::min(lvl.hi, z.hi));
                     rect = false;
                     reads_z = true;
                     any_hit = true;
                 }
-                if (lvl.overlaps(fb.lo, fb.hi)) {
+                if (!fb_untouched && lvl.overlaps(fb.lo, fb.hi)) {
                     shared.add(std::max(lvl.lo, fb.lo), std::min(lvl.hi, fb.hi));
                     rect = false;
                     any_hit = true;
@@ -3449,12 +3557,12 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const bool repeat = (rec[1] & kKindMask) == 1 && region_repeat(setup);
         const bool listed = repeat && g_exact.state == 1 && g_exact.reads_ok;  // the word sets know what such sprites read (exact_reads)
         const Range t = listed ? g_exact.reads : repeat ? repeat_range(rec, setup, rectangle) : rectangle;
-        if (b.zwrite && t.overlaps(z.lo, z.hi)) {
+        if (b.zwrite && !z_untouched && t.overlaps(z.lo, z.hi)) {
             shared.add(std::max(t.lo, z.lo), std::min(t.hi, z.hi));
             rect = false;
             reads_z = true;
         }
-        if (!t.overlaps(fb.lo, fb.hi)) continue;
+        if (fb_untouched || !t.overlaps(fb.lo, fb.hi)) continue;
         shared.add(std::max(t.lo, fb.lo), std::min(t.hi, fb.hi));
         std::uint32_t tpw, tph;
         page_size(setup[14], tpw, tph);
@@ -3582,6 +3690,7 @@ void reset_batch() {
     b.key = ~0ull;
     b.minx = b.miny = 1 << 30;
     b.maxx = b.maxy = -1;
+    b.zpages = {};
 }
 
 // Workgroups of the raster program for a batch's lists: one per tile, or one per strip (PS2_GPU_STRIPS, STRIPS in gs.wgsl).
@@ -3693,8 +3802,8 @@ void flush_batch() {
     // one pixel's colour and another's depth no longer depends on which thread comes last. Its list of depths follows the copy in `scratch`.
     Range shared_depth;
     if (b.zte) {
-        const Range fbr = pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), zr = pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
-        if (fbr.overlaps(zr.lo, zr.hi)) shared_depth = {std::max(fbr.lo, zr.lo), std::min(fbr.hi, zr.hi)};
+        shared_depth = shared_page_range(page_mask(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy),
+                                         page_mask(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
     }
     std::uint32_t snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run;
     const std::uint32_t snapshot = snapshot_batch(prims, snapshot_lo, snapshot_hi, snapshot_stride, snapshot_run, shared_depth);
@@ -5232,6 +5341,7 @@ bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uin
     float u0, v0, u1, v1;
     if (!texel_extent(setup, v, count, prim, fst, u0, v0, u1, v1)) return false;
     const auto axis = [](std::uint32_t mode, float lo, float hi, int size, std::uint32_t clamp, int &a, int &b) {
+        if (!(lo >= -1e8f && hi <= 1e8f)) return false;
         a = static_cast<int>(std::floor(lo)) - 1;
         b = static_cast<int>(std::ceil(hi)) + 1;
         switch (mode) {
@@ -5260,6 +5370,43 @@ bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uin
     rect[1] = std::max(va, 0);
     rect[2] = std::max(ub, 0);
     rect[3] = std::max(vb, 0);
+    return true;
+}
+
+// Whether a triangle record is a 1:1 half-texel-centred flat-depth axis-aligned right-triangle copy
+// (flat && upright && level with non-zero area, matching rect_tri(), u = x + ou + 0.5, v = y + ov + 0.5 for integer
+// offsets ou, ov) with constant positive bounded Q (for STQ) and bounded texel coordinates.
+// Requiring constant Z matches gs.wgsl's `rect` pixel-centre coverage rule (avoiding left/top atlas bleed on sloped-Z
+// fractional quads), and axis-aligned right-triangle geometry avoids float32 determinant cancellation in narrow slivers.
+bool is_centred_1to1_rect_tri(const std::uint32_t *rec, const std::uint32_t *setup, bool fst) {
+    const auto rf = [&](int i) {
+        float val;
+        std::memcpy(&val, rec + i, 4);
+        return val;
+    };
+    if (rf(25) != 0.0f || rf(26) != 0.0f) return false;
+    const float x0 = rf(4), y0 = rf(5), x1 = rf(6), y1 = rf(7), x2 = rf(8), y2 = rf(9);
+    const bool flat = y0 == y1 || y1 == y2 || y2 == y0;
+    const bool upright = x0 == x1 || x1 == x2 || x2 == x0;
+    if (!flat || !upright) return false;
+    if ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) == 0.0f) return false;
+    const float q0 = rf(17);
+    if (!fst && (!(q0 >= 1e-30f && q0 <= 1e30f) || rf(20) != q0 || rf(23) != q0)) return false;
+    const float sx = fst ? (1.0f / 16.0f) : (static_cast<float>(1u << (setup[15] & 0xFFu)) / q0);
+    const float sy = fst ? (1.0f / 16.0f) : (static_cast<float>(1u << (setup[15] >> 8)) / q0);
+    float du0 = 0.0f, dv0 = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float u = rf(15 + i * 3) * sx;
+        const float v = rf(16 + i * 3) * sy;
+        if (!std::isfinite(u) || !std::isfinite(v) || std::fabs(u) > 8192.0f || std::fabs(v) > 8192.0f) return false;
+        const float du = u - rf(4 + i * 2);
+        const float dv = v - rf(5 + i * 2);
+        if (i == 0) {
+            du0 = std::round(du - 0.5f) + 0.5f;
+            dv0 = std::round(dv - 0.5f) + 0.5f;
+        }
+        if (std::fabs(du - du0) > 1e-3f || std::fabs(dv - dv0) > 1e-3f) return false;
+    }
     return true;
 }
 
@@ -6052,11 +6199,39 @@ void draw(const State &st, const Vertex *v, int count) {
     }
 
     Batch &b = g_batch;
+    const auto note = [&](Why why) {
+        if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
+    };
     const bool zte = flags & 512u;
+    const std::uint32_t atst = setup[7] & 7u, afail = (setup[7] >> 4) & 3u, ztst = (setup[7] >> 8) & 3u;
+    const bool ate = flags & 64u;
+    const bool z_possible = !(zte && ztst == 0u);
+    const bool base_z = zte && !(flags & 32u);
+    const bool can_pass = !ate || atst != 0u;
+    const bool can_fail = ate && atst != 1u;
+    const auto fb_writes = [&](std::uint32_t mask) {
+        return setup[3] == PSMCT24 ? (mask & 0x00FFFFFFu) != 0x00FFFFFFu
+             : (setup[3] == PSMCT16 || setup[3] == PSMCT16S) ? (mask & 0x80F8F8F8u) != 0x80F8F8F8u
+             : mask != 0xFFFFFFFFu;
+    };
+    const bool may_write_z = z_possible && base_z && (can_pass || (can_fail && afail == 2u));
+    const bool pass_fb_no_z = can_pass && !base_z && fb_writes(setup[4]);
+    const bool fail_fb_no_z = can_fail && (afail == 1u || afail == 3u) &&
+                              fb_writes(setup[4] | (afail == 3u ? 0xFF000000u : 0u));
+    const bool may_write_colour_without_z = z_possible && (pass_fb_no_z || fail_fb_no_z);
     const std::uint64_t key = cache.key;
     if (b.key != ~0ull && b.key != key) {
         g_why = kWhyKey;
         emit_all();
+    }
+    // When frame and depth buffers alias, flush_batch defers depth writes to kZMerge after rasterisation. Flush pending depth writes
+    // before a shape that may write colour without depth into physical pages holding pending depth writes so kZMerge does not overwrite the new colour.
+    if (!b.prims.empty() && b.zwrite && may_write_colour_without_z) {
+        if (overlaps_pages(page_mask(b.fbp, b.fbw, b.fpsm, minx, miny, maxx, maxy), b.zpages)) {
+            g_why = kWhyZ;
+            note(kWhyZ);
+            emit_all();
+        }
     }
     int sroute = 0;
     if (g_live) {  // a batch is wholly card or wholly painter, cut at a switch; lines and points are the painter's, a shape the chip draws nothing for goes with the batch it is in
@@ -6077,14 +6252,14 @@ void draw(const State &st, const Vertex *v, int count) {
             const std::uint32_t tpsm = setup[14];
             const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
             const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
-            // The same holds for a 24-bit colour buffer: write_frame (gs.wgsl) keeps bits 24 to 31 of a PSMCT24 word. Gundam vs. Zeta Gundam
-            // keeps its font in the upper byte of its 24-bit colour buffer and reads it in thousands of small draws per menu frame (docs/gvz.md).
-            const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
+            // The same holds for a 24-bit colour buffer (PSMCT24) or a 32-bit colour buffer whose FBMSK
+            // masks out bits 24 to 31 (0xFF000000): write_frame (gs.wgsl) keeps bits 24 to 31 untouched.
+            // Gundam vs. Zeta Gundam keeps its font in PSMCT24's upper byte, and Harry Potter
+            // and the Chamber of Secrets reads a PSMT8H alpha texture from its PSMCT32 render target while
+            // writing RGB with fbmsk 0xFF000000 in 47 strips per frame.
+            const bool fb_untouched = upper_byte && !b.fb_writes_upper;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
-            const auto note = [&](Why why) {
-                if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
-            };
             if (cache.mip_top) {
                 // Check each mip level individually so disjoint levels do not falsely overlap fb/z.
                 // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
@@ -6100,7 +6275,9 @@ void draw(const State &st, const Vertex *v, int count) {
             } else if (written(tex)) {
                 // The tests below are page and box tests. A sprite that reads the memory of the frame in another layout (indices of 8 bits read as the pixels of 32 bits, a
                 // texture window with wrap mode 3) is cut off by them although it often touches no word that an earlier shape wrote: exact_clear looks at the words.
-                const bool exact_ok = prim == 6 && !shares_frame(setup, b);
+                // MMAG nearest with another reduction filter: a pixel may read bilinear although the setup's flag (what sprite_taps goes by) says nearest.
+                const bool wider = cache.mip[0] && !(flags & 16384u);
+                const bool exact_ok = prim == 6 && !wider && !shares_frame(setup, b);
                 const auto exact_join = [&]() {
                     Range reads;
                     // the depth words the batch writes are in the word sets too (exact_add): a sprite whose reads only share pages with them joins
@@ -6117,11 +6294,14 @@ void draw(const State &st, const Vertex *v, int count) {
                     const bool small = rect[2] - rect[0] < 64 && rect[3] - rect[1] < 64;
                     const bool cached = b.texflushes == g_texflushes && small && shares_frame(setup, b);
                     const bool same = shares_frame(setup, b);
-                    bool frame = !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
-                    // A sprite in the frame's own layout that the spare texel of texel_rect alone puts over an earlier shape: what it really reads (sprite_rect) decides.
-                    // Its reads come from the batch's snapshot (snapshot_batch takes read_rect, which still spares the texel), so a later shape writing them changes nothing.
+                    bool frame = !fb_untouched && !cached && (same ? drawn_under(b, rect) : used.overlaps(b.fb_range.lo, b.fb_range.hi));
+                    // A sprite that the spare texel of texel_rect alone puts over an earlier shape (same layout) or an adjacent frame buffer (different layout):
+                    // what it really reads (sprite_rect) decides.
                     int taps[4] = {-1, -1, -1, -1};
-                    if (frame && same && prim == 6 && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps) && !drawn_under(b, taps)) frame = false;
+                    if (frame && prim == 6 && !wider && sprite_rect(rec, setup, minx, miny, maxx, maxy, taps)) {
+                        if (same ? !drawn_under(b, taps) : !region(setup[12], setup[13], setup[14], taps[0], taps[1], taps[2], taps[3]).overlaps(b.fb_range.lo, b.fb_range.hi))
+                            frame = false;
+                    }
                     const bool zhit = b.zwrite && !z_untouched && used.overlaps(b.z_range.lo, b.z_range.hi);
                     if ((frame || zhit) && !(exact_ok && exact_join())) {
                         if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) {
@@ -6154,11 +6334,17 @@ void draw(const State &st, const Vertex *v, int count) {
         b.zpsm = setup[6];
         b.zte = false;
         b.zwrite = false;
+        b.zpages = {};
+        b.fb_writes_upper = false;
         b.route = sroute;
         b.rx1 = -2;
     }
     b.zte = b.zte || zte;
-    b.zwrite = b.zwrite || (zte && !(flags & 32u));
+    if (may_write_z) {
+        b.zwrite = true;
+        add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
+    }
+    b.fb_writes_upper = b.fb_writes_upper || (b.fpsm != PSMCT24 && !(b.fpsm == PSMCT32 && (setup[4] & 0xFF000000u) == 0xFF000000u));
     const std::size_t setups = b.setups.size() / kSetupWords;
     std::uint32_t setup_index;
     bool new_setup = false;
@@ -6202,6 +6388,27 @@ void draw(const State &st, const Vertex *v, int count) {
             if (rendered(pages(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3])) ||
                 (!b.prims.empty() && used.overlaps(b.fb_range.lo, b.fb_range.hi)))
                 rec[1] |= kUpscaledSource;
+        }
+    }
+    // Upscaled, a 1:1 half-texel-centred nearest rectangular copy triangle (u = x + ou + 0.5, v = y + ov + 0.5) evaluates at
+    // sub-pixel positions px = x + sub/SCALE, so sub-samples with sub/SCALE >= 0.5 cross into texel (x + ou + 1).
+    // Shifting its vertex coordinates by (0.5/SCALE - 0.5) (the same pixel-centre offset sprites use in gs.wgsl) places every
+    // sub-sample at (x + ou) + (sub + 0.5)/SCALE, so floor() lands on texel (x + ou) across scales, edge rules, render targets,
+    // CPU-uploaded textures, indexed formats, and both the compute and hardware shaders without depending on batch cuts.
+    if (g_scale > 1 && (rec[1] & kKindMask) == 0 && (flags & 2u) && !(flags & 16384u) && cache.mip[0] == 0 &&
+        is_centred_1to1_rect_tri(rec, setup, fst)) {
+        const auto rf = [&](int i) {
+            float val;
+            std::memcpy(&val, rec + i, 4);
+            return val;
+        };
+        const float delta = 0.5f / static_cast<float>(g_scale) - 0.5f;
+        const float q = fst ? 1.0f : rf(17);
+        const float du_rec = fst ? (delta * 16.0f) : (delta * q / static_cast<float>(1u << (setup[15] & 0xFFu)));
+        const float dv_rec = fst ? (delta * 16.0f) : (delta * q / static_cast<float>(1u << (setup[15] >> 8)));
+        for (int i = 0; i < 3; ++i) {
+            rec[15 + i * 3] = f2u(rf(15 + i * 3) + du_rec);
+            rec[16 + i * 3] = f2u(rf(16 + i * 3) + dv_rec);
         }
     }
     rec[0] = setup_index;

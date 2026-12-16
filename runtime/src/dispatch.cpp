@@ -85,11 +85,27 @@ const Instance *in_place(const Instance &i) {
     return ld32(i.base + i.module->checks[2 * c]) == i.module->checks[2 * c + 1] ? &i : nullptr;
 }
 
+// The boot program's units serve its addresses without looking at memory. Some boot programs are only a packed loader: they unpack the real
+// game over themselves and jump into it, and the units then hold what the file had at those addresses, not what runs there (issue
+// #127, WRC 4: the runner had noted entry points of the unpacked code as the program's own, the next build translated the packed bytes at
+// them, and the game ran that and returned into nowhere). So some words of the functions each unit translates are kept as the file has
+// them, and a unit most of whose words have changed is switched off, and on again when they are back. A game that patches a function or
+// two of its own keeps its units. Looked at when the game says that code changed (FlushCache of the instruction cache), when
+// a module comes into place (add_instance) and before code is translated live (ee_live.cpp).
+struct UnitWords {
+    const UnitInfo *unit;
+    std::uint32_t first, count;   // its words in g_unit_words
+};
+std::vector<UnitWords> g_unit_groups;
+std::vector<std::pair<std::uint32_t, std::uint32_t>> g_unit_words;   // address and the word the file has there
+constexpr std::uint32_t kUnitSamples = 8, kSampleWords = 4;          // functions looked at per unit, and words of each
+
 // Adds an instance, keeping g_instances in order of rank (higher first, the earlier one first among equals): the first one in place that
 // has an entry is the one that runs.
 Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const SoftIndex *soft = nullptr) {
     auto at = g_instances.begin();
     while (at != g_instances.end() && at->rank >= rank) ++at;
+    check_program_units();
     return &*g_instances.insert(at, Instance{base, m, rank, soft && !soft->groups.empty() ? soft : nullptr});
 }
 
@@ -198,6 +214,48 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
     g_unit_size = g_units.front().size;
     g_index.assign((g_units.back().base - g_origin) / g_unit_size + 1, nullptr);
     for (const UnitInfo &u : g_units) g_index[(u.base - g_origin) / g_unit_size] = &u;
+    g_unit_groups.clear();
+    g_unit_words.clear();
+}
+
+void note_program_words() {
+    g_unit_groups.clear();
+    g_unit_words.clear();
+    for (const UnitInfo &u : g_units) {
+        std::vector<std::uint32_t> entries;
+        for (std::uint32_t at = 0; at + 4 * kSampleWords <= u.size; at += 4)
+            if (u.entries[at >> 2] && u.base + at + 4 * kSampleWords <= kRamSize) entries.push_back(u.base + at);
+        if (entries.empty()) continue;
+        const std::uint32_t first = static_cast<std::uint32_t>(g_unit_words.size());
+        const std::size_t samples = std::min<std::size_t>(entries.size(), kUnitSamples);
+        for (std::size_t k = 0; k < samples; ++k)
+            for (std::uint32_t w = 0; w < kSampleWords; ++w) {
+                const std::uint32_t at = entries[k * entries.size() / samples] + 4 * w;
+                g_unit_words.emplace_back(at, ld32(at));
+            }
+        g_unit_groups.push_back({&u, first, static_cast<std::uint32_t>(g_unit_words.size()) - first});
+    }
+}
+
+void check_program_units() {
+    if (g_index.empty()) return;   // another program runs (set_program_units), or there are no units
+    std::uint32_t off = 0, on = 0, low = 0xFFFFFFFFu, high = 0;
+    for (const UnitWords &u : g_unit_groups) {
+        std::uint32_t changed = 0;
+        for (std::uint32_t k = u.first; k < u.first + u.count; ++k) changed += ld32(g_unit_words[k].first) != g_unit_words[k].second;
+        const UnitInfo *&slot = g_index[(u.unit->base - g_origin) / g_unit_size];
+        const bool gone = changed * 2 > u.count;
+        if (gone == (slot == nullptr)) continue;
+        slot = gone ? nullptr : u.unit;
+        ++(gone ? off : on);
+        low = std::min(low, u.unit->base);
+        high = std::max(high, u.unit->base + u.unit->size);
+    }
+    if (!off && !on) return;
+    static int said = 0;
+    if (said < 20 && ++said)
+        std::fprintf(stderr, "[ee] other code lies over the program's own at 0x%08X..0x%08X: %u of its %zu units switched off, %u on again%s\n", low, high, off, g_unit_groups.size(), on,
+                     said == 20 ? " (not said again)" : "");
 }
 
 // The units serve the boot program's code without looking at memory. A program the game starts with LoadExecPS2 or ExecPS2 usually sits
@@ -206,7 +264,10 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
 void set_program_units(bool on) {
     static std::vector<const UnitInfo *> parked;
     if (!on && !g_index.empty()) parked.swap(g_index), g_index.clear();
-    else if (on && g_index.empty() && !parked.empty()) g_index.swap(parked);
+    else if (on && g_index.empty() && !parked.empty()) {
+        g_index.swap(parked);
+        check_program_units();
+    }
 }
 
 bool program_units_on() { return !g_index.empty() || g_units.empty(); }
@@ -229,7 +290,10 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
 
 void add_modules(const ModuleInfo *modules, std::uint32_t count) { add_modules_ranked(modules, count, 0); }
 
-void invalidate_window_instances() { g_instances.clear(); }
+void invalidate_window_instances() {
+    g_instances.clear();
+    check_program_units();
+}
 
 void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft) {
     for (std::uint32_t k = 0; k < count; ++k) {
@@ -449,7 +513,13 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
     [[clang::musttail]] return interpret_from(c, target, depth);
 }
 
-void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
+void delay_slot_at(Cpu &c, std::uint32_t to);   // interp.cpp
+
+void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
+    // Every other caller passes 0. Translated code passes `to | 2` to have the instruction at c.pc run as a delay slot whose address it
+    // only has at run time (a jr in a chain of branches in delay slots, codegen.cpp runtime_slot): no new function for the code to call,
+    // so the headers it is built against and the builds of every game stay as they are.
+    if (entry & 2u) [[unlikely]] return delay_slot_at(c, entry & ~3u);
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
     if (pc == kHandlerReturn || pc == kIdle) return;

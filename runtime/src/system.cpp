@@ -788,7 +788,8 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
     const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
     const auto u16 = [&](std::size_t o) { std::uint16_t v; std::memcpy(&v, data.data() + o, 2); return v; };
-    if (!g_boot_program.known) note_boot_program(data);
+    const bool boot_program = !g_boot_program.known;
+    if (boot_program) note_boot_program(data);
     entry = u32(24);
     const std::uint32_t phoff = u32(28);
     // The zero fill of every segment comes first and the file contents after it, so a later segment's zero fill (Tekken 5's
@@ -838,6 +839,7 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
             }
         }
     }
+    if (boot_program) note_program_words();
     return true;
 }
 

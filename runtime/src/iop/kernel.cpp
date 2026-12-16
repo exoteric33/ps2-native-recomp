@@ -326,6 +326,13 @@ void schedule(std::uint64_t at, const Job &job) {
     g_events.push(Event{at, ++g_event_seq, job, nullptr});
 }
 
+void cancel(std::uint32_t kind, std::uint32_t a) {
+    std::vector<Event> keep;
+    for (; !g_events.empty(); g_events.pop())
+        if (g_events.top().job.kind != kind || g_events.top().job.a != a) keep.push_back(g_events.top());
+    for (Event &e : keep) g_events.push(std::move(e));
+}
+
 Thread *current() { return g_current_thread; }
 
 Thread *thread(int id) {

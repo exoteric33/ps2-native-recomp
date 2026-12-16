@@ -7,11 +7,13 @@
 // Build: ninja ps2iopdecodetest, run build/.../ps2iopdecodetest (prints "iop decode: 0 failed"); "bench" also times both.
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
+#include "ps2/iop_live.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
@@ -412,10 +414,195 @@ void bench() {
 
 }
 
+// Decode helper matching runtime/src/iop/cpu.cpp block-building rules so the test can compile every
+// non-empty block of a synthetic program synchronously via ps2::iop::live::compile_now().
+bool native_in_block(std::uint32_t w) {
+    const std::uint32_t op = w >> 26;
+    if (op == 0x00) {
+        const std::uint32_t fn = w & 63u;
+        if (fn == 0x0C || fn == 0x0D) return false;  // syscall, break
+        static constexpr bool kOk[64] = {
+            1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1,
+            1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0,
+            1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        return kOk[fn];
+    }
+    if (op == 0x10 || op == kHleOpcode) return false;
+    return (op >= 0x01 && op <= 0x0F) || (op >= 0x20 && op <= 0x26) || (op >= 0x28 && op <= 0x2B) || op == 0x2E || op == 0x2F;
+}
+
+bool native_ends_block(std::uint32_t w) {
+    const std::uint32_t op = w >> 26;
+    if (op == 0x00) {
+        const std::uint32_t fn = w & 63u;
+        return fn == 0x08 || fn == 0x09;
+    }
+    return op >= 0x01 && op <= 0x07;
+}
+
+void collect_program_blocks(std::uint32_t base_p, const std::vector<std::uint32_t> &prog, std::vector<live::BlockInput> &out) {
+    constexpr unsigned kMaxBlock = 64;
+    const std::uint32_t nwords = static_cast<std::uint32_t>(prog.size());
+    // Collect basic-block leaders (entry 0, branch/jump targets, and post-branch/non-block fallthroughs)
+    // so every reachable native block is compiled without emitting O(n) redundant mid-block suffixes.
+    std::vector<bool> leader(nwords, false);
+    if (nwords) leader[0] = true;
+    for (std::uint32_t i = 0; i < nwords; ++i) {
+        const std::uint32_t w = prog[i];
+        if (!native_in_block(w)) {
+            if (i + 1 < nwords) leader[i + 1] = true;
+            continue;
+        }
+        if (native_ends_block(w)) {
+            const std::uint32_t op = w >> 26;
+            if (op == 0x02 || op == 0x03) {
+                const std::uint32_t target_p = (w & 0x03FFFFFFu) << 2;
+                if (target_p >= base_p && (target_p - base_p) / 4u < nwords) leader[(target_p - base_p) / 4u] = true;
+            } else if (op == 0x01 || (op >= 0x04 && op <= 0x07)) {
+                const std::int32_t target = static_cast<std::int32_t>(i) + 1 + static_cast<std::int16_t>(w & 0xFFFFu);
+                if (target >= 0 && static_cast<std::uint32_t>(target) < nwords) leader[static_cast<std::uint32_t>(target)] = true;
+            }
+            if (i + 2 < nwords) leader[i + 2] = true;
+        }
+    }
+    for (std::uint32_t start = 0; start < nwords; ++start) {
+        if (!leader[start]) continue;
+        unsigned n = 0;
+        while (n < kMaxBlock && start + n < nwords) {
+            const std::uint32_t w = prog[start + n];
+            if (!native_in_block(w)) break;
+            if (native_ends_block(w)) {
+                if (n + 1 >= kMaxBlock || start + n + 1 >= nwords) break;
+                const std::uint32_t slot = prog[start + n + 1];
+                if (native_in_block(slot) && !native_ends_block(slot)) n += 2;
+                break;
+            }
+            ++n;
+        }
+        if (n == 0) continue;
+        live::BlockInput in;
+        in.p = base_p + start * 4u;
+        in.words.assign(prog.begin() + start, prog.begin() + start + n);
+        in.hash = live::block_hash(in.p, in.words.data(), static_cast<std::uint16_t>(n));
+        out.push_back(std::move(in));
+    }
+}
+
+void native_random_programs(unsigned count) {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "ps2_iop_live_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    std::mt19937 rng(20261214);
+    constexpr std::uint32_t kNativeCodeBase = 0x00040000u;  // 256 KB..512 KB, well clear of kCode/kData
+    struct Case {
+        std::uint32_t code_p;
+        std::vector<std::uint32_t> prog;
+        std::vector<std::uint8_t> data;
+        Cpu start;
+        std::vector<std::uint32_t> budgets;
+        bool watch;
+    };
+    std::vector<Case> cases;
+    std::vector<live::BlockInput> all_blocks;
+    cases.reserve(count);
+
+    for (unsigned t = 0; t < count; ++t) {
+        const std::uint32_t code_p = kNativeCodeBase + t * 0x1000u;
+        const unsigned n = 16 + rng() % 120;
+        // Build a random program relocated to code_p; when t % 4 == 2, keep r2 displacements in scratchpad range.
+        std::vector<std::uint32_t> prog;
+        auto pick = [&](unsigned k) { return static_cast<std::uint32_t>(rng() % k); };
+        auto dest = [&]() { const std::uint32_t d = pick(31); return d == 0 ? 0u : d + 2u > 31u ? 0u : d + 2u; };
+        static const std::uint32_t kAlu[] = {0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1A, 0x1B,
+                                             0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B};
+        static const std::uint32_t kLoads[] = {0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26}, kStores[] = {0x28, 0x29, 0x2A, 0x2B, 0x2E};
+        for (unsigned i = 0; i + 2 < n; ++i) {
+            const std::uint32_t kind = pick(100), rs = pick(32), rt = pick(32);
+            const auto offset = static_cast<std::uint32_t>(static_cast<std::int32_t>(pick(n)) - static_cast<std::int32_t>(i) - 1);
+            const std::uint32_t base = pick(2) ? 1u : 2u;
+            const std::uint32_t disp = (t % 4 == 2 && base == 2u) ? (pick(0x200) - 0x100u) : (pick(0x1000) - 0x800u);
+            if (kind < 35) prog.push_back(r_type(kAlu[pick(std::size(kAlu))], rs, rt, dest(), pick(32)));
+            else if (kind < 55) prog.push_back(i_type(0x08 + pick(8), rs, dest(), rng()));
+            else if (kind < 68) prog.push_back(i_type(kLoads[pick(std::size(kLoads))], base, dest(), disp));
+            else if (kind < 80) prog.push_back(i_type(kStores[pick(std::size(kStores))], base, rt, disp));
+            else if (kind < 88) prog.push_back(i_type(0x04 + pick(4), rs, rt, offset));
+            else if (kind < 92) { static const std::uint32_t kRt[] = {0, 1, 0x10, 0x11}; prog.push_back(i_type(0x01, rs, kRt[pick(4)], offset)); }
+            else if (kind < 95) prog.push_back((pick(2) ? 0x02u : 0x03u) << 26 | (((code_p >> 2) + pick(n)) & 0x03FFFFFFu));
+            else if (kind < 97) prog.push_back(0x10u << 26 | 0u << 21 | dest() << 16 | (12u + pick(4)) << 11);
+            else if (kind < 99) prog.push_back(0x10u << 26 | 4u << 21 | rt << 16 | (12u + pick(3)) << 11);
+            else prog.push_back(0x42000010u);
+        }
+        prog.push_back(0x02u << 26 | (code_p >> 2));
+        prog.push_back(0);
+        collect_program_blocks(code_p, prog, all_blocks);
+
+        std::vector<std::uint8_t> data(kDataBytes);
+        for (auto &b : data) b = static_cast<std::uint8_t>(rng());
+        Cpu start{};
+        for (auto &x : start.r) x = rng();
+        start.r[0] = 0;
+        start.r[1] = 0x80000000u | (kData + kDataBytes / 2);
+        start.r[2] = 0x00200000u | (kData + kDataBytes / 2);
+        if (t % 4 == 1) start.r[2] = 0x00200000u | (code_p + 0x100u);  // self-modifying stores into the program's own native blocks
+        if (t % 4 == 2) start.r[2] = 0x9F800200u;                      // hardware (scratchpad) loads/stores forcing bailouts
+        start.hi = rng(), start.lo = rng(), start.status = rng(), start.cause = rng(), start.epc = rng();
+        static const std::uint32_t kSeg[] = {0x00000000u, 0x80000000u, 0xA0000000u, 0x00600000u};
+        start.pc = kSeg[t % 4] | code_p;
+        start.npc = start.pc + 4;
+        std::vector<std::uint32_t> budgets;
+        for (std::uint32_t total = 0; total < 30000;) budgets.push_back(1 + rng() % 400), total += budgets.back();
+        cases.push_back(Case{code_p, std::move(prog), std::move(data), start, std::move(budgets), (t % 4 == 3)});
+    }
+
+    const std::vector<live::CompiledBlock> compiled = live::compile_now(all_blocks, tmp.string());
+    check(!compiled.empty() && compiled.size() == all_blocks.size(),
+          "native IOP compile_now compiled " + std::to_string(compiled.size()) + " of " + std::to_string(all_blocks.size()) + " blocks");
+    if (compiled.empty()) {
+        fs::remove_all(tmp, ec);
+        return;
+    }
+
+    for (unsigned t = 0; t < count; ++t) {
+        const Case &tc = cases[t];
+        g_watch_lo = tc.watch ? 0x1F0000u : 0u;
+        g_watch_hi = tc.watch ? 0x1F0004u : 0u;
+        std::vector<Snap> runs[2];
+        for (int which = 0; which < 2; ++which) {
+            std::memset(g_ram, 0, kRamSize);
+            for (std::uint32_t off = 0; off < 1024; off += 4) write32(0x1F800000u + off, 0);
+            std::memcpy(g_ram + tc.code_p, tc.prog.data(), tc.prog.size() * 4);
+            std::memcpy(g_ram + kData, tc.data.data(), kDataBytes);
+            g_cpu = tc.start;
+            runs[which].reserve(tc.budgets.size());
+            for (const std::uint32_t b : tc.budgets) {
+                std::int64_t budget = b;
+                (which ? ref_execute : execute)(g_cpu, budget);
+                kernel::g_switch = false;
+                runs[which].push_back(Snap{g_cpu, budget, hash_area(0, kRamSize)});
+            }
+        }
+        g_watch_lo = g_watch_hi = 0;
+        bool same = true;
+        for (std::size_t i = 0; i < tc.budgets.size() && same; ++i) {
+            const Snap &a = runs[0][i], &b = runs[1][i];
+            same = std::memcmp(&a.cpu, &b.cpu, sizeof(Cpu)) == 0 && a.budget == b.budget && a.ram == b.ram;
+            if (!same)
+                check(false, "native program " + std::to_string(t) + " slice " + std::to_string(i) + ": pc " + std::to_string(a.cpu.pc) +
+                                 " / " + std::to_string(b.cpu.pc) + " budget " + std::to_string(a.budget) + " / " + std::to_string(b.budget));
+        }
+        if (same) check(true, "");
+    }
+    fs::remove_all(tmp, ec);
+}
+
 int main(int argc, char **argv) {
     random_programs(300);
     code_changes();
     block_changes();
+    native_random_programs(24);
     if (argc > 1 && std::string(argv[1]) == "bench") bench();
     std::printf("iop decode: %d failed (of %d checks)\n", failed, checks);
     return failed ? 1 : 0;

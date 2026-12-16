@@ -6,6 +6,7 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "ps2/ee_live.hpp"
+#include "ps2/iop_live.hpp"
 #include "ps2/vu_live.hpp"
 #include "switch_file.hpp"
 
@@ -740,6 +741,19 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     std::_Exit(result);
 }
 
+// What this program was compiled for, read by host/cpu_check.cpp before anything else runs. Plain constants: nothing to execute.
+extern "C" const int ps2run_compiled_for_avx2, ps2run_compiled_for_fma;
+#ifdef __AVX2__
+const int ps2run_compiled_for_avx2 = 1;
+#else
+const int ps2run_compiled_for_avx2 = 0;
+#endif
+#ifdef __FMA__
+const int ps2run_compiled_for_fma = 1;
+#else
+const int ps2run_compiled_for_fma = 0;
+#endif
+
 int main(int argc, char **argv) {
     // first: what can go wrong from here on is reported (crash::install), and this thread keeps stack for the report
 #ifdef _WIN32
@@ -1028,6 +1042,17 @@ int main(int argc, char **argv) {
             if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("vu1-live");  // libraries packed with the game
             if (cache.empty()) cache = ps2::os::utf8(data_dir / "vu1-live");
             while_window_open(window, [&] { ps2::vu::live::start(cache); });
+        }
+    }
+    // Hot IOP blocks (e.g. sound drivers) are compiled to native code in the background while the game runs.
+    // Off unless PS2_IOP_LIVE asks (PS2_IOP_LIVE=1, or a cache folder), until it is measured on slow PCs: its compiler runs beside the game.
+    {
+        const std::string setting = ps2::os::env("PS2_IOP_LIVE");
+        if (!setting.empty() && setting != "0" && setting != "off") {
+            std::string cache = setting == "1" || setting == "on" ? std::string() : setting;
+            if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("iop-live");
+            if (cache.empty()) cache = ps2::os::utf8(data_dir / "iop-live");
+            while_window_open(window, [&] { ps2::iop::live::start(cache); });
         }
     }
     register_generated_code();

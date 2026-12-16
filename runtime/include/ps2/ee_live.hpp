@@ -53,6 +53,11 @@ namespace ps2 {
 void set_program_units(bool on);
 bool program_units_on();
 
+// The boot program was just loaded: keeps some words of every unit as the file has them. check_program_units() then switches off the units
+// over whose code the game has put other code, and on again when the program's own is back (runtime/src/dispatch.cpp).
+void note_program_words();
+void check_program_units();
+
 // Is there a translated module in place for the code that sits in the window at `base` over its first `size` bytes? A question only
 // (runtime/src/dispatch.cpp): nothing is added or dropped and the spot-check cursor stays where it is, so asking does not change what
 // the game does.

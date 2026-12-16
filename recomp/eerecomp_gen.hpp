@@ -91,6 +91,8 @@ public:
     // The stretch of the program that holds its code: from the first to the last instruction the analysis reached (and the `.text` section
     // when the file has one). The rest of an executable segment is data; {0, 0} when nothing was reached.
     std::pair<std::uint32_t, std::uint32_t> code_range() const;
+    // The word the program's file has at an address, if it has one there.
+    std::optional<std::uint32_t> word(std::uint32_t address) const { return image_.word(address); }
 
 private:
     Image image_;

@@ -1010,10 +1010,10 @@ int main(int argc, char **argv) {
         }
     }
     // Hot IOP blocks (e.g. sound drivers) are compiled to native code in the background while the game runs.
-    // On in a window, off in headless runs unless PS2_IOP_LIVE asks: PS2_IOP_LIVE=1 (or a cache folder), PS2_IOP_LIVE=0 turns it off.
+    // Off unless PS2_IOP_LIVE asks (PS2_IOP_LIVE=1, or a cache folder), until it is measured on slow PCs: its compiler runs beside the game.
     {
         const std::string setting = ps2::os::env("PS2_IOP_LIVE");
-        if (setting != "0" && setting != "off" && (window || !setting.empty() || use_self_bundle)) {
+        if (!setting.empty() && setting != "0" && setting != "off") {
             std::string cache = setting == "1" || setting == "on" ? std::string() : setting;
             if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("iop-live");
             if (cache.empty()) cache = ps2::os::utf8(data_dir / "iop-live");

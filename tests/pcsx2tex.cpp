@@ -23,6 +23,13 @@ int main()
         }
     };
 
+    // The pack path in the log: the last two components, the user's own folder masked.
+    check(pcsx2tex::pack_log_name("/home/someone/SCUS-97142/replacements") == "SCUS-97142/replacements",
+          "pack_log_name keeps the parent folder");
+    check(pcsx2tex::pack_log_name("C:\\Games\\pack") == "Games/pack", "pack_log_name takes a Windows path");
+    check(pcsx2tex::pack_log_name("replacements/") == "replacements", "pack_log_name drops a trailing separator");
+    check(pcsx2tex::pack_log_name("/a/b/c/") == "b/c", "pack_log_name takes the last two components");
+
     // The xxHash values, verified against system libxxhash 0.8.1 across short, 4..8, mid and long branches.
     check(xxh3::hash("", 0) == 0x2D06800538D394C2ULL, "xxh3 of nothing");
     check(xxh3::hash("abc", 3) == 0x78AF5F94892F3950ULL, "xxh3 of abc");

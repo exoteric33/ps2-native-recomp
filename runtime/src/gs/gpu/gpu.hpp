@@ -34,7 +34,9 @@ void local_copy(const State &s);
 void load_clut(std::uint64_t tex0, std::uint64_t texclut);
 void flush();
 void texflush();
-void wait_idle();
+// Waits for the work already handed to the GPU. submit_pending false leaves the batch in the making alone, so the caller can reuse a
+// range of the texture arena while the draws of the frames before still read from it.
+void wait_idle(bool submit_pending = true);
 void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);
 bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial);
 bool finish_download(std::uint32_t serial);

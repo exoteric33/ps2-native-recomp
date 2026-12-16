@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
+#include "override_arena.hpp"
 #include "pcsx2tex.hpp"
 #include "setup.hpp"
 #include "tiles.hpp"
@@ -1461,6 +1462,7 @@ struct TexIndexEntry {
     std::vector<TexCandidateFile> files;
     std::string active_path;
     std::uint32_t cached_dec = 0xFFFFFFFFu;
+    OverrideBlock *alloc = nullptr;  // the arena block this entry's pixels live in (null when not resident)
     std::uint64_t disk_mtime_sec = 0, disk_size = 0;
     bool tracked = false;
     bool modified = false;
@@ -1489,10 +1491,15 @@ std::vector<PendingVramCopy> g_pending_vram_copies;
 std::vector<std::uint8_t> g_pending_vram_bytes;
 std::vector<std::uint8_t> g_state_vram_1x;
 pcsx2tex::Pack g_tex_pack;
-std::unordered_map<std::string, std::uint32_t> g_pack_decoded;  // the pack file (plus region offset when clamped) -> decoded buffer offset
+struct PackDecoded {
+    std::uint32_t dec = 0;       // the decoded buffer offset of the replacement (with the HD scale in the top bits)
+    OverrideBlock *alloc = nullptr;  // the arena block that holds its pixels
+};
+std::unordered_map<std::string, PackDecoded> g_pack_decoded;  // the pack file (plus region offset when clamped) -> decoded replacement
 std::unordered_set<std::string> g_pack_failed;                  // pack files permanently rejected (decode failure or bad dimensions)
-std::uint32_t g_override_used = 0;
-bool g_override_reset_pending = false;
+std::uint32_t g_override_capacity = kDecodedOverrideWords;  // the arena's size in words (the device's storage buffer limit decides)
+OverrideArena g_override_arena;                                                       // the blocks the arena holds and the ranges they left
+std::uint64_t g_frame_no = 0;                                                       // frames drawn; the eviction follows this order
 bool g_override_full_logged = false;
 bool g_tex_overrides_enabled = false;
 bool g_tex_override_all = false;
@@ -1761,7 +1768,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
 }
 
 bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words) {
-    return decode_png_rgba(path, kDecodedOverrideWords, true, out_w, out_h, out_words);
+    return decode_png_rgba(path, g_override_capacity, true, out_w, out_h, out_words);
 }
 
 bool write_png_rgba(const std::string &path, std::uint32_t w, std::uint32_t h, const std::uint8_t *rgba) {
@@ -2081,23 +2088,6 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
     }
 }
 
-static std::string pack_log_name(const std::string &text) {
-    const auto sep = [](char c) { return c == '/' || c == '\\'; };
-    std::string rest = text;
-    while (rest.size() > 1 && sep(rest.back())) rest.pop_back();
-    const auto cut = std::find_if(rest.rbegin(), rest.rend(), sep);
-    std::string last = (cut == rest.rend()) ? rest : std::string(cut.base(), rest.end());
-    if (last.empty()) last = rest;
-    std::string user = os::env("USERNAME");
-    if (user.empty()) user = os::env("USER");
-    if (!user.empty() && user.size() == last.size() &&
-        std::equal(user.begin(), user.end(), last.begin(),
-                   [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
-        return "<user>";
-    }
-    return last;
-}
-
 static bool g_pack_debug = false;
 static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0;
 static std::unordered_set<std::string> g_pack_png_high_alpha;
@@ -2112,8 +2102,7 @@ void init_tex_overrides() {
     g_pending_vram_copies.clear();
     g_pending_vram_bytes.clear();
     g_tracked_tex_keys.clear();
-    g_override_used = 0;
-    g_override_reset_pending = false;
+    g_override_arena.reset();
     g_override_full_logged = false;
     g_tex_overrides_enabled = false;
     g_tex_override_all = os::env("PS2_TEX_OVERRIDE_ALL") == "1";
@@ -2137,23 +2126,23 @@ void init_tex_overrides() {
         bool reported_error = false;
         std::size_t skipped = 0;
         if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
-            std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pack_log_name(pack_opt).c_str());
+            std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
         else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
             g_state_vram_1x.assign(kMemorySize, 0);
             g_dump_clut.assign(kClutSlots, {});
             if (skipped > 0)
                 std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped%s) from %s\n", g_tex_pack.size(), skipped,
-                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pack_log_name(pack_opt).c_str());
+                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pcsx2tex::pack_log_name(pack_opt).c_str());
             else
-                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pack_log_name(pack_opt).c_str());
+                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pcsx2tex::pack_log_name(pack_opt).c_str());
             if (hw::enabled())
                 std::fprintf(stderr, "[gpu] texture pack: inactive on the PS2_GPU_HW=1 card path (unset PS2_GPU_HW to use pack replacements)\n");
         } else if (!reported_error) {
             if (skipped > 0)
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pack_log_name(pack_opt).c_str(), skipped,
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pcsx2tex::pack_log_name(pack_opt).c_str(), skipped,
                              g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details");
             else
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pack_log_name(pack_opt).c_str());
+                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
         }
     }
 
@@ -2687,21 +2676,39 @@ void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint3
 namespace post { void drain(); }
 std::uint32_t mip_top_of(const std::uint32_t *mip);
 
-bool upload_override_words(const std::vector<std::uint32_t> &words, std::uint32_t &out_offset) {
+bool upload_override_words(const std::vector<std::uint32_t> &words, std::uint32_t &out_offset, OverrideBlock *&out_alloc,
+                            const std::string &pack_key = {}, std::uint64_t tex_key = 0) {
     const auto word_count = static_cast<std::uint32_t>(words.size());
-    if (!word_count || word_count > kDecodedOverrideWords) return false;
-    if (g_override_used + word_count > kDecodedOverrideWords || g_pack_decoded.size() >= 65536u) {
-        g_override_reset_pending = true;
+    out_alloc = nullptr;
+    if (!word_count || word_count > g_override_capacity) return false;
+    std::uint32_t rel = 0;
+    bool reused = false;
+    std::vector<OverrideBlock> evicted;
+    const bool got = g_override_arena.reserve(word_count, g_frame_no, pack_key, tex_key, out_alloc, rel, reused, evicted);
+    for (const OverrideBlock &a : evicted) {  // the replacements that left must not point at their block any more
+        if (!a.pack_key.empty()) {
+            g_pack_decoded.erase(a.pack_key);
+        } else if (a.tex_key) {
+            auto it = g_tex_index.find(a.tex_key);
+            if (it != g_tex_index.end()) {
+                it->second.cached_dec = 0xFFFFFFFFu;
+                it->second.alloc = nullptr;
+                it->second.dirty = true;
+            }
+        }
+    }
+    if (!got) {
         if (!g_override_full_logged) {
             g_override_full_logged = true;
-            std::fprintf(stderr, "[gpu] texture override buffer full (%u MiB); skipping remaining replacements until end of frame\n",
-                         static_cast<unsigned>(kDecodedOverrideWords >> 18));
+            std::fprintf(stderr, "[gpu] texture override arena full (%u MiB); the replacements drawn this frame stay resident, the rest wait\n",
+                         static_cast<unsigned>(g_override_capacity >> 18));
         }
         return false;
     }
+    g_override_full_logged = false;
+    if (reused) wait_idle(false);  // a pending draw may still read the pixels the block takes
     post::drain();
-    out_offset = kCachedWords + kDecodedWords + g_override_used;
-    g_override_used += word_count;
+    out_offset = kCachedWords + kDecodedWords + rel;
     wgpuQueueWriteBuffer(g_queue, g_decoded, static_cast<std::uint64_t>(out_offset) * 4, words.data(),
                           static_cast<std::uint64_t>(word_count) * 4);
     return true;
@@ -2933,8 +2940,10 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         return 0xFFFFFFFFu;
     }
     const auto cached = g_pack_decoded.find(*decode_key_ptr);
-    if (cached != g_pack_decoded.end()) return cached->second;
-    if (g_override_reset_pending) return 0xFFFFFFFFu;
+    if (cached != g_pack_decoded.end()) {
+        cached->second.alloc->last_frame = g_frame_no;
+        return cached->second.dec;
+    }
 
     std::uint32_t pack_w = 0, pack_h = 0;
     std::vector<std::uint32_t> words;
@@ -2945,10 +2954,10 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 2])) == 'n' &&
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 1])) == 'g';
     const bool ok = is_png
-        ? decode_png_rgba(*file, kDecodedOverrideWords, false, pack_w, pack_h, words)
-        : pcsx2tex::decode_dds_rgba(*file, kDecodedOverrideWords, pack_w, pack_h, words, &decode_err);
+        ? decode_png_rgba(*file, g_override_capacity, false, pack_w, pack_h, words)
+        : pcsx2tex::decode_dds_rgba(*file, g_override_capacity, pack_w, pack_h, words, &decode_err);
     if (!ok) {
-        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s (%s)\n", pack_log_name(*file).c_str(),
+        std::fprintf(stderr, "[gpu] texture pack: cannot decode %s (%s)\n", pcsx2tex::pack_log_name(*file).c_str(),
                      decode_err.empty() ? "invalid image or over budget" : decode_err.c_str());
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
         return 0xFFFFFFFFu;
@@ -2961,7 +2970,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                     std::fprintf(stderr,
                                  "[gpu] texture pack: PNG replacement %s has alpha > 0x80 and is applied verbatim "
                                  "(pack PNGs use PCSX2's GS 0..128 alpha scale, unlike PS2_TEX_OVERRIDES; further files counted at shutdown)\n",
-                                 pack_log_name(*file).c_str());
+                                 pcsx2tex::pack_log_name(*file).c_str());
                 }
                 break;
             }
@@ -2979,7 +2988,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         (pack_w == expected_w * 4u && pack_h == expected_h * 4u) ||
         (pack_w == expected_w * 8u && pack_h == expected_h * 8u);
     if (!pack_dim_ok) {
-        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, expected %ux%u\n", pack_log_name(*file).c_str(), pack_w, pack_h, expected_w, expected_h);
+        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, expected %ux%u\n", pcsx2tex::pack_log_name(*file).c_str(), pack_w, pack_h, expected_w, expected_h);
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
         return 0xFFFFFFFFu;
     }
@@ -2998,8 +3007,8 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         is_pow2_scale(scale_w, hd_shift)) {
         // Direct fit at 1x..8x relative to base level 0.
     } else if (matched_level > 0u) {
-        if (static_cast<std::uint64_t>(target_w) * target_h > kDecodedOverrideWords) {
-            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", pack_log_name(*file).c_str(), target_w, target_h);
+        if (static_cast<std::uint64_t>(target_w) * target_h > g_override_capacity) {
+            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", pcsx2tex::pack_log_name(*file).c_str(), target_w, target_h);
             if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
             return 0xFFFFFFFFu;
         }
@@ -3018,20 +3027,20 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         pack_h = target_h;
         hd_shift = 0u;
     } else {
-        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, incompatible with %ux%u base\n", pack_log_name(*file).c_str(), pack_w, pack_h, target_w, target_h);
+        std::fprintf(stderr, "[gpu] texture pack: %s is %ux%u, incompatible with %ux%u base\n", pcsx2tex::pack_log_name(*file).c_str(), pack_w, pack_h, target_w, target_h);
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
         return 0xFFFFFFFFu;
     }
     if (region_w || region_h) {
         if (setup.region_minx + target_w > tex_w || setup.region_miny + target_h > tex_h) {
             std::fprintf(stderr, "[gpu] texture pack: region %ux%u at (%u,%u) exceeds %ux%u for %s\n",
-                         target_w, target_h, setup.region_minx, setup.region_miny, tex_w, tex_h, pack_log_name(*file).c_str());
+                         target_w, target_h, setup.region_minx, setup.region_miny, tex_w, tex_h, pcsx2tex::pack_log_name(*file).c_str());
             if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
             return 0xFFFFFFFFu;
         }
         const std::uint32_t full_w = tex_w << hd_shift, full_h = tex_h << hd_shift;
-        if (static_cast<std::uint64_t>(full_w) * full_h > kDecodedOverrideWords) {
-            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", pack_log_name(*file).c_str(), full_w, full_h);
+        if (static_cast<std::uint64_t>(full_w) * full_h > g_override_capacity) {
+            std::fprintf(stderr, "[gpu] texture pack: %s needs %ux%u decoded words (over budget)\n", pcsx2tex::pack_log_name(*file).c_str(), full_w, full_h);
             if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*decode_key_ptr);
             return 0xFFFFFFFFu;
         }
@@ -3047,10 +3056,11 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     }
 
     std::uint32_t dec_offset = 0;
-    if (!upload_override_words(words, dec_offset)) return 0xFFFFFFFFu;
+    OverrideBlock *alloc = nullptr;
+    if (!upload_override_words(words, dec_offset, alloc, *decode_key_ptr)) return 0xFFFFFFFFu;
     const std::uint32_t dec = dec_offset | (hd_shift << 28);
-    g_pack_decoded[*decode_key_ptr] = dec;
-    if (g_pack_debug) std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", pack_log_name(*file).c_str(), pack_w, pack_h);
+    g_pack_decoded[*decode_key_ptr] = PackDecoded{dec, alloc};
+    if (g_pack_debug) std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", pcsx2tex::pack_log_name(*file).c_str(), pack_w, pack_h);
     return dec;
 }
 
@@ -3072,7 +3082,10 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
         check_tex_entry_stat(e);
     }
     if (!e.modified || base_w != e.orig_w || base_h != e.orig_h) return 0xFFFFFFFFu;
-    if (!e.dirty && e.cached_dec != 0xFFFFFFFFu) return e.cached_dec;
+    if (!e.dirty && e.cached_dec != 0xFFFFFFFFu) {
+        if (e.alloc) e.alloc->last_frame = g_frame_no;
+        return e.cached_dec;
+    }
 
     std::uint32_t png_w = 0, png_h = 0;
     std::vector<std::uint32_t> words;
@@ -3090,15 +3103,19 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
         return 0xFFFFFFFFu;
     }
 
-    if (words.size() > kDecodedOverrideWords) {
+    if (words.size() > g_override_capacity) {
         std::fprintf(stderr, "[gpu] live override: %s needs %zu words, the decoded buffer holds %u\n",
-                     e.active_path.c_str(), words.size(), static_cast<unsigned>(kDecodedOverrideWords));
+                     e.active_path.c_str(), words.size(), static_cast<unsigned>(g_override_capacity));
         e.dirty = false;
         return 0xFFFFFFFFu;
     }
     std::uint32_t dec_offset = 0;
-    if (!upload_override_words(words, dec_offset)) return 0xFFFFFFFFu;
+    OverrideBlock *alloc = nullptr;
+    g_override_arena.release(e.alloc);  // the pixels of a changed file leave the arena
+    e.alloc = nullptr;
+    if (!upload_override_words(words, dec_offset, alloc, {}, it->first)) return 0xFFFFFFFFu;
     e.cached_dec = dec_offset | (hd_shift << 28);
+    e.alloc = alloc;
     e.dirty = false;
     std::fprintf(stderr, "[gpu] loaded live %ux .png texture override: %s (%ux%u)\n", 1u << hd_shift, e.active_path.c_str(), png_w, png_h);
     return e.cached_dec;
@@ -5537,6 +5554,16 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     }
     WGPULimits supported = WGPU_LIMITS_INIT;
     wgpuAdapterGetLimits(adapter, &supported);
+    // The arena of the texture replacements takes the room the device's storage buffer limit leaves over the kept textures, up to
+    // 128 MiB: a 4x pack of a game holds 73 replacements (73 MiB), so a smaller arena pushed the rest out and left the native art.
+    {
+        const std::uint64_t limit_words = supported.maxStorageBufferBindingSize / 4;
+        const std::uint64_t base_words = kCachedWords + kDecodedWords;
+        std::uint64_t cap = limit_words > base_words ? limit_words - base_words : 0;
+        if (cap > (32u << 20)) cap = 32u << 20;  // 128 MiB of replacements is more than a pack needs
+        g_override_capacity = static_cast<std::uint32_t>(cap);
+        g_override_arena.configure(g_override_capacity);
+    }
     WGPULimits limits = WGPU_LIMITS_INIT;
     limits.maxStorageBufferBindingSize = supported.maxStorageBufferBindingSize;
     limits.maxBufferSize = supported.maxBufferSize;
@@ -5696,7 +5723,7 @@ bool init(Mode m) {
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
     const bool overrides_on = g_tex_overrides_enabled || !g_tex_pack.empty();
-    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (overrides_on ? kDecodedOverrideWords : 0);
+    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (overrides_on ? g_override_capacity : 0);
     const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (overrides_on ? WGPUBufferUsage_CopyDst : 0);
     g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space when PS2_TEX_OVERRIDES or PS2_TEX_PACK is on)
     g_decoded_words = decoded_words;
@@ -6332,13 +6359,11 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
 
 void texflush() { ++g_texflushes; }
 
-void maybe_recycle_override_arena();
-
 void flush() {
     if (g_mode == Mode::off) return;
     flush_all();
     submit();
-    maybe_recycle_override_arena();
+    ++g_frame_no;
     wt::frame();
     if (stat::g_on) stat::frame_end();
     dec_stat_frame();
@@ -6374,9 +6399,11 @@ void flush() {
     else if (g_vblanks + 1 == g_bench.vblank) bench_start();
 }
 
-void wait_idle() {
-    flush_all();
-    submit();
+void wait_idle(bool submit_pending) {
+    if (submit_pending) {
+        flush_all();
+        submit();
+    }
     post::drain();
     bool done = false;
     WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
@@ -6387,15 +6414,6 @@ void wait_idle() {
     wait_until(done);
 }
 
-void maybe_recycle_override_arena() {
-    if (!g_override_reset_pending) return;
-    wait_idle();
-    g_override_used = 0;
-    for (auto &kv : g_tex_index) kv.second.cached_dec = 0xFFFFFFFFu;
-    g_pack_decoded.clear();
-    g_override_reset_pending = false;
-    g_override_full_logged = false;
-}
 
 // Downloads started ahead (download_async) whose bytes land in the emulation's copy of graphics memory later. Several can wait at once: a game
 // that reads two rectangles back every frame (Resident Evil Code: Veronica X reads its picture in two halves for its blur, issue #135) found
@@ -6664,7 +6682,7 @@ void stats() {
     if (!g_tex_pack.empty()) {
         std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB)",
                      g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
-                     static_cast<unsigned>(g_override_used >> 8), static_cast<unsigned>(kDecodedOverrideWords >> 8));
+                     static_cast<unsigned>(g_override_arena.used() >> 8), static_cast<unsigned>(g_override_capacity >> 8));
         if (!g_pack_png_high_alpha.empty()) std::fprintf(stderr, ", %zu high-alpha PNGs", g_pack_png_high_alpha.size());
         std::fprintf(stderr, "\n");
     }

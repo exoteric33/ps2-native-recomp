@@ -239,24 +239,6 @@ bool is_under_root(const std::filesystem::path &root, const std::filesystem::pat
     return ci != candidate.end();
 }
 
-std::string pack_log_name(const std::string &text)
-{
-    const auto sep = [](char c) { return c == '/' || c == '\\'; };
-    std::string rest = text;
-    while (rest.size() > 1 && sep(rest.back())) rest.pop_back();
-    const auto cut = std::find_if(rest.rbegin(), rest.rend(), sep);
-    std::string last = (cut == rest.rend()) ? rest : std::string(cut.base(), rest.end());
-    if (last.empty()) last = rest;
-    std::string user = os::env("USERNAME");
-    if (user.empty()) user = os::env("USER");
-    if (!user.empty() && user.size() == last.size() &&
-        std::equal(user.begin(), user.end(), last.begin(),
-                   [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
-        return "<user>";
-    }
-    return last;
-}
-
 void unpack_rgb565(std::uint32_t c, std::uint8_t *rgb)
 {
     const std::uint32_t r = (c >> 11) & 0x1Fu, g = (c >> 5) & 0x3Fu, b = c & 0x1Fu;

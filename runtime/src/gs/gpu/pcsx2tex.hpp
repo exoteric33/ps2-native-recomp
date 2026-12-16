@@ -5,10 +5,40 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <algorithm>
+#include <cctype>
 #include <string>
 #include <vector>
+#include "ps2/os.hpp"
 
 namespace ps2::gs::gpu::pcsx2tex {
+
+// The last two path components of a pack path ("SCUS-97142/replacements"), with the user's own folder as <user>: enough to tell packs
+// apart in the log without the home folder. Inline: the one definition serves the loader and gpu.cpp.
+inline std::string pack_log_name(const std::string &text) {
+    const auto sep = [](char c) { return c == '/' || c == '\\'; };
+    std::string rest = text;
+    while (rest.size() > 1 && sep(rest.back())) rest.pop_back();
+    const auto cut = std::find_if(rest.rbegin(), rest.rend(), sep);
+    std::string last = (cut == rest.rend()) ? rest : std::string(cut.base(), rest.end());
+    if (last.empty()) last = rest;
+    std::string parent;
+    if (cut != rest.rend()) {
+        const std::string head(rest.begin(), cut.base() - 1);
+        const auto cut2 = std::find_if(head.rbegin(), head.rend(), sep);
+        parent = (cut2 == head.rend()) ? head : std::string(cut2.base(), head.end());
+    }
+    std::string user = os::env("USERNAME");
+    if (user.empty()) user = os::env("USER");
+    const auto same = [&](const std::string &part) {
+        return !user.empty() && user.size() == part.size() &&
+               std::equal(user.begin(), user.end(), part.begin(),
+                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
+    };
+    if (same(last)) last = "<user>";
+    if (same(parent)) parent = "<user>";
+    return parent.empty() ? last : parent + "/" + last;
+}
 
 // Resource caps for Pack::load so a large or untrusted folder cannot exhaust memory or stall startup.
 inline constexpr std::size_t kMaxPackFiles = 65536;

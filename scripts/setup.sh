@@ -255,7 +255,9 @@ if [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; then
   "$EMSDK/emsdk" activate "$EMSDK_VERSION"
 fi
 
-if [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a" ]; then
+. "$ROOT/scripts/configure.sh"
+
+if ! wgpu_matches_host; then
   echo "== fetching wgpu-native for the native runner"
   "$ROOT/scripts/fetch_wgpu.sh"
 fi
@@ -272,7 +274,6 @@ case "$(uname -s)" in MINGW*|MSYS*)
   fi;;
 esac
 
-. "$ROOT/scripts/configure.sh"
 check_configuration "$ROOT/build/tools" CMAKE_BUILD_TYPE
 configure_folder "$ROOT/build/tools" CMAKE_BUILD_TYPE -DCMAKE_BUILD_TYPE=Release -DPS2_REQUIRE_SDL2=ON "${cxx_flags[@]}" || exit 1
 ninja -C "$ROOT/build/tools" eerecomp vurecomp

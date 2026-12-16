@@ -13,7 +13,29 @@ cache_value() {
 }
 
 forget_configuration() {
-  rm -rf "$1/CMakeFiles" "$1/CMakeCache.txt" "$1/build.ninja" "$1/cmake_install.cmake" "$1/.port-config" "$1/.pack-config"
+  rm -rf "$1/CMakeFiles" "$1/CMakeCache.txt" "$1/build.ninja" "$1/cmake_install.cmake" "$1/.ninja_deps" "$1/.ninja_log" "$1/libps2runtime.a" "$1/libps2game.a" "$1/.port-config" "$1/.pack-config"
+}
+
+# True when third_party/wgpu-native holds lib/libwgpu_native.a for this OS and architecture (a shared repo folder can hold the
+# other OS's archive from a prior run).
+wgpu_matches_host() {
+  local wgpu="$ROOT/third_party/wgpu-native" os arch stamp expected
+  [ -f "$wgpu/lib/libwgpu_native.a" ] || return 1
+  os=$(uname -s | sed "s/Darwin/macos/;s/Linux/linux/;s/MINGW.*/windows/;s/MSYS.*/windows/;s/CYGWIN.*/windows/")
+  arch=$(uname -m | sed "s/arm64/aarch64/")
+  [ "$os" = windows ] && arch="$arch-gnu"
+  expected="$os-$arch"
+  if [ -f "$wgpu/.platform" ]; then
+    stamp=$(tr -d '\r\n[:space:]' < "$wgpu/.platform" 2> /dev/null || true)
+    [ "$stamp" = "$expected" ]
+    return $?
+  fi
+  case "$os" in
+    windows) [ ! -f "$wgpu/lib/libwgpu_native.so" ] && [ ! -f "$wgpu/lib/libwgpu_native.dylib" ] ;;
+    linux)   [ ! -f "$wgpu/lib/wgpu_native.dll" ] && [ ! -f "$wgpu/lib/libwgpu_native.dll.a" ] && [ ! -f "$wgpu/lib/libwgpu_native.dylib" ] ;;
+    macos)   [ -f "$wgpu/lib/libwgpu_native.dylib" ] && [ ! -f "$wgpu/lib/libwgpu_native.so" ] ;;
+    *)       return 0 ;;
+  esac
 }
 
 # the cache still holds the setting $2 that the folder was configured with

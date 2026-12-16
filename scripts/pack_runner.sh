@@ -19,7 +19,9 @@ fi
 generated="$ROOT/generated/$name"
 pack="$ROOT/build/pack-$name"
 [ -d "$generated" ] || { echo "$name is not built yet (no generated/$name): build it first" >&2; exit 1; }
-[ -x "$ROOT/build/tools/eerecomp" ] || [ -x "$ROOT/build/tools/eerecomp.exe" ] || { echo "the translator tools are missing: build a game once first" >&2; exit 1; }
+exe=
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) exe=.exe ;; esac
+[ -x "$ROOT/build/tools/eerecomp$exe" ] || { echo "the translator tools are missing: build a game once first" >&2; exit 1; }
 
 py=()
 for candidate in python3 python "py -3"; do
@@ -49,5 +51,5 @@ if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" 
   echo "$config" > "$pack/.pack-config"
 fi
 ps2_ninja "$pack" ps2run || exit 1
-[ -f "$pack/ps2run.exe" ] || [ -f "$pack/ps2run" ] || { echo "the runner was not made" >&2; exit 1; }
+[ -f "$pack/ps2run$exe" ] || { echo "the runner was not made" >&2; exit 1; }
 echo "== runner ready: build/pack-$name/ps2run.exe"

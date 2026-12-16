@@ -836,7 +836,9 @@ int main(int argc, char **argv) {
         const std::string a = argv[i];
         if (a == "--tex-pack") {
             if (i + 1 >= argc) return usage();
-            ps2::os::set_env("PS2_TEX_PACK", argv[++i]);
+            if (!ps2::os::set_env("PS2_TEX_PACK", argv[++i])) {
+                std::fprintf(stderr, "[run] warning: failed to set PS2_TEX_PACK from --tex-pack\n");
+            }
         } else if ((a == "--arg" || a == "--frames" || a == "--misses" || a == "--language" || a == "--patches" ||
                     a == "--disc" || a == "--game-dir" || a == "--memcard" || a == "--frames-dir" || a == "--frame-every" ||
                     a == "--frame-at" || a == "--press" || a == "--axis" || a == "--save-state" || a == "--load-state" ||

@@ -31,6 +31,8 @@ url="https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-$os-$
 fetch_download wgpu-native "$target" wgpu.zip "$url" "$sha256" || exit 1
 got=$(fetch_sha256 "$target/wgpu.zip")
 if [ "$got" != "$sha256" ]; then rm -f "$target/wgpu.zip"; echo "wgpu-native: wrong SHA-256 $got (expected $sha256)" >&2; exit 1; fi
+rm -rf "$target/lib" "$target/include" "$target/wgpu-native-meta" "$target/.platform"
 if command -v unzip > /dev/null; then unzip -o -q "$target/wgpu.zip" -d "$target"; else (cd "$target" && tar -xf wgpu.zip); fi
 rm "$target/wgpu.zip"
+printf '%s\n' "$os-$arch" > "$target/.platform"
 echo "wgpu-native $version in $target"

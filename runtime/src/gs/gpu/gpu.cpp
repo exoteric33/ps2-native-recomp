@@ -2082,7 +2082,8 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
 }
 
 static bool g_pack_debug = false;
-static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0, g_pack_png_high_alpha = 0;
+static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0;
+static std::unordered_set<std::string> g_pack_png_high_alpha;
 
 void init_tex_overrides() {
     g_tex_index.clear();
@@ -2109,7 +2110,7 @@ void init_tex_overrides() {
     g_pack_lookups = 0;
     g_pack_hits = 0;
     g_pack_misses = 0;
-    g_pack_png_high_alpha = 0;
+    g_pack_png_high_alpha.clear();
 
     const std::string dbg_opt = os::env("PS2_PACK_DEBUG");
     g_pack_debug = !dbg_opt.empty() && dbg_opt != "0";
@@ -2935,11 +2936,11 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         if (g_pack_failed.size() < 16384u) g_pack_failed.insert(*file);
         return 0xFFFFFFFFu;
     }
-    if (is_png) {
+    if (is_png && g_pack_png_high_alpha.find(*file) == g_pack_png_high_alpha.end()) {
         for (std::uint32_t word : words) {
             if ((word >> 24) > 0x80u) {
-                ++g_pack_png_high_alpha;
-                if (g_pack_png_high_alpha == 1u) {
+                g_pack_png_high_alpha.insert(*file);
+                if (g_pack_png_high_alpha.size() == 1u) {
                     std::fprintf(stderr,
                                  "[gpu] texture pack: PNG replacement %s has alpha > 0x80 and is applied verbatim "
                                  "(pack PNGs use PCSX2's GS 0..128 alpha scale, unlike PS2_TEX_OVERRIDES; further files counted at shutdown)\n",
@@ -6647,7 +6648,7 @@ void stats() {
         std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB)",
                      g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
                      static_cast<unsigned>(g_override_used >> 8), static_cast<unsigned>(kDecodedOverrideWords >> 8));
-        if (g_pack_png_high_alpha > 0u) std::fprintf(stderr, ", %u high-alpha PNGs", g_pack_png_high_alpha);
+        if (!g_pack_png_high_alpha.empty()) std::fprintf(stderr, ", %zu high-alpha PNGs", g_pack_png_high_alpha.size());
         std::fprintf(stderr, "\n");
     }
 }

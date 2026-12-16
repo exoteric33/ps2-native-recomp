@@ -91,6 +91,8 @@ py+=(-X utf8)  # print paths with non-ASCII letters (the scripts run with -I, wh
 
 windows=0
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
+exe=
+[ "$windows" = 0 ] || exe=.exe
 game="$ROOT/games/$name"
 generated="$ROOT/generated/$name"
 native="$ROOT/build/native-$name"
@@ -138,7 +140,9 @@ case "$(uname -s)" in
   Linux|Darwin) command -v sdl2-config > /dev/null || need_sdl=1 ;;
   MINGW*|MSYS*) [ -f "$ROOT/third_party/sdl2/lib/libSDL2.dll.a" ] || need_sdl=1 ;;
 esac
-if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp" ] || [ ! -x "$tools/vurecomp" ] || [ ! -f "$tools/build.ninja" ] || [ "$need_sdl" = 1 ]; then "$here/setup.sh" "${setup[@]}"; fi
+need_wgpu=0
+wgpu_matches_host || need_wgpu=1
+if { [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; } || [ ! -x "$tools/eerecomp$exe" ] || [ ! -x "$tools/vurecomp$exe" ] || [ ! -f "$tools/build.ninja" ] || [ "$need_sdl" = 1 ] || [ "$need_wgpu" = 1 ]; then "$here/setup.sh" "${setup[@]}"; fi
 portable_tools
 # An update can bring a newer translator (the app replaces recomp/ but keeps build/): ninja compiles the tools again when their
 # sources changed, about a second when nothing did. Without this, games built after an update would still use the old translator.
@@ -161,11 +165,11 @@ else
     *.chd)
       # chdunpack (recomp/chdunpack, built with the translator tools) unpacks on all cores in a couple of minutes; chd.py runs it when it
       # is there and does the same alone, about ten times slower, when it is not (a build that failed, a tools folder from before it existed)
-      if [ -f "$tools/build.ninja" ] && [ ! -x "$tools/chdunpack" ]; then
+      if [ -f "$tools/build.ninja" ] && [ ! -x "$tools/chdunpack$exe" ]; then
         echo "Building the disc image unpacker"
         ninja -C "$tools" chdunpack > "$tools/ninja-chdunpack.log" 2>&1 || echo "the unpacker could not be built (see $tools/ninja-chdunpack.log): using the slower Python code"
       fi
-      if [ -x "$tools/chdunpack" ]; then
+      if [ -x "$tools/chdunpack$exe" ]; then
         echo "Unpacking the .chd disc image into a normal disc image (the game keeps it): this takes a few minutes"
       else
         echo "Unpacking the .chd disc image into a normal disc image (the game keeps it): this takes a long time without the native unpacker"
@@ -278,7 +282,7 @@ count_programs() { if [ -d "$game/programs" ]; then find "$game/programs" -type 
 translate() {
   local programs=()
   [ ! -d "$game/programs" ] || programs=(--programs "$game/programs")
-  "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
+  "$tools/eerecomp$exe" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
 }
 
 echo "== [3/6] machine code to C++"
@@ -318,7 +322,7 @@ if [ "$explore" = 1 ]; then
     # The exploring run takes the same graphics adapter as the game will (no PS2_GPU_LOW_POWER): on a laptop with two graphics chips the
     # low-power one is the integrated chip, and Direct3D 12 on an Intel UHD 630 ran out of memory there and stopped the run inside
     # wgpuQueueSubmit (#199), which no fallback in the runner can catch. The run is headless, so the faster chip costs nothing.
-    PS2_DUMP="$game/explore_ram.bin" PS2_VU0_RECORD="$game/vu0" PS2_VU_RECORD="$game/vu1" "$native/ps2run" "$elf" --disc "$iso" --misses "$game/misses.txt" --memcard "$game/explore.ps2" \
+    PS2_DUMP="$game/explore_ram.bin" PS2_VU0_RECORD="$game/vu0" PS2_VU_RECORD="$game/vu1" "$native/ps2run$exe" "$elf" --disc "$iso" --misses "$game/misses.txt" --memcard "$game/explore.ps2" \
       "${wide[@]}" "${patches[@]}" --frames "$frames" "${presses[@]}" --frames-dir "$game/shots" --frame-every 300 > "$game/explore.log" 2>&1 || code=$?
     [ "$code" = 0 ] || echo "[port] ps2run exited with code $code" | tee -a "$game/explore.log"
     captured=0
@@ -357,7 +361,7 @@ else
 fi
 
 echo "== [5/6] vector unit programs"
-vu_summary=$("$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1)
+vu_summary=$("$tools/vurecomp$exe" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1)
 if [[ "$vu_summary" == "0 VU programs,"* ]]; then
   echo "none recorded, the native runner interprets them and the page compiles them on the fly"
 else
@@ -375,9 +379,9 @@ if [ "$web" = 1 ]; then
   echo "and open http://localhost:8620/"
 fi
 if [ "$elf" = "$game/disc/$program" ]; then
-  play=$(printf '%q --disc %q --window' "build/native-$name/ps2run" "${iso#$ROOT/}")
+  play=$(printf '%q --disc %q --window' "build/native-$name/ps2run$exe" "${iso#$ROOT/}")
 else
-  play=$(printf '%q %q --disc %q --window' "build/native-$name/ps2run" "${elf#$ROOT/}" "${iso#$ROOT/}")
+  play=$(printf '%q %q --disc %q --window' "build/native-$name/ps2run$exe" "${elf#$ROOT/}" "${iso#$ROOT/}")
 fi
 play="$play --game-dir $(printf '%q' "games/$name") --memcard $(printf '%q' "games/$name/$name.ps2")"
 [ ${#wide[@]} -eq 0 ] || play="$play --widescreen"

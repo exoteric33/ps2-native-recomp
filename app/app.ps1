@@ -578,6 +578,15 @@ function Test-SetupNeeded {
     foreach ($file in 'build\tools\eerecomp.exe', 'build\tools\vurecomp.exe', 'third_party\wgpu-native\lib\libwgpu_native.a', 'third_party\sdl2\lib\libSDL2.dll.a') {
         if (-not (Test-Path -LiteralPath (Join-Path $Root $file))) { return $true }
     }
+    foreach ($foreign in 'third_party\wgpu-native\lib\libwgpu_native.so', 'third_party\wgpu-native\lib\libwgpu_native.dylib') {
+        if (Test-Path -LiteralPath (Join-Path $Root $foreign)) { return $true }
+    }
+    $wgpuStamp = Join-Path $Root 'third_party\wgpu-native\.platform'
+    if (Test-Path -LiteralPath $wgpuStamp -PathType Leaf) {
+        try {
+            if (([IO.File]::ReadAllText($wgpuStamp)).Trim() -ne 'windows-x86_64-gnu') { return $true }
+        } catch { return $true }
+    }
     $false
 }
 
@@ -1643,12 +1652,12 @@ function Start-Game([string]$name) {
         return $false
     }
     $game = Read-Game $name
-    if ($game -and $game.tex_pack) {
-        $packDir = Resolve-AppPath $game.tex_pack
+    $packDir = Get-GameTexturePack $name
+    if ($packDir) {
         if (-not (Test-Path -LiteralPath $packDir -PathType Container)) {
             $answer = [Windows.Forms.MessageBox]::Show("The HD texture pack folder for '$name' was moved or deleted:`n$packDir`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
             if ($answer -ne 'Yes') { return $false }
-        } else {
+        } elseif ($game -and $game.tex_pack) {
             Sync-TexturePackSwitch $name $packDir
         }
     }

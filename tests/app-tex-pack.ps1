@@ -14,14 +14,15 @@ $helperNames = @(
     'Test-GameName', 'Get-GameFile', 'Read-Game', 'New-GameRecord', 'Write-Game',
     'Resolve-AppPath', 'Get-RootRelative', 'Get-SwitchFilePath', 'Resolve-SwitchLine',
     'Read-TexturePackSwitch', 'Sync-TexturePackSwitch', 'Get-GameTexturePack', 'Set-GameTexturePack',
-    'Test-HasTextureFiles', 'Scan-TexturePack', 'Get-TexPackSummary', 'Get-ExtraKind', 'Get-ExtraLabels'
+    'Test-HasTextureFiles', 'Scan-TexturePack', 'Get-TexPackSummary', 'Test-SetupNeeded',
+    'Get-ExtraKind', 'Get-ExtraLabels'
 )
 foreach ($name in $helperNames) {
     $fn = [regex]::Match($app, '(?ms)^function ' + $name + '\b.*?^}\r?$')
     if (-not $fn.Success) { throw "function $name not found in app.ps1" }
     . ([scriptblock]::Create($fn.Value))
 }
-$WholeFile = '<the patch file as it is>'
+$WholeFile = '<the patch file as it is>'   # used by Get-ExtraKind under StrictMode
 
 $Root = Join-Path ([IO.Path]::GetTempPath()) ('app-tex-pack-' + [Guid]::NewGuid().ToString('N'))
 $GamesDir = Join-Path $Root 'games'
@@ -67,7 +68,7 @@ try {
 
     # 4. Persistence in app.json and switches.txt (preserving comments and unrelated switches)
     $gName = 'Primal'
-    Write-Game @{ name = $gName; source = 'H:\Games\Primal.iso'; built = '2026-12-15T12:00:00'; iso = 'disc.iso' }
+    Write-Game @{ name = $gName; source = 'H:\Games\Primal.iso'; built = '2026-12-15T12:00:00'; iso = 'disc.iso'; sections = @('60 fps', $WholeFile) }
     $swFile = Get-GameFile $gName 'switches.txt'
     [IO.File]::WriteAllText($swFile, "# user comment`r`nPS2_SCALE=3`r`nPS2_TEX_PACK=old\\path`r`n", (New-Object Text.UTF8Encoding($false)))
     $targetPack = Join-Path $packRoot 'replacements'
@@ -77,7 +78,8 @@ try {
     Check 'keeps unrelated switch' ($swLines -contains 'PS2_SCALE=3')
     Check 'replaces PS2_TEX_PACK cleanly' (@($swLines | Where-Object { $_ -like 'PS2_TEX_PACK=*' }).Count -eq 1 -and (Read-TexturePackSwitch $gName) -eq $targetPack)
     Check 'Get-GameTexturePack resolves saved pack' ((Get-GameTexturePack $gName) -eq $targetPack)
-    Check 'Get-ExtraLabels adds HD textures chip' ((Get-ExtraLabels (Read-Game $gName)) -contains 'HD textures')
+    $labels = @(Get-ExtraLabels (Read-Game $gName))
+    Check 'Get-ExtraLabels adds HD textures chip and patch chips' (($labels -contains 'HD textures') -and ($labels -contains '60 fps') -and ($labels -contains 'Patch file'))
 
     # 5. Clearing removes PS2_TEX_PACK without deleting other switches; clearing empty switches.txt deletes file
     Set-GameTexturePack $gName ''
@@ -91,6 +93,29 @@ try {
     Check 'reads quoted PS2_TEX_PACK value' ((Read-TexturePackSwitch $gName) -eq 'C:\my pack\replacements')
     [IO.File]::WriteAllText($swFile, "set `"PS2_TEX_PACK=D:\other pack`"`r`nPS2_TEX_PACK=`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'empty trailing PS2_TEX_PACK clears earlier switch' ((Read-TexturePackSwitch $gName) -eq '')
+
+    # 7. Test-SetupNeeded detects missing Windows binaries or foreign wgpu-native
+    $setupRoot = Join-Path $Root 'setup_root'
+    $savedRoot = $Root
+    $Root = $setupRoot
+    try {
+        New-Item -ItemType Directory -Force -Path (Join-Path $setupRoot 'build\tools'), (Join-Path $setupRoot 'third_party\wgpu-native\lib'), (Join-Path $setupRoot 'third_party\sdl2\lib') | Out-Null
+        foreach ($stub in 'build\tools\eerecomp.exe', 'build\tools\vurecomp.exe', 'third_party\wgpu-native\lib\libwgpu_native.a', 'third_party\sdl2\lib\libSDL2.dll.a') {
+            [IO.File]::WriteAllBytes((Join-Path $setupRoot $stub), @(0))
+        }
+        Check 'Test-SetupNeeded false when Windows tools present' (-not (Test-SetupNeeded))
+        $soPath = Join-Path $setupRoot 'third_party\wgpu-native\lib\libwgpu_native.so'
+        [IO.File]::WriteAllBytes($soPath, @(0))
+        Check 'Test-SetupNeeded true on Linux wgpu .so' (Test-SetupNeeded)
+        Remove-Item -LiteralPath $soPath -Force
+        $stampPath = Join-Path $setupRoot 'third_party\wgpu-native\.platform'
+        [IO.File]::WriteAllText($stampPath, "linux-x86_64`n", (New-Object Text.UTF8Encoding($false)))
+        Check 'Test-SetupNeeded true on foreign .platform' (Test-SetupNeeded)
+        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu`n", (New-Object Text.UTF8Encoding($false)))
+        Check 'Test-SetupNeeded false on windows-x86_64-gnu .platform' (-not (Test-SetupNeeded))
+    } finally {
+        $Root = $savedRoot
+    }
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
 }

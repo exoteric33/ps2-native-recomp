@@ -254,6 +254,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eeliveimagetest PRIVATE synchronization)
     endif()
+    # A newer link of the same overlay at the same address does not run the old one's library: ninja ps2eeliverelinktest
+    add_executable(ps2eeliverelinktest EXCLUDE_FROM_ALL tests/ee_live_relink.cpp)
+    target_include_directories(ps2eeliverelinktest PRIVATE runtime/src)
+    target_link_libraries(ps2eeliverelinktest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eeliverelinktest PRIVATE synchronization)
+    endif()
     # Replacing a flat loaded-code overlay at the same base address translates the new overlay as a whole again once the old one
     # is no longer in place, while misses in the same overlay stay focused: ninja ps2eeliveflattest
     add_executable(ps2eeliveflattest EXCLUDE_FROM_ALL tests/ee_live_flat.cpp)

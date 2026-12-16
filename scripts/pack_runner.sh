@@ -52,4 +52,4 @@ if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" 
 fi
 ps2_ninja "$pack" ps2run || exit 1
 [ -f "$pack/ps2run$exe" ] || { echo "the runner was not made" >&2; exit 1; }
-echo "== runner ready: build/pack-$name/ps2run.exe"
+echo "== runner ready: build/pack-$name/ps2run$exe"

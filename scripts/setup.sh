@@ -262,7 +262,7 @@ if ! wgpu_matches_host; then
   "$ROOT/scripts/fetch_wgpu.sh"
 fi
 
-case "$(uname -s)" in MINGW*|MSYS*)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
   if [ ! -f "$ROOT/third_party/sdl2/lib/libSDL2.dll.a" ]; then
     echo "== fetching SDL2 for the native runner"
     "$ROOT/scripts/fetch_sdl2.sh"

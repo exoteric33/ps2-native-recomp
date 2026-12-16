@@ -250,10 +250,15 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
 }
 
 function Get-GameTexturePack([string]$name) {
+    $sw = Read-TexturePackSwitch $name
+    if ($sw) {
+        if ([IO.Path]::IsPathRooted($sw)) { return $sw }
+        $gameRel = Join-Path (Join-Path $GamesDir $name) $sw
+        if (Test-Path -LiteralPath $gameRel -PathType Container) { return $gameRel }
+        return Resolve-AppPath $sw
+    }
     $game = Read-Game $name
     if ($game -and $game.tex_pack) { return Resolve-AppPath $game.tex_pack }
-    $sw = Read-TexturePackSwitch $name
-    if ($sw) { return Resolve-AppPath $sw }
     ''
 }
 
@@ -584,7 +589,7 @@ function Test-SetupNeeded {
     $wgpuStamp = Join-Path $Root 'third_party\wgpu-native\.platform'
     if (Test-Path -LiteralPath $wgpuStamp -PathType Leaf) {
         try {
-            if (([IO.File]::ReadAllText($wgpuStamp)).Trim() -ne 'windows-x86_64-gnu') { return $true }
+            if (([IO.File]::ReadAllText($wgpuStamp)).Trim() -notmatch '^windows-') { return $true }
         } catch { return $true }
     }
     $false
@@ -1597,8 +1602,7 @@ function Get-ExtraLabels($game) {
     if ($game) {
         foreach ($section in @($game.sections)) { $labels += (Get-ExtraKind $section '' $false).Short }
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
-        $hasPack = [bool]$game.tex_pack
-        if (-not $hasPack -and $game.name) { $hasPack = [bool](Read-TexturePackSwitch $game.name) }
+        $hasPack = if ($game.name) { [bool](Get-GameTexturePack $game.name) } else { [bool]$game.tex_pack }
         if ($hasPack) { $labels += 'HD textures' }
     }
     @($labels | Select-Object -Unique)
@@ -1651,13 +1655,14 @@ function Start-Game([string]$name) {
         [void][Windows.Forms.MessageBox]::Show("The disc image of '$name' is not at its old place any more:`n$($play.Iso)`nPut it back, or build the game again.", $AppTitle, 'OK', 'Information')
         return $false
     }
+    $sw = Read-TexturePackSwitch $name
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
     if ($packDir) {
         if (-not (Test-Path -LiteralPath $packDir -PathType Container)) {
             $answer = [Windows.Forms.MessageBox]::Show("The HD texture pack folder for '$name' was moved or deleted:`n$packDir`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
             if ($answer -ne 'Yes') { return $false }
-        } elseif ($game -and $game.tex_pack) {
+        } elseif (-not $sw -and $game -and $game.tex_pack) {
             Sync-TexturePackSwitch $name $packDir
         }
     }

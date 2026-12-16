@@ -7,7 +7,7 @@ version=${1:-$pinned}
 sha256=${2:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 target="$here/third_party/wgpu-native"
-os=$(uname -s | sed "s/Darwin/macos/;s/Linux/linux/;s/MINGW.*/windows/;s/MSYS.*/windows/")
+os=$(uname -s | sed "s/Darwin/macos/;s/Linux/linux/;s/MINGW.*/windows/;s/MSYS.*/windows/;s/CYGWIN.*/windows/")
 arch=$(uname -m | sed "s/arm64/aarch64/")
 [ "$os" = windows ] && arch=$arch-gnu
 if [ -z "$sha256" ] && [ "$version" = "$pinned" ]; then

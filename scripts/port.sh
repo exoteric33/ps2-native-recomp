@@ -138,7 +138,7 @@ setup=()
 need_sdl=0
 case "$(uname -s)" in
   Linux|Darwin) command -v sdl2-config > /dev/null || need_sdl=1 ;;
-  MINGW*|MSYS*) [ -f "$ROOT/third_party/sdl2/lib/libSDL2.dll.a" ] || need_sdl=1 ;;
+  MINGW*|MSYS*|CYGWIN*) [ -f "$ROOT/third_party/sdl2/lib/libSDL2.dll.a" ] || need_sdl=1 ;;
 esac
 need_wgpu=0
 wgpu_matches_host || need_wgpu=1

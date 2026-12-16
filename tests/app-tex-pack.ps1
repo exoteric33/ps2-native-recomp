@@ -88,9 +88,13 @@ try {
     Sync-TexturePackSwitch $gName ''
     Check 'empty switches.txt removed on clear' (-not (Test-Path -LiteralPath $swFile))
 
-    # 6. Quoted switch forms (set "...", PS2_TEX_PACK="...", trailing empty reset)
+    # 6. Quoted switch forms (set "...", PS2_TEX_PACK="...", trailing empty reset, switch wins over stale app.json)
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=`"C:\my pack\replacements`"`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'reads quoted PS2_TEX_PACK value' ((Read-TexturePackSwitch $gName) -eq 'C:\my pack\replacements')
+    Set-GameTexturePack $gName $targetPack
+    $overridePack = Join-Path $Root 'packs\hand_edited'
+    [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=$overridePack`r`n", (New-Object Text.UTF8Encoding($false)))
+    Check 'hand-edited switches.txt overrides app.json tex_pack' ((Get-GameTexturePack $gName) -eq $overridePack)
     [IO.File]::WriteAllText($swFile, "set `"PS2_TEX_PACK=D:\other pack`"`r`nPS2_TEX_PACK=`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'empty trailing PS2_TEX_PACK clears earlier switch' ((Read-TexturePackSwitch $gName) -eq '')
 

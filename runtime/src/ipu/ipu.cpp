@@ -640,9 +640,10 @@ bool run_command() {
             std::int16_t raw[384];
             const bool intra = (cmd >> 27) & 1u;
             decode_macroblock(raw, intra, (cmd >> 25) & 1u, (cmd >> 26) & 1u, (cmd >> 16) & 0x1Fu);
-            // An intra macroblock comes out as pixels, saturated to 0..255 (as IDEC does before its colour conversion); only a
-            // non-intra one is a signed difference. Games that pack BDEC's intra output straight to bytes got the IDCT's small
-            // negative ringing as large values (Ace Combat 04's briefing video, its "VERSION" text: -28 packed as 228; PCSX2 gives 0).
+            // An intra macroblock comes out as pixels, saturated to 0..255 (MPEG-2 video, ISO/IEC 13818-2: a reconstructed block is
+            // saturated to 0..255, and an intra block has no prediction to add; IDEC does the same before its colour conversion); only
+            // a non-intra one is a signed difference. Games that pack BDEC's intra output straight to bytes got the IDCT's small
+            // negative ringing as large values (a report for Ace Combat 04's briefing video, its "VERSION" text: -28 packed as 228).
             if (intra)
                 for (std::int16_t &v : raw) v = static_cast<std::int16_t>(std::clamp<int>(v, 0, 255));
             emit_raw16(raw);

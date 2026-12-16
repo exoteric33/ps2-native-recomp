@@ -1,5 +1,5 @@
-// No game data: what BDEC hands out (runtime/src/ipu/ipu.cpp). ISO/IEC 13818-2 (MPEG-2 video, 7.6.3.8 and 7.6.8) saturates a
-// reconstructed intra block to 0..255 (an intra block has no prediction to add, so the transform's output is the pixel itself); only a
+// No game data: what BDEC hands out (runtime/src/ipu/ipu.cpp). ISO/IEC 13818-2 (MPEG-2 video) saturates a
+// reconstructed block to 0..255 (an intra block has no prediction to add, so the transform's output is the pixel itself); only a
 // non-intra block is a signed difference, which keeps its sign. IDEC already saturated its intra output; BDEC handed out the raw
 // transform output (-256..255), whose ringing around a sharp edge goes a few counts below 0 (a game that packs BDEC's output straight
 // to bytes shows -28 as 228).

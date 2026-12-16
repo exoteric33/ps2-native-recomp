@@ -759,9 +759,10 @@ void tick() {
         std::int32_t mix[2] = {};
         for (int c = 0; c < 2; ++c) {
             peak_pre[c] = std::max({peak_pre[c], std::abs(sum[c][n][0]), std::abs(sum[c][n][1])});
-            // The core's mix is saturated to 16 bits before its master volume (as PCSX2's clamp_mix does). Unsaturated, a loud mix
-            // overflowed the 32-bit product: Ace Combat 04's bomb impacts (up to 15 voices of one rumble, hard right) summed to 83203,
-            // and 83203 x 0x7FFE wrapped negative, so the right side jumped between full positive and full negative (a loud crackle).
+            // The core's mix is saturated to 16 bits before its master volume: the mixer's path is 16 bits wide, as is the sample the chip
+            // hands out. Unsaturated, a loud mix overflowed the 32-bit product (above about 65,540 times the full master volume 0x7FFE):
+            // a report for Ace Combat 04's bomb impacts (up to 15 voices of one rumble, hard right) gives a sum of 83203, which wrapped
+            // negative, so the right side jumped between full positive and full negative (a loud crackle).
             const std::int32_t l = clamp16(sum[c][n][0]) * master(g_cores[c].mvol[0]) >> 15, r = clamp16(sum[c][n][1]) * master(g_cores[c].mvol[1]) >> 15;
             if (!c) {
                 rings[1][0][n] = clamp16(l);

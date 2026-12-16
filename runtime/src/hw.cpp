@@ -205,10 +205,9 @@ void reset() {
     ipu::reset();
     g_regs.clear();
     for (Timer &t : g_timers) t = Timer{};
-    // The PS2 BIOS leaves T2 running as a free-running BusClk/256 counter (CUE | CLKS=2)
-    // and T3 running for kernel alarms (CMPE | CUE | CLKS=3). Games such as Ape Escape 2
-    // read T2_COUNT at startup without programming T2_MODE to seed their VU0 LFSR RNG;
-    // if T2 stays stopped at 0, the seed is 0 (a fixed point of VRNEXT) and Level 1 hangs.
+    // T2 starts out counting (CUE | CLKS=2, bus clock / 256) because a game needs it: Ape Escape 2 reads T2_COUNT at
+    // start-up without programming T2_MODE to seed its VU0 random number generator, and a seed of 0 is a fixed point of
+    // VRNEXT, so its first level hangs. T3 runs for the kernel's alarms (CMPE | CUE | CLKS=3).
     g_timers[2].mode = 0x082u;
     g_timers[3].mode = 0x183u;
 }

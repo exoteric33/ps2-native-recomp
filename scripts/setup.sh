@@ -158,7 +158,7 @@ case "$(uname -s)" in
         exit 1
       fi
     fi ;;
-  MINGW*|MSYS*)
+  MINGW*|MSYS*|CYGWIN*)
     # /c/... form from pwd: MinGit (the app's bash) has no cygpath, and a C:/... entry would split PATH at its colon
     portable="$(cd "$ROOT" && pwd)/tools/portable"
     # tools downloaded earlier only fill gaps: the ones already on PATH (the app's, or a developer's own) keep winning

@@ -13,9 +13,10 @@ Invoke-Expression $rxMatch.Value
 $helperNames = @(
     'Test-GameName', 'Get-GameFile', 'Read-Game', 'New-GameRecord', 'Write-Game',
     'Resolve-AppPath', 'Get-RootRelative', 'Get-SwitchFilePath', 'Resolve-SwitchLine',
-    'Read-TexturePackSwitch', 'Sync-TexturePackSwitch', 'Get-GameTexturePack', 'Set-GameTexturePack',
-    'Test-HasTextureFiles', 'Scan-TexturePack', 'Get-TexPackSummary', 'Test-SetupNeeded',
-    'Get-ExtraKind', 'Get-ExtraLabels'
+    'Read-TexturePackSwitchState', 'Read-TexturePackSwitch', 'Sync-TexturePackSwitch',
+    'Resolve-GameTexturePackPath', 'Get-GameTexturePack', 'Set-GameTexturePack',
+    'Test-HasTextureFiles', 'Scan-TexturePack', 'Get-TexPackSummary',
+    'Get-PinnedWgpuVersion', 'Test-SetupNeeded', 'Get-ExtraKind', 'Get-ExtraLabels'
 )
 foreach ($name in $helperNames) {
     $fn = [regex]::Match($app, '(?ms)^function ' + $name + '\b.*?^}\r?$')
@@ -88,35 +89,43 @@ try {
     Sync-TexturePackSwitch $gName ''
     Check 'empty switches.txt removed on clear' (-not (Test-Path -LiteralPath $swFile))
 
-    # 6. Quoted switch forms (set "...", PS2_TEX_PACK="...", trailing empty reset, switch wins over stale app.json)
+    # 6. Switch parsing parity with host/switch_file.cpp, 3-state disable, and game-relative paths
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=`"C:\my pack\replacements`"`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'reads quoted PS2_TEX_PACK value' ((Read-TexturePackSwitch $gName) -eq 'C:\my pack\replacements')
     Set-GameTexturePack $gName $targetPack
     $overridePack = Join-Path $Root 'packs\hand_edited'
     [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=$overridePack`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'hand-edited switches.txt overrides app.json tex_pack' ((Get-GameTexturePack $gName) -eq $overridePack)
-    [IO.File]::WriteAllText($swFile, "set `"PS2_TEX_PACK=D:\other pack`"`r`nPS2_TEX_PACK=`r`n", (New-Object Text.UTF8Encoding($false)))
-    Check 'empty trailing PS2_TEX_PACK clears earlier switch' ((Read-TexturePackSwitch $gName) -eq '')
+    [IO.File]::WriteAllText($swFile, "set `"PS2_TEX_PACK=$overridePack`"`r`nps2_tex_pack=D:\ignored\r`nPS2_TEX_PACK=`r`n", (New-Object Text.UTF8Encoding($false)))
+    Check 'empty trailing and lowercase PS2_TEX_PACK are ignored like switch_file.cpp' ((Read-TexturePackSwitch $gName) -eq $overridePack)
+    [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=0`r`n", (New-Object Text.UTF8Encoding($false)))
+    $swState = Read-TexturePackSwitchState $gName
+    Check 'PS2_TEX_PACK=0 returns disabled state and outranks app.json' ($swState.State -eq 'disabled' -and (Get-GameTexturePack $gName) -eq '' -and ((Get-ExtraLabels (Read-Game $gName)) -notcontains 'HD textures'))
+    $rootOnlyRel = Join-Path $Root 'my_pack'
+    $gameOnlyRel = Join-Path $GamesDir "$gName\my_pack"
+    New-Item -ItemType Directory -Force -Path $rootOnlyRel | Out-Null
+    [IO.File]::WriteAllText($swFile, "PS2_TEX_PACK=my_pack`r`n", (New-Object Text.UTF8Encoding($false)))
+    Check 'relative switch path resolves against games\<name> rather than app root' ((Get-GameTexturePack $gName) -eq [IO.Path]::GetFullPath($gameOnlyRel))
 
-    # 7. Test-SetupNeeded detects missing Windows binaries or foreign wgpu-native
+    # 7. Test-SetupNeeded detects missing Windows binaries, missing/stale .platform, or foreign wgpu-native
     $setupRoot = Join-Path $Root 'setup_root'
     $savedRoot = $Root
     $Root = $setupRoot
     try {
-        New-Item -ItemType Directory -Force -Path (Join-Path $setupRoot 'build\tools'), (Join-Path $setupRoot 'third_party\wgpu-native\lib'), (Join-Path $setupRoot 'third_party\sdl2\lib') | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $setupRoot 'scripts'), (Join-Path $setupRoot 'build\tools'), (Join-Path $setupRoot 'third_party\wgpu-native\lib'), (Join-Path $setupRoot 'third_party\sdl2\lib') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $setupRoot 'scripts\fetch_wgpu.sh'), "pinned=v29.0.1.1`n", (New-Object Text.UTF8Encoding($false)))
         foreach ($stub in 'build\tools\eerecomp.exe', 'build\tools\vurecomp.exe', 'third_party\wgpu-native\lib\libwgpu_native.a', 'third_party\sdl2\lib\libSDL2.dll.a') {
             [IO.File]::WriteAllBytes((Join-Path $setupRoot $stub), @(0))
         }
-        Check 'Test-SetupNeeded false when Windows tools present' (-not (Test-SetupNeeded))
+        Check 'Test-SetupNeeded true when .platform stamp missing' (Test-SetupNeeded)
+        $stampPath = Join-Path $setupRoot 'third_party\wgpu-native\.platform'
+        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v28.0.0.0`n", (New-Object Text.UTF8Encoding($false)))
+        Check 'Test-SetupNeeded true on wgpu version mismatch' (Test-SetupNeeded)
+        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v29.0.1.1`n", (New-Object Text.UTF8Encoding($false)))
+        Check 'Test-SetupNeeded false when stamped Windows tools present' (-not (Test-SetupNeeded))
         $soPath = Join-Path $setupRoot 'third_party\wgpu-native\lib\libwgpu_native.so'
         [IO.File]::WriteAllBytes($soPath, @(0))
-        Check 'Test-SetupNeeded true on Linux wgpu .so' (Test-SetupNeeded)
-        Remove-Item -LiteralPath $soPath -Force
-        $stampPath = Join-Path $setupRoot 'third_party\wgpu-native\.platform'
-        [IO.File]::WriteAllText($stampPath, "linux-x86_64`n", (New-Object Text.UTF8Encoding($false)))
-        Check 'Test-SetupNeeded true on foreign .platform' (Test-SetupNeeded)
-        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu`n", (New-Object Text.UTF8Encoding($false)))
-        Check 'Test-SetupNeeded false on windows-x86_64-gnu .platform' (-not (Test-SetupNeeded))
+        Check 'Test-SetupNeeded true on Linux wgpu .so even with stamp' (Test-SetupNeeded)
     } finally {
         $Root = $savedRoot
     }

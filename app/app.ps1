@@ -204,21 +204,37 @@ function Resolve-SwitchLine([string]$raw) {
     $line
 }
 
-function Read-TexturePackSwitch([string]$name) {
+function Read-TexturePackSwitchState([string]$name) {
     $file = Get-SwitchFilePath $name
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return '' }
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ State = 'absent'; Value = '' } }
+    $state = 'absent'
     $found = ''
     try {
-        foreach ($raw in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
-            $inner = Resolve-SwitchLine $raw
-            if ($inner -match '^PS2_TEX_PACK\s*=\s*(.*)$') {
-                $val = $Matches[1].Trim()
+        $sr = New-Object IO.StreamReader($file, $true)
+        try {
+            while ($null -ne ($raw = $sr.ReadLine())) {
+                $inner = Resolve-SwitchLine $raw
+                if (-not $inner) { continue }
+                $eq = $inner.IndexOf('=')
+                if ($eq -lt 0) { continue }
+                $key = $inner.Substring(0, $eq).Trim()
+                if ($key -cne 'PS2_TEX_PACK') { continue }
+                $val = $inner.Substring($eq + 1).Trim()
                 if ($val.Length -ge 2 -and $val.StartsWith('"') -and $val.EndsWith('"')) { $val = $val.Substring(1, $val.Length - 2).Trim() }
-                $found = if ($val -eq '0') { '' } else { $val }
+                if (-not $val) { continue }
+                if ($val -eq '0') { $state = 'disabled'; $found = '' } else { $state = 'path'; $found = $val }
             }
+        } finally {
+            $sr.Dispose()
         }
     } catch { }
-    $found
+    @{ State = $state; Value = $found }
+}
+
+function Read-TexturePackSwitch([string]$name) {
+    $st = Read-TexturePackSwitchState $name
+    if ($st.State -eq 'path') { return $st.Value }
+    ''
 }
 
 function Sync-TexturePackSwitch([string]$name, [string]$folder) {
@@ -229,7 +245,7 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
         try {
             foreach ($raw in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
                 $inner = Resolve-SwitchLine $raw
-                if ($inner -and $inner -match '^PS2_TEX_PACK\s*=') { continue }
+                if ($inner -and $inner -cmatch '^PS2_TEX_PACK\s*=') { continue }
                 $kept.Add($raw)
             }
         } catch { }
@@ -249,14 +265,17 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
     }
 }
 
+function Resolve-GameTexturePackPath([string]$name, [string]$raw) {
+    if (-not $raw) { return '' }
+    if ([IO.Path]::IsPathRooted($raw)) { return $raw }
+    $joined = Join-Path (Join-Path $GamesDir $name) $raw
+    try { return [IO.Path]::GetFullPath($joined) } catch { return $joined }
+}
+
 function Get-GameTexturePack([string]$name) {
-    $sw = Read-TexturePackSwitch $name
-    if ($sw) {
-        if ([IO.Path]::IsPathRooted($sw)) { return $sw }
-        $gameRel = Join-Path (Join-Path $GamesDir $name) $sw
-        if (Test-Path -LiteralPath $gameRel -PathType Container) { return $gameRel }
-        return Resolve-AppPath $sw
-    }
+    $st = Read-TexturePackSwitchState $name
+    if ($st.State -eq 'disabled') { return '' }
+    if ($st.State -eq 'path') { return Resolve-GameTexturePackPath $name $st.Value }
     $game = Read-Game $name
     if ($game -and $game.tex_pack) { return Resolve-AppPath $game.tex_pack }
     ''
@@ -579,6 +598,18 @@ function Test-AppPython {
     [bool](Is-Installed $python)
 }
 
+function Get-PinnedWgpuVersion {
+    $fetch = Join-Path $Root 'scripts\fetch_wgpu.sh'
+    if (Test-Path -LiteralPath $fetch -PathType Leaf) {
+        try {
+            foreach ($raw in [IO.File]::ReadAllLines($fetch, [Text.Encoding]::UTF8)) {
+                if ($raw.Trim() -match '^pinned=([^\s#]+)') { return $Matches[1] }
+            }
+        } catch { }
+    }
+    'v29.0.1.1'
+}
+
 function Test-SetupNeeded {
     foreach ($file in 'build\tools\eerecomp.exe', 'build\tools\vurecomp.exe', 'third_party\wgpu-native\lib\libwgpu_native.a', 'third_party\sdl2\lib\libSDL2.dll.a') {
         if (-not (Test-Path -LiteralPath (Join-Path $Root $file))) { return $true }
@@ -587,11 +618,11 @@ function Test-SetupNeeded {
         if (Test-Path -LiteralPath (Join-Path $Root $foreign)) { return $true }
     }
     $wgpuStamp = Join-Path $Root 'third_party\wgpu-native\.platform'
-    if (Test-Path -LiteralPath $wgpuStamp -PathType Leaf) {
-        try {
-            if (([IO.File]::ReadAllText($wgpuStamp)).Trim() -notmatch '^windows-') { return $true }
-        } catch { return $true }
-    }
+    if (-not (Test-Path -LiteralPath $wgpuStamp -PathType Leaf)) { return $true }
+    $pinned = Get-PinnedWgpuVersion
+    try {
+        if (([IO.File]::ReadAllText($wgpuStamp)).Trim() -notmatch ('^windows-\S+\s+' + [regex]::Escape($pinned) + '$')) { return $true }
+    } catch { return $true }
     $false
 }
 
@@ -1655,20 +1686,22 @@ function Start-Game([string]$name) {
         [void][Windows.Forms.MessageBox]::Show("The disc image of '$name' is not at its old place any more:`n$($play.Iso)`nPut it back, or build the game again.", $AppTitle, 'OK', 'Information')
         return $false
     }
-    $sw = Read-TexturePackSwitch $name
+    $swState = Read-TexturePackSwitchState $name
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
+    $extraArgs = ''
     if ($packDir) {
         if (-not (Test-Path -LiteralPath $packDir -PathType Container)) {
             $answer = [Windows.Forms.MessageBox]::Show("The HD texture pack folder for '$name' was moved or deleted:`n$packDir`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
             if ($answer -ne 'Yes') { return $false }
-        } elseif (-not $sw -and $game -and $game.tex_pack) {
+            $extraArgs = ' --tex-pack 0'
+        } elseif ($swState.State -eq 'absent' -and $game -and $game.tex_pack) {
             Sync-TexturePackSwitch $name $packDir
         }
     }
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $play.Exe
-    $psi.Arguments = $play.Arguments
+    $psi.Arguments = $play.Arguments + $extraArgs
     $psi.WorkingDirectory = $play.Dir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true

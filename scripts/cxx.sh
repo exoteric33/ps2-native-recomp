@@ -42,7 +42,7 @@ PROBE
         cxx_brew_prefix=$(brew --prefix llvm 2> /dev/null || true)
         [ -z "$cxx_brew_prefix" ] || cxx_candidates+=("$cxx_brew_prefix/bin/clang++")
       fi ;;
-    MINGW*|MSYS*)
+    MINGW*|MSYS*|CYGWIN*)
       cxx_candidates+=("${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}/tools/portable/llvm-mingw/bin/clang++.exe") ;;
   esac
   for cxx in "${cxx_candidates[@]}"; do
@@ -53,7 +53,7 @@ PROBE
         [ -f "$cxx.exe" ] && cxx="$cxx.exe"
         # Git Bash: CMake gets a Windows path (C:/dir/clang++.exe) when the folder name holds an apostrophe ("Sam's Games"): Git Bash
         # converts a /c/dir path itself, but not one with an apostrophe in it, so CMake would not find the compiler.
-        case "$cxx" in *"'"*) case "$(uname -s)" in MINGW*|MSYS*) cxx=$(cd "$(dirname "$cxx")" && pwd -W)/$(basename "$cxx") ;; esac ;; esac
+        case "$cxx" in *"'"*) case "$(uname -s)" in MINGW*|MSYS*) cxx=$(cd "$(dirname "$cxx")" && pwd -W)/$(basename "$cxx") ;; CYGWIN*) cxx=$(cygpath -m "$cxx") ;; esac ;; esac
         cxx_flags=(-DCMAKE_CXX_COMPILER="$cxx")
         cxx_bin=$cxx
         cxx_stdlib=$stdlib

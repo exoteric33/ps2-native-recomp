@@ -45,6 +45,7 @@ void frame_tick() {}
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // The headers the generated code includes, embedded in the runner (cmake/embed.cmake) so the library is compiled against exactly the
@@ -127,6 +128,7 @@ struct State {
     std::vector<std::uint8_t> program;  // ELF bytes, also available without an external boot file
     fs::path cache;         // ee-live: the libraries
     fs::path game_dir;      // the folder port.sh made, or empty (entries.txt, overlays\)
+    bool told_unpacked = false;   // file_has_code: said once
     fs::path compiler;
     std::vector<std::uint32_t> windows;   // bases of the code windows of the program
     std::vector<std::uint32_t> window_caps;   // how far an image in each of them may reach (recomp::window_cap)
@@ -419,6 +421,26 @@ std::string save_overlay(const fs::path &dir, const std::string &name, std::uint
     return name;
 }
 
+const recomp::StaticProgram *current_analysis();
+
+// Does the program's file have the code that memory has at `entry` of this image? Not when a packed loader unpacked the game over itself:
+// the next build translates the file, so an entry point noted there would become a translation of the packed bytes, served in place of
+// the game's code (issue #127, WRC 4: it played until it was built again, and then stopped at every start).
+bool file_has_code(const std::vector<std::uint8_t> &image, std::uint32_t base, std::uint32_t entry) {
+    const recomp::StaticProgram *analysis = current_analysis();
+    if (!analysis) return true;
+    int other = 0;
+    for (std::uint32_t k = 0; k < 4; ++k) {
+        const std::uint32_t at = entry - base + 4 * k;
+        if (at + 4 > image.size()) break;
+        std::uint32_t now;
+        std::memcpy(&now, image.data() + at, 4);
+        const auto file = analysis->word(entry + 4 * k);
+        other += !file || *file != now;
+    }
+    return other < 2;   // one changed word is a game that patches itself
+}
+
 // Puts what was found where port.sh keeps it, when the game folder has them: the entry point in entries.txt and the captured window
 // in overlays\, so that the next build of the game translates it ahead of time (scripts/windows.py capture does the same).
 void remember(const std::string &name, std::uint32_t base, const std::vector<std::uint8_t> &image, const std::vector<std::uint32_t> &entries, bool program) {
@@ -448,6 +470,11 @@ void remember(const std::string &name, std::uint32_t base, const std::vector<std
         std::string text;
         for (const std::uint32_t entry : entries) {
             if (entry < base && (!program || started)) continue;
+            if (program && !started && !file_has_code(image, base, entry)) {
+                if (!std::exchange(g->told_unpacked, true))
+                    say("the code at 0x%08X is not what the program's file has there (the program unpacked it), so it is kept in the cache only, not noted for the next build", entry);
+                continue;
+            }
             if (!known.insert(program && !started ? entry : entry - base).second) continue;
             char token[96];
             if (program && !started) std::snprintf(token, sizeof token, "%x\n", entry);   // an entry point of the program itself
@@ -2299,6 +2326,7 @@ std::vector<CallsUpgrade> translate_program_calls(const std::vector<std::uint8_t
 
 bool translate_missing(std::uint32_t pc) {
     if (!g || !g->ready || g->failed.count(pc)) return false;
+    ps2::check_program_units();   // what serves the rest of the code is asked below (has_code)
     const auto began = Clock::now();
     std::error_code error;
     // The game waits from here on: builds that only improve code start no more compilers until it goes on.

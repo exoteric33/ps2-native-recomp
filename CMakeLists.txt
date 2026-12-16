@@ -198,6 +198,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2liveguesstest PRIVATE synchronization)
     endif()
+    # a boot program that unpacks the game over itself: its own translated units stop serving those addresses (issue 127, no game needed): ninja ps2programunitstest
+    add_executable(ps2programunitstest EXCLUDE_FROM_ALL tests/program_units.cpp)
+    target_include_directories(ps2programunitstest PRIVATE runtime/src)
+    target_link_libraries(ps2programunitstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2programunitstest PRIVATE synchronization)
+    endif()
     # A relocatable module's missing entry, cold and warm lookup, made-up SNR2 and xff2 images, no game needed: ninja ps2dispatchmoduletest
     add_executable(ps2dispatchmoduletest EXCLUDE_FROM_ALL tests/dispatch_module_entry.cpp)
     target_link_libraries(ps2dispatchmoduletest PRIVATE ps2runtime)

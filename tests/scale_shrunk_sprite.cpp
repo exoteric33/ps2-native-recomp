@@ -4,7 +4,7 @@
 // frame squeezed into fewer lines) must not: its samples keep their own places, so the picture has more detail than the
 // console's pixel grid shows, instead of coming out at the console's resolution in blocks of SCALE x SCALE.
 //
-// The sheet's texels are all different (red = column, green = row), rows 48 and below blue: the picture is 64 x 48 texels and the
+// The sheet's texels are all different (red = column, green = row; red is never 0, so no texel is black), rows 48 and below blue: the picture is 64 x 48 texels and the
 // sheet's rest, past the picture, must never show in the sprite (a line along the bottom of a squeezed movie).
 // Prints one line per case: the pixels whose samples are not all equal ("mixed", of all pixels) and the samples that read blue.
 // tests/scale_shrunk_sprite.py builds it, runs it with PS2_SCALE=2 and 3 and judges the numbers.
@@ -67,7 +67,7 @@ void clear() {
     for (std::uint32_t y = 0; y < 64; ++y)
         for (std::uint32_t x = 0; x < 64; ++x) {
             const std::uint32_t blue = y >= static_cast<std::uint32_t>(kPictureRows) ? 0xFFu : 0u;
-            write_pixel(PSMCT32, kTexBp, 1, x, y, 0x80000000u | (blue << 16) | ((y * 4u) << 8) | (x * 4u));
+            write_pixel(PSMCT32, kTexBp, 1, x, y, 0x80000000u | (blue << 16) | ((y * 4u) << 8) | (x * 4u + 1u));
         }
     std::memcpy(words.data(), memory(), kMemorySize);
     for (std::uint32_t y = 0; y < kH; ++y)

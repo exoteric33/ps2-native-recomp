@@ -85,6 +85,13 @@ struct BgJob {
     std::vector<std::uint32_t> entries;      // the entry points the quick library was made from (the worker adds the ones it found itself)
     std::set<std::uint32_t> accepted;        // the entries that turned out to be code (filled in by the worker)
     std::set<std::uint32_t> quick_accepted;  // an upgrade: what the quick library of this image serves, which this library must cover too
+    // The upgrade of a quick library of the program functions that an image calls (translate_program_calls): how many functions, the
+    // stretch of the program that is code (LiveRequest::text_begin, text_end) as the quick library had it, the calls that something
+    // translated served already, and its marker in the cache.
+    std::size_t calls = 0;
+    std::uint32_t text_begin = 0, text_end = 0;
+    std::vector<std::uint32_t> served;
+    fs::path marker;
     // Filled in by the worker before the state turns kBuilt or kFailed.
     fs::path library;
     std::string error;
@@ -131,6 +138,17 @@ struct State {
     bool two_step = false;                // quick_flags differ from flags: such a library is followed by one made with flags, in the background
     std::set<std::string> fast;           // window images whose whole library is a quick one, still to be made again (marker files)
     std::set<std::string> reused_upgrades;  // rank-0 source modules already queued for a background -O1 upgrade on reuse
+    // Quick libraries of program functions an image calls whose upgrade an earlier run did not finish (calls markers in the cache): made
+    // again with the normal flags in the background once the program's code is in memory (queue_pending_calls). Emulation thread only.
+    struct PendingCalls {
+        fs::path marker;
+        std::uint32_t base = 0, size = 0, text_begin = 0, text_end = 0;
+        std::size_t count = 0;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> words;   // {entry, the instruction word it had}
+        std::vector<std::uint32_t> candidates, served;
+        std::set<std::uint32_t> accepted;
+    };
+    std::vector<PendingCalls> calls_pending;
     std::atomic<int> priority_work{0};    // stops and background builds the game may wait for: the builds that only improve code hold back meanwhile
     std::size_t jobs = 4;                 // compiler processes at a time for a background build
     std::size_t jobs_now = 4;             // for a build the game waits for: every processor thread there is
@@ -1295,8 +1313,18 @@ void worker_main(bool priority_only) {
         request.sparse_checks = job->sparse;
         request.candidates = job->candidates;
         request.entries = job->entries;
-        if (!request.focused) add_window_entries(request, job->static_calls, job->known_entries);
-        const Built built = g->quitting.load() || job->cancel.load() ? Built{} : build_library(request, "the window " + job->name, true, &job->urgent, &job->cancel, job->quick, job->upgrade);
+        if (job->calls) {
+            // the quick library of program functions an image calls, made again as it was made: the same stretch of code, the same calls
+            // left to what served them then (its own functions serve them now, so served_calls would take them all out)
+            request.text_begin = job->text_begin;
+            request.text_end = job->text_end;
+            request.sparse_checks = true;
+            request.served = job->served;
+        } else if (!request.focused) {
+            add_window_entries(request, job->static_calls, job->known_entries);
+        }
+        const std::string what = job->calls ? std::to_string(job->calls) + " functions of the program that an image calls" : "the window " + job->name;
+        const Built built = g->quitting.load() || job->cancel.load() ? Built{} : build_library(request, what, true, &job->urgent, &job->cancel, job->quick, job->upgrade);
         job->timing = built.timing;
         job->files = built.files;
         job->code = built.generated.code;
@@ -1337,6 +1365,42 @@ void write_marker(const std::string &name, bool fast) {
     std::ofstream(g->cache / (lb::hex(g->stamp >> 32, 8) + "-whole-" + name + ".mark")) << (fast ? "fast\n" : "whole image translated\n");
 }
 
+// The marker of a quick library of program functions an image calls (translate_program_calls), next to the library in the cache: what
+// its upgrade is made from, so that a later run makes the upgrade when the run that made the quick library ended first (queue_pending_calls).
+// It goes when the upgrade is in (finish_background). Hex numbers; a line "calls <base> <size> <text_begin> <text_end> <functions>", then
+// "e <entry> <the word memory held there>" for each entry, "c <pointer>" for each candidate, "s <address>" for each served call and
+// "a <entry>" for each entry the quick library serves.
+void write_calls_marker(const fs::path &file, const recomp::LiveRequest &request, std::size_t count, const std::set<std::uint32_t> &accepted) {
+    std::ofstream out(file);
+    out << std::hex << "calls " << request.base << ' ' << request.image.size() << ' ' << request.text_begin << ' ' << request.text_end << ' ' << count << '\n';
+    for (const std::uint32_t e : request.entries) {
+        std::uint32_t word = 0;
+        if (e - request.base < request.image.size() && request.image.size() - (e - request.base) >= 4) std::memcpy(&word, request.image.data() + (e - request.base), 4);
+        out << "e " << e << ' ' << word << '\n';
+    }
+    for (const std::uint32_t c : request.candidates) out << "c " << c << '\n';
+    for (const std::uint32_t s : request.served) out << "s " << s << '\n';
+    for (const std::uint32_t a : accepted) out << "a " << a << '\n';
+}
+
+bool read_calls_marker(const fs::path &file, State::PendingCalls &p) {
+    std::ifstream in(file);
+    std::string tag;
+    if (!(in >> tag) || tag != "calls") return false;
+    in >> std::hex >> p.base >> p.size >> p.text_begin >> p.text_end >> p.count;
+    if (!in || !p.size || p.base >= kRamSize || kRamSize - p.base < p.size) return false;
+    std::uint32_t at = 0, word = 0;
+    while (in >> tag >> at) {
+        if (tag == "e" && in >> word) p.words.emplace_back(at, word);
+        else if (tag == "c") p.candidates.push_back(at);
+        else if (tag == "s") p.served.push_back(at);
+        else if (tag == "a") p.accepted.insert(at);
+        else return false;
+    }
+    p.marker = file;
+    return !p.words.empty();
+}
+
 void enqueue(const std::shared_ptr<BgJob> &job) {
     {
         std::lock_guard lock(g->mutex);
@@ -1345,6 +1409,10 @@ void enqueue(const std::shared_ptr<BgJob> &job) {
         // upgrades to -O1 immediately instead of waiting behind old boot/menu overlays.
         auto at = g->queue.begin();
         while (at != g->queue.end() && !(*at)->upgrade) ++at;
+        // The upgrade of a library of program functions an image calls goes last: it is queued right after the image's own upgrade, which
+        // is smaller and improves the code that runs most, and newest-first put it in front of that one (Zone of the Enders: the image's
+        // 3 s compile then waited more than 290 s behind it).
+        if (job->calls) at = g->queue.end();
         g->queue.insert(at, job);
         if (!g->worker_started) {
             g->worker_started = true;
@@ -1385,6 +1453,29 @@ void queue_upgrade(std::uint32_t base, const std::string &name, std::vector<std:
     enqueue(job);
 }
 
+// A quick library of program functions an image calls: the same request again with the normal flags, in the background, as queue_upgrade
+// does for a window. It replaces the quick one (rank 1 over 0), and its calls marker goes when it is in (finish_background).
+void queue_calls_upgrade(recomp::LiveRequest request, std::size_t count, std::set<std::uint32_t> accepted, fs::path marker) {
+    if (!g->two_step || !g->background || g->bg_failures >= 2) return;
+    auto job = std::make_shared<BgJob>();
+    job->base = request.base;
+    job->name = std::move(request.name);
+    job->image = std::move(request.image);
+    job->frame = ps2::frame_count();
+    job->upgrade = true;
+    job->focused = true;
+    job->sparse = true;
+    job->calls = count;
+    job->text_begin = request.text_begin;
+    job->text_end = request.text_end;
+    job->served = std::move(request.served);
+    job->candidates = std::move(request.candidates);
+    job->entries = std::move(request.entries);
+    job->quick_accepted = std::move(accepted);
+    job->marker = std::move(marker);
+    enqueue(job);
+}
+
 // The emulation thread: takes one finished build into use, if the window still holds what it was made from.
 void finish_background(const std::shared_ptr<BgJob> &job) {
     std::error_code error;
@@ -1418,6 +1509,17 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         // entry the quick one did; otherwise the marker stays and a later look at the window makes it again.
         std::size_t missing = 0;
         for (const std::uint32_t entry : job->quick_accepted) missing += job->accepted.count(entry) == 0;
+        if (job->calls) {
+            // The marker goes either way: the same request gives the same library, so a later run would only make it again.
+            if (!job->marker.empty()) fs::remove(job->marker, error);
+            if (missing) {
+                say("the %zu functions of the program that the image calls, made again with the normal flags, lack %zu of the %zu entries of the quick ones: the quick library stays in use for them", job->calls, missing, job->quick_accepted.size());
+                return;
+            }
+            say("switched in the %zu functions of the program that the image calls, made again with the normal flags in the background: %.1f s after the quick ones (translate %.1f, compile %.1f, link %.1f), %zu instructions, %zu files", job->calls,
+                lb::seconds_since(job->queued), job->timing.generate, job->timing.compile, job->timing.link, job->code, job->files);
+            return;
+        }
         if (missing) {
             say("the library of window 0x%08X (image %s) made with the normal flags lacks %zu of the %zu entries of the quick one: the quick library stays in use for them and the image still counts as quick", job->base, job->name.c_str(), missing, job->quick_accepted.size());
             return;
@@ -1655,9 +1757,39 @@ void prepare_in_background() {
     });
 }
 
+// Quick libraries of program functions an image calls that an earlier run made and did not upgrade (calls markers, read at start): once
+// memory holds their functions again (the first word of every entry as it was), they are made again with the normal flags in the
+// background, as in the run that made them. Until then (and if this never happens) the quick library serves them.
+void queue_pending_calls() {
+    if (g->calls_pending.empty() || !g->two_step || g->priority_work.load() || g->active.size() >= kMaxActive) return;
+    for (std::size_t i = 0; i < g->calls_pending.size();) {
+        State::PendingCalls &p = g->calls_pending[i];
+        const bool there = std::all_of(p.words.begin(), p.words.end(), [](const std::pair<std::uint32_t, std::uint32_t> &w) {
+            return w.first < kRamSize - 4 && std::memcmp(g_ram + w.first, &w.second, 4) == 0;
+        });
+        if (!there) {
+            ++i;
+            continue;
+        }
+        recomp::LiveRequest request;
+        request.base = p.base;
+        request.image.assign(g_ram + p.base, g_ram + p.base + p.size);
+        request.name = "main_" + recomp::window_name(request.base, request.image.data(), request.image.size());
+        for (const auto &[entry, word] : p.words) request.entries.push_back(entry);
+        request.candidates = std::move(p.candidates);
+        request.text_begin = p.text_begin;
+        request.text_end = p.text_end;
+        request.served = std::move(p.served);
+        say("%zu functions of the program that an image calls are the quick ones an earlier run made: making them again with the normal flags in the background", p.count);
+        queue_calls_upgrade(std::move(request), p.count, std::move(p.accepted), std::move(p.marker));
+        g->calls_pending.erase(g->calls_pending.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
 void watch_windows() {
     const auto began = Clock::now();
     drop_stale_jobs();
+    queue_pending_calls();
     std::vector<std::pair<std::uint32_t, std::size_t>> settled;   // {base, window}
     for (std::size_t i = 0; i < g->windows.size(); ++i) {
         const std::uint32_t base = g->windows[i];
@@ -1812,6 +1944,11 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
                 } else {
                     fs::remove(e.path(), error);
                 }
+            } else if (e.is_regular_file() && file.size() > 15 && file[8] == '-' && file.ends_with(".calls")) {
+                // A quick library of program functions an image calls whose upgrade the run that made it did not finish
+                State::PendingCalls p;
+                if (file.compare(0, 8, mine) == 0 && read_calls_marker(e.path(), p)) g->calls_pending.push_back(std::move(p));
+                else fs::remove(e.path(), error);
             } else if (e.is_regular_file() && is_cache_library(e.path(), prefix)) {
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
@@ -1968,7 +2105,17 @@ void limit_to_new_code(recomp::LiveRequest &request, const std::vector<std::uint
 // Functions of the program itself that a translated image calls (jal, j) and nothing translated serves. The build never reached them,
 // because only this code calls them (Tekken 5: the loader program's library, called by the game it loads: 47 stops of 0.2 to 1 s).
 // They are translated right after the image, in one more library, instead of one stop each; their addresses go to entries.txt.
-void translate_program_calls(const std::vector<std::uint8_t> &image, std::uint32_t base) {
+// A quick library's upgrade is not queued here but returned: the caller queues it after the image's own, so that the smaller image (its
+// code is what runs most) gets the normal flags first (Zone of the Enders: 1,916 instructions in the image against 26,356 in its calls).
+struct CallsUpgrade {
+    recomp::LiveRequest request;
+    std::size_t count = 0;
+    std::set<std::uint32_t> accepted;
+    fs::path marker;
+};
+
+std::vector<CallsUpgrade> translate_program_calls(const std::vector<std::uint8_t> &image, std::uint32_t base) {
+    std::vector<CallsUpgrade> upgrades;
     std::map<std::size_t, std::vector<std::uint32_t>> by_segment;
     for (std::size_t at = 0; at + 4 <= image.size(); at += 4) {
         std::uint32_t word;
@@ -2002,18 +2149,31 @@ void translate_program_calls(const std::vector<std::uint8_t> &image, std::uint32
         request.entries = mine;
         request.candidates = function_starts(pointers_into(request.base, static_cast<std::uint32_t>(request.image.size())));
         limit_to_new_code(request, mine);
+        // The game waits for this library (the image calls these functions as soon as it runs), so it is made as the image's own first
+        // library is: quick, with little optimisation, and made again with the normal flags in the background while the game goes on.
+        // With the normal flags straight away, 192 functions of DT Racer took 101 s on a laptop with two fast cores, and the player closed
+        // the game during the wait (docs/live-calls.md).
+        const bool quick = g->two_step && g->background;
+        say("the image calls %zu functions of the program that no translated code has: translating them now%s, the game waits", mine.size(), quick ? " (quick)" : "");
         const auto began = Clock::now();
-        const Built built = while_pumping([&] { return build_library(request, "functions of the program that " + std::to_string(mine.size()) + " calls reach", false, nullptr, nullptr); });
+        const Built built = while_pumping([&] { return build_library(request, "functions of the program that " + std::to_string(mine.size()) + " calls reach", false, nullptr, nullptr, quick); });
         std::size_t modules = 0;
-        if (!built.ok || !load_library(built.library, modules, 1)) {
+        if (!built.ok || !load_library(built.library, modules, quick ? 0 : 1)) {
             if (!built.why.empty()) say("%s", built.why.c_str());
             continue;
         }
-        say("switched in %zu functions of the program that the image calls: %.1f s (translate %.1f, compile %.1f, link %.1f), %zu instructions, %zu files", mine.size(), lb::seconds_since(began), built.timing.generate, built.timing.compile,
-            built.timing.link, built.generated.code, built.files);
+        say("switched in %zu functions of the program that the image calls: %.1f s%s (translate %.1f, compile %.1f, link %.1f), %zu instructions, %zu files%s", mine.size(), lb::seconds_since(began), quick ? " (quick)" : "", built.timing.generate,
+            built.timing.compile, built.timing.link, built.generated.code, built.files, quick ? "; they are made again with the normal flags in the background while the game goes on" : "");
         remember(request.name, request.base, request.image, mine, true);
+        if (quick) {
+            fs::path marker = built.library;
+            marker.replace_extension(".calls");
+            write_calls_marker(marker, request, mine.size(), built.generated.accepted);
+            upgrades.push_back({std::move(request), mine.size(), built.generated.accepted, std::move(marker)});
+        }
         }
     }
+    return upgrades;
 }
 
 bool translate_missing(std::uint32_t pc) {
@@ -2178,7 +2338,8 @@ bool translate_missing(std::uint32_t pc) {
     say("switched in after %.1f s%s (translate %.1f, compile %.1f, link %.1f): %zu entry points%s%s, %zu pointers found in memory, %zu instructions, %zu files", lb::seconds_since(began), quick ? " (quick)" : "", built.timing.generate, built.timing.compile, built.timing.link,
         built.generated.accepted.size(), static_calls ? " (calls of the program included)" : "", known_entries ? " (entries.txt included)" : "", request.candidates.size(), built.generated.code, built.files);
     if (g->verbose) say("looking for pointers in memory took %.3f s", pointers_s);
-    if (!region) translate_program_calls(image, base);
+    std::vector<CallsUpgrade> calls_upgrades;
+    if (!region) calls_upgrades = translate_program_calls(image, base);
     if (flat) g->flat_started.insert(base);
     if (!request.focused) {
         g->whole.insert(name);
@@ -2190,6 +2351,7 @@ bool translate_missing(std::uint32_t pc) {
         g->reused_upgrades.insert(name);
         queue_upgrade(base, name, std::move(image), flat, std::move(request.candidates), std::move(request.entries), std::move(built.generated.accepted), request.focused);
     }
+    for (CallsUpgrade &u : calls_upgrades) queue_calls_upgrade(std::move(u.request), u.count, std::move(u.accepted), std::move(u.marker));
     return true;
 }
 

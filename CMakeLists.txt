@@ -191,6 +191,13 @@ if(NOT EMSCRIPTEN)
     endif()
 endif()
 if(NOT EMSCRIPTEN)
+    # the live translator's check of pointers into a loaded program: its verdicts, and that it is quick (no game needed): ninja ps2liveguesstest
+    add_executable(ps2liveguesstest EXCLUDE_FROM_ALL tests/live_guess.cpp)
+    target_include_directories(ps2liveguesstest PRIVATE ${CMAKE_SOURCE_DIR})
+    target_link_libraries(ps2liveguesstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2liveguesstest PRIVATE synchronization)
+    endif()
     # A relocatable module's missing entry, cold and warm lookup, made-up SNR2 and xff2 images, no game needed: ninja ps2dispatchmoduletest
     add_executable(ps2dispatchmoduletest EXCLUDE_FROM_ALL tests/dispatch_module_entry.cpp)
     target_link_libraries(ps2dispatchmoduletest PRIVATE ps2runtime)

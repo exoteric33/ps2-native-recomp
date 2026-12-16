@@ -45,34 +45,51 @@ public:
         }
     }
 
+    // Does everything the code at `start` reaches decode as code? A loaded program of megabytes brings thousands of pointers into its data
+    // here, and each walk can run through 16384 words that happen to decode (Ratchet & Clank 3: 9 s of waiting for a
+    // miss of 368 instructions). So the words seen are kept in a flat array, not a tree, and the stretch that led straight to something that
+    // is no code is remembered until code is added (new_round): whatever reaches it later cannot be code either, the answer is the same.
     bool tentative(std::uint32_t start) {
-        std::deque<std::uint32_t> pending{start};
-        std::set<std::uint32_t> seen;
-        while (!pending.empty()) {
-            std::uint32_t pc = pending.front();
-            pending.pop_front();
+        if (seen_.empty()) seen_.assign(p_.code.size(), 0);
+        if (dead_.empty()) dead_.assign(p_.code.size(), 0);
+        ++walk_;
+        std::size_t seen = 0;
+        const auto see = [&](std::uint32_t pc) {
+            std::uint32_t &s = seen_[(pc - p_.base) >> 2];
+            if (s != walk_) s = walk_, ++seen;
+        };
+        pending_.assign(1, start);
+        for (std::size_t next = 0; next < pending_.size(); ++next) {
+            std::uint32_t pc = pending_[next];
+            straight_.clear();   // without the delay slots: entered by itself, a slot may end there
+            const auto dead_end = [&] {
+                for (const std::uint32_t at : straight_) dead_[(at - p_.base) >> 2] = 1;
+                return false;
+            };
             while (true) {
-                if (!valid_target(pc)) return false;
-                if (p_.is_code(pc) || seen.count(pc)) break;
-                if (seen.size() > kTentativeLimit) return false;
-                seen.insert(pc);
+                if (!valid_target(pc)) return dead_end();
+                if (p_.is_code(pc) || seen_[(pc - p_.base) >> 2] == walk_) break;
+                if (dead_[(pc - p_.base) >> 2]) return dead_end();
+                if (seen > kTentativeLimit) return false;
+                see(pc);
+                straight_.push_back(pc);
                 const Insn insn = decode(*image_.word(pc), pc);
-                if (insn.op == Op::Invalid) return false;
+                if (insn.op == Op::Invalid) return dead_end();
                 const Flow f = flow(insn.op);
                 if (f == Flow::Stop) break;
                 if (f == Flow::None) { pc += 4; continue; }
-                if (!valid_target(pc + 4) || decode(*image_.word(pc + 4), pc + 4).op == Op::Invalid) return false;
-                if (has_delay_slot(decode(*image_.word(pc + 4), pc + 4).op)) return false;
-                seen.insert(pc + 4);
+                if (!valid_target(pc + 4) || decode(*image_.word(pc + 4), pc + 4).op == Op::Invalid) return dead_end();
+                if (has_delay_slot(decode(*image_.word(pc + 4), pc + 4).op)) return dead_end();
+                see(pc + 4);
                 if (f == Flow::Branch || f == Flow::BranchLikely || (f == Flow::Jump && !p_.dynamic.count(pc))) {
                     // Fixed-address modules can tail-call a routine in the main
                     // executable. Like an external jal, that does not make the
                     // caller invalid; dispatch resolves the target at run time.
                     if (!valid_target(insn.branch_target_of())) {
                         if (f == Flow::Jump) break;
-                        return false;
+                        return dead_end();
                     }
-                    pending.push_back(insn.branch_target_of());
+                    pending_.push_back(insn.branch_target_of());
                 }
                 if (f == Flow::Jump || f == Flow::JumpRegister) break;
                 pc += 8;
@@ -80,6 +97,9 @@ public:
         }
         return true;
     }
+
+    // Code was added: a stretch that led nowhere may now end in it.
+    void new_round() { dead_.clear(); }
 
 private:
     void walk(std::uint32_t pc) {
@@ -146,6 +166,10 @@ private:
     Program &p_;
     const std::set<std::uint32_t> &served_;
     std::deque<std::uint32_t> queue_;
+    std::vector<std::uint32_t> seen_;      // per word: the last walk of tentative() that came through it
+    std::vector<std::uint8_t> dead_;       // per word: goes straight on into something that is no code
+    std::vector<std::uint32_t> pending_, straight_;
+    std::uint32_t walk_ = 0;
 };
 
 std::vector<std::uint32_t> address_constants(const Image &image, const Program &p) {
@@ -299,6 +323,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 
         std::size_t added = 0;
+        explorer.new_round();
         for (std::uint32_t target : candidates) {
             if (target < text_begin || target >= text_end || !explorer.valid_target(target)) continue;
             if (p.entries.count(target) || p.rejected.count(target)) continue;

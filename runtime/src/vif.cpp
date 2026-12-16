@@ -69,6 +69,7 @@ struct History {
     Seen last[8];
     std::uint32_t head = 0;
     std::uint64_t received = 0, unknown = 0;
+    bool lost = false;  // an unknown command since the unit's last reset
 };
 History g_hist[3];
 constexpr const char *kLabel[3] = {"vif0", "vif1", "vif1/vu"};
@@ -109,6 +110,7 @@ void note_unknown(int unit, std::uint32_t cmd) {
     History &h = g_hist[idx];
     const char *who = kLabel[idx];
     const std::uint64_t n = ++h.unknown;
+    h.lost = true;
     const Seen &now = h.last[(h.head - 1) & 7u];
     if (n == 1) {
         float as_float;
@@ -668,6 +670,8 @@ void reset_vu_side() {
 
 std::uint32_t itop(int unit) { return g_units[unit].itop; }
 
+bool lost_stream(int unit) { return g_hist[hist_index(unit)].lost; }
+
 void stats() {
     for (int u = 0; u < 2; ++u) {
         std::fprintf(stderr, "[vif%d]", u);
@@ -803,6 +807,7 @@ void write(int unit, std::uint32_t reg, std::uint32_t value) {
             fresh.ofst = u.ofst;
             fresh.tops = u.base;  // the double-buffer flag is clear again, so the next buffer is at BASE
             u = fresh;
+            g_hist[hist_index(unit)].lost = false;
         }
         if (value & 8u) {
             u.stat &= ~0x3F00u;

@@ -764,6 +764,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2viftest PRIVATE synchronization)
     endif()
+    # VIF1 reads other data as commands: programs that never end no longer stop the game for minutes (no game needed): ninja ps2viflosttest
+    add_executable(ps2viflosttest EXCLUDE_FROM_ALL tests/vif_lost.cpp)
+    target_include_directories(ps2viflosttest PRIVATE runtime/src)
+    target_link_libraries(ps2viflosttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2viflosttest PRIVATE synchronization)
+    endif()
     # VIF1 GS-to-RAM DMA completes separately from a pending upload (TimeSplitters 2, no game needed): ninja ps2vifreadbacktest
     add_executable(ps2vifreadbacktest EXCLUDE_FROM_ALL tests/vif_readback_dma.cpp)
     target_include_directories(ps2vifreadbacktest PRIVATE runtime/src)

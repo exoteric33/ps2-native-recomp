@@ -162,6 +162,7 @@ int main(int argc, char **argv) {
          {tc::branch(0x28, 2, 0, 16, 48), tc::kUnop}, tc::kNop,
          {tc::branch(0x20, 0, 0, 32, 16), tc::kUnop}, tc::kNop,
          {tc::iaddiu(3, 0, 99), tc::kUnop | tc::kEnd}, tc::kNop});
+    const ps2::vurecomp::Input poll_input = inputs.back();
     // A cycle without an end bit must stop at the reference interpreter's budget.
     add({{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop});
     // A flag site nothing reads (the next ADD sets the flags again) whose lanes come from fp:: (operands with an exponent of 255):
@@ -214,6 +215,8 @@ int main(int argc, char **argv) {
     auto truncated = inputs.front(); truncated.code.pop_back();
     if (ps2::vurecomp::generate_files({invalid_unit, invalid_entry, unaligned, truncated}, fs::path(argv[1]) / "invalid", 0).programs) return 3;
     if (ps2::vurecomp::generate_files({inputs.front()}, fs::path(argv[1]) / "live-vu0", 0x123456789ABCDEF0ull).programs != 1) return 4;
+    // A live library of the poll loop alone: its code calls vu0_yield, which the library must get from the runner's table.
+    if (ps2::vurecomp::generate_files({poll_input}, fs::path(argv[1]) / "live-poll", 0x123456789ABCDEF0ull).programs != 1) return 5;
     return 0;
 }
 '''
@@ -331,7 +334,33 @@ static int check_calls() {
                 (unsigned long long)clean, (unsigned long long)restarted, (unsigned long long)changed);
     return 0;
 }
-static int check_live_vu0(const char *path) {
+static std::vector<tc::Pair> poll_pairs() {
+    return {
+        {tc::iaddiu(2, 0, 1), tc::kUnop}, tc::kNop,
+        {tc::branch(0x28, 2, 0, 16, 48), tc::kUnop}, tc::kNop,
+        {tc::branch(0x20, 0, 0, 32, 16), tc::kUnop}, tc::kNop,
+        {tc::iaddiu(3, 0, 99), tc::kUnop | tc::kEnd}, tc::kNop,
+    };
+}
+// The poll loop from a live library: yields back to the EE, resumes on CTC2 and ends as the interpreter does.
+static int run_live_poll() {
+    const std::vector<tc::Pair> poll_prog = poll_pairs();
+    std::memset(g_vu0_code, 0, sizeof g_vu0_code);
+    for (unsigned k = 0; k < poll_prog.size(); ++k) std::memcpy(g_vu0_code + k * 8u, poll_prog[k].data(), 8);
+    vu::code_changed(0);
+    g_cpu.vu0 = {}; g_cpu.vu0.vf[0].w[3] = 0x3F800000u;
+    const std::uint64_t before = vu::g_vu0_compiled;
+    vu::run(0, 0);
+    if (!vu::vu0_polling() || g_cpu.vu0.tpc != 16u || g_cpu.vu0.vi[2] != 1u || g_cpu.vu0.vi[3] != 0u) { std::fprintf(stderr, "live poll loop did not yield\n"); return 14; }
+    g_cpu.vu0.vi[2] = 0;
+    vu::vu0_vi_written(2);
+    if (vu::vu0_polling() || g_cpu.vu0.vi[3] != 99u) { std::fprintf(stderr, "live poll loop did not resume\n"); return 15; }
+    if (vu::g_vu0_compiled == before) { std::fprintf(stderr, "live poll function did not run\n"); return 16; }
+    vu::cancel_vu0_poll();
+    std::puts("Live VU0 poll-loop library load, yield and resume check passed");
+    return 0;
+}
+static int check_live_vu0(const char *path, bool poll) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA(path);
     auto sym = [&](const char *n) { return reinterpret_cast<void *>(GetProcAddress(lib, n)); };
@@ -339,7 +368,11 @@ static int check_live_vu0(const char *path) {
     void *lib = dlopen(path, RTLD_NOW);
     auto sym = [&](const char *n) { return dlsym(lib, n); };
 #endif
+#if defined(_WIN32)
     if (!lib) { std::fprintf(stderr, "failed to load live VU0 library: %s\n", path); return 10; }
+#else
+    if (!lib) { std::fprintf(stderr, "failed to load live VU0 library: %s\n", dlerror()); return 10; }
+#endif
     using StampFn = std::uint64_t (*)();
     using InitFn = const vu::Program *(*)(const vu::LiveHost *, std::uint32_t *);
     const auto stamp = reinterpret_cast<StampFn>(sym("ps2_vu_live_stamp"));
@@ -350,12 +383,13 @@ static int check_live_vu0(const char *path) {
         &vu::interpret, &vu::kick, &vu::top,
         static_cast<std::uint32_t (*)()>(&vu::itop),
         static_cast<std::uint32_t (*)(int)>(&vu::itop),
-        &vu::entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart,
+        &vu::entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart, &vu::vu0_yield,
     };
     std::uint32_t count = 0;
     const vu::Program *table = init(&host, &count);
     if (!table || count != 1 || table[0].unit != 0 || !table[0].function) { std::fprintf(stderr, "bad live VU0 table\n"); return 12; }
     vu::register_programs(table, count);
+    if (poll) return run_live_poll();
     vif::test_itop[0] = 0x123u;
     const std::uint64_t before = vu::g_vu0_compiled;
     compare(top_cases().front(), 42);
@@ -365,7 +399,8 @@ static int check_live_vu0(const char *path) {
     return 0;
 }
 int main(int argc, char **argv) {
-    if (argc > 2 && std::string(argv[1]) == "live") return check_live_vu0(argv[2]);
+    if (argc > 2 && std::string(argv[1]) == "live") return check_live_vu0(argv[2], false);
+    if (argc > 2 && std::string(argv[1]) == "live-poll") return check_live_vu0(argv[2], true);
     register_generated_vu();
     if (argc > 1 && std::string(argv[1]) == "calls") return check_calls();
     check_tops();
@@ -412,12 +447,7 @@ int main(int argc, char **argv) {
     }
     // Compiled 4-instruction VU0 poll loop: yields back to the EE, resumes on CTC2 (vu0_vi_written), and matches the interpreter.
     {
-        const std::vector<tc::Pair> poll_prog = {
-            {tc::iaddiu(2, 0, 1), tc::kUnop}, tc::kNop,
-            {tc::branch(0x28, 2, 0, 16, 48), tc::kUnop}, tc::kNop,
-            {tc::branch(0x20, 0, 0, 32, 16), tc::kUnop}, tc::kNop,
-            {tc::iaddiu(3, 0, 99), tc::kUnop | tc::kEnd}, tc::kNop,
-        };
+        const std::vector<tc::Pair> poll_prog = poll_pairs();
         std::memset(g_vu0_code, 0, sizeof g_vu0_code);
         for (unsigned k = 0; k < poll_prog.size(); ++k) std::memcpy(g_vu0_code + k * 8u, poll_prog[k].data(), 8);
         vu::code_changed(0);
@@ -485,6 +515,11 @@ with tempfile.TemporaryDirectory(prefix='vu0-codegen-') as tmp:
     run(base + live_flags + [str(p) for p in sorted((tmp / 'live-vu0').glob('vu1_*.cpp'))] + ['-o', str(live_lib)])
     live_run = run([str(tmp / 'check'), 'live', str(live_lib)], env=environment)
     print(live_run.stdout, end='')
+    # The same for a live library whose program has a poll loop (it calls vu0_yield through the runner's table).
+    poll_lib = tmp / ('live_poll' + live_ext)
+    run(base + live_flags + [str(p) for p in sorted((tmp / 'live-poll').glob('vu1_*.cpp'))] + ['-o', str(poll_lib)])
+    poll_run = run([str(tmp / 'check'), 'live-poll', str(poll_lib)], env=environment)
+    print(poll_run.stdout, end='')
 
     # Exercise the public CLI with synthetic recordings, including equal keys in
     # both units. Every path is temporary and independent of any game layout.

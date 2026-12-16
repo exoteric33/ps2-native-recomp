@@ -75,6 +75,7 @@ struct LiveHost {
     bool (*stopped)();
     std::uint64_t (*vu0_key)(std::uint32_t entry);
     void (*vu0_restart)(std::uint32_t entry);
+    void (*vu0_yield)(std::uint32_t mask);
 };
 
 inline std::uint32_t lower_major(std::uint32_t lo) { return lo >> 25; }

@@ -140,6 +140,7 @@ bool load_library(const fs::path &path, std::size_t &count) {
         &ps2::vu::stopped,
         &ps2::vu::vu0_key,
         &ps2::vu::vu0_restart,
+        &ps2::vu::vu0_yield,
     };
     std::uint32_t n = 0;
     const Program *table = init(&host, &n);

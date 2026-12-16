@@ -1561,6 +1561,7 @@ std::uint32_t entry() {{ return g_host.entry(); }}
 bool stopped() {{ return g_host.stopped(); }}
 std::uint64_t vu0_key(std::uint32_t entry) {{ return g_host.vu0_key(entry); }}
 void vu0_restart(std::uint32_t entry) {{ g_host.vu0_restart(entry); }}
+void vu0_yield(std::uint32_t mask) {{ g_host.vu0_yield(mask); }}
 }}
 
 PS2_LIVE_EXPORT std::uint64_t ps2_vu_live_stamp() {{ return 0x{:016X}ull; }}

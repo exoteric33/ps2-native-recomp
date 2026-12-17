@@ -525,7 +525,7 @@ inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &
 struct Next {
     enum Kind { Jump, Call, Return, Indirect, IndirectCall };
     Kind kind;
-    std::uint32_t pc;    // Jump, Call: the target
+    std::uint32_t pc;    // Jump, Call: the target. Indirect: the address of the jr.
     std::uint32_t ret;   // Call, IndirectCall: where the callee returns to
     std::uint32_t var;   // Return, Indirect, IndirectCall: the target
     bool known() const { return kind == Jump || kind == Call; }
@@ -551,7 +551,7 @@ Go transfer(Cpu &c, const Next &n, std::uint32_t from, std::uint32_t depth, std:
         c.pc = n.var;
         return Go::Return;
     case Next::Indirect:
-        c.pc = n.var;
+        if (jump(c, n.var, n.pc, c.pc) == Go::Return) return Go::Return;
         return Go::Dispatch;
     case Next::IndirectCall:
         c.pc = n.var;
@@ -602,7 +602,7 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     case Jr: {
         has_condition = false;
         const std::uint32_t dst = w(c, x.rs());
-        to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst};
+        to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, p, 0, dst};
         break;
     }
     case Jalr: {
@@ -806,8 +806,11 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
             case Jr: {
                 const std::uint32_t target = w(c, i.rs());
                 if (!slot(c, ds)) return;
-                c.pc = target;
-                if (i.rs() == 31) return;
+                if (i.rs() == 31) {
+                    c.pc = target;
+                    return;
+                }
+                if (jump(c, target, i.pc, c.pc) == Go::Return) return;
                 // A jump through a register: a jump table, or a call that never comes back. Translated code where it lands, the
                 // dispatcher decides (it also starts the translation of what is missing); otherwise the interpreter goes on here.
                 if (!forced_any && !code_translated(target)) {

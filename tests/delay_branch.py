@@ -19,6 +19,10 @@ whose delay slot is the first word after it. BOOT.ELF ends the same way: its fil
 
 A second segment ends in the `bne` of a delay loop (`addiu t3, t3, -1`; bne back to it), whose slot (`addiu s3, s3, 1`) is written at run time too.
 The translator does the turns of such a loop at once when the slot is a nop; an unread slot must not count as one. Expected: 4 turns, 4.
+Two loops jump back through t4, first with a plain jr, then with the jr in a branch's delay slot. Frame 1 must end
+inside the first loop and frame 30 inside the second. Both loops have a bound so a missed scheduling point fails the test
+instead of hanging the runner.
+
 Headless and silent, no game data. Run from the repository:
 python tests/delay_branch.py
 """
@@ -39,7 +43,9 @@ BASE, BLOCK, DATA = 0x00100000, 0x00300000, 0x00100400
 LOOP = 0x00110000                                 # the second segment: the delay loop
 F_OWN, F_BLOCK = BASE + 0x200, BLOCK + 0x100     # the clear routine's place in the program and in the copy
 OUT = 0x001F0000                                  # results: program's four at +0, the copy's four at +0x10, a done marker at +0x20,
-                                                  # the slot past the file's end at +0x24, the delay loop's slot at +0x28
+                                                  # the slot past the file's end at +0x24, the delay loop's slot at +0x28, turns left at +0x2C/+0x30
+JR_TURNS = 1 << 21                                # four cycles per turn, longer than one frame at normal speed
+CHAIN_TURNS = 1 << 26                             # longer than 30 frames
 
 
 def i_type(op, rs, rt, imm): return (op << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
@@ -90,7 +96,7 @@ def boot_elf():
     copy = block()
     last = DATA + 4 * len(copy)                   # the file's last word: jal; its slot and the code after it are written at run time
     after = [addiu(S2, S2, 5),                    # last + 4: the delay slot
-             sw(S2, 0x24, T0), *li32(T1, 0x600D600D), sw(T1, 0x20, T0), beq(ZERO, ZERO, -1), NOP]
+             sw(S2, 0x24, T0), *li32(T1, 0x600D600D), sw(T1, 0x20, T0), *li32(T1, JR_TURNS), jr(T4), NOP]
     code = [lui(T0, OUT >> 16), *cases(F_OWN, 0),
             *li32(T1, DATA), *li32(T2, BLOCK), addiu(T3, ZERO, len(copy)),
             lw(T9, 0, T1), sw(T9, 0, T2), addiu(T1, T1, 4), addiu(T2, T2, 4), addiu(T3, T3, -1), bne(T3, ZERO, -6), NOP,
@@ -103,7 +109,13 @@ def boot_elf():
     for n, w in enumerate([addiu(S3, S3, 1), jr(RA), NOP]):
         code += [*li32(T1, w), sw(T1, 4 * n, T2)]
     code += [addiu(S3, ZERO, 0), jal(LOOP), NOP, sw(S3, 0x28, T0)]
-    code += [addiu(S2, ZERO, 0), *li32(T9, last), jr(T9), NOP]
+    # Each call saves its return PC in t4. In each loop only jr t4 can let the scheduler end a frame. If neither
+    # jump does, both counters reach zero and the final direct branch lets the test finish anyway.
+    code += [addiu(S2, ZERO, 0), *li32(T9, last), jalr(T9), or_(T4, RA, ZERO)]
+    code += [beq(T1, ZERO, 3), sw(T1, 0x2C, T0), jr(T4), addiu(T1, T1, -1)]
+    # The second jr is in a branch's slot. Its own slot is the addiu above, below the target of the jr.
+    code += [*li32(T1, CHAIN_TURNS), jal(F_OWN + 12), or_(T4, RA, ZERO)]
+    code += [beq(T1, ZERO, 3), sw(T1, 0x30, T0), beq(ZERO, ZERO, -8), jr(T4), beq(ZERO, ZERO, -1), NOP]
     assert BASE + 4 * len(code) <= F_OWN
     code += [NOP] * ((F_OWN - BASE) // 4 - len(code)) + clear_routine()
     assert BASE + 4 * len(code) <= DATA
@@ -126,13 +138,13 @@ def check(what, ok, detail=''):
         failures.append(what)
 
 
-def run(env):
+def run(env, frames):
     runner = ROOT / 'build' / ('native-' + NAME) / ('ps2run.exe' if os.name == 'nt' else 'ps2run')
-    e = dict(os.environ, SDL_AUDIODRIVER='dummy', PS2_PEEK='1F0000,2C')
+    e = dict(os.environ, SDL_AUDIODRIVER='dummy', PS2_PEEK='1F0000,34', PS2_EE_SPEED='100')
     for k in ('PS2_EE_LIVE', 'PS2_EE_INTERP', 'PS2_INTERP_RANGE'):
         e.pop(k, None)
     e.update(env)
-    p = subprocess.run([str(runner), str(ROOT / 'games' / NAME / 'disc' / 'BOOT.ELF'), '--disc', str(WORK / 'test.iso'), '--frames', '30'],
+    p = subprocess.run([str(runner), str(ROOT / 'games' / NAME / 'disc' / 'BOOT.ELF'), '--disc', str(WORK / 'test.iso'), '--frames', str(frames)],
                        env=e, capture_output=True, text=True, errors='replace', timeout=600)
     text = p.stdout + p.stderr
     words = []
@@ -156,7 +168,7 @@ def main():
 
     for what, env, live in (('the build and the live translation', {'PS2_EE_LIVE': str(WORK / 'ee-live')}, True),
                             ('the interpreter', {'PS2_INTERP_RANGE': 'all'}, False)):
-        text, words = run(env)
+        text, words = run(env, 30)
         detail = ' '.join('%08X' % w for w in words) + ' / ' + text[-500:]
         check('%s: no stop' % what, 'unsupported delay slot' not in text and len(words) >= 9 and words[8] == 0x600D600D, detail)
         if live:
@@ -167,6 +179,11 @@ def main():
         check('%s: the copy gives 2 1 1 1' % what, words[4:8] == EXPECTED, detail)
         check('%s: the slot past the file\'s end ran once' % what, len(words) >= 10 and words[9] == 5, detail)
         check('%s: the unread slot of a delay loop ran every turn' % what, len(words) >= 11 and words[10] == 4, detail)
+        check('%s: frame 30 falls inside the loop with jr in a delay slot' % what,
+              len(words) >= 13 and 0 < words[12] < CHAIN_TURNS and 'stopped after 30 frames' in text, detail)
+        text, words = run(env, 1)
+        check('%s: frame 1 falls inside the plain jr loop' % what,
+              len(words) >= 12 and 0 < words[11] < JR_TURNS and 'stopped after 1 frame' in text, text[-500:])
 
     print('%d failed' % len(failures) if failures else 'all passed')
     return 1 if failures else 0

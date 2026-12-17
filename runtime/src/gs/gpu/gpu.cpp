@@ -6046,6 +6046,9 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
     std::uint32_t shapes = shapes_start;
     int minx_b = b.minx, miny_b = b.miny, maxx_b = b.maxx, maxy_b = b.maxy;
     const bool stream_active = g_stream != nullptr || tiles_to_helper();
+    std::uint32_t zpage_w, zpage_h, zcells = ~0u;
+    page_size(b.zpsm, zpage_w, zpage_h);
+    const int zpage_x = std::countr_zero(zpage_w), zpage_y = std::countr_zero(zpage_h);
     for (; i <= verts - 3; ++i) {
         if (!((draw_mask >> i) & 1ull)) continue;
         int box[4];
@@ -6057,7 +6060,13 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
         dst[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
         dst += kPrimWords;
         ++shapes;
-        if (writes.depth) add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
+        if (writes.depth) {
+            // the corners' pages (at most 2048 / 32 of them each way): the next triangle of a strip mostly covers the same ones
+            const std::uint32_t cells = static_cast<std::uint32_t>(minx) >> zpage_x | (static_cast<std::uint32_t>(miny) >> zpage_y) << 8 |
+                                        (static_cast<std::uint32_t>(maxx) >> zpage_x) << 16 | (static_cast<std::uint32_t>(maxy) >> zpage_y) << 24;
+            if (cells != zcells) add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
+            zcells = cells;
+        }
         if (minx < minx_b) minx_b = minx;
         if (miny < miny_b) miny_b = miny;
         if (maxx > maxx_b) maxx_b = maxx;

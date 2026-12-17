@@ -5970,7 +5970,7 @@ void draw(const State &st, const Vertex *v, int count) {
                     return exact_clear(rec, setup, minx, miny, maxx, maxy, reads, b.zwrite && !z_untouched);
                 };
                 // Upscaled 2D-rect triangles under EDGE_CLAMP can clamp sample positions across their diagonal,
-                // extrapolating UV/STQ outside the vertex texel_rect() (matching hwdraw.cpp:4174).
+                // extrapolating UV/STQ outside the vertex texel_rect() (the hardware path does the same in hwdraw.cpp).
                 const bool edge_clamp_extrap = b.has_self_read && g_scale > 1 && g_scale_edges &&
                                                (rec[1] & kKindMask) == 0 && u2f(rec[25]) == 0.0f && u2f(rec[26]) == 0.0f &&
                                                (u2f(rec[4]) == u2f(rec[6]) || u2f(rec[6]) == u2f(rec[8]) || u2f(rec[8]) == u2f(rec[4])) &&

@@ -745,6 +745,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2cdvdseektest PRIVATE synchronization)
     endif()
+    # cdvdman's sceCdSeek (#7) ends with sceCdCallback(4) and sceCdDiskReady (#13) says not ready while a command runs (issues 276 and 277, no game needed): ninja ps2cdvdreadytest
+    add_executable(ps2cdvdreadytest EXCLUDE_FROM_ALL tests/cdvd_ready.cpp)
+    target_include_directories(ps2cdvdreadytest PRIVATE runtime/src)
+    target_link_libraries(ps2cdvdreadytest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2cdvdreadytest PRIVATE synchronization)
+    endif()
     # a two-layer disc's plain search reads layer 0, cdvdman sceCdRM (#64), the i.LINK link chip with no cable (issues 57 and 91, no game needed): ninja ps2disclayerstest
     add_executable(ps2disclayerstest EXCLUDE_FROM_ALL tests/disc_layers_ilink.cpp)
     target_include_directories(ps2disclayerstest PRIVATE runtime/src)

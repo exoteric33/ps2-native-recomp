@@ -1,0 +1,3 @@
+PCSX2 v2.8.2
+commit fd9d310ccbb6b8b62c976da8886a3c8fd3a10ff3
+https://github.com/PCSX2/pcsx2

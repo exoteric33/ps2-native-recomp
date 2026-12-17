@@ -21,6 +21,7 @@ set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this s
 option(PS2_WIN_STATIC "Link ps2run.exe fully static, for the single-file pack" OFF)
 option(PS2_REQUIRE_SDL2 "Require SDL2 for a playable native runner" OFF)
 option(PS2_GS_PCSX2 "Build PCSX2's graphics part (pcsx2-gs, GPL) and link it into ps2run; PS2_GS=pcsx2 draws with it" OFF)
+option(PS2_PRESENT_CAPTURE "Windows, tests: let ps2run save the pictures it presents (tests/present_capture.hpp)" OFF)
 
 if(PS2_REQUIRE_SDL2 AND NOT EMSCRIPTEN)
     if(WIN32)
@@ -826,8 +827,27 @@ if(NOT EMSCRIPTEN)
     add_executable(ps2depthtriptest EXCLUDE_FROM_ALL tests/depth_trip.cpp)
     target_include_directories(ps2depthtriptest PRIVATE runtime/src)
     target_link_libraries(ps2depthtriptest PRIVATE ps2runtime)
+    if(PS2_GS_PCSX2)  # PS2_GS=pcsx2 runs it through PCSX2's renderer: python tests/depth_trip.py --exe <it> --gs d3d11
+        ps2_link_pcsx2_gs(ps2depthtriptest)
+        target_compile_definitions(ps2depthtriptest PRIVATE DEPTH_TRIP_PCSX2)
+    endif()
     if(WIN32)
         target_link_libraries(ps2depthtriptest PRIVATE synchronization)
+    endif()
+    # PCSX2's renderer behind our GIF and GS registers: ninja ps2pcsx2wiretest, then ps2pcsx2wiretest d3d11 [threads]
+    if(PS2_GS_PCSX2)
+        add_executable(ps2pcsx2wiretest EXCLUDE_FROM_ALL tests/pcsx2_wire.cpp)
+        target_link_libraries(ps2pcsx2wiretest PRIVATE ps2runtime)
+        ps2_link_pcsx2_gs(ps2pcsx2wiretest)
+        # the quick menu over its picture, the live resolution: ninja ps2pcsx2menutest, then ps2pcsx2menutest d3d11|d3d12|vulkan
+        if(WIN32)
+            add_executable(ps2pcsx2menutest EXCLUDE_FROM_ALL tests/pcsx2_menu.cpp tests/present_capture.cpp tests/present_capture_vulkan.cpp)
+            target_include_directories(ps2pcsx2menutest PRIVATE runtime/src)
+            set_source_files_properties(tests/present_capture_vulkan.cpp PROPERTIES COMPILE_OPTIONS "$<TARGET_PROPERTY:ps2pcsx2gs_flags,INTERFACE_COMPILE_OPTIONS>;-msse4.1;-mfxsr"
+                INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:ps2pcsx2gs_flags,INTERFACE_INCLUDE_DIRECTORIES>" COMPILE_DEFINITIONS "$<TARGET_PROPERTY:ps2pcsx2gs_flags,INTERFACE_COMPILE_DEFINITIONS>")
+            target_link_libraries(ps2pcsx2menutest PRIVATE ps2runtime)
+            ps2_link_pcsx2_gs(ps2pcsx2menutest)
+        endif()
     endif()
     # when the VIF1 and GIF channel ends come in Airblade's start-up sequence (issue #110), and a program acknowledge that eats a pending end: ninja ps2airbladedmatest
     add_executable(ps2airbladedmatest EXCLUDE_FROM_ALL tests/airblade_dma_order.cpp)
@@ -901,6 +921,10 @@ if(PS2_GENERATED)
     if(PS2_GS_PCSX2)
         ps2_link_pcsx2_gs(ps2run)
         target_compile_definitions(ps2run PRIVATE PS2_GS_PCSX2)  # host/main.cpp offers it to the runtime; PS2_GS=pcsx2 takes it
+    endif()
+    if(WIN32 AND PS2_PRESENT_CAPTURE)
+        target_sources(ps2run PRIVATE tests/present_capture.cpp)  # for our own tests: PS2_CAPTURE_DIR=<folder> saves what the window is handed
+        target_compile_definitions(ps2run PRIVATE PS2_PRESENT_CAPTURE)
     endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
         # says it in one sentence when this PC lacks the AVX2 the rest was compiled for; itself compiled for any x86-64, whatever

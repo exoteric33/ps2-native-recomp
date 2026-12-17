@@ -134,6 +134,44 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  renderer:
+    # PCSX2's graphics part (pcsx2-gs), which players get on Windows and on Linux. A job of its own, so the tests above keep their time.
+    # There is no graphics card here: it compiles, and the parts that need none are tested. macOS leaves the renderer out.
+    name: pcsx2-renderer-linux
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PS2_AVX2: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache llvm libx11-dev libwayland-dev
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-renderer-${{ github.sha }}
+          restore-keys: ccache-renderer-
+
+      - name: Build it
+        run: |
+          ROOT="$PWD"
+          . scripts/cxx.sh
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_GS_PCSX2=ON "${cxx_flags[@]}"
+          ninja -C build/ci ps2pcsx2gstest ps2pcsx2listtest
+
+      - name: Tests without a graphics card
+        run: |
+          build/ci/ps2pcsx2listtest
+          python3 tests/pcsx2_list.py
+          python3 tests/pcsx2_gs_isa.py build/ci/ps2pcsx2gstest
+          bash tests/shared_renderer.sh
+
   web:
     # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop
     # compiling unnoticed again. No game, no tests: building ps2runtime is the check.

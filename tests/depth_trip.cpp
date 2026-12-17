@@ -17,6 +17,16 @@
 //   pair-read as pair, but the EE reads the end of the first buffer, on the shared page, before the loads: both are made right
 //   timing    the trip case 200 times; prints the time per round, compared by the script, not part of the equal lines
 //
+// `depth_trip more`, for both renderers of a program that has PCSX2's in it; one line each, as above:
+//   z24       drawn with PSMZ24, stored and loaded as PSMZ32: the top byte of each pixel is not the depth buffer's
+//   part      only a part of the rectangle has been drawn since the last download
+//   frame     a picture is drawn over the depth's memory between the store and the load
+//   state     a state is saved between the store and the load
+//   state-in  a state from before the store is loaded between the store and the load
+//   scale     the internal resolution is changed between the two (PCSX2's renderer)
+//   switch    the other renderer takes over between the store and the load, and the first one again after it
+// `depth_trip waits <rounds>`: how often a round waits for the graphics chip, on the emulation thread and on the drawing thread.
+//
 // `depth_trip vif` (issue #122, Digital Devil Saga loads its depth back through VIF1): the round trip with the load sent back four ways,
 // while VU1 programs kick thousands of small GIF packets (XGKICK) ahead of it: PATH3 as above (trip), a VIF1 chain with DIRECT in the
 // REF tag's upper words (vif), a VIF1 chain whose DIRECT starts in a CNT packet and ends in the REF (vif-split), and a GIF channel chain
@@ -32,6 +42,7 @@
 // guarded buffer (the guard handler makes it right and the read goes on), arms a trip again and then writes to address 0x10 on purpose.
 // That fault is not a trip, so the guard handler must pass it on and the crash report must be written as in the runner; the program
 // ends with the access violation (SIGSEGV on Linux).
+#include "gs/backend.hpp"
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
@@ -39,6 +50,7 @@
 #include "ps2/memory.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
+#include "ps2/video.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -49,6 +61,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef DEPTH_TRIP_PCSX2
+#include "gs/pcsx2/pcsx2_gs.hpp"
+#endif
 
 #ifdef DEPTH_TRIP_CRASH
 #include "crash.hpp"  // host/crash.hpp
@@ -251,6 +267,64 @@ std::string run_case(const std::string &name) {
     return line;
 }
 
+std::string run_more(const std::string &name) {
+    const std::uint32_t zpsm = name == "z24" ? gs::PSMZ24 : gs::PSMZ32, size = bytes_of(gs::PSMZ32, kWidth, kHeight);
+    std::memset(ram(kBuffer - 4096), 0x5A, size + 8192);
+    std::vector<std::uint8_t> before;
+    const auto save = [&] {
+        ps2::state::Writer w;
+        w.set_version(11);
+        gs::state(w);
+        return w.out;
+    };
+    if (name == "z24") {  // a top byte for every pixel, which the depth buffer does not hold
+        for (std::uint32_t i = 0; i < size; ++i) ram(kBuffer)[i] = static_cast<std::uint8_t>(i % 4 == 3 ? i / 4 * 7 + i / 1024 : 0);
+        load(kBuffer, kZbp * 32, gs::PSMZ32, 0, 0, kWidth, kHeight);
+        memory_sum(gs::PSMZ32);
+        std::memset(ram(kBuffer), 0x5A, size);
+    }
+    scene(zpsm);
+    if (name == "part") {
+        memory_sum(gs::PSMZ32);
+        store_depth(gs::PSMZ32, kBuffer);
+        ram(kBuffer)[0] = ram(kBuffer)[0];
+        quad(30, 12, 90, 40, 0x00300000, 0x00300000, 0xFF808080u, 1);
+    }
+    if (name == "state-in") before = save();
+    store_depth(gs::PSMZ32, kBuffer);
+    std::uint64_t seen = 0;
+    if (name == "state") gs_state_sum(), seen = fnv(ram(kBuffer), size);
+    if (name == "state-in") {
+        seen = fnv(ram(kBuffer), size);  // as the whole machine's state does: it writes main memory
+        ps2::state::Reader r(before.data(), before.size());
+        r.set_version(11);
+        gs::state(r);
+    }
+    const std::uint32_t scale = video_scale();
+    if (name == "scale") set_video_scale(scale + 1), gs::vblank(true), gs::vblank(false);  // taken at the vertical blank
+    std::string why;
+    const bool other = gs::backend_on();
+    if (name == "switch" && !gs::use_backend(!other, why)) return "switch: " + why;
+    over_and_back(zpsm);
+    if (name == "frame") {
+        Packet p;
+        p.ad(0x4C, kZbp | (kWidth / 64) << 16 | 0x30u << 24);  // FRAME_1 on the depth, as PSMZ32
+        p.ad(0x4E, 96 | 1ull << 32);                           // ZBUF_1 elsewhere, not written
+        send(p);
+        quad(0, 0, 64, 32, 0, 0, 0xFF123456u, 1);
+        setup(zpsm);
+    }
+    load(kBuffer, kZbp * 32, gs::PSMZ32, 0, 0, kWidth, kHeight);
+    after(zpsm);
+    if (name == "switch" && !gs::use_backend(other, why)) return "switch back: " + why;
+    const std::uint64_t gs_sum = name == "scale" ? 0 : gs_state_sum(), memory = memory_sum(gs::PSMZ32);
+    if (name == "scale") set_video_scale(scale), gs::vblank(true), gs::vblank(false);
+    char line[200];
+    std::snprintf(line, sizeof line, "%-9s seen %016llx memory %016llx buffer-after %016llx gs %016llx", name.c_str(), static_cast<unsigned long long>(seen),
+                  static_cast<unsigned long long>(memory), static_cast<unsigned long long>(fnv(ram(kBuffer), size)), static_cast<unsigned long long>(gs_sum));
+    return line;
+}
+
 // ---- `depth_trip vif` ----
 
 constexpr std::uint32_t kD1Chcr = 0x10009000u, kD1Madr = 0x10009010u, kD1Qwc = 0x10009020u, kD1Tadr = 0x10009030u;  // DMA channel 1 (VIF1)
@@ -354,11 +428,18 @@ VifResult run_vif_case(const std::string &name) {
     return r;
 }
 
+void start_gs() {
+#ifdef DEPTH_TRIP_PCSX2
+    gs::offer(gs::pcsx2::backend());
+#endif
+    gs::init();
+}
+
 std::atomic<int> g_mode_serial{0};
 
 // One thread, a drawing thread, the vector thread too: each case's line must be the one-thread "trip" line.
 int vif_main() {
-    gs::init();
+    start_gs();
     ps2::boot(0x00100000u, {});
     hw::write32(0x1000E000u, 1);  // D_CTRL.DMAE
     const char *env = std::getenv("PS2_DEPTH_TRIP");
@@ -426,14 +507,18 @@ int main(int argc, char **argv) {
         return 2;
     }
 #endif
-    gs::init();
+    start_gs();
     gs::start_thread();
     std::atomic<bool> stop{false};
+    std::uint64_t reads = 0;
     std::thread render([&] {
         while (!stop.load()) {
             if (gs::render_pending([](const gs::DisplayRegs &) {}, 8.0) == Rendered::idle) gs::queue::render().wait_for_work(4);
         }
+        if (gs::backend_on() && gs::g_backend_open) reads = gs::backend()->stats().reads;
+        gs::close_backend();
     });
+    std::uint32_t rounds_counted = 0;
     if (argc > 1 && std::string(argv[1]) == "timing") {
         const int rounds = argc > 2 ? std::atoi(argv[2]) : 200;
         setup(gs::PSMZ32);
@@ -450,6 +535,27 @@ int main(int argc, char **argv) {
         memory_sum(gs::PSMZ32);  // waits for the drawing thread
         const double all = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("timing: %d rounds, emulation thread %.3f ms a round, until drawn %.3f ms a round\n", rounds, emu / rounds, all / rounds);
+    } else if (argc > 1 && std::string(argv[1]) == "waits") {
+        rounds_counted = argc > 2 ? std::atoi(argv[2]) : 60;
+        for (std::uint32_t i = 0; i < rounds_counted; ++i) {
+            scene(gs::PSMZ32);
+            store_depth(gs::PSMZ32, kBuffer);
+            over_and_back(gs::PSMZ32);
+            load(kBuffer, kZbp * 32, gs::PSMZ32, 0, 0, kWidth, kHeight);
+            after(gs::PSMZ32);
+        }
+        const gs::TripCounts c = gs::trip_counts();
+        std::printf("waits: %u rounds, emulation thread %.2f a round", rounds_counted, static_cast<double>(rounds_counted - c.kept + c.resolved) / rounds_counted);
+        memory_sum(gs::PSMZ32);  // two downloads of its own
+    } else if (argc > 1 && std::string(argv[1]) == "more") {
+        for (const char *name : {"z24", "part", "frame", "state", "state-in", "scale", "switch"}) {
+            if ((std::string(name) == "switch" && !gs::offered_backend()) || (std::string(name) == "scale" && !gs::backend_on())) continue;
+            const gs::TripCounts a = gs::trip_counts();
+            std::printf("%s\n", run_more(name).c_str());
+            std::fflush(stdout);
+            const gs::TripCounts b = gs::trip_counts();
+            std::fprintf(stderr, "[test] %s: kept %u, put back from the copy %u\n", name, b.kept - a.kept, b.restored - a.restored);
+        }
     } else if (crash_test) {
         const std::uint32_t size = bytes_of(gs::PSMZ32, kWidth, kHeight);
         scene(gs::PSMZ32);
@@ -468,5 +574,6 @@ int main(int argc, char **argv) {
     stop = true;
     gs::queue::render().wake();
     render.join();
+    if (rounds_counted) std::printf(", drawing thread %.2f downloads a round\n", (static_cast<double>(reads) - 2) / rounds_counted);
     return 0;
 }

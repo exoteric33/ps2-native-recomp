@@ -11,6 +11,8 @@
 
 #define SDL_MAIN_HANDLED
 #include "iop/sio2.hpp"
+#include "keymap.hpp"
+#include "quickmenu.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "window.hpp"
@@ -416,6 +418,39 @@ int main() {
         // and back to the first slot
         exchange(2, {0x21, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00});
         check(poll_state(0)[1] == 0x79, "slot 1 answers the first port again: %02X", poll_state(0)[1]);
+    }
+
+    std::printf("keys.ini: renderer and scale\n");
+    {
+        const auto read = [](const std::string &text, std::size_t &bad) {
+            keymap::Config c = keymap::defaults();
+            std::vector<std::string> problems;
+            keymap::parse(text, c, problems);
+            bad = problems.size();
+            return c;
+        };
+        std::size_t bad = 0;
+        keymap::Config c = read(keymap::default_file_text(), bad);
+        check(!bad && c.renderer == -1 && c.scale == 0, "the file of the first start chooses neither");
+        std::string text = keymap::with_scale(keymap::with_renderer(keymap::default_file_text(), 1), 8);
+        c = read(text, bad);
+        check(!bad && c.renderer == 1 && c.scale == 8, "written and read again: renderer %d, scale %d", c.renderer, c.scale);
+        c = read(keymap::with_renderer(text, 0), bad);
+        check(!bad && c.renderer == 0 && c.scale == 8, "back to classic: the scale of 8 stays in the file");
+        c = read("renderer = PCSX2\r\nscale = 5\r\n", bad);
+        check(!bad && c.renderer == 1 && c.scale == 5, "any letter case, Windows line ends");
+        c = read("renderer = fast\nscale = 9\n", bad);
+        check(bad == 2 && c.renderer == -1 && c.scale == 0, "what is neither is reported and left out: %zu problems", bad);
+    }
+
+    std::printf("quick menu: the renderer's entry\n");
+    for (const bool two : {true, false}) {
+        quickmenu::Menu menu;
+        menu.open();
+        menu.set_renderer_entry(two);
+        bool seen = false;
+        for (int i = 0; i < 20; ++i, menu.move(1)) seen = seen || menu.side() == quickmenu::Command::renderer;
+        check(seen == two, two ? "reached in a program with two renderers" : "passed over in a program with one");
     }
 
     unplug(0);

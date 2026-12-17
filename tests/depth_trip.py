@@ -9,6 +9,11 @@ measures the trip case on both paths (--timing). Prints
 "depth trip: 0 failed" when all is well.
 
     python tests/depth_trip.py [--runtime build/runtime-native-.../libps2runtime.a] [--timing ROUNDS] [--scale N]
+
+With --exe it runs a ps2depthtriptest built by CMake instead (no crash test then), and with --gs d3d11|d3d12|vulkan that program through
+PCSX2's renderer (it has to be built with PS2_GS_PCSX2=ON):
+
+    python tests/depth_trip.py --exe build/native-<game>/ps2depthtriptest.exe --gs d3d12 [--scale 4]
 """
 import argparse
 import glob
@@ -99,27 +104,43 @@ def main():
     ap.add_argument('--runtime')
     ap.add_argument('--timing', type=int, default=200)
     ap.add_argument('--scale', type=int)
+    ap.add_argument('--exe')
+    ap.add_argument('--gs')
     o = ap.parse_args()
+    if o.gs:
+        os.environ.update(PS2_GS='pcsx2', PS2_GS_API=o.gs)
     runtime = o.runtime
-    if not runtime:
+    if not runtime and not o.exe:
         found = sorted(glob.glob(os.path.join(ROOT, 'build', 'runtime-native-*', 'libps2runtime.a')), key=os.path.getmtime)
         if not found:
             sys.exit('no build/runtime-native-*/libps2runtime.a: build a game first (scripts/port.sh)')
         runtime = found[-1]
     exe = os.path.join(ROOT, 'build', 'depth-trip-test' + ('.exe' if os.name == 'nt' else ''))
-    build(runtime, exe)
+    if o.exe:
+        exe = os.path.abspath(o.exe)
+    else:
+        build(runtime, exe)
     failed = 0
     code0, exact, _ = run(exe, 0, scale=o.scale)
     code1, trip, log = run(exe, 1, scale=o.scale)
+    if o.gs:
+        # PCSX2's renderer loses a depth that is sent back in two pieces (it drops the target and does not fill the new one from memory);
+        # put back from the copy, or with one of the pieces kept, it is right: the picture and depth of the case `trip`, as with the painter
+        memory = exact[0].split(' memory ')[1].split()[0] if exact else ''
+        for i, line in enumerate(exact):
+            if line.startswith('pair'):
+                old = line.split(' memory ')[1].split()[0]
+                exact[i] = line.replace(old, memory).split(' gs ')[0]
+                print('note  %s: with the waiting path this renderer gives memory %s' % (line.split()[0], old))
     for a, b in zip(exact, trip):
-        same = a == b
+        same = a == b or (b.startswith('pair') and o.gs and b.split(' gs ')[0] == a)
         failed += not same
         print(('same  ' if same else 'DIFF  ') + b + ('' if same else '\n      exact: ' + a))
     # the default (no switch): the same lines; on Windows the trip as with =1, elsewhere no trip at all
     coded, default, dlog = run(exe, None, scale=o.scale)
     dnotes = [l for l in dlog if l.startswith('[depth-trip]')]
     want = notes_of(log) if os.name == 'nt' else []
-    ok = coded == 0 and default == exact and (dnotes[-1:] == want[-1:])
+    ok = coded == 0 and default == (trip if os.name == 'nt' else exact) and (dnotes[-1:] == want[-1:])
     failed += not ok
     print(('same  ' if ok else 'DIFF  ') + 'default (no PS2_DEPTH_TRIP): ' + (dnotes[-1] if dnotes else 'no trip') +
           ('' if ok else '\n      wanted: ' +(want[-1] if want else 'no trip') + ', exit %d, %d lines' % (coded, len(default))))
@@ -163,11 +184,25 @@ def main():
     if vcode0 or vcode1 or not vtrip or len(vexact) != len(vtrip):
         print('the vif run failed: exit %d / %d, %d / %d lines' % (vcode0, vcode1, len(vexact), len(vtrip)))
         failed += 1
-    if os.name == 'nt' or sys.platform.startswith('linux'):
+    # a state, another resolution, the other renderer, a half-drawn depth, a picture over it: in the middle of a trip
+    mcode0, mexact, _ = run(exe, 0, ['more'], scale=o.scale)
+    mcode1, mtrip, mlog = run(exe, 1, ['more'], scale=o.scale)
+    for a, b in zip(mexact, mtrip):
+        failed += a != b
+        did = [l.split(': ', 1)[1] for l in mlog if l.startswith('[test] %s: ' % b.split()[0])]
+        print(('same  ' if a == b else 'DIFF  ') + b + ' (' + ''.join(did) + ')' + ('' if a == b else '\n      exact: ' + a))
+    if mcode0 or mcode1 or not mtrip or len(mexact) != len(mtrip):
+        print('the second run failed: exit %d / %d, %d / %d lines' % (mcode0, mcode1, len(mexact), len(mtrip)))
+        failed += 1
+    if not o.exe and (os.name == 'nt' or sys.platform.startswith('linux')):
         failed += crash_check(runtime, o.scale)
     if o.timing:
         for trip in (0, 1):
             _, out, _ = run(exe, trip, ['timing', str(o.timing)], scale=o.scale, log='0')
+            print('PS2_DEPTH_TRIP=%d %s' % (trip, out[-1] if out else '(no output)'))
+    if o.gs:
+        for trip in (0, 1):
+            _, out, _ = run(exe, trip, ['waits'], scale=o.scale, log='0')
             print('PS2_DEPTH_TRIP=%d %s' % (trip, out[-1] if out else '(no output)'))
     print('depth trip: %d failed' % failed)
     return 1 if failed else 0

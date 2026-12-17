@@ -225,6 +225,7 @@ void install_cdvd() {
         if (g_cd.busy) {
             c.r[2] = 0;
         } else {
+            const std::uint64_t far = seek_cycles(lsn);  // before read_next moves to lsn, or the test switch PS2_CD_SEEK_MS never applies to a seek
             g_cd.busy = true;
             g_cd.error = 0;
             g_cd.read_start = now();
@@ -233,7 +234,7 @@ void install_cdvd() {
             g_cd.read_thread = trace_thread();
             g_cd.read_next = lsn;
             disc::ready(lsn, 1);
-            schedule(now() + std::max<std::uint64_t>(usec_to_cycles(400), seek_cycles(lsn)), Job{kJobCdRead, lsn, 0, 0, kSeekJob});
+            schedule(now() + std::max<std::uint64_t>(usec_to_cycles(400), far), Job{kJobCdRead, lsn, 0, 0, kSeekJob});
             c.r[2] = 1;
         }
         if (trace_cd()) {

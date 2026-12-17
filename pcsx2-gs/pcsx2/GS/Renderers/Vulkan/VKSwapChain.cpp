@@ -7,7 +7,9 @@
 #include "VMManager.h"
 
 #include "common/Assertions.h"
+#ifdef __APPLE__ // ps2-native-recomp: only needed there
 #include "common/CocoaTools.h"
+#endif
 #include "common/Console.h"
 
 #include <algorithm>

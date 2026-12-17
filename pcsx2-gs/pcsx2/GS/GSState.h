@@ -18,6 +18,8 @@ class GSDumpBase;
 
 class GSState : public GSAlignedClass<32>
 {
+	friend struct PS2GSStateAccess; // ps2-native-recomp: save states carry a shape or a transfer that is under way
+
 public:
 	GSState();
 	virtual ~GSState();
@@ -147,7 +149,7 @@ protected:
 		GSVector4i xyhead;
 	};
 
-	GSVertexBuff m_vertex_buffers[MAX_DRAW_BUFFERS];
+	GSVertexBuff m_vertex_buffers[MAX_DRAW_BUFFERS] = {}; // ps2-native-recomp: ResetDrawBuffers frees what is there
 	GSVertexBuff* m_vertex;
 
 	struct GSIndexBuff
@@ -156,7 +158,7 @@ protected:
 		u32 tail;
 	};
 
-	GSIndexBuff m_index_buffers[MAX_DRAW_BUFFERS];
+	GSIndexBuff m_index_buffers[MAX_DRAW_BUFFERS] = {};
 
 	GSIndexBuff* m_index;
 

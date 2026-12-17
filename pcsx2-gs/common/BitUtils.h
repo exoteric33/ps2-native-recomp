@@ -8,7 +8,7 @@
 #include <bit>
 #include <cstring>
 
-#ifdef _MSC_VER
+#ifdef _WIN32 // ps2-native-recomp: was _MSC_VER; llvm-mingw uses the same C library
 
 #include <intrin.h>
 

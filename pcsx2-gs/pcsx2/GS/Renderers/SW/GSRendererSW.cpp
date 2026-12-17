@@ -10,6 +10,7 @@
 
 MULTI_ISA_UNSHARED_IMPL;
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no software renderer, only its ConvertVertexBuffer (used by SwPrimRender)
 GSRenderer* CURRENT_ISA::makeGSRendererSW(int threads)
 {
 	return new GSRendererSW(threads);
@@ -19,7 +20,9 @@ GSRenderer* CURRENT_ISA::makeGSRendererSW(int threads)
 
 [[maybe_unused]] static FILE* s_fp = LOG ? fopen("c:\\temp1\\_.txt", "w") : nullptr;
 
+#endif
 static constexpr GSVector4 s_pos_scale = GSVector4::cxpr(1.0f / 16, 1.0f / 16, 1.0f, 128.0f);
+#ifndef PCSX2_GS_LIBRARY
 
 GSRendererSW::GSRendererSW(int threads)
 	: GSRenderer(), m_fzb(NULL)
@@ -202,6 +205,8 @@ GSTexture* GSRendererSW::GetFeedbackOutput(float& scale)
 
 	return nullptr;
 }
+
+#endif // PCSX2_GS_LIBRARY
 
 MULTI_ISA_DEF(void GSVertexSWInitStatic();)
 
@@ -424,6 +429,7 @@ void GSVertexSWInitStatic()
 
 MULTI_ISA_UNSHARED_END
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no software renderer
 void GSRendererSW::Draw()
 {
 	const GSDrawingContext* context = m_context;
@@ -1691,3 +1697,4 @@ void GSRendererSW::SharedData::UpdateSource()
 		}
 	}
 }
+#endif // PCSX2_GS_LIBRARY

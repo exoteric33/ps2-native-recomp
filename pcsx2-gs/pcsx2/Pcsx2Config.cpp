@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only GSOptions is built
 #include "common/CocoaTools.h"
+#else
+#include "common/Console.h"
+#endif
 #include "common/FileSystem.h"
 #include "common/Path.h"
 #include "common/SettingsInterface.h"
@@ -9,16 +13,20 @@
 #include "common/StringUtil.h"
 #include "common/SmallString.h"
 #include "Config.h"
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only GSOptions is built
 #include "GS.h"
 #include "CDVD/CDVDcommon.h"
+#endif
 #include "Host.h"
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only GSOptions is built
 #include "Host/AudioStream.h"
 #include "SIO/Memcard/MemoryCardFile.h"
 #include "SIO/Pad/Pad.h"
 #include "USB/USB.h"
+#endif
 
 #include "fmt/format.h"
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PCSX2_GS_LIBRARY)
 #include "common/RedtapeWindows.h"
 #include <KnownFolders.h>
 #include <ShlObj.h>
@@ -28,6 +36,7 @@
 // Stuck here because of legacy code, new code shouldn't rely on it, it's difficult to read.
 #define OpEqu(field) (field == right.field)
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only GSOptions is built
 // Default EE/VU control registers have exceptions off, DaZ/FTZ, and the rounding mode set to Chop/Zero.
 static constexpr FPControlRegister DEFAULT_FPU_FP_CONTROL_REGISTER = FPControlRegister::GetDefault()
 																		 .DisableExceptions()
@@ -636,6 +645,8 @@ void Pcsx2Config::CpuOptions::LoadSave(SettingsWrapper& wrap)
 	Recompiler.LoadSave(wrap);
 }
 
+#endif // PCSX2_GS_LIBRARY
+
 const char* Pcsx2Config::GSOptions::AspectRatioNames[(size_t)AspectRatioType::MaxCount + 1] = {
 	"Stretch",
 	"Auto 4:3/3:2",
@@ -1187,6 +1198,7 @@ bool Pcsx2Config::GSOptions::ShouldDump(u64 draw, int frame) const
 		   (frameOffset >= 0) && ((SaveFrameCount < 0) || (frameOffset < SaveFrameCount)) && (frameOffset % SaveFrameBy == 0);
 }
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only GSOptions is built
 static constexpr const std::array s_spu2_sync_mode_names = {
 	"Disabled",
 	"TimeStretch",
@@ -2390,3 +2402,4 @@ std::string EmuFolders::GetOverridableResourcePath(std::string_view name)
 
 	return upath;
 }
+#endif // PCSX2_GS_LIBRARY

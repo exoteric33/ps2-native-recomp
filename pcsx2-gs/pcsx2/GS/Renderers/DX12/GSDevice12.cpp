@@ -3086,6 +3086,7 @@ bool GSDevice12::CompilePostProcessingPipelines()
 	gpb.SetRenderTarget(0, DXGI_FORMAT_R8G8B8A8_UNORM);
 	gpb.SetVertexShader(m_convert_vs.get());
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no FXAA
 	{
 		const std::optional<std::string> shader = ReadShaderSource("shaders/common/fxaa.fx");
 		if (!shader)
@@ -3108,6 +3109,7 @@ bool GSDevice12::CompilePostProcessingPipelines()
 
 		D3D12::SetObjectName(m_fxaa_pipeline.get(), "FXAA pipeline");
 	}
+#endif
 
 	{
 		const std::optional<std::string> shader = ReadShaderSource("shaders/dx11/shadeboost.fx");

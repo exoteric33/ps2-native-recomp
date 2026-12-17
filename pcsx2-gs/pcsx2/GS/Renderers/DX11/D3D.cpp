@@ -9,7 +9,9 @@
 #include "Host.h"
 
 #ifdef ARCH_X86
+#ifdef ENABLE_VULKAN // ps2-native-recomp: also builds without Vulkan
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
+#endif
 #endif
 
 #include "common/Console.h"
@@ -381,7 +383,7 @@ GSRendererType D3D::GetPreferredRenderer()
 			Console.Error("D3D12CreateDevice() for automatic renderer failed: %08X", hr);
 		return device;
 	};
-#ifdef ENABLE_VULKAN
+#if defined(ENABLE_VULKAN) && !defined(PCSX2_GS_LIBRARY) // ps2-native-recomp: never chosen by itself (GSUtil.cpp), so no Vulkan driver is loaded to ask
 	static constexpr auto check_vulkan_supported = []() {
 		if (!GSDeviceVK::EnumerateGPUs().empty())
 			return true;

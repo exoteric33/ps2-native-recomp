@@ -3,7 +3,9 @@
 
 #include "GS/GSDump.h"
 #include "GS/GSExtra.h"
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only uncompressed dumps
 #include "GS/GSLzma.h"
+#endif
 #include "GS/GSState.h"
 
 #include "common/Console.h"
@@ -11,10 +13,12 @@
 #include "common/HeapArray.h"
 #include "common/ScopedGuard.h"
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only uncompressed dumps
 #include <7zCrc.h>
 #include <XzCrc64.h>
 #include <XzEnc.h>
 #include <zstd.h>
+#endif
 
 GSDumpBase::GSDumpBase(std::string fn)
 	: m_filename(std::move(fn))
@@ -163,6 +167,7 @@ std::unique_ptr<GSDumpBase> GSDumpBase::CreateUncompressedDump(
 		fd, regs);
 }
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: only uncompressed dumps
 namespace
 {
 	class GsDumpBuffered : public GSDumpBase
@@ -425,3 +430,20 @@ std::unique_ptr<GSDumpBase> GSDumpBase::CreateZstDump(
 		screenshot_width, screenshot_height, screenshot_pixels,
 		fd, regs);
 }
+#else
+std::unique_ptr<GSDumpBase> GSDumpBase::CreateXzDump(
+	const std::string& fn, const std::string& serial, u32 crc,
+	u32 screenshot_width, u32 screenshot_height, const u32* screenshot_pixels,
+	const freezeData& fd, const GSPrivRegSet* regs)
+{
+	return CreateUncompressedDump(fn, serial, crc, screenshot_width, screenshot_height, screenshot_pixels, fd, regs);
+}
+
+std::unique_ptr<GSDumpBase> GSDumpBase::CreateZstDump(
+	const std::string& fn, const std::string& serial, u32 crc,
+	u32 screenshot_width, u32 screenshot_height, const u32* screenshot_pixels,
+	const freezeData& fd, const GSPrivRegSet* regs)
+{
+	return CreateUncompressedDump(fn, serial, crc, screenshot_width, screenshot_height, screenshot_pixels, fd, regs);
+}
+#endif

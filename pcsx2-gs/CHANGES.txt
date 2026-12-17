@@ -1,0 +1,71 @@
+The graphics part of PCSX2 in ps2-native-recomp
+===============================================
+
+Where it comes from: VERSION.txt. License: GPL-3.0-or-later (COPYING.GPLv3); the libraries in 3rdparty/ and shaderc/ have their own,
+each with its license file or header: fmt (MIT), fast_float (MIT / Apache-2.0 / Boost), D3D12 Memory Allocator (MIT), WIL (MIT),
+Vulkan headers (Apache-2.0 / MIT), Vulkan Memory Allocator (MIT, in its header), xxHash (BSD-2, in its header),
+IconsFontAwesome.h (zlib), shaderc headers (Apache-2.0).
+
+Files are copied by import.py and unchanged, except the ones below (changed 2026-12-14 to 2026-12-16 by the ps2-native-recomp project). Every change is
+marked with "ps2-native-recomp" in the file; PCSX2_GS_LIBRARY is defined when we build it, so without it the files behave as in PCSX2.
+
+Left out, with PCSX2_GS_LIBRARY
+  pcsx2/Config.h                    EmuConfig holds only what the graphics part reads, not the settings of the whole emulator
+  pcsx2/Pcsx2Config.cpp             only GSOptions is compiled
+  pcsx2/GS/GS.cpp                   no software renderer to choose, no hotkeys
+  pcsx2/GS/GSUtil.cpp               "automatic" on Windows takes Direct3D 11 where PCSX2 takes OpenGL (the OpenGL renderer is not here) or
+                                    Vulkan (it needs shaderc_shared.dll, and Direct3D 11 was the fastest at 4x on the Intel chip we have)
+  pcsx2/GS/Renderers/DX11/D3D.cpp   no Vulkan driver is loaded to choose the renderer
+  pcsx2/GS/GSDump.cpp               dumps are written uncompressed (no lzma, no zstd)
+  pcsx2/GS/Renderers/Common/GSDevice.cpp
+                                    shader files come out of the program (cmake/pcsx2-gs-shaders.cmake), not from a folder
+  pcsx2/GS/Renderers/HW/GSTextureReplacementLoaders.cpp
+                                    no PNG textures and no PNG saving (no libpng); DDS textures work
+  pcsx2/GS/Renderers/SW/GSDrawScanline.h, GSDrawScanline.cpp
+                                    no code generator; PCSX2's own C++ version of the scanlines draws the few small things the hardware
+                                    renderer gives to the processor (SwPrimRender)
+  pcsx2/GS/Renderers/SW/GSRendererSW.cpp
+                                    only ConvertVertexBuffer is compiled
+  bin/resources/shaders/common/fxaa.fx (taken out), pcsx2/GS/Renderers/Common/GSDevice.cpp, DX12/GSDevice12.cpp, Vulkan/GSDeviceVK.cpp
+                                    no FXAA: the shader is adapted from an NVIDIA sample whose terms are unclear. It is not compiled
+                                    and the option (EmuConfig.GS.FXAA) does nothing
+  common/HostSys.cpp                no question about the processor's core clusters (no cpuinfo library)
+
+For llvm-mingw (PCSX2 supports only Microsoft's compiler and clang-cl on Windows)
+  common/AlignedMalloc.h, common/BitUtils.h, common/HeapArray.h
+                                    ask for Windows (_WIN32), not for the compiler (_MSC_VER): the C library is the same
+  common/Pcsx2Defs.h                __forceinline implies "inline" as in MSVC: the Windows headers use the word too, and without it every
+                                    file brought its own copy of their functions
+
+For Windows 10 before version 1803
+  common/Windows/WinHostSys.cpp, pcsx2/GS/GS.cpp
+                                    VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2 are looked up at run time (placeholder_memory.h of
+                                    runtime/src/gs/pcsx2/include): imported, they kept the program from starting there
+
+For save states and for changing the renderer while a game runs
+  pcsx2/GS/GSState.h, GSClut.h      one friend declaration each (PS2GSStateAccess, runtime/src/gs/pcsx2/wire.cpp): the loaded colour
+                                    table, the vertices of a shape and the place of an image transfer, which PCSX2's own states leave out
+
+For a depth buffer the game reads and sends back unchanged
+  pcsx2/GS/Renderers/HW/GSTextureCache.h
+                                    one friend declaration (PS2GSStateAccess): finds the depth target to copy it on the card
+
+Mistakes in the original that only show in a build like ours
+  pcsx2/GS/Renderers/DX11/D3D.cpp   includes the Vulkan header only when Vulkan is built
+  pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+                                    includes CocoaTools.h only on a Mac
+
+Memory the original loses each time the renderer is opened and closed (changing the renderer while a game runs does that)
+  pcsx2/GS/GS.cpp                   GSFreeWrappedMemory (Windows) closes the mapping's handle and gives the address space back: 4 MB
+  pcsx2/GS/GSState.cpp, GSState.h   ResetDrawBuffers frees the buffers it is about to make anew: 2.3 MB
+
+Made from a file of PCSX2
+  gs_hw_fixes.inc                   the gsHWFixes of bin/resources/GameIndex.yaml (PCSX2's fixes for single games, GPL-3.0-or-later), one line
+                                    for each different set of fixes with the serials it is for. Written by import_list.py; the rest of the list
+                                    (names, regions, settings for the processors, patches) is not here. What sets the fixes is
+                                    runtime/src/gs/pcsx2/game_list.cpp, after pcsx2/GameDatabase.cpp of the same release
+
+Not from PCSX2
+  import.py, import_list.py, VERSION.txt, this file; shaderc/ (four headers of https://github.com/google/shaderc v2026.2, the version PCSX2 uses)
+
+The rest of PCSX2 that these files call is answered in runtime/src/gs/pcsx2/ (shim.cpp and the headers in include/).

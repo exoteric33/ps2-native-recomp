@@ -1441,7 +1441,18 @@ struct Pcsx2Config
 	static void ClearInvalidPerGameConfiguration(SettingsInterface* si);
 };
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the graphics part reads only these settings from here.
+struct GSLibraryConfig
+{
+	Pcsx2Config::GSOptions GS;
+	AspectRatioType CurrentAspectRatio = AspectRatioType::RAuto4_3_3_2;
+	float CurrentCustomAspectRatio = 0.0f;
+	bool EnableThreadPinning = false;
+};
+extern GSLibraryConfig EmuConfig;
+#else
 extern Pcsx2Config EmuConfig;
+#endif
 
 namespace EmuFolders
 {

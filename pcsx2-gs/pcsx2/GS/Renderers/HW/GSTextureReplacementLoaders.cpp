@@ -11,7 +11,9 @@
 #include "GS/Renderers/HW/GSTextureReplacements.h"
 
 #include <csetjmp>
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
 #include <png.h>
+#endif
 
 struct LoaderDefinition
 {
@@ -19,11 +21,15 @@ struct LoaderDefinition
 	GSTextureReplacements::ReplacementTextureLoader loader;
 };
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
 static bool PNGLoader(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image);
+#endif
 static bool DDSLoader(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image);
 
 static constexpr LoaderDefinition s_loaders[] = {
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
 	{"png", PNGLoader},
+#endif
 	{"dds", DDSLoader},
 };
 
@@ -146,6 +152,7 @@ static void ConvertTexture_R8G8B8(u32 width, u32 height, std::vector<u8>& data, 
 // PNG Handlers
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
 bool PNGLoader(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image)
 {
 	png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -262,6 +269,12 @@ bool GSTextureReplacements::SavePNGImage(const std::string& filename, u32 width,
 	png_write_end(png_ptr, nullptr);
 	return true;
 }
+#else
+bool GSTextureReplacements::SavePNGImage(const std::string& filename, u32 width, u32 height, const u8* buffer, u32 pitch)
+{
+	return false;
+}
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // DDS Handler

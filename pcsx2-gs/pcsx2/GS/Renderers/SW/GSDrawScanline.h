@@ -5,6 +5,10 @@
 
 #include "GS/GSState.h"
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator, the C++ version of the scanlines draws.
+#include "GS/Renderers/SW/GSVertexSW.h"
+#include "GS/Renderers/Common/GSFunctionMap.h"
+#else
 #ifdef ARCH_X86
 #include "GS/Renderers/SW/GSSetupPrimCodeGenerator.all.h"
 #include "GS/Renderers/SW/GSDrawScanlineCodeGenerator.all.h"
@@ -12,6 +16,7 @@
 #ifdef ARCH_ARM64
 #include "GS/Renderers/SW/GSSetupPrimCodeGenerator.arm64.h"
 #include "GS/Renderers/SW/GSDrawScanlineCodeGenerator.arm64.h"
+#endif
 #endif
 
 struct GSScanlineLocalData;
@@ -22,8 +27,10 @@ class GSRasterizerData;
 
 class GSDrawScanline : public GSVirtualAlignedClass<32>
 {
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator
 	friend GSSetupPrimCodeGenerator;
 	friend GSDrawScanlineCodeGenerator;
+#endif
 
 public:
 	GSDrawScanline();
@@ -52,8 +59,10 @@ public:
 	void PrintStats();
 
 private:
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator
 	GSCodeGeneratorFunctionMap<GSSetupPrimCodeGenerator, u64, SetupPrimPtr> m_sp_map;
 	GSCodeGeneratorFunctionMap<GSDrawScanlineCodeGenerator, u64, DrawScanlinePtr> m_ds_map;
+#endif
 
 	static void CSetupPrim(const GSVertexSW* vertex, const u16* index, const GSVertexSW& dscan, GSScanlineLocalData& local);
 	static void CDrawScanline(int pixels, int left, int top, const GSVertexSW& scan, GSScanlineLocalData& local);

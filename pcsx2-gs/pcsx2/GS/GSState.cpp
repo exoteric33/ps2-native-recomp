@@ -377,6 +377,13 @@ void GSState::ResetDrawBuffers()
 
 	for (int i = 0; i < MAX_DRAW_BUFFERS; i++)
 	{
+		// ps2-native-recomp: the original lost these 2.3 MB at each reset
+		if (m_index_buffers[i].buff)
+			_aligned_free(m_index_buffers[i].buff);
+		if (m_vertex_buffers[i].buff)
+			_aligned_free(m_vertex_buffers[i].buff);
+		if (m_vertex_buffers[i].buff_copy)
+			_aligned_free(m_vertex_buffers[i].buff_copy);
 		memset(&m_index_buffers[i], 0, sizeof(GSIndexBuff));
 		memset(&m_vertex_buffers[i], 0, sizeof(GSVertexBuff));
 		memset(&m_env_buffers[i], 0, sizeof(GSDrawBufferEnv));

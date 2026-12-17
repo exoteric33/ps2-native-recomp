@@ -11,7 +11,9 @@
 #include <fstream>
 
 // Comment to disable all dynamic code generation.
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator
 #define ENABLE_JIT_RASTERIZER
+#endif
 
 #if MULTI_ISA_COMPILE_ONCE
 // Lack of a better home
@@ -26,6 +28,13 @@ static __forceinline const GSScanlineGlobalData& GlobalFromLocal(const GSScanlin
 	return *local.gd;
 }
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator
+GSDrawScanline::GSDrawScanline() = default;
+GSDrawScanline::~GSDrawScanline() = default;
+void GSDrawScanline::ResetCodeCache() {}
+void GSDrawScanline::UpdateDrawStats(u64 frame, u64 ticks, int actual, int total, int prims) {}
+void GSDrawScanline::PrintStats() {}
+#else
 GSDrawScanline::GSDrawScanline()
 	: m_sp_map("GSSetupPrim")
 	, m_ds_map("GSDrawScanline")
@@ -38,6 +47,7 @@ GSDrawScanline::~GSDrawScanline()
 	if (const size_t used = GSCodeReserve::GetMemoryUsed(); used > 0)
 		DevCon.WriteLn("SW JIT generated %zu bytes of code", used);
 }
+#endif
 
 bool GSDrawScanline::ShouldUseCDrawScanline(u64 key)
 {
@@ -113,6 +123,7 @@ void GSDrawScanline::BeginDraw(const GSRasterizerData& data, GSScanlineLocalData
 	}
 }
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator
 void GSDrawScanline::ResetCodeCache()
 {
 	Console.Warning("GS Software JIT cache overflow, resetting.");
@@ -120,6 +131,7 @@ void GSDrawScanline::ResetCodeCache()
 	m_ds_map.Clear();
 	GSCodeReserve::ResetMemory();
 }
+#endif
 
 bool GSDrawScanline::SetupDraw(GSRasterizerData& data)
 {
@@ -174,6 +186,7 @@ bool GSDrawScanline::SetupDraw(GSRasterizerData& data)
 #endif
 }
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no code generator
 void GSDrawScanline::UpdateDrawStats(u64 frame, u64 ticks, int actual, int total, int prims)
 {
 	m_ds_map.UpdateStats(frame, ticks, actual, total, prims);
@@ -183,6 +196,7 @@ void GSDrawScanline::PrintStats()
 {
 	m_ds_map.PrintStats();
 }
+#endif
 
 #if _M_SSE >= 0x501
 typedef GSVector8i VectorI;

@@ -14,9 +14,11 @@
 #include "GS/GSUtil.h"
 #include "GS/MultiISA.h"
 #include "Host.h"
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: not needed
 #include "Input/InputManager.h"
 #include "MTGS.h"
 #include "pcsx2/GS.h"
+#endif
 #include "GS/Renderers/Null/GSRendererNull.h"
 #include "GS/Renderers/HW/GSRendererHW.h"
 #include "GS/Renderers/HW/GSTextureReplacements.h"
@@ -218,7 +220,11 @@ static bool OpenGSRenderer(GSRendererType renderer, u8* basemem)
 	}
 	else
 	{
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no software renderer
 		g_gs_renderer = std::unique_ptr<GSRenderer>(MULTI_ISA_SELECT(makeGSRendererSW)(GSConfig.SWExtraThreads));
+#else
+		return false;
+#endif
 	}
 
 	g_gs_renderer->SetRegsMem(basemem);
@@ -923,6 +929,8 @@ bool GSSaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspe
 
 #ifdef _WIN32
 
+#include "placeholder_memory.h" // ps2-native-recomp: VirtualAlloc2 and the like are looked up at run time
+
 static HANDLE s_fh = NULL;
 
 void* GSAllocateWrappedMemory(size_t size, size_t repeat)
@@ -978,13 +986,14 @@ void GSFreeWrappedMemory(void* ptr, size_t size, size_t repeat)
 {
 	pxAssertRel(s_fh, "Has a file mapping");
 
+	// ps2-native-recomp: the original kept the mapping's handle, the address space and so the 4 MB each time the renderer was closed
 	for (size_t i = 0; i < repeat; i++)
 	{
 		u8* addr = (u8*)ptr + i * size;
-		UnmapViewOfFile2(GetCurrentProcess(), addr, MEM_PRESERVE_PLACEHOLDER);
+		UnmapViewOfFile2(GetCurrentProcess(), addr, 0);
 	}
 
-	VirtualFreeEx(GetCurrentProcess(), ptr, 0, MEM_RELEASE);
+	CloseHandle(s_fh);
 	s_fh = NULL;
 }
 
@@ -1118,6 +1127,7 @@ std::pair<u8, u8> GSGetRGBA8AlphaMinMax(const void* data, u32 width, u32 height,
 		static_cast<u8>(maxc.maxv_u32() >> 24));
 }
 
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no hotkeys
 static void HotkeyAdjustUpscaleMultiplier(const float delta)
 {
 	if (!g_gs_renderer)
@@ -1403,3 +1413,4 @@ BEGIN_HOTKEY_LIST(g_gs_hotkeys){"Screenshot", TRANSLATE_NOOP("Hotkeys", "Graphic
 			}
 		}},
 	END_HOTKEY_LIST()
+#endif

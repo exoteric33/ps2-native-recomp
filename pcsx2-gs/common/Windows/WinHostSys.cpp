@@ -9,6 +9,7 @@
 #include "common/Error.h"
 #include "common/RedtapeWindows.h"
 #include "common/StringUtil.h"
+#include "placeholder_memory.h" // ps2-native-recomp: VirtualAlloc2 and the like are looked up at run time
 
 #include "fmt/format.h"
 

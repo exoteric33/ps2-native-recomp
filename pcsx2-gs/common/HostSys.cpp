@@ -140,7 +140,7 @@ void AbortWithMessage(const char* msg)
 	abort();
 }
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(PCSX2_GS_LIBRARY) // ps2-native-recomp: no cpuinfo library
 // MacOS version is in DarwinMisc
 static CPUInfo CalcCPUInfo()
 {

@@ -102,7 +102,7 @@ private:
 	{
 		if constexpr (ALIGNMENT > 0)
 		{
-#ifdef _MSC_VER
+#ifdef _WIN32 // ps2-native-recomp: was _MSC_VER; llvm-mingw uses the same C library
 			m_data = static_cast<T*>(_aligned_malloc(SIZE * sizeof(T), ALIGNMENT));
 			if (!m_data)
 				pxFailRel("Memory allocation failed.");
@@ -122,7 +122,7 @@ private:
 	{
 		if constexpr (ALIGNMENT > 0)
 		{
-#ifdef _MSC_VER
+#ifdef _WIN32 // ps2-native-recomp: was _MSC_VER; llvm-mingw uses the same C library
 			_aligned_free(m_data);
 #else
 			std::free(m_data);
@@ -345,7 +345,7 @@ private:
 	{
 		if constexpr (alignment > 0)
 		{
-#ifdef _MSC_VER
+#ifdef _WIN32 // ps2-native-recomp: was _MSC_VER; llvm-mingw uses the same C library
 			m_data = static_cast<T*>(_aligned_realloc(prev_ptr, size * sizeof(T), alignment));
 			if (!m_data)
 				pxFailRel("Memory allocation failed.");
@@ -373,7 +373,7 @@ private:
 	{
 		if constexpr (alignment > 0)
 		{
-#ifdef _MSC_VER
+#ifdef _WIN32 // ps2-native-recomp: was _MSC_VER; llvm-mingw uses the same C library
 			_aligned_free(m_data);
 #else
 			std::free(m_data);

@@ -89,8 +89,14 @@ static constexpr unsigned int __pagealignsize = 0x1000;
 // __forceinline_odr is for member functions that are defined in headers. MSVC can't specify
 // inline and __forceinline at the same time, but it required to not get ODR errors in GCC.
 
+#ifdef __MINGW32__ // ps2-native-recomp: "inline" as in MSVC, because the Windows headers use this word too
+#undef __forceinline
+#define __forceinline inline __attribute__((always_inline, unused))
+#define __forceinline_odr __forceinline
+#else
 #define __forceinline __attribute__((always_inline, unused))
 #define __forceinline_odr __forceinline inline
+#endif
 #define __noinline __attribute__((noinline))
 #define __noreturn __attribute__((noreturn))
 

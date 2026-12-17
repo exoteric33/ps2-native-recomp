@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "GS/GS.h"
+#include "common/DynamicLibrary.h"
 #include "GS/GSExtra.h"
 #include "GS/GSUtil.h"
 #include "MultiISA.h"
@@ -288,6 +289,10 @@ GSRendererType GSUtil::GetPreferredRenderer()
 #elif defined(_WIN32)
 		// Use D3D device info to select renderer.
 		preferred_renderer = D3D::GetPreferredRenderer();
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: no OpenGL renderer, and Vulkan (PCSX2's choice for newer Intel chips) only when it is asked for
+		if (preferred_renderer == GSRendererType::OGL || preferred_renderer == GSRendererType::VK)
+			preferred_renderer = GSRendererType::DX11;
+#endif
 #else
 		// Linux: Prefer Vulkan if the driver isn't buggy.
 #if defined(ENABLE_VULKAN)

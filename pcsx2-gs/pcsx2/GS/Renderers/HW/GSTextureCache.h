@@ -19,6 +19,7 @@ class GSHwHack;
 
 class GSTextureCache
 {
+	friend struct PS2GSStateAccess; // ps2-native-recomp: the depth round trip finds the depth target
 public:
 	friend GSHwHack;
 

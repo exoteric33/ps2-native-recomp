@@ -13,6 +13,7 @@ class GSTexture;
 
 class alignas(32) GSClut final : public GSAlignedClass<32>
 {
+	friend struct PS2GSStateAccess; // ps2-native-recomp: save states carry the loaded colour table
 	static constexpr u32 CLUT_ALLOC_SIZE = 4096 * 2;
 
 	static const GSVector4i m_bm;

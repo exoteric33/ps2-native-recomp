@@ -366,10 +366,22 @@ GSVector4i GSDevice::ProcessCopyArea(const GSVector4i& rtsize, const GSVector4i&
 	return snapped_drawarea;
 }
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the shaders are inside the program (cmake/pcsx2-gs-shaders.cmake).
+namespace Host
+{
+	std::optional<std::string> ReadEmbeddedShader(const char* filename);
+}
+
+std::optional<std::string> GSDevice::ReadShaderSource(const char* filename)
+{
+	return Host::ReadEmbeddedShader(filename);
+}
+#else
 std::optional<std::string> GSDevice::ReadShaderSource(const char* filename)
 {
 	return FileSystem::ReadFileToString(Path::Combine(EmuFolders::Resources, filename).c_str());
 }
+#endif
 
 int GSDevice::GetMipmapLevelsForSize(int width, int height)
 {
@@ -1017,6 +1029,9 @@ void GSDevice::Interlace(const GSVector2i& ds, int field, int mode, float yoffse
 
 void GSDevice::FXAA()
 {
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the shader is not here (unclear terms), the option does nothing
+	return;
+#endif
 	// Combining FXAA+ShadeBoost can't share the same target.
 	GSTexture*& dTex = (m_current == m_target_tmp) ? m_merge : m_target_tmp;
 	if (ResizeRenderTarget(&dTex, m_current->GetWidth(), m_current->GetHeight(), false, false))

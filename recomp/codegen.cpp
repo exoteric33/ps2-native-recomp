@@ -291,7 +291,7 @@ private:
     }
 
     void write_unit(std::uint32_t u) {
-        unit_ = u;
+        used_hard_ok_ = false;
         base_ = layout_.base_of(u);
         labels_.clear();
         unit_slots_.clear();
@@ -404,6 +404,10 @@ private:
         }
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
+        // A store that changes the epoch needs the same module and view checks as every other store in this unit.
+        if (used_hard_ok_)
+            head << "    const auto hard_ok = [](std::uint32_t at) __attribute__((noinline, cold)) { return "
+                 << hard_checks() << " || view_in_place(at, &" << unit_name(u) << "); };\n";
         if (used_soft_vals_) {
             head << "    static constexpr std::uint32_t soft_vals[] = {";
             for (std::size_t k = 0; k < unit_soft_vals_.size(); ++k)
@@ -657,6 +661,10 @@ private:
         return true;
     }
 
+    std::string hard_checks() const {
+        return std::format("checks_ok({}, {}checks, {}u)", hex(fixed_base_), prefix_, check_count_);
+    }
+
     // Cold revalidation body for an epoch-changed MMIO store or EI/MTC0 Status. Revalidates the module's hard
     // checks (falling back to view_in_place() when running inside a reused partial view) plus any unguarded soft
     // spans reachable from `target` via the shared per-unit soft_vals[] table.
@@ -667,10 +675,14 @@ private:
         std::vector<Span> spans;
         const bool bounded = !target || unguarded_soft_spans(*target, spans);
         std::string cond;
-        if (check_count_ > 0)
-            cond = own_flow ? std::format("(!checks_ok({}, {}checks, {}u) && !view_in_place({}, &{}))",
-                                          hex(fixed_base_), prefix_, check_count_, pc(at_pc), unit_name(unit_))
-                            : std::format("!checks_ok({}, {}checks, {}u)", hex(fixed_base_), prefix_, check_count_);
+        if (check_count_ > 0) {
+            if (own_flow) {
+                used_hard_ok_ = true;
+                cond = "!hard_ok(" + pc(at_pc) + ")";
+            } else {
+                cond = "!" + hard_checks();
+            }
+        }
         std::string soft;
         if (!bounded) {
             used_soft_all_ = true;
@@ -1669,7 +1681,6 @@ private:
     std::uint32_t block_start_{};
     std::vector<std::map<std::uint32_t, std::uint16_t>> ids_;
     std::vector<bool> has_code_;
-    std::uint32_t unit_{};
     std::uint32_t base_{};
     std::set<std::uint32_t> labels_;
     std::map<std::uint32_t, std::uint32_t> inline_slots_;
@@ -1677,7 +1688,7 @@ private:
     std::vector<std::uint32_t> unit_soft_vals_, soft_val_idx_, straight_end_;
     std::map<std::uint32_t, std::uint32_t> extra_soft_idx_;
     std::map<std::uint32_t, std::optional<std::vector<Span>>> tail_spans_;
-    bool used_soft_vals_{}, used_soft_all_{};
+    bool used_soft_vals_{}, used_soft_all_{}, used_hard_ok_{};
     bool flags_dead_{};  // the instruction simple() is writing sets vector-unit flags that nothing can see (vu0_flags_unseen)
     const bool vu0_old_ = [] { const char *e = std::getenv("PS2_VU0_HELPERS"); return e && std::string_view(e) == "old"; }();
     const bool known_off_ = [] { const char *e = std::getenv("PS2_VU0_KNOWN"); return e && std::string_view(e) == "0"; }();

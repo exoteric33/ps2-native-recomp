@@ -714,13 +714,15 @@ def test_boundary_edge_cases_and_linear_scaling(recomp, tmp):
                         "--entry", f"{BASE + 0x140:08x}",
                         "--stamp", "1", "--out", str(out_cnt)])
     u_cnt = next(out_cnt.glob("*unit_0000.cpp")).read_text()
+    assert u_cnt.count("const auto hard_ok =") == 1 and u_cnt.count("view_in_place(") == 1
+    assert "return checks_ok(" in u_cnt and " || view_in_place(at, &" in u_cnt
     for off in (0x000, 0x040, 0x0C0):
         fn_start = u_cnt.index(f"L_{BASE + off:08X}:")
         fn_end = u_cnt.index("c.r[31].w[0]", fn_start)
         seg = u_cnt[fn_start:fn_end]
         assert f"L_{BASE + off + 8:08X}:" not in seg, f"EI/MTC0 at +0x{off:x} must not insert artificial label at pc+4"
         assert "c.budget -= 1;" not in seg, f"EI/MTC0 at +0x{off:x} must not flush budget before second mfc0 $9"
-        assert "checks_ok(" in seg and "view_in_place(" in seg, \
+        assert f"!hard_ok(0x{BASE + off + 4:08X}u)" in seg, \
             f"EI/MTC0 at +0x{off:x} must revalidate via checks_ok() and view_in_place()"
     b16_start = u_cnt.index(f"L_{BASE + 0x140:08X}:")
     b16_end = u_cnt.index("c.r[31].w[0]", b16_start)
@@ -953,9 +955,9 @@ def test_guard_labels_and_slot_views(recomp, tmp):
     body = unit.split("default: bad_entry", 1)[1]
     seg_a = body[body.index(f"L_{BASE:08X}:"):body.index(f"L_{BASE + 0x100:08X}:")]
     seg_p = body[body.index(f"L_{BASE + 0x100:08X}:"):body.index(f"L_{BASE + 0x200:08X}:")]
-    assert "set_interrupts(" in seg_a and "checks_ok(" in seg_a and "view_in_place(" not in seg_a, \
+    assert "set_interrupts(" in seg_a and "checks_ok(" in seg_a and "hard_ok(" not in seg_a and "view_in_place(" not in seg_a, \
         "the complex slot's EI must revalidate with the module's own checks only"
-    assert "view_in_place(" in seg_p, "P's own EI may still accept a reused view that runs P"
+    assert f"!hard_ok(0x{BASE + 0x100:08X}u)" in seg_p, "P's own EI may still accept a reused view that runs P"
 
 
 def test_full_soft_checks(recomp, tmp):

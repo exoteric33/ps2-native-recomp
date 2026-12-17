@@ -51,8 +51,7 @@ Still early: the project went public on 28 October 2026. God of War II has been 
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. 54 of the 55 programs of a free PS2 test suite print exactly what a
-real console prints. **It is not faster than PCSX2 yet:** on the same laptop PCSX2 is faster in every scene I measured (see
-[*Not faster than PCSX2 yet*](#not-faster-than-pcsx2-yet)).
+real console prints. Since v0.1.0 there is a new, much faster way to draw the picture: see [*Two ways to draw*](#two-ways-to-draw).
 
 ## Why recompile instead of emulate
 
@@ -66,17 +65,15 @@ the PS2's main processor into C++ and compiles it into a normal program. That gi
 - **A game whose code can be changed:** fixes and improvements can go right into the game itself, not only around it.
   That is what opens the door to the ideas below.
 
-### Not faster than PCSX2 yet
+### Two ways to draw
 
-I measured both on the same laptop (Intel Core 5 120U with its built-in Intel graphics, Windows 11, November 2026), in
-the same scenes, at the PS2's own resolution. **PCSX2 was faster in every scene.** But the goal still is to beat PCSX2
-performance-wise.
-
-PCSX2 also runs far more games today and has many years of work behind it. If your game doesn't run here yet, or runs too
-slowly, PCSX2 is the better choice for now.
+Since v0.1.0 you can choose between my own renderer and PCSX2's graphics code, which is now built in. The game's main code is
+still recompiled. On my Intel laptop the new one is about as fast as PCSX2 in God of War I and II and about 17% faster in Silent
+Hill 2 (PS2 resolution, speed limit off). It's new and off by default, so please tell me what looks wrong. PCSX2 still runs far
+more games.
 
 Under the hood, the rest of the console (graphics chip, vector units, sound, disc, controller, memory card) is rebuilt
-in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [How that works](#the-graphics-chip).
+in a runtime. My own renderer draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [How that works](#the-graphics-chip).
 
 ## Ideas for later
 
@@ -84,7 +81,7 @@ Not promises, just where this can go:
 
 - **More in the quick menu (F1):** resolution, picture look and 16:9.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
-- **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
+- **Faster than PCSX2** in every game, so more games reach full speed on built-in laptop graphics.
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
 - **More games:** every report shows me what to fix next.
 
@@ -376,6 +373,8 @@ If not, the interpreter runs it, and an unknown VU1 program is compiled in the b
 
 ### The graphics chip
 
+This part is about my own renderer; the other one is PCSX2's (see [*Two ways to draw*](#two-ways-to-draw)).
+
 This is where most of the time goes. The GS keeps pictures and textures in the same 4 MiB of memory, in a scrambled layout of
 its own (pixels are not stored row by row), and games rely on that: they draw into memory and then read the same memory as a
 texture. So here that memory is one big buffer on your graphics card, in the console's own layout, and all drawing is done by
@@ -396,7 +395,7 @@ no graphics API can be opened.
 
 The gain is exactness: the program controls every bit of memory and every step of the arithmetic. The cost is that every pixel
 goes through a general-purpose program, with the scrambled address worked out before each read and write. That is the main
-reason it is [slower than PCSX2](#not-faster-than-pcsx2-yet) today.
+reason it is slower than PCSX2's renderer.
 
 **An experimental second way to draw, for contributors.** There is also a path that hands the plain shapes to the graphics card's
 own triangle hardware, the way PC games draw, while the compute programs keep everything it cannot do. It is off by default
@@ -444,13 +443,13 @@ console prints. GitHub builds every change on Linux and macOS; Windows I build a
 ### What it stands on
 
 Drawing goes through [wgpu-native](https://github.com/gfx-rs/wgpu-native) (WebGPU), which uses Direct3D 12 or Vulkan, and Metal
-on a Mac. SDL2 gives the window, the input and the sound device. On Windows it is built with llvm-mingw (clang) instead of Visual
+on a Mac. The second renderer is the graphics part of [PCSX2](https://github.com/PCSX2/pcsx2). SDL2 gives the window, the input and the sound device. On Windows it is built with llvm-mingw (clang) instead of Visual
 Studio, because the code uses clang's vector features and llvm-mingw is a plain zip that the app can download by itself. The app
 runs the same build steps as the command line.
 
 ### What it does not do
 
-- **Speed.** It is slower than PCSX2 in every scene I measured, mostly because of the graphics chip's programs.
+- **Speed.** With my own renderer it is slower than PCSX2 in every scene I measured, mostly because of the graphics chip's programs.
 - **Exact timing.** One cycle per instruction, with no caches and no memory delays. Transfers, vector programs and drawing take no
   game time at all. A game that races two processors against each other or measures such things can go wrong.
 - **Exact pictures.** The drawing follows the chip's rules as far as they are known and tested, but wrong pictures happen.
@@ -464,7 +463,11 @@ runs the same build steps as the command line.
 The recompiler and the runtime started as [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nuri,
 which also runs on macOS and in the browser; its README explains how the recompiler and the runtime work.
 
-MIT, see [LICENSE](LICENSE): the original copyright is Samir Nuri's, and my changes are under the same license. The VLC
+GPL-3.0-or-later since v0.1.0, because the graphics code comes from PCSX2. Older versions stay MIT. If you only play, nothing
+changes for you. If you share a changed version or a program that contains this code, it has to be GPL too, with its source.
+
+See [LICENSE](LICENSE) and [NOTICE.txt](NOTICE.txt). The original copyright is Samir Nuri's, and his MIT license is in
+[LICENSE-MIT.txt](LICENSE-MIT.txt). The graphics part in `pcsx2-gs` is by the PCSX2 Dev Team. The VLC
 tables of the MPEG decoder are adapted from [Play!](https://github.com/jpd002/Play-) (BSD 2-clause, notice in
 `runtime/src/ipu/NOTICE`). wgpu-native, SDL2 and the build tools are downloaded from their own release pages, not shipped.
 PCSX2's patch files are downloaded to your PC when you ask for them, not shipped.

@@ -323,6 +323,9 @@ private:
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
         for (std::size_t k = 0; k < dense.size(); ++k) head << (k % 32 ? " " : "\n    ") << dense[k] << ",";
         head << "\n};\n\n";
+        // Apple Clang 17 at -O1 can split a musttail call out of a live unit into a helper with a different signature.
+        // noinline keeps the cold path in the unit, which already has its own source file.
+        if (live_window()) head << "#ifdef __APPLE__\n__attribute__((noinline))\n#endif\n";
         head << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
         if (relocatable_) head << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
 

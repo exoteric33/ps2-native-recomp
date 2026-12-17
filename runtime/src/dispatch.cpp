@@ -18,6 +18,13 @@
 
 namespace ps2 {
 
+// The soft checks of one module, by entry offset (ee_live.hpp, SoftChecks).
+struct SoftIndex {
+    std::unordered_map<std::uint32_t, const std::uint32_t *> groups;   // entry offset -> group in the library
+};
+
+bool CoveringModule::soft_entry(std::uint32_t offset) const { return soft && soft->groups.count(offset) != 0; }
+
 namespace {
 
 std::vector<UnitInfo> g_units;
@@ -31,16 +38,12 @@ constexpr std::uint32_t kModuleMagic = 0x32524E53u;
 // The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
 constexpr std::uint32_t kXffMagic = 0x32666678u;
 
-// The soft checks of one module, by entry offset (ee_live.hpp, SoftChecks).
-struct SoftIndex {
-    std::unordered_map<std::uint32_t, const std::uint32_t *> groups;   // entry offset -> {entry offset, n, n * {offset, word}}
-};
-
 struct Instance {
     std::uint32_t base;
     const ModuleInfo *module;
     int rank;
     const SoftIndex *soft = nullptr;
+    std::uint64_t verified_epoch = 0;
 };
 
 // Every module there is: the ones the build was translated with and the ones translated while the game ran (ee_live.cpp, added by
@@ -55,8 +58,11 @@ std::deque<SoftIndex> g_soft;
 // when the memory holds the same code under another image name (kViewCovers, kViewPartial; ee_live.hpp, add_view_module).
 enum ModuleKind : std::uint8_t { kModule, kViewCovers, kViewPartial };
 std::deque<std::uint8_t> g_kinds;
+// Sorted module-relative offsets of standalone executed instructions reached by each view (empty for kModule).
+std::deque<std::vector<std::uint32_t>> g_view_served;
 int g_max_rank = 0;
 std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while the game runs
+std::uint64_t g_soft_epoch = 1;   // bumped on invalidations/module updates/frame ticks for live soft-check caching
 std::uint32_t g_module_span = 0;
 bool g_relocatable = false;   // some module has no fixed base, so a header may sit anywhere before the pc asked for
 std::vector<Instance> g_instances;
@@ -77,9 +83,13 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
 // cheap while even a one word change of the image is caught in time.
 std::uint32_t g_spot_cursor = 0;
 
-const Instance *in_place(const Instance &i) {
+const Instance *in_place(Instance &i) {
     static const bool full = std::getenv("PS2_WINDOW_FULL") != nullptr;
-    if (full || !i.module->fixed_base) return loaded_at(*i.module, i.base) ? &i : nullptr;
+    if (full || !i.module->fixed_base || i.verified_epoch != g_soft_epoch) {
+        if (!loaded_at(*i.module, i.base)) return nullptr;
+        i.verified_epoch = g_soft_epoch;
+        return &i;
+    }
     if (!i.module->check_count) return &i;
     const std::uint32_t c = g_spot_cursor++ % i.module->check_count;
     return ld32(i.base + i.module->checks[2 * c]) == i.module->checks[2 * c + 1] ? &i : nullptr;
@@ -106,7 +116,7 @@ Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const 
     auto at = g_instances.begin();
     while (at != g_instances.end() && at->rank >= rank) ++at;
     check_program_units();
-    return &*g_instances.insert(at, Instance{base, m, rank, soft && !soft->groups.empty() ? soft : nullptr});
+    return &*g_instances.insert(at, Instance{base, m, rank, soft && !soft->groups.empty() ? soft : nullptr, g_soft_epoch});
 }
 
 const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
@@ -120,34 +130,40 @@ std::uint16_t module_entry(const Instance &i, std::uint32_t pc, const UnitInfo *
     unit = module_unit(*i.module, pc - i.base);
     const std::uint16_t entry = unit ? unit->entries[(pc - i.base - unit->base) >> 2] : 0;
     if (entry && i.soft) {
-        // An entry that only a guess found: it is served while its own first words are what was translated.
+        // Reject the same group as the native guard before entering the unit.
         if (const auto at = i.soft->groups.find(pc - i.base); at != i.soft->groups.end()) {
-            const std::uint32_t *group = at->second;
-            for (std::uint32_t k = 0; k < group[1]; ++k)
-                if (ld32(i.base + group[2 + 2 * k]) != group[3 + 2 * k]) return 0;
+            if (!soft_ok(i.base, at->second)) return 0;
         }
     }
     return entry;
 }
 
+struct Resolved {
+    const Instance *instance = nullptr;
+    const UnitInfo *unit = nullptr;
+    std::uint16_t entry = 0;
+};
+
 // The module that serves a window or relocatable module at pc. With `needs_entry` the first module in place that has code for pc
-// itself: a window can hold several modules of the same content, the ones the build was translated with and the ones added while the
-// game ran, each knowing different entry points (ee_live.cpp translates only what the game reached).
-const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
+// itself (returning its validated unit and entry so callers do not check soft_ok() twice): a window can hold several modules of
+// the same content, the ones the build was translated with and the ones added while the game ran, each knowing different entry points.
+Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
     const UnitInfo *unit = nullptr;
     bool serving = false;  // a module in place covers pc, but has no code for it
     for (std::size_t k = 0; k < g_instances.size(); ++k) {
-        const Instance &i = g_instances[k];
+        Instance &i = g_instances[k];
         if (pc - i.base >= i.module->size) continue;
         if (!in_place(i)) {
             g_instances.erase(g_instances.begin() + static_cast<std::ptrdiff_t>(k));
             --k;
+            ++g_soft_epoch;
             continue;
         }
-        if (!needs_entry || module_entry(i, pc, unit)) return &i;
+        if (!needs_entry) return {&i, nullptr, 0};
+        if (const std::uint16_t entry = module_entry(i, pc, unit)) return {&i, unit, entry};
         serving = true;
     }
-    if (g_modules.empty() || pc >= kRamSize) return nullptr;
+    if (g_modules.empty() || pc >= kRamSize) return {};
     // A code window rewritten by the game holds fixed base modules, each an
     // image of one content. The ones whose check words are in place serve it,
     // the best ones first.
@@ -158,16 +174,17 @@ const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
             if (m.fixed_base && pc - m.fixed_base < m.size && loaded_at(m, m.fixed_base)) {
                 if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
                 const Instance *added = add_instance(m.fixed_base, &m, rank, &g_soft[k]);
-                if (!needs_entry || module_entry(*added, pc, unit)) return added;
+                if (!needs_entry) return {added, nullptr, 0};
+                if (const std::uint16_t entry = module_entry(*added, pc, unit)) return {added, unit, entry};
                 serving = true;
             }
         }
     }
-    if (serving) return nullptr;
+    if (serving) return {};
     // Only a module without a fixed base is found by its header. With fixed base modules alone (loaded_at refuses one at any other base,
     // and the loop above has been through them) the search backwards over up to g_module_span bytes (megabytes) can find nothing, and
     // it ran for every pc that no module covers.
-    if (!g_relocatable) return nullptr;
+    if (!g_relocatable) return {};
     for (std::uint32_t at = pc & ~15u; pc - at < g_module_span; at -= 16) {
         if (const std::uint32_t magic = ld32(at); magic == kModuleMagic || magic == kXffMagic) {
             for (const ModuleInfo &m : g_modules)
@@ -175,14 +192,20 @@ const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
                     // The same answer as the loops above give a module that is an instance already: it stays registered either way, and
                     // with needs_entry it serves pc only when it has that entry (a pc inside a function it translated is not an entry).
                     const Instance *added = add_instance(at, &m, 0);
-                    return !needs_entry || module_entry(*added, pc, unit) ? added : nullptr;
+                    if (!needs_entry) return {added, nullptr, 0};
+                    const std::uint16_t entry = module_entry(*added, pc, unit);
+                    return entry ? Resolved{added, unit, entry} : Resolved{};
                 }
             // A stray "xff2" word (a string, data) is not a header: look further back
-            if (magic == kModuleMagic) return nullptr;
+            if (magic == kModuleMagic) return {};
         }
         if (at < 16) break;
     }
-    return nullptr;
+    return {};
+}
+
+const Instance *instance_for(std::uint32_t pc, bool needs_entry = false) {
+    return resolve_instance(pc, needs_entry).instance;
 }
 
 const UnitInfo *unit_for(std::uint32_t pc) {
@@ -277,8 +300,10 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_ranks.assign(count, 0);
     g_soft.assign(count, SoftIndex{});
     g_kinds.assign(count, kModule);
+    g_view_served.assign(count, {});
     g_max_rank = 0;
     ++g_epoch;
+    ++g_soft_epoch;
     g_instances.clear();
     g_module_span = 0;
     g_relocatable = false;
@@ -288,40 +313,91 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     }
 }
 
-void add_modules(const ModuleInfo *modules, std::uint32_t count) { add_modules_ranked(modules, count, 0); }
+void add_modules(const ModuleInfo *modules, std::uint32_t count) { (void)add_modules_ranked(modules, count, 0); }
 
 void invalidate_window_instances() {
     g_instances.clear();
     check_program_units();
+    ++g_soft_epoch;
 }
 
-void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft) {
+const std::uint64_t *soft_epoch_ptr() { return &g_soft_epoch; }
+
+void bump_soft_epoch() { ++g_soft_epoch; }
+
+namespace {
+
+bool parse_soft_index(const ModuleInfo &m, const SoftChecks &sc, SoftIndex &out) {
+    if (!sc.words) return sc.count == 0;
+    if (!sc.count) return true;
+    const std::uint32_t *words = sc.words;
+    const std::uint32_t total = sc.count;
+    const std::uint32_t groups_end = words[0];
+    if (groups_end < 1u || groups_end > total) return false;
+    std::uint32_t at = 1u;
+    while (at < groups_end) {
+        if (groups_end - at < 2u) return false;
+        const std::uint32_t entry = words[at];
+        const std::uint32_t ranges = words[at + 1];
+        if (!ranges || (entry & 3u) != 0u || entry >= m.size) return false;
+        if (ranges > (groups_end - at - 2u) / 3u) return false;
+        std::uint32_t prev_end = 0u;
+        for (std::uint32_t i = 0; i < ranges; ++i) {
+            const std::uint32_t *r = words + at + 2u + 3u * i;
+            const std::uint32_t off = r[0], len = r[1], rel = r[2];
+            if (!len || (off & 3u) != 0u || off > m.size || len > (m.size - off) / 4u) return false;
+            if (i && off < prev_end) return false;
+            prev_end = off + 4u * len;
+            if (rel > total - at || len > total - at - rel) return false;
+            if (at + rel < groups_end) return false;
+        }
+        if (!out.groups.emplace(entry, words + at).second) return false;
+        at += 2u + 3u * ranges;
+    }
+    return at == groups_end;
+}
+
+}  // namespace
+
+bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft) {
+    std::vector<SoftIndex> parsed(count);
+    if (soft) {
+        for (std::uint32_t k = 0; k < count; ++k) {
+            if (!parse_soft_index(modules[k], soft[k], parsed[k])) {
+                std::fprintf(stderr, "[ee] ignoring module %s: invalid soft check table\n",
+                             modules[k].name ? modules[k].name : "(unnamed)");
+                return false;
+            }
+        }
+    }
     for (std::uint32_t k = 0; k < count; ++k) {
         g_modules.push_back(modules[k]);
         g_ranks.push_back(rank);
         g_kinds.push_back(kModule);
-        SoftIndex &index = g_soft.emplace_back();
-        if (soft && soft[k].words)
-            for (std::uint32_t at = 0; at + 2 <= soft[k].count && at + 2 + 2 * soft[k].words[at + 1] <= soft[k].count; at += 2 + 2 * soft[k].words[at + 1])
-                index.groups.emplace(soft[k].words[at], soft[k].words + at);
+        g_view_served.emplace_back();
+        g_soft.push_back(std::move(parsed[k]));
         g_module_span = std::max(g_module_span, modules[k].size);
         g_relocatable = g_relocatable || !modules[k].fixed_base;
     }
     ++g_epoch;
+    ++g_soft_epoch;
     // A module of a better rank than the ones in use must be looked at first: the instances made so far are made again when they are
     // needed (they are only a cache of which modules are in place; a function that is running goes on in the code it started in).
     if (rank > g_max_rank) g_max_rank = rank;
     if (rank > 0) g_instances.clear();
+    return true;
 }
 
-void add_view_module(const ModuleInfo &view, int rank, bool covers) {
+void add_view_module(const ModuleInfo &view, int rank, bool covers, std::vector<std::uint32_t> served_offs) {
     g_modules.push_back(view);
     g_ranks.push_back(rank);
     g_kinds.push_back(covers ? kViewCovers : kViewPartial);
+    g_view_served.push_back(std::move(served_offs));
     g_soft.emplace_back();
     g_module_span = std::max(g_module_span, view.size);
     g_relocatable = g_relocatable || !view.fixed_base;
     ++g_epoch;
+    ++g_soft_epoch;
     if (rank > g_max_rank) g_max_rank = rank;
     if (rank > 0) g_instances.clear();
 }
@@ -329,7 +405,7 @@ void add_view_module(const ModuleInfo &view, int rank, bool covers) {
 std::vector<CoveringModule> modules_covering(std::uint32_t pc) {
     std::vector<CoveringModule> out;
     for (std::size_t k = 0; k < g_modules.size(); ++k)
-        if (g_kinds[k] == kModule && g_modules[k].fixed_base && pc - g_modules[k].fixed_base < g_modules[k].size) out.push_back({&g_modules[k], g_ranks[k]});
+        if (g_kinds[k] == kModule && g_modules[k].fixed_base && pc - g_modules[k].fixed_base < g_modules[k].size) out.push_back({&g_modules[k], g_ranks[k], &g_soft[k]});
     return out;
 }
 
@@ -344,6 +420,20 @@ bool window_reused(std::uint32_t base, std::uint32_t size) {
 bool module_in_place(const ModuleInfo &m) { return m.fixed_base && loaded_at(m, m.fixed_base); }
 
 bool window_module_in_place(std::uint32_t pc) { return instance_for(pc) != nullptr; }
+
+bool view_in_place(std::uint32_t pc, UnitFn unit) {
+    for (std::size_t k = 0; k < g_modules.size(); ++k) {
+        if (g_kinds[k] == kModule) continue;
+        const ModuleInfo &m = g_modules[k];
+        if (!m.fixed_base || pc - m.fixed_base >= m.size) continue;
+        const UnitInfo *u = module_unit(m, pc - m.fixed_base);
+        if (!u || u->function != unit) continue;
+        const std::uint32_t off = pc - m.fixed_base;
+        const auto &served = g_view_served[k];
+        if (std::binary_search(served.begin(), served.end(), off) && loaded_at(m, m.fixed_base)) return true;
+    }
+    return false;
+}
 
 int serving_rank(std::uint32_t pc) {
     if (const Instance *i = instance_for(pc, true)) return i->rank;
@@ -400,11 +490,12 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
     const bool relocatable = std::any_of(g_modules.begin(), g_modules.end(), [](const ModuleInfo &m) { return !m.fixed_base; });
     // Validate existing instances overlapping [base, end) once.
     for (std::size_t k = 0; k < g_instances.size(); ++k) {
-        const Instance &i = g_instances[k];
+        Instance &i = g_instances[k];
         if (i.base >= end || i.base + i.module->size <= base) continue;
         if (!in_place(i)) {
             g_instances.erase(g_instances.begin() + static_cast<std::ptrdiff_t>(k));
             --k;
+            ++g_soft_epoch;
         }
     }
     // Check each fixed-base module overlapping [base, end) at most once.
@@ -500,11 +591,9 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
     if (!interp_forced(target) && !(target & kUnwind)) {
         const UnitInfo *u = unit_for(target);
         if (const std::uint16_t id = u ? u->entries[(target - u->base) >> 2] : 0) [[clang::musttail]] return u->function(c, id, depth);
-        if (const Instance *m = instance_for(target, true)) {
-            const UnitInfo *mu = nullptr;
-            const std::uint16_t entry = module_entry(*m, target, mu);
-            c.base = m->base;
-            [[clang::musttail]] return mu->function(c, entry, depth);
+        if (const Resolved r = resolve_instance(target, true); r.instance) {
+            c.base = r.instance->base;
+            [[clang::musttail]] return r.unit->function(c, r.entry, depth);
         }
         // nothing translated: the dispatcher's own miss path
         c.pc = target;
@@ -516,10 +605,13 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
 void delay_slot_at(Cpu &c, std::uint32_t to);   // interp.cpp
 
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
-    // Every other caller passes 0. Translated code passes `to | 2` to have the instruction at c.pc run as a delay slot whose address it
+    // Translated code passes `to | 2` to have the instruction at c.pc run as a delay slot whose address it
     // only has at run time (a jr in a chain of branches in delay slots, codegen.cpp runtime_slot): no new function for the code to call,
     // so the headers it is built against and the builds of every game stay as they are.
     if (entry & 2u) [[unlikely]] return delay_slot_at(c, entry & ~3u);
+    // `pending << 2 | 1`: translated code whose words changed under a synchronous handler goes on at c.pc in the interpreter, with the
+    // plain instructions it ran in that block still to be charged (interp.hpp, interpret_from).
+    if (entry & 1u) [[unlikely]] [[clang::musttail]] return interpret_from(c, entry, depth);
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
     if (pc == kHandlerReturn || pc == kIdle) return;
@@ -528,17 +620,13 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;
     if (!id) {
         for (bool translated = false;; translated = true) {
-            if (const Instance *m = instance_for(pc, true)) {
-                const std::uint32_t base = m->base;
-                const UnitInfo *mu = nullptr;
-                const std::uint16_t entry = module_entry(*m, pc, mu);
-                c.base = base;
+            if (const Resolved r = resolve_instance(pc, true); r.instance) {
+                c.base = r.instance->base;
                 // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
                 // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
                 // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,
-                // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp). module_entry() takes mu by reference, so the compiler
-                // did not make this a tail call by itself.
-                [[clang::musttail]] return mu->function(c, entry, depth);
+                // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp).
+                [[clang::musttail]] return r.unit->function(c, r.entry, depth);
             }
             // Code the build does not have: translate it now, while the game waits, and look again (ee_live.cpp, docs/ee-live.md).
             if (translated || !ee::live::translate_missing(pc)) break;

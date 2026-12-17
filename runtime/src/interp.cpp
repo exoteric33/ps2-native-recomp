@@ -676,7 +676,10 @@ std::uint32_t g_reported = 0;
 
 void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { [[clang::musttail]] return interpret_from(c, c.pc, depth); }
 
-void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
+void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
+    // A translated block interrupted by a code change passes its uncharged instruction count in place of an aligned PC.
+    std::uint32_t pending = (start & 1u) ? start >> 2 : 0u;
+    std::uint32_t pc = pending ? c.pc : start;
     ++g_entries;
     if (!g_verbose_known) {
         g_verbose_known = true;
@@ -689,7 +692,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
     const bool forced_any = interp_forced_any();
     const Labels *labels = labels_for(pc);
     std::uint32_t seen_epoch = modules_epoch();
-    std::uint32_t pending = 0;   // plain instructions run since the last charge
+    bool resumed = pending != 0;
     bool check = false;          // at the start of a block that a branch reached: look for translated code
     std::uint32_t from = pc;     // the branch that reached it
 
@@ -698,7 +701,7 @@ void interpret_from(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
         // (a module was added): a look into the modules costs about as much as a hundred instructions.
         if (check) {
             bool look = false;
-            if (forced_any) look = true;
+            if (forced_any || resumed) { look = true; resumed = false; }
             else if (const std::uint32_t epoch = modules_epoch(); epoch != seen_epoch) {
                 seen_epoch = epoch;
                 look = true;

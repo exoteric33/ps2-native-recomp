@@ -18,7 +18,8 @@ void check(bool ok, const char *what) {
     if (!ok) { ++g_failed; std::printf("FAIL: %s\n", what); }
 }
 
-constexpr std::uint32_t kBase = 0x00374000, kJrRa = 0x03E00008, kNoCode = 0xFFFFFFFF, kLoad = 0x24020001;
+constexpr std::uint32_t kBase = 0x00374000, kJrRa = 0x03E00008, kLoad = 0x24020001;
+constexpr std::uint32_t kNoCode = 0x4C000000;  // opcode 19: invalid instruction
 
 struct Program {
     recomp::LiveRequest request;
@@ -62,10 +63,11 @@ int main() {
     }
     {
         Program p(4u << 20);
+        constexpr std::uint32_t kSd = 0xFFFFFFFF;  // sd ra, -1(ra) keeps the timed walks long
         std::uint32_t seed = 1;
         const auto random = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
         for (std::uint32_t at = 0x100; at < p.request.image.size(); at += 4)
-            p.put(at, random() % 4000 == 0 ? kNoCode : (at & 0x40) ? 0u : 0x24000000u | (random() >> 4 & 0xFFFF));
+            p.put(at, random() % 4000 == 0 ? kSd : (at & 0x40) ? 0u : 0x24000000u | (random() >> 4 & 0xFFFF));
         for (int i = 0; i < 15565; ++i) p.request.candidates.push_back(kBase + 0x100 + random() % ((p.request.image.size() - 0x200) / 4) * 4);
         const auto began = std::chrono::steady_clock::now();
         const recomp::LiveResult result = p.run();

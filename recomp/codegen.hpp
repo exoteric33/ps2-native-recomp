@@ -31,6 +31,8 @@ struct CodegenOptions {
     // ps2_ee_live_stamp() and ps2_ee_live_init() instead of register_generated_code().
     std::uint64_t live_stamp = 0;
     bool quiet = false;  // no line on stdout
+    // True when the caller already ran prepare_entries() so Generator::run() need not scan for required entries again.
+    bool entries_prepared = false;
 };
 
 struct Translation {
@@ -48,11 +50,23 @@ struct Translation {
     // occupies.
     bool fixed_module{};
     std::uint32_t fixed_base{};
-    // Live libraries only: checks of the entries that only a guess made (Program::weak). They do not decide whether the module is in
-    // place; the runner looks at the ones of an entry when that entry is called, and a changed one only takes that entry out. Groups of
-    // {entry offset, n, n * {offset, word}} (runtime/src/dispatch.cpp, ps2_ee_live_soft).
-    std::vector<std::uint32_t> soft;
+    // Live libraries only: soft checks for words outside `checks` (speculative entries from Program::weak and unproven continuations
+    // past the 16-word hard heads). They do not decide whether the module is in place; each guarded entry validates its group on demand
+    // (cached per epoch in native code), and a changed word only takes out the entries that depend on it. See ps2::soft_ok for the layout
+    // shared by the library and the dispatcher.
+    std::vector<std::uint32_t> soft{};
 };
+
+// A branch with a branch or syscall in its slot can inline words outside the walk.
+struct ComplexSlotEdges {
+    std::set<std::uint32_t> fetched;
+    std::set<std::uint32_t> reached;
+    bool indirect_jump = false;
+};
+using Slots = std::map<std::uint32_t, ComplexSlotEdges>;
+
+// Add the entries that the generated units require before deciding which words to check.
+Slots prepare_entries(const Translation &t, const CodegenOptions &options);
 
 void generate(const std::vector<Translation> &translations, const CodegenOptions &options);
 

@@ -13,6 +13,10 @@ struct Program {
     std::uint32_t base{};
     std::uint32_t end{};
     std::vector<std::uint8_t> code;
+    // Populated when Search::weak_speculative is active and proven code exists: instructions and entries reached
+    // during the initial proven walk before any speculative candidate rounds.
+    std::vector<std::uint8_t> proven_code;
+    std::set<std::uint32_t> proven_entries;
     std::set<std::uint32_t> functions;
     std::set<std::uint32_t> entries;
     std::set<std::uint32_t> rejected;
@@ -20,9 +24,31 @@ struct Program {
     // Entries that only a guess made (a data word that points at code, an address constant, a place after a return, a stack frame): not
     // reached by a call or jump of the code that was walked. If the memory there is rewritten later it is most likely data, not code.
     std::set<std::uint32_t> weak;
+    // Soft entries with a local predecessor that has not already verified their full head.
+    std::set<std::uint32_t> local_checks;
+    // Subset of local_checks added purely to guard internal soft transitions (not external entries),
+    // checked inline without introducing synthetic labels or budget flushes on straight-line paths.
+    std::set<std::uint32_t> inline_guards;
+    // Live sparse builds: instructions that can reach a hard-checked word (or an indirect jr in a unit with hard entries)
+    // without leaving the library through dispatch().
+    std::vector<std::uint8_t> hard_reachable;
+    // Live sparse builds: code words checked by soft groups rather than checks.hard.
+    std::vector<std::uint8_t> soft_code;
 
     bool is_code(std::uint32_t address) const {
         return address >= base && address < end && (address & 3u) == 0 && code[(address - base) >> 2];
+    }
+
+    bool is_proven_code(std::uint32_t address) const {
+        return !proven_code.empty() && address >= base && address < end && (address & 3u) == 0 && proven_code[(address - base) >> 2];
+    }
+
+    bool reaches_hard(std::uint32_t address) const {
+        return !hard_reachable.empty() && address >= base && address < end && (address & 3u) == 0 && hard_reachable[(address - base) >> 2];
+    }
+
+    bool is_soft(std::uint32_t address) const {
+        return !soft_code.empty() && address >= base && address < end && (address & 3u) == 0 && soft_code[(address - base) >> 2];
     }
 };
 
@@ -37,6 +63,8 @@ struct Search {
     // Addresses that something outside the image points at (words of memory, a jump table that a file brought in) and that may be function
     // starts: taken like the words of the image itself, as an entry point when what follows decodes as code (the check `tentative`).
     std::vector<std::uint32_t> candidates;
+    // Record the initial walk so live_checks can classify entries added by later searches and code generation.
+    bool weak_speculative = false;
     // Addresses of the image that some other translation serves already (the program's own code, a library made earlier): a call or a
     // tail jump (`jal`, `j`) to one of them is not followed, it stays a call through the dispatcher, so that a library holds what is new
     // and not the whole call tree below one new function.

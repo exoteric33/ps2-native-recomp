@@ -12,8 +12,8 @@ constexpr std::size_t kTentativeLimit = 16384;
 class Explorer {
 public:
     Explorer(const Image &image, Program &program, const std::set<std::uint32_t> &served,
-             const std::vector<std::pair<std::uint32_t, std::uint32_t>> &extra_exec)
-        : image_(image), p_(program), served_(served), extra_exec_(extra_exec) {}
+             const std::vector<std::pair<std::uint32_t, std::uint32_t>> &extra_exec, bool weak_speculative)
+        : image_(image), p_(program), served_(served), extra_exec_(extra_exec), weak_speculative_(weak_speculative) {}
 
     bool is_executable(std::uint32_t address) const {
         if (image_.executable(address)) return true;
@@ -61,6 +61,7 @@ public:
     bool tentative(std::uint32_t start) {
         if (seen_.empty()) seen_.assign(p_.code.size(), 0);
         if (dead_.empty()) dead_.assign(p_.code.size(), 0);
+        if (weak_speculative_ && walked_.empty()) walked_.assign(p_.code.size(), 0);
         ++walk_;
         std::size_t seen = 0;
         const auto see = [&](std::uint32_t pc) {
@@ -77,8 +78,9 @@ public:
             };
             while (true) {
                 if (!valid_target(pc)) return dead_end();
-                if (p_.is_code(pc) || seen_[(pc - p_.base) >> 2] == walk_) break;
-                if (dead_[(pc - p_.base) >> 2]) return dead_end();
+                const std::uint32_t idx = (pc - p_.base) >> 2;
+                if ((weak_speculative_ ? walked_[idx] != 0 : p_.is_code(pc)) || seen_[idx] == walk_) break;
+                if (dead_[idx]) return dead_end();
                 if (seen > kTentativeLimit) return false;
                 see(pc);
                 straight_.push_back(pc);
@@ -100,7 +102,9 @@ public:
                     }
                     pending_.push_back(insn.branch_target_of());
                 }
-                if (f == Flow::Jump || f == Flow::JumpRegister) break;
+                if (f == Flow::Jump || f == Flow::JumpRegister ||
+                    (weak_speculative_ && (f == Flow::Branch || f == Flow::BranchLikely) && always_branch(insn)))
+                    break;
                 pc += 8;
             }
         }
@@ -110,25 +114,54 @@ public:
     // Code was added: a stretch that led nowhere may now end in it.
     void new_round() { dead_.clear(); }
 
+    // Under weak_speculative_, an instruction first seen only as the delay slot of an unconditional
+    // branch/jump (or any delay slot that itself has a delay slot) still needs an independent walk
+    // when targeted directly as an entry point.
+    bool needs_walk(std::uint32_t pc) const {
+        if (!weak_speculative_) return !p_.is_code(pc);
+        if (!p_.is_code(pc)) return true;
+        if (!walked_.empty() && walked_[(pc - p_.base) >> 2]) return false;
+        const Insn cur = decode(*image_.word(pc), pc);
+        if (cur.op == Op::Invalid) return false;
+        if (flow(cur.op) != Flow::None) return true;
+        if (pc < p_.base + 4 || !p_.is_code(pc - 4)) return false;
+        const Insn prev = decode(*image_.word(pc - 4), pc - 4);
+        const Flow pf = flow(prev.op);
+        return pf == Flow::Jump || ((pf == Flow::Branch || pf == Flow::BranchLikely) && always_branch(prev));
+    }
+
 private:
     void walk(std::uint32_t pc) {
+        if (weak_speculative_ && walked_.empty()) walked_.assign(p_.code.size(), 0);
         if (p_.is_code(pc)) {
-            after_slot(pc);
-            return;
+            if (!weak_speculative_) {
+                after_slot(pc);
+                return;
+            }
+            if (!needs_walk(pc)) return;
         }
-        while (valid_target(pc) && !p_.is_code(pc)) {
+        while (valid_target(pc) && (weak_speculative_ ? !walked_[(pc - p_.base) >> 2] : !p_.is_code(pc))) {
             const Insn insn = decode(*image_.word(pc), pc);
             if (insn.op == Op::Invalid) return;
             mark(pc);
+            if (weak_speculative_) walked_[(pc - p_.base) >> 2] = 1;
             const Flow f = flow(insn.op);
             if (f == Flow::Stop) return;
             if (insn.op == Op::Syscall) p_.entries.insert(pc + 4);
             if (f == Flow::None) { pc += 4; continue; }
-            if (valid_target(pc + 4) && decode(*image_.word(pc + 4), pc + 4).op != Op::Invalid) mark(pc + 4);
+            if (valid_target(pc + 4)) {
+                const Insn slot = decode(*image_.word(pc + 4), pc + 4);
+                if (slot.op != Op::Invalid) mark(pc + 4);
+                // A branch in the slot can target itself. On the second visit it runs as a branch
+                // in its own right, with the following word as its slot, even after an unconditional jump.
+                if (weak_speculative_ && has_direct_target(flow(slot.op)) && slot.branch_target_of() == slot.pc)
+                    local(slot.pc, slot.pc);
+            }
             switch (f) {
             case Flow::Branch:
             case Flow::BranchLikely:
                 local(insn.branch_target_of(), pc);
+                if (weak_speculative_ && always_branch(insn)) return;
                 break;
             case Flow::Jump:
                 if (!p_.dynamic.count(pc)) {
@@ -175,9 +208,11 @@ private:
     Program &p_;
     const std::set<std::uint32_t> &served_;
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> &extra_exec_;
+    bool weak_speculative_;
     std::deque<std::uint32_t> queue_;
     std::vector<std::uint32_t> seen_;      // per word: the last walk of tentative() that came through it
     std::vector<std::uint8_t> dead_;       // per word: goes straight on into something that is no code
+    std::vector<std::uint8_t> walked_;     // per word (weak_speculative_): walked as a standalone instruction, not only a delay slot
     std::vector<std::uint32_t> pending_, straight_;
     std::uint32_t walk_ = 0;
 };
@@ -311,11 +346,16 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
     p.end &= ~3u;
     p.code.assign((p.end - p.base) >> 2, 0);
 
-    Explorer explorer(image, p, search.served, extra_exec);
+    Explorer explorer(image, p, search.served, extra_exec, search.weak_speculative);
     explorer.strong(image.entry(), true);
     for (const auto &[address, name] : image.symbols()) explorer.strong(address, true);
     for (std::uint32_t address : extra_entries) explorer.strong(address, true);
     explorer.drain();
+    if (search.weak_speculative) {
+        for (const auto entry : p.entries)
+            if (p.is_code(entry)) p.proven_entries.insert(entry);
+        if (!p.proven_entries.empty()) p.proven_code = p.code;
+    }
 
     std::uint32_t text_begin = p.end, text_end = p.base;
     for (std::uint32_t pc = p.base; pc < p.end; pc += 4) {
@@ -358,10 +398,11 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         for (std::uint32_t target : candidates) {
             if (target < text_begin || target >= text_end || !explorer.valid_target(target)) continue;
             if (p.entries.count(target) || p.rejected.count(target)) continue;
-            if (p.is_code(target) || explorer.tentative(target)) {
+            const bool walk_needed = explorer.needs_walk(target);
+            if (!walk_needed || explorer.tentative(target)) {
                 p.entries.insert(target);
                 p.weak.insert(target);
-                if (!p.is_code(target)) explorer.strong(target, false);   // a guess at a delay slot is a data word, not a way in (after_slot)
+                if (walk_needed) explorer.strong(target, false);   // a guess at a non-unconditional delay slot is a data word, not a way in (after_slot)
                 ++added;
             } else {
                 p.rejected.insert(target);
@@ -370,7 +411,11 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         explorer.drain();
         if (!added) break;
     }
-    for (const std::uint32_t function : p.functions) p.weak.erase(function);
+    if (!p.proven_code.empty()) {
+        p.weak.clear();  // live_checks classifies the final entries, including those added by code generation
+    } else {
+        for (const std::uint32_t function : p.functions) p.weak.erase(function);
+    }
     return p;
 }
 

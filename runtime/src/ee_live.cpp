@@ -16,6 +16,7 @@ void frame_tick() {}
 #else
 
 #include "live_build.hpp"
+#include "dispatch_cache.hpp"
 
 #include "eerecomp_gen.hpp"
 #include "r5900.hpp"
@@ -63,7 +64,7 @@ namespace {
 
 // Bump when recomp/codegen.cpp or recomp/analysis.cpp change what they write for the same code in a way the headers do not show: an
 // old library would otherwise still be loaded (the cache also drops libraries of another runner version by the stamp).
-constexpr const char *kGeneratorVersion = "ee-live 6";   // 6: a delay slot where a register points runs
+constexpr const char *kGeneratorVersion = "ee-live 7";   // 7: epoch-cached full soft checks on live sparse code
 
 using Clock = lb::Clock;
 
@@ -240,6 +241,7 @@ EeLiveHost &host() {
         x.layout = static_cast<std::uint64_t>(sizeof(Cpu)) | (static_cast<std::uint64_t>(sizeof(EeLiveHost)) << 32);
         x.ram = g_ram;
         x.spr = g_spr;
+        x.soft_epoch = soft_epoch_ptr();
         x.watch_on = g_watch_on;
         x.watch_base = g_watch_base;
         x.watch_end = g_watch_end;
@@ -271,7 +273,7 @@ bool load_library(const fs::path &path, std::size_t &modules, int rank, bool who
     std::vector<ps2::SoftChecks> soft(n);
     if (soft_of)
         for (std::uint32_t k = 0; k < n; ++k) soft[k].words = soft_of(k, &soft[k].count);
-    ps2::add_modules_ranked(table, n, rank, soft.data());
+    if (!ps2::add_modules_ranked(table, n, rank, soft.data())) return false;
     if (loaded)
         for (std::uint32_t k = 0; k < n; ++k) loaded->push_back(&table[k]);
     if (whole)
@@ -824,6 +826,7 @@ JrReach jr_reach(std::uint32_t base, std::uint32_t at, const Word &word, const J
 struct ViewPlan {
     bool ok = false;
     std::vector<std::uint32_t> checks;                    // {offset, word}
+    std::vector<std::uint32_t> served;                    // sorted offsets of reached standalone instructions (not delay-slot-only)
     std::vector<std::vector<std::uint16_t>> tables;       // per unit; empty: the module's own table serves (it lost no entry)
     std::size_t entries = 0, of = 0;
     std::size_t switches = 0, bounded = 0;                // jr through a register other than ra looked at, and those jr_reach bounded
@@ -833,7 +836,8 @@ struct ViewPlan {
 // What a view of module m would serve now. pc not 0: only if it serves pc (and the search ends early when pc cannot be served). pc 0: a
 // whole window that is wanted only when the view serves `wanted` of the module's entries, so a module of which more words differ is not
 // looked at further.
-ViewPlan plan_view(const ps2::ModuleInfo &m, std::uint32_t pc, double wanted = kViewCovers) {
+ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double wanted = kViewCovers) {
+    const ps2::ModuleInfo &m = *source.module;
     ViewPlan p;
     const std::uint32_t n = m.check_count, base = m.fixed_base;
     const std::uint32_t *ck = m.checks;
@@ -919,6 +923,9 @@ ViewPlan plan_view(const ps2::ModuleInfo &m, std::uint32_t pc, double wanted = k
         out.clear();
         slot = -1;
         const std::uint32_t off = ck[2 * k];
+        // A view proves only hard words. Even a hard word can be an entry whose native guard
+        // checks more words. Serving it after that guard failed would dispatch back to itself.
+        if (source.soft_entry(off)) return no("needs an entry-specific check", off);
         if (now(off) != ck[2 * k + 1]) return no("differs from what was translated", off, true);
         bool ok = true;
         const auto to = [&](std::uint32_t target) {
@@ -941,13 +948,11 @@ ViewPlan plan_view(const ps2::ModuleInfo &m, std::uint32_t pc, double wanted = k
         if (recomp::has_delay_slot(ds.op) || ds.op == recomp::Op::Syscall) return no("(a delay slot) is a branch or a system call", off + 4);
         const std::uint32_t target = i.branch_target_of() - base;
         // A branch that is always taken (`b`, written beq zero, zero; bgez zero) never goes on after its delay slot.
-        const bool always = ((i.op == recomp::Op::Beq || i.op == recomp::Op::Beql) && i.rs() == i.rt()) ||
-                            ((i.op == recomp::Op::Bgez || i.op == recomp::Op::Bgezl || i.op == recomp::Op::Blez || i.op == recomp::Op::Blezl) && i.rs() == 0);
         switch (f) {
         case recomp::Flow::Branch:
         case recomp::Flow::BranchLikely:
             to(target);
-            if (!always || g->reuse < 2) to(off + 8);
+            if (!recomp::always_branch(i) || g->reuse < 2) to(off + 8);
             break;
         case recomp::Flow::Call:
             to(target);
@@ -1148,15 +1153,20 @@ ViewPlan plan_view(const ps2::ModuleInfo &m, std::uint32_t pc, double wanted = k
     std::vector<std::pair<std::uint32_t, std::uint32_t>> words;
     for (std::uint32_t k = 0; k < n; ++k)
         if (reached[k]) {
+            p.served.push_back(ck[2 * k]);
             words.emplace_back(ck[2 * k], ck[2 * k + 1]);
             if (slots[k] >= 0) words.emplace_back(ck[2 * slots[k]], ck[2 * slots[k] + 1]);
         }
     for (const auto &[k, r] : reaches)
-        if (reached[k] && r.kind == JrReach::kTable)
+        if (reached[k] && r.kind == JrReach::kTable) {
+            // A fresh call reads the checked table. A suspended block may already hold a target
+            // from an earlier table in a register, so this view cannot validate a resume in place.
+            p.served.clear();
             for (std::uint32_t x = 0; x < r.count; ++x) {
                 const std::uint32_t off = r.table - base + x * r.stride;
                 words.emplace_back(off, now(off));
             }
+        }
     std::sort(words.begin(), words.end());
     words.erase(std::unique(words.begin(), words.end(), [](const auto &a, const auto &b) { return a.first == b.first; }), words.end());
     for (const auto &[off, word] : words) {
@@ -1191,7 +1201,7 @@ bool add_view(const ps2::ModuleInfo &m, int rank, ViewPlan &&plan, const std::st
     v->info.check_count = static_cast<std::uint32_t>(v->checks.size() / 2);
     v->info.units = v->units.data();
     const bool covers = static_cast<double>(v->entries) >= kViewCovers * static_cast<double>(v->of);
-    ps2::add_view_module(v->info, rank, covers);
+    ps2::add_view_module(v->info, rank, covers, std::move(plan.served));
     g->views.push_back(std::move(v));
     return true;
 }
@@ -1222,7 +1232,7 @@ bool reuse_for_miss(std::uint32_t pc, const std::string &where, int *reused_rank
     for (const ps2::CoveringModule &c : reuse_candidates(pc)) {
         if (!has_entry(*c.module, pc)) continue;
         if (++tried > kViewTries) break;
-        ViewPlan plan = plan_view(*c.module, pc);
+        ViewPlan plan = plan_view(c, pc);
         if (!plan.ok) {
             if (g->verbose) say("miss 0x%08X: the module %s does not serve it: %s", pc, c.module->name, plan.why.c_str());
             continue;
@@ -1250,7 +1260,7 @@ bool reuse_for_window(std::uint32_t base, std::uint32_t extent) {
     for (const ps2::CoveringModule &c : reuse_candidates(base)) {
         if (c.module->fixed_base != base || c.module->size < extent) continue;
         if (++tried > kViewTries / 2) break;
-        ViewPlan plan = plan_view(*c.module, 0);
+        ViewPlan plan = plan_view(c, 0);
         if (!plan.ok || static_cast<double>(plan.entries) < kViewCovers * static_cast<double>(plan.of)) continue;
         const std::size_t entries = plan.entries, of = plan.of;
         const std::string source = c.module->name;
@@ -1286,7 +1296,7 @@ bool mostly_known(std::uint32_t pc, std::string &how) {
             return true;
         }
         if (++tried > kViewTries / 2 || g->views.size() >= kMaxViews) break;
-        ViewPlan plan = plan_view(*c.module, 0, kViewFocus);
+        ViewPlan plan = plan_view(c, 0, kViewFocus);
         if (!plan.ok || static_cast<double>(plan.entries) < kViewFocus * static_cast<double>(plan.of)) {
             if (g->verbose) say("miss 0x%08X: %s serves too little of the window as it is now to stand for it: %s", pc, c.module->name, plan.ok ? "fewer than half its entries" : plan.why.c_str());
             continue;
@@ -1312,7 +1322,7 @@ void refresh_views(const std::string &name) {
         if (!done.insert(base).second) continue;
         for (const ps2::CoveringModule &c : reuse_candidates(base)) {
             if (c.rank < 1 || c.module->fixed_base != base || source != c.module->name) continue;
-            ViewPlan plan = plan_view(*c.module, 0, g->reuse >= 2 ? kViewFocus : kViewCovers);
+            ViewPlan plan = plan_view(c, 0, g->reuse >= 2 ? kViewFocus : kViewCovers);
             if (plan.ok) add_view(*c.module, c.rank, std::move(plan), source);
             break;
         }
@@ -1961,6 +1971,7 @@ void watch_windows() {
 }  // namespace
 
 void frame_tick() {
+    bump_soft_epoch();
     if (!g || !g->ready || !g->background) return;
     if (g->done_count.load()) take_finished();
     if (++g->tick < kWatchEvery) return;

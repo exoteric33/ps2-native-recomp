@@ -2,6 +2,7 @@
 
 #include "ps2/os.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -80,11 +81,16 @@ constexpr unsigned kMaxNesting = 8;
 class Generator {
 public:
     Generator(const Translation &t, const CodegenOptions &options)
-        : image_(*t.image), p_(*t.program), links_(t.links), prefix_(t.prefix), relocatable_(t.relocatable), options_(options),
-          layout_(*t.program, options.unit_bits) {}
+        : image_(*t.image), p_(*t.program), links_(t.links), prefix_(t.prefix), relocatable_(t.relocatable),
+          fixed_base_(t.fixed_base), check_count_(static_cast<std::uint32_t>(t.checks.size())), options_(options),
+          layout_(*t.program, options.unit_bits) {
+        if (options.live_stamp && !t.relocatable && !t.soft.empty())
+            for (std::size_t at = 1; at < t.soft[0]; at += 2 + 3 * t.soft[at + 1])
+                soft_offsets_.emplace(t.fixed_base + t.soft[at], at);
+    }
 
     std::vector<UnitRow> run() {
-        add_required_entries();
+        if (!options_.entries_prepared) add_required_entries();
         assign_ids();
         std::vector<UnitRow> rows;
         for (std::uint32_t u = 0; u < layout_.count(); ++u)
@@ -146,14 +152,16 @@ private:
         return Insn{a, 0, Invalid};
     }
 
-    void add_required_entries() {
+public:
+    void add_required_entries(Slots *complex_slots = nullptr) {
         for (std::uint32_t a = p_.base; a < p_.end; a += 4) {
             if (!p_.is_code(a)) continue;
             const Insn i = at(a);
             const Flow fl = flow(i.op);
-            if ((fl == Flow::Branch || fl == Flow::BranchLikely || fl == Flow::Jump || i.op == Jal) && !dynamic_jump(a)) {
+            if (has_direct_target(fl) && !dynamic_jump(a)) {
                 const std::uint32_t t = i.branch_target_of();
-                if (p_.is_code(t) && layout_.unit_of(t) != layout_.unit_of(a)) p_.entries.insert(t);
+                // A call first marked as a delay slot may also be emitted independently.
+                if (p_.is_code(t) && (fl == Flow::Call || layout_.unit_of(t) != layout_.unit_of(a))) p_.entries.insert(t);
             }
             const std::uint32_t next = a + 4;
             if (layout_.unit_of(next) != layout_.unit_of(a) && p_.is_code(next)) p_.entries.insert(next);
@@ -161,16 +169,28 @@ private:
                 p_.entries.insert(a + 8);
             if (has_delay_slot(i.op) && p_.is_code(a + 4) && complex_slot(at(a + 4))) {
                 reach_of(i);
+                if (complex_slots) (*complex_slots)[a] = {fetched_, reached_, indirect_jump_};
                 for (const std::uint32_t t : reached_)
-                    if (p_.is_code(t) && layout_.unit_of(t) != layout_.unit_of(a)) p_.entries.insert(t);
+                    if (p_.is_code(t) && (layout_.unit_of(t) != layout_.unit_of(a) || (live_window() && t <= a)))
+                        p_.entries.insert(t);
                 for (const std::uint32_t t : called_)
                     if (p_.is_code(t)) p_.entries.insert(t);
                 for (const std::uint32_t t : resumes_)
                     if (p_.is_code(t)) p_.entries.insert(t);
             }
+            if (live_window()) {
+                if (has_delay_slot(i.op) && !p_.is_code(a + 4) && slot_outside(a + 4)) {
+                    if (has_direct_target(fl) && !dynamic_jump(a)) {
+                        const std::uint32_t t = i.branch_target_of();
+                        if (p_.is_code(t)) p_.entries.insert(t);
+                    }
+                    if (fl != Flow::Jump && fl != Flow::JumpRegister && p_.is_code(a + 8)) p_.entries.insert(a + 8);
+                }
+            }
         }
     }
 
+private:
     void assign_ids() {
         ids_.assign(layout_.count(), {});
         has_code_.assign(layout_.count(), false);
@@ -193,9 +213,88 @@ private:
 
     bool in_unit(std::uint32_t a) const { return a >= base_ && a < base_ + layout_.size(); }
 
+    // Calls, cross-unit transfers, resumes and local indirect jumps all use the same
+    // entry number. Share their check and the cold path of local guards at the switch.
+    void entry_switch(std::uint32_t u) {
+        const auto &ids = ids_[u];
+        inline_slots_.clear();
+        const std::uint32_t end = base_ + layout_.size();
+        for (auto it = p_.inline_guards.lower_bound(base_); it != p_.inline_guards.end() && *it < end; ++it)
+            inline_slots_.emplace(*it, static_cast<std::uint32_t>(ids.size() + 1u + inline_slots_.size()));
+        const auto first = soft_offsets_.lower_bound(base_);
+        if (first != soft_offsets_.end() && in_unit(first->first)) {
+            out_ << "    static constexpr std::uint32_t groups[] = {UINT32_MAX";
+            for (const auto &[a, id] : ids) {
+                const auto it = soft_offsets_.find(a);
+                out_ << ", " << (it == soft_offsets_.end() ? "UINT32_MAX" : std::to_string(it->second));
+            }
+            out_ << "};\n    static std::uint64_t checked[" << ids.size() + 1u + inline_slots_.size() << "] = {};\n"
+                 << "    const auto *const epoch = g_live_soft_epoch;\ndispatch_entry:\n"
+                 << "    if (entry <= " << ids.size() << "u && checked[entry] != *epoch) [[unlikely]] {\n"
+                 << "        if (groups[entry] != UINT32_MAX) {\n"
+                 << "            const auto *group = " << prefix_ << "soft + groups[entry];\n"
+                 << "            if (!soft_ok(" << hex(fixed_base_) << ", group)) {\n"
+                 << "                c.pc = " << hex(fixed_base_) << " + group[0];\n"
+                 << "                [[clang::musttail]] return dispatch(c, 0u, depth);\n"
+                 << "            }\n        }\n"
+                 << "        checked[entry] = *epoch;\n    }\n";
+        } else {
+            out_ << "dispatch_entry:\n";
+        }
+        out_ << "    switch (entry) {\n";
+        for (const auto &[a, id] : ids)
+            out_ << "    case " << id << "u: goto " << (p_.local_checks.count(a) ? "checked_" : "") << label(a) << ";\n";
+        out_ << "    default: bad_entry(c, " << pc(base_) << "); return;\n    }\n";
+    }
+
+    void emit_inline_guard(std::uint32_t a, std::uint32_t pending_charge) {
+        const std::uint32_t slot = inline_slots_.at(a);
+        const std::size_t off = soft_offsets_.at(a);
+        line(std::format("if (checked[{0}u] != *epoch) [[unlikely]] {{ const auto *group = {1}soft + {2}u; "
+                         "if (!soft_ok({3}, group)) {{ c.pc = {4}; [[clang::musttail]] return dispatch(c, {5}u, depth); }} "
+                         "checked[{0}u] = *epoch; }}",
+                         slot, prefix_, off, hex(fixed_base_), pc(a), pending_charge ? (pending_charge << 2) | 1u : 0u));
+    }
+
+    void prepare_unit_soft_spans(std::uint32_t end) {
+        const std::uint32_t n = layout_.size() / 4u;
+        unit_soft_vals_.clear();
+        soft_val_idx_.assign(n, UINT32_MAX);
+        extra_soft_idx_.clear();
+        tail_spans_.clear();
+        used_soft_vals_ = false;
+        used_soft_all_ = false;
+        straight_end_.resize(n);
+        for (std::uint32_t k = 0; k < n; ++k) straight_end_[k] = base_ + 4u * k;
+        if (p_.soft_code.empty()) return;
+        for (std::uint32_t k = 0; k < n; ++k) {
+            const std::uint32_t a = base_ + 4u * k;
+            if (p_.is_soft(a)) {
+                soft_val_idx_[k] = static_cast<std::uint32_t>(unit_soft_vals_.size());
+                unit_soft_vals_.push_back(*image_.word(a));
+            }
+        }
+        // Words outside the unit that its code can run: fetches of complex slots and the delay slot of a transfer in its last word.
+        for (const auto &[pc_slot, edges] : unit_slots_)
+            for (const std::uint32_t fw : edges.fetched)
+                if (!in_unit(fw) && p_.is_soft(fw)) extra_soft_index(fw);
+        if (p_.is_code(end) && p_.is_soft(end)) extra_soft_index(end);
+        for (std::uint32_t k = n; k-- > 0;) {
+            const std::uint32_t w = base_ + 4u * k;
+            if (!p_.is_code(w) || p_.local_checks.count(w) || flow(at(w).op) != Flow::None) continue;
+            const std::uint32_t next_w = w + 4u;
+            if (next_w < end && p_.is_code(next_w) && !p_.local_checks.count(next_w) && p_.is_soft(next_w) == p_.is_soft(w))
+                straight_end_[k] = straight_end_[k + 1];
+            else
+                straight_end_[k] = next_w;
+        }
+    }
+
     void write_unit(std::uint32_t u) {
+        used_hard_ok_ = false;
         base_ = layout_.base_of(u);
         labels_.clear();
+        unit_slots_.clear();
         for (const auto &[a, id] : ids_[u]) labels_.insert(a);
         const std::uint32_t end = base_ + layout_.size();
         for (std::uint32_t a = base_; a < end; a += 4) {
@@ -208,26 +307,31 @@ private:
             }
             if (has_delay_slot(i.op) && p_.is_code(a + 4) && complex_slot(at(a + 4))) {
                 reach_of(i);
+                unit_slots_[a] = {fetched_, reached_, indirect_jump_};
                 for (const std::uint32_t t : reached_)
                     if (in_unit(t) && p_.is_code(t)) labels_.insert(t);
             }
             if (has_delay_slot(i.op) && labels_.count(a + 4) && in_unit(a + 8)) labels_.insert(a + 8);
         }
         label_after_slots();
+        prepare_unit_soft_spans(end);
 
-        out_.str({});
-        out_ << "#include \"units.hpp\"\n\nnamespace gen {\n\nusing namespace ps2;\n\n";
-        out_ << "const std::uint16_t " << table_name(u) << "[" << (layout_.size() / 4) << "] = {";
+        std::ostringstream head;
+        head << "#include \"units.hpp\"\n\nnamespace gen {\n\nusing namespace ps2;\n\n";
+        head << "const std::uint16_t " << table_name(u) << "[" << (layout_.size() / 4) << "] = {";
         std::vector<std::uint16_t> dense(layout_.size() / 4, 0);
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
-        for (std::size_t k = 0; k < dense.size(); ++k) out_ << (k % 32 ? " " : "\n    ") << dense[k] << ",";
-        out_ << "\n};\n\n";
-        out_ << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
-        if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
-        out_ << "dispatch_entry:\n    switch (entry) {\n";
-        for (const auto &[a, id] : ids_[u]) out_ << "    case " << id << "u: goto " << label(a) << ";\n";
-        out_ << "    default: bad_entry(c, " << pc(base_) << "); return;\n    }\n";
+        for (std::size_t k = 0; k < dense.size(); ++k) head << (k % 32 ? " " : "\n    ") << dense[k] << ",";
+        head << "\n};\n\n";
+        // Apple Clang 17 at -O1 can split a musttail call out of a live unit into a helper with a different signature.
+        // noinline keeps the cold path in the unit, which already has its own source file.
+        if (live_window()) head << "#ifdef __APPLE__\n__attribute__((noinline))\n#endif\n";
+        head << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+        if (relocatable_) head << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
 
+        out_.str({});
+        entry_switch(u);
+        block_start_ = UINT32_MAX;
         pending_ = 0;
         bool falls = false, skip = false;
         for (std::uint32_t a = base_; a < end; a += 4) {
@@ -245,6 +349,20 @@ private:
             if (labelled) {
                 flush();
                 out_ << label(a) << ":\n";
+                block_start_ = a;
+                if (p_.inline_guards.count(a)) {
+                    emit_inline_guard(a, 0u);
+                } else if (p_.local_checks.count(a)) {
+                    // Tail-enter the same unit on a cold check, without adding a loop through
+                    // the switch to every local edge in the compiler's control-flow graph.
+                    line(std::format("if (checked[{0}u] != *epoch) [[unlikely]] {{ [[clang::musttail]] return {1}(c, {0}u, depth); }}", id_of(a), unit_name(u)));
+                    out_ << "checked_" << label(a) << ":\n";
+                }
+            } else if (p_.inline_guards.count(a)) {
+                // Pure straight-line transition (e.g. hard word 16 -> soft word 17): keep pending_
+                // intact so mfc0 $9 (Count) matches interp.cpp, charging pending_ only if soft_ok fails.
+                block_start_ = UINT32_MAX;
+                emit_inline_guard(a, pending_);
             }
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
             const Insn i = at(a);
@@ -257,6 +375,7 @@ private:
                     simple(i);
                     flags_dead_ = false;
                 }
+                if (i.op == Syscall || may_interrupt(i) || may_mmio_interrupt(i)) block_start_ = UINT32_MAX;
                 ++pending_;
                 falls = true;
             } else if (i.op == Eret) {
@@ -269,7 +388,10 @@ private:
                 falls = false;
             } else {
                 const Insn ds = p_.is_code(a + 4) ? at(a + 4) : Insn{a + 4, 0, Invalid};
+                if (complex_slot(ds) || may_interrupt(ds) || may_mmio_interrupt(ds) || (ds.op == Invalid && slot_outside(a + 4)))
+                    block_start_ = UINT32_MAX;
                 control(i, ds);
+                block_start_ = UINT32_MAX;
                 falls = !complex_slot(ds) && !(ds.op == Invalid && slot_outside(a + 4)) && fl != Flow::Jump && fl != Flow::JumpRegister;
                 skip = true;
                 if (falls && (labels_.count(a + 4) || !in_unit(a + 4))) {
@@ -282,7 +404,19 @@ private:
         }
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
-        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), out_.str());
+        // A store that changes the epoch needs the same module and view checks as every other store in this unit.
+        if (used_hard_ok_)
+            head << "    const auto hard_ok = [](std::uint32_t at) __attribute__((noinline, cold)) { return "
+                 << hard_checks() << " || view_in_place(at, &" << unit_name(u) << "); };\n";
+        if (used_soft_vals_) {
+            head << "    static constexpr std::uint32_t soft_vals[] = {";
+            for (std::size_t k = 0; k < unit_soft_vals_.size(); ++k)
+                head << (k % 8 ? " " : "\n        ") << hex(unit_soft_vals_[k]) << ",";
+            head << "\n    };\n";
+        }
+        if (used_soft_all_) head << "    const auto soft_all_ok = []() -> bool { return " << soft_all_expr() << "; };\n";
+        head << out_.str();
+        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), head.str());
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
@@ -309,6 +443,7 @@ private:
     void toggled(const Insn &i, const Toggle &t) {
         const Insn alt = decode(t.word, i.pc);
         if (flow(alt.op) != Flow::None || alt.op == Invalid) throw std::runtime_error(std::format("toggle at {:08X}: the other version is not a plain instruction", i.pc));
+        flush();
         line(std::format("if (ld16({}) == {}u) {{", hex(t.cond_addr), t.value));
         simple(alt);
         line("} else {");
@@ -352,17 +487,258 @@ private:
     }
 
     std::string jump(std::uint32_t t, std::uint32_t from) {
-        std::string check = t <= from ? std::format("if (c.budget < 0 && preempt(c)) {{ c.pc = {} | kUnwind; return; }} ", pc(t)) : "";
+        std::string check;
+        if (t <= from) {
+            if (check_hard_ret(t))
+                check = std::format("if (c.budget < 0) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
+                                    "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                                    "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
+                                    pc(t));
+            else
+                check = std::format("if (c.budget < 0 && preempt(c)) {{ c.pc = {} | kUnwind; return; }} ", pc(t));
+        }
         if (in_unit(t) && p_.is_code(t)) {
+            // A single straight-line block can repeat without checking its head again.
+            // Taking preempt() may run a frame, so that path still goes through the guard.
+            if (t == block_start_ && p_.local_checks.count(t) && !p_.inline_guards.count(t))
+                check = "if (c.budget >= 0) goto checked_" + label(t) + "; " + check;
             if (have_label(t)) return check + "goto " + label(t) + ";";
             return check + unserved(t);
         }
         if (p_.is_code(t))
             return check + std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(t)), id_of(t));
+        // A transfer outside the image goes straight to dispatch. Adding a scheduling point
+        // here changes the timing of the MGS3 intro.
         return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
     }
 
-    std::string call_to(std::uint32_t t, std::uint32_t ret) {
+    bool live_window() const { return options_.live_stamp && !relocatable_; }
+
+    static bool may_interrupt(const Insn &i) { return i.op == Ei || (i.op == Mtc0 && i.rd() == 12); }
+
+    // Stores that can reach hw::write32(D_STAT), which synchronously calls kernel::take_pending().
+    static bool may_mmio_interrupt(const Insn &i) {
+        switch (i.op) {
+        case Sb: case Sh: case Sw: case Sd: case Swc1:
+        case Swl: case Swr: case Sdl: case Sdr:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    using Span = std::pair<std::uint32_t, std::uint32_t>;
+
+    static void merge_spans(std::vector<Span> &spans) {
+        if (spans.size() <= 1) return;
+        std::sort(spans.begin(), spans.end());
+        std::size_t out = 0;
+        for (const Span &s : spans) {
+            if (out && spans[out - 1].second >= s.first)
+                spans[out - 1].second = std::max(spans[out - 1].second, s.second);
+            else
+                spans[out++] = s;
+        }
+        spans.resize(out);
+    }
+
+    // The index in soft_vals[] of a soft word outside the unit, added on first use (the table is written after the unit's code).
+    std::uint32_t extra_soft_index(std::uint32_t a) {
+        const auto [it, added] = extra_soft_idx_.emplace(a, static_cast<std::uint32_t>(unit_soft_vals_.size()));
+        if (added) unit_soft_vals_.push_back(*image_.word(a));
+        return it->second;
+    }
+
+    // One span_ok() per run of soft words: a run inside the unit is one call, a word outside it one call each.
+    std::string span_checks(const std::vector<Span> &spans) {
+        std::string cond;
+        const std::uint32_t uend = base_ + layout_.size();
+        const auto add = [&](std::uint32_t a, std::uint32_t idx, std::uint32_t count) {
+            if (!cond.empty()) cond += " || ";
+            cond += std::format("!span_ok({}, {}, soft_vals + {}u, {}u)", hex(fixed_base_), hex(a - fixed_base_), idx, count);
+        };
+        for (const auto &[lo, hi] : spans)
+            for (std::uint32_t a = lo; a < hi;) {
+                if (in_unit(a)) {
+                    const std::uint32_t run_end = std::min(hi, uend);
+                    add(a, soft_val_idx_[(a - base_) >> 2], (run_end - a) >> 2);
+                    a = run_end;
+                } else {
+                    add(a, extra_soft_index(a), 1u);
+                    a += 4u;
+                }
+            }
+        return cond;
+    }
+
+    // Every soft word the unit's code can run, as one expression (soft_all_ok in the unit; the fallback of a walk that is too long).
+    std::string soft_all_expr() {
+        std::vector<Span> spans;
+        const std::uint32_t n = layout_.size() / 4u;
+        for (std::uint32_t k = 0; k < n;) {
+            const std::uint32_t a = base_ + 4u * k;
+            if (!p_.is_soft(a)) {
+                ++k;
+                continue;
+            }
+            std::uint32_t e = k;
+            while (e < n && p_.is_soft(base_ + 4u * e)) ++e;
+            spans.emplace_back(a, base_ + 4u * e);
+            k = e;
+        }
+        for (const auto &[a, idx] : extra_soft_idx_) spans.emplace_back(a, a + 4u);
+        std::string cond = span_checks(spans);
+        return cond.empty() ? "true" : "!(" + cond + ")";
+    }
+
+    // A walk that visits more terminators than this checks every soft word of the unit instead (soft_all_ok), so the work and
+    // the code written per guard stay bounded whatever the shape of the code.
+    static constexpr std::size_t kSpanWalkLimit = 256;
+
+    // Contiguous soft-checked spans [lo, hi) reachable from `start` without passing a local_checks guard,
+    // a cross-unit entry_switch, or dispatch(). Straight-line Flow::None runs skip in O(1) via straight_end_[],
+    // terminators are memoized in tail_spans_[], and a walk longer than kSpanWalkLimit returns false.
+    bool unguarded_soft_spans(std::uint32_t start, std::vector<Span> &out) {
+        out.clear();
+        if (p_.soft_code.empty() || !in_unit(start) || !p_.is_code(start) || p_.local_checks.count(start)) return true;
+        const std::uint32_t idx = (start - base_) >> 2;
+        const std::uint32_t se = straight_end_[idx];
+        if (se > start) {
+            if (!unguarded_soft_spans(se, out)) return false;
+            if (p_.is_soft(start)) {
+                out.emplace_back(start, se);
+                merge_spans(out);
+            }
+            return true;
+        }
+        if (const auto cached = tail_spans_.find(start); cached != tail_spans_.end()) {
+            if (!cached->second) return false;
+            out = *cached->second;
+            return true;
+        }
+        std::vector<Span> spans;
+        std::set<std::uint32_t> visited;
+        std::vector<std::uint32_t> work{start};
+        visited.insert(start);
+        const auto push = [&](std::uint32_t target) {
+            if (!in_unit(target) || !p_.is_code(target) || p_.local_checks.count(target)) return;
+            if (visited.insert(target).second) work.push_back(target);
+        };
+        for (std::size_t q = 0; q < work.size(); ++q) {
+            if (q >= kSpanWalkLimit) {
+                tail_spans_.emplace(start, std::nullopt);
+                return false;
+            }
+            const std::uint32_t w = work[q];
+            const std::uint32_t w_se = straight_end_[(w - base_) >> 2];
+            if (w_se > w) {
+                if (p_.is_soft(w)) spans.emplace_back(w, w_se);
+                push(w_se);
+                continue;
+            }
+            if (p_.is_soft(w)) spans.emplace_back(w, w + 4u);
+            const Insn insn = at(w);
+            const Flow fl = flow(insn.op);
+            if (fl == Flow::Stop || insn.op == Eret) continue;
+            if (fl == Flow::None) {
+                push(w + 4u);
+                continue;
+            }
+            if (p_.is_code(w + 4u) && p_.is_soft(w + 4u)) spans.emplace_back(w + 4u, w + 8u);
+            if (const auto it = unit_slots_.find(w); it != unit_slots_.end()) {
+                for (const std::uint32_t fw : it->second.fetched)
+                    if (p_.is_soft(fw)) spans.emplace_back(fw, fw + 4u);
+                for (const std::uint32_t r : it->second.reached) push(r);
+                continue;
+            }
+            if ((fl == Flow::Branch || fl == Flow::BranchLikely || fl == Flow::Jump) && !dynamic_jump(w))
+                push(insn.branch_target_of());
+            if (fl != Flow::Jump && fl != Flow::JumpRegister && !always_branch(insn)) push(w + 8u);
+        }
+        merge_spans(spans);
+        tail_spans_.emplace(start, spans);
+        out = std::move(spans);
+        return true;
+    }
+
+    std::string hard_checks() const {
+        return std::format("checks_ok({}, {}checks, {}u)", hex(fixed_base_), prefix_, check_count_);
+    }
+
+    // Cold revalidation body for an epoch-changed MMIO store or EI/MTC0 Status. Revalidates the module's hard
+    // checks (falling back to view_in_place() when running inside a reused partial view) plus any unguarded soft
+    // spans reachable from `target` via the shared per-unit soft_vals[] table.
+    // `own_flow`: execution goes on along at_pc's own successors, so a reused view that runs at_pc itself vouches for them; not so for an
+    // instruction run as a complex delay slot, which goes on to a transfer the view need not serve.
+    std::string intact_guard(std::uint32_t at_pc, std::optional<std::uint32_t> target, const std::string &on_fail, bool own_flow = true) {
+        if (check_count_ == 0 && p_.soft_code.empty()) return on_fail;
+        std::vector<Span> spans;
+        const bool bounded = !target || unguarded_soft_spans(*target, spans);
+        std::string cond;
+        if (check_count_ > 0) {
+            if (own_flow) {
+                used_hard_ok_ = true;
+                cond = "!hard_ok(" + pc(at_pc) + ")";
+            } else {
+                cond = "!" + hard_checks();
+            }
+        }
+        std::string soft;
+        if (!bounded) {
+            used_soft_all_ = true;
+            soft = "!soft_all_ok()";
+        } else {
+            soft = span_checks(spans);
+        }
+        if (!soft.empty()) {
+            used_soft_vals_ = true;
+            if (!cond.empty()) cond += " || ";
+            cond += soft;
+        }
+        if (cond.empty()) return "";
+        return std::format("if ({}) {{ {} }}", cond, on_fail);
+    }
+
+    std::string store_epoch_expr(const Insn &i) {
+        const std::uint32_t rt = i.rt();
+        switch (i.op) {
+        case Sb: return std::format("st8_epoch({}, static_cast<std::uint8_t>({}))", address(i), w(rt));
+        case Sh: return std::format("st16_epoch({}, static_cast<std::uint16_t>({}))", address(i), w(rt));
+        case Sw: return std::format("st32_epoch({}, {})", address(i), w(rt));
+        case Sd: return std::format("st64_epoch({}, {})", address(i), d(rt));
+        case Swc1: return std::format("st32_epoch({}, {})", address(i), f(i.ft()));
+        case Swl: return std::format("swl_epoch({}, {})", reg(rt), address(i));
+        case Swr: return std::format("swr_epoch({}, {})", reg(rt), address(i));
+        case Sdl: return std::format("sdl_epoch({}, {})", reg(rt), address(i));
+        case Sdr: return std::format("sdr_epoch({}, {})", reg(rt), address(i));
+        default: throw std::runtime_error(std::string("not an mmio store: ") + name(i.op));
+        }
+    }
+
+    bool check_hard_ret(std::uint32_t ret) const {
+        return live_window() && p_.is_code(ret) && (p_.hard_reachable.empty() ? !p_.local_checks.count(ret) : p_.reaches_hard(ret));
+    }
+
+    // `pending`: plain instructions of this block not charged yet. They are left to the interpreter, which goes on at dst and charges them
+    // where it would have charged them itself (dispatch with pending << 2 | 1, interp.hpp interpret_from).
+    std::string epoch_exit(const std::string &dst, const std::string &back_cond, std::uint32_t pending = 0u) const {
+        if (pending) return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, {}u, depth);", dst, (pending << 2) | 1u);
+        std::string pre;
+        if (!back_cond.empty()) {
+            const std::string cond = back_cond == "true" ? "c.budget < 0" : std::format("c.budget < 0 && {}", back_cond);
+            pre += std::format("if ({0} && preempt(c)) {{ c.pc = ({1}) | kUnwind; return; }} ", cond, dst);
+        }
+        return std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pre, dst);
+    }
+
+    std::string live_jr_check(const std::string &var, std::uint32_t from) const {
+        return std::format("if (c.budget < 0 && {0} <= {1}) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
+                           "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                           "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
+                           var, pc(from));
+    }
+
+    std::string call_to(std::uint32_t t, std::uint32_t ret, bool ret_may_back = false) {
         std::string invoke;
         if (p_.is_code(t))
             invoke = relocatable_ ? std::format("if (depth < kMaxDepth) {{ c.base = B; {}(c, {}u, depth + 1u); }} else {{ c.pc = {}; return; }}",
@@ -371,6 +747,10 @@ private:
                                                 unit_name(layout_.unit_of(t)), id_of(t), pc(t));
         else
             invoke = std::format("call(c, {}, depth + 1u);", pc(t));
+        if (check_hard_ret(ret))
+            return std::format("{{ const std::uint64_t e = *g_live_soft_epoch; {} if (c.pc != {}) [[unlikely]] return; "
+                               "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                               invoke, pc(ret), epoch_exit(pc(ret), ret_may_back ? "true" : ""));
         return invoke + std::format(" if (c.pc != {}) [[unlikely]] return;", pc(ret));
     }
 
@@ -396,7 +776,7 @@ private:
         if (ds.op == Invalid) return std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(ds.pc));
         std::string text;
         capture_ = &text;
-        simple(ds);
+        simple(ds, true);
         capture_ = nullptr;
         return text;
     }
@@ -415,7 +795,7 @@ private:
     struct Next {
         enum Kind { Jump, Call, Return, Indirect, IndirectCall };
         Kind kind;
-        std::uint32_t pc;   // Jump, Call: the target
+        std::uint32_t pc;   // Jump, Call: the target. Indirect: the address of the jr.
         std::uint32_t ret;  // Call, IndirectCall: where the callee returns to
         std::string var;    // Return, Indirect, IndirectCall: the variable that holds the target
         bool known() const { return kind == Jump || kind == Call; }
@@ -426,9 +806,11 @@ private:
     // Collects the addresses slot_flow() reaches from a branch with a complex slot: labels and entries to provide.
     void reach_of(const Insn &branch) {
         collecting_ = true;
+        fetched_.clear();
         reached_.clear();
         called_.clear();
         resumes_.clear();
+        indirect_jump_ = false;
         slot_flow(branch.pc, Next{Next::Jump, branch.pc + 4, 0, {}}, 0);
         collecting_ = false;
     }
@@ -437,15 +819,20 @@ private:
         if (collecting_) {
             if (n.known()) reached_.insert(n.pc);
             if (n.kind == Next::Call) called_.insert(n.pc);
-            if (n.kind == Next::Call || n.kind == Next::IndirectCall) reached_.insert(n.ret);
+            if (n.kind == Next::Call || n.kind == Next::IndirectCall) {
+                reached_.insert(n.ret);
+                if (live_window()) resumes_.insert(n.ret);
+            }
+            if (n.kind == Next::Indirect) indirect_jump_ = true;
             return;
         }
+        if (live_window() && n.kind == Next::Indirect) line(live_jr_check(n.var, n.pc));
         switch (n.kind) {
         case Next::Jump:
             line(jump(n.pc, from));
             break;
         case Next::Call:
-            line(call_to(n.pc, n.ret));
+            line(call_to(n.pc, n.ret, n.ret <= from));
             line(jump(n.ret, from));
             break;
         case Next::Return:
@@ -456,7 +843,12 @@ private:
                              n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_))));
             break;
         case Next::IndirectCall:
-            line(std::format("c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return;", n.var, pc(n.ret)));
+            if (check_hard_ret(n.ret))
+                line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return; "
+                                 "if (*g_live_soft_epoch != e) [[unlikely]] {{ {2} }} }}",
+                                 n.var, pc(n.ret), epoch_exit(pc(n.ret), n.ret <= from ? "true" : "")));
+            else
+                line(std::format("c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return;", n.var, pc(n.ret)));
             line(jump(n.ret, from));
             break;
         }
@@ -476,15 +868,50 @@ private:
             runtime_slot(pc(p), next, p);
             return;
         }
+        if (collecting_ && p >= p_.base && p < p_.end) fetched_.insert(p);
         if (x.op == Invalid || depth > kMaxNesting || dynamic_jump(p)) {
             line(unsupported);
             return;
         }
         if (!has_delay_slot(x.op)) {
+            const std::string back = next.known() ? (next.pc <= p ? "true" : "") : std::format("({} <= {})", where(next), pc(next.pc));
             if (x.op != Syscall) {
-                if (!collecting_) simple(x);
+                if (!collecting_ && live_window() && (may_interrupt(x) || may_mmio_interrupt(x)) && next.kind != Next::Return) {
+                    const std::string exit = (next.kind == Next::Call || next.kind == Next::IndirectCall)
+                        ? std::format("call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; {}",
+                                      where(next), pc(next.ret), epoch_exit(pc(next.ret), next.ret <= p ? "true" : ""))
+                        : epoch_exit(where(next), back);
+                    const std::optional<std::uint32_t> target = (next.kind == Next::Call || next.kind == Next::IndirectCall)
+                        ? std::optional<std::uint32_t>{next.ret}
+                        : (next.kind == Next::Jump ? std::optional<std::uint32_t>{next.pc} : std::nullopt);
+                    const std::string guard = intact_guard(p, target, exit, false);
+                    if (guard.empty()) {
+                        simple(x, true);
+                    } else if (may_mmio_interrupt(x)) {
+                        line(std::format("if ({}) [[unlikely]] {{ {} }}", store_epoch_expr(x), guard));
+                    } else {
+                        line("{ const std::uint64_t e = *g_live_soft_epoch;");
+                        simple(x, true);
+                        line(std::format("if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}", guard));
+                    }
+                } else {
+                    simple(x, true);
+                }
             } else if (collecting_) {
                 if (next.known()) resumes_.insert(next.pc);
+            } else if (live_window()) {
+                if (next.kind == Next::Return) {
+                    line(std::format("c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return;", where(next), pc(p)));
+                } else if (next.kind == Next::Call || next.kind == Next::IndirectCall) {
+                    line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return; "
+                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ call(c, {0}, depth + 1u); if (c.pc != {2}) [[unlikely]] return; "
+                                     "{3} }} }}",
+                                     where(next), pc(p), pc(next.ret), epoch_exit(pc(next.ret), next.ret <= p ? "true" : "")));
+                } else {
+                    line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return; "
+                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ {2} }} }}",
+                                     where(next), pc(p), epoch_exit(where(next), back)));
+                }
             } else {
                 line(std::format("c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return;", where(next), pc(p)));
             }
@@ -507,7 +934,7 @@ private:
             break;
         case Jr:
             head = std::format("const std::uint32_t {} = {};", dst, w(x.rs()));
-            to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst};
+            to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, p, 0, dst};
             break;
         case Jalr:
             head = std::format("const std::uint32_t {} = {};", dst, w(x.rs()));
@@ -551,8 +978,24 @@ private:
     // The instruction is not known here, so the dispatcher runs it (dispatch.cpp: an entry with bit 1 set) and the transfer follows; a
     // c.pc other than the destination afterwards means the game was stopped or a syscall there went elsewhere.
     void runtime_slot(const std::string &at, const Next &to, std::uint32_t p) {
+        if (collecting_) {
+            if (live_window() && to.known()) resumes_.insert(to.pc);
+            transfer(to, p);
+            return;
+        }
         const std::string dst = where(to);
-        line(std::format("c.pc = {}; dispatch(c, {} | 2u, depth); if (c.pc != {}) [[unlikely]] return;", at, dst, dst));
+        if (live_window() && to.kind != Next::Return) {
+            const std::string back = to.known() ? (to.pc <= p ? "true" : "") : std::format("({} <= {})", dst, pc(to.pc));
+            line("{ const std::uint64_t e = *g_live_soft_epoch;");
+            line(std::format("c.pc = {}; dispatch(c, {} | 2u, depth); if (c.pc != {}) [[unlikely]] return;", at, dst, dst));
+            if (to.kind == Next::Call || to.kind == Next::IndirectCall)
+                line(std::format("if (*g_live_soft_epoch != e) [[unlikely]] {{ call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; {} }} }}",
+                                 dst, pc(to.ret), epoch_exit(pc(to.ret), to.ret <= p ? "true" : "")));
+            else
+                line(std::format("if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}", epoch_exit(dst, back)));
+        } else {
+            line(std::format("c.pc = {}; dispatch(c, {} | 2u, depth); if (c.pc != {}) [[unlikely]] return;", at, dst, dst));
+        }
         transfer(to, p);
     }
 
@@ -561,7 +1004,7 @@ private:
     // uses up cycles; games wait in them (God of War: 2000 turns between two looks at a counter that an interrupt raises).
     std::uint32_t countdown_register(const Insn &i, const Insn &ds) {
         // An unread slot (slot_outside) has word 0 too, but what runs there is not known to be a nop.
-        if (countdown_off_ || i.op != Bne || ds.word != 0u || ds.op == Invalid) return 0;
+        if (countdown_off_ || i.op != Bne || ds.word != 0u || ds.op == Invalid || have_label(i.pc)) return 0;
         const std::uint32_t x = i.rt() == 0 ? i.rs() : i.rs() == 0 ? i.rt() : 0u;
         const std::uint32_t t = i.branch_target(), a = i.pc;
         if (x == 0 || t >= a || !in_unit(t) || !have_label(t)) return 0;
@@ -594,52 +1037,110 @@ private:
             slot_flow(a, Next{Next::Jump, a + 4, 0, {}}, 0);
             return;
         }
-        const std::string slot = delay(ds);
+        std::string slot = delay(ds);
+        const bool slot_irq = live_window() && may_interrupt(ds);
+        const bool slot_store = live_window() && may_mmio_interrupt(ds);
+        const bool slot_epoch = slot_irq || slot_store;
+        const auto run_slot_guard = [&](const std::string &on_change) {
+            if (on_change.empty()) return slot;
+            if (slot_store) return std::format("if ({}) [[unlikely]] {{ {} }}", store_epoch_expr(ds), on_change);
+            return std::format("const std::uint64_t e = *g_live_soft_epoch; {} if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }}", slot, on_change);
+        };
         const std::string link = std::format("c.r[31].sd[0] = static_cast<std::int32_t>({});", pc(ret));
         const std::uint32_t t = i.branch_target_of();
         if (dynamic_jump(a)) {
             const std::string target = std::format("const std::uint32_t t = (({} + 4u) & 0xF0000000u) | ((ld32({}) & 0x03FFFFFFu) << 2);", pc(a), pc(a));
-            if (i.op == Jal)
-                line(std::format("{{ {} {} {} call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return; }}", target, link, slot, pc(ret)));
-            else
+            if (i.op == Jal) {
+                const std::string ret_guard = (slot_epoch || check_hard_ret(ret))
+                    ? intact_guard(a, ret, "[[clang::musttail]] return dispatch(c, 0u, depth);") : "";
+                if (!ret_guard.empty())
+                    line(std::format("{{ {} {} const std::uint64_t e = *g_live_soft_epoch; {} call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return; "
+                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                     target, link, slot, pc(ret), ret_guard));
+                else
+                    line(std::format("{{ {} {} {} call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return; }}", target, link, slot, pc(ret)));
+            } else {
                 line(std::format("{{ {} {} c.pc = t; [[clang::musttail]] return dispatch(c, 0u, depth); }}", target, slot));
+            }
             return;
         }
         switch (i.op) {
         case Jal:
-            line(std::format("{{ {} {} {} }}", link, slot, call_to(t, ret)));
+            if (slot_epoch)
+                line(std::format("{{ {} {} {} }}", link,
+                                 run_slot_guard(intact_guard(a, ret, std::format("call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t), pc(ret)))),
+                                 call_to(t, ret)));
+            else
+                line(std::format("{{ {} {} {} }}", link, slot, call_to(t, ret)));
             return;
         case Bltzal: case Bgezal:
-            line(std::format("{{ const bool t = {}; {} {} if (t) {{ {} }} }}", condition(i), link, slot, call_to(t, ret)));
+            if (slot_epoch)
+                line(std::format("{{ const bool t = {}; {} {} if (t) {{ {} }} }}", condition(i), link,
+                                 run_slot_guard(intact_guard(a, ret, std::format("if (t) {{ call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; }} else c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t), pc(ret), pc(ret)))),
+                                 call_to(t, ret)));
+            else
+                line(std::format("{{ const bool t = {}; {} {} if (t) {{ {} }} }}", condition(i), link, slot, call_to(t, ret)));
             return;
         case Bltzall: case Bgezall:
-            line(std::format("{{ const bool t = {}; {} if (t) {{ {} {} }} }}", condition(i), link, slot, call_to(t, ret)));
+            if (slot_epoch)
+                line(std::format("{{ const bool t = {}; {} if (t) {{ {} {} }} }}", condition(i), link,
+                                 run_slot_guard(intact_guard(a, ret, std::format("call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t), pc(ret)))),
+                                 call_to(t, ret)));
+            else
+                line(std::format("{{ const bool t = {}; {} if (t) {{ {} {} }} }}", condition(i), link, slot, call_to(t, ret)));
             return;
         default:
             break;
         }
         switch (flow(i.op)) {
         case Flow::Branch:
-            line(std::format("{{ const bool t = {}; {} if (t) {{ {} }} }}", condition(i), slot, jump(t, a)));
+            if (slot_epoch) {
+                const std::string gt = intact_guard(a, t, epoch_exit(pc(t), t <= a ? "true" : ""));
+                const std::string gf = intact_guard(a, ret, epoch_exit(pc(ret), ""));
+                std::string on_change;
+                if (!gt.empty() && !gf.empty()) on_change = std::format("if (t) {{ {} }} else {{ {} }}", gt, gf);
+                else if (!gt.empty()) on_change = std::format("if (t) {{ {} }}", gt);
+                else if (!gf.empty()) on_change = std::format("if (!t) {{ {} }}", gf);
+                line(std::format("{{ const bool t = {}; {} if (t) {{ {} }} }}", condition(i), run_slot_guard(on_change), jump(t, a)));
+            } else {
+                line(std::format("{{ const bool t = {}; {} if (t) {{ {} }} }}", condition(i), slot, jump(t, a)));
+            }
             break;
         case Flow::BranchLikely:
-            line(std::format("if ({}) {{ {} {} }}", condition(i), slot, jump(t, a)));
+            if (slot_epoch)
+                line(std::format("if ({}) {{ {} {} }}", condition(i), run_slot_guard(intact_guard(a, t, epoch_exit(pc(t), t <= a ? "true" : ""))), jump(t, a)));
+            else
+                line(std::format("if ({}) {{ {} {} }}", condition(i), slot, jump(t, a)));
             break;
         case Flow::Jump:
-            line(std::format("{{ {} {} }}", slot, jump(t, a)));
+            if (slot_epoch)
+                line(std::format("{{ {} {} }}", run_slot_guard(intact_guard(a, t, epoch_exit(pc(t), t <= a ? "true" : ""))), jump(t, a)));
+            else
+                line(std::format("{{ {} {} }}", slot, jump(t, a)));
             break;
         case Flow::JumpRegister:
             if (i.rs() == 31) {
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; return; }}", w(31), slot));
             } else {
+                if (live_window()) {
+                    if (slot_epoch) slot = run_slot_guard(intact_guard(a, std::nullopt, epoch_exit("t", std::format("t <= {}", pc(a)))));
+                    slot += live_jr_check("t", a);
+                }
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
                                  w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
             }
             break;
         case Flow::CallRegister: {
             const std::string set = i.rd() ? std::format("c.r[{}].sd[0] = static_cast<std::int32_t>({});", i.rd(), pc(ret)) : "";
-            line(std::format("{{ const std::uint32_t t = {}; {} {} c.pc = t; call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return; }}",
-                             w(i.rs()), set, slot, pc(ret)));
+            const std::string ret_guard = (slot_epoch || check_hard_ret(ret))
+                ? intact_guard(a, ret, "[[clang::musttail]] return dispatch(c, 0u, depth);") : "";
+            if (!ret_guard.empty())
+                line(std::format("{{ const std::uint32_t t = {}; {} const std::uint64_t e = *g_live_soft_epoch; {} c.pc = t; call(c, t, depth + 1u); "
+                                 "if (c.pc != {}) [[unlikely]] return; if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                 w(i.rs()), set, slot, pc(ret), ret_guard));
+            else
+                line(std::format("{{ const std::uint32_t t = {}; {} {} c.pc = t; call(c, t, depth + 1u); if (c.pc != {}) [[unlikely]] return; }}",
+                                 w(i.rs()), set, slot, pc(ret)));
             break;
         }
         default:
@@ -673,7 +1174,9 @@ private:
     bool vu0_flags_unseen(const Insn &i) {
         if (vu0_old_ || vu0_flag_effect(i) != Vu0Flags::Sets) return false;
         return vu0_flags_dead(i.pc, [&](std::uint32_t a, Insn &next) {
-            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || options_.probes.count(a) || options_.toggles.count(a)) return false;
+            // An inline guard can leave through the dispatcher before the instruction that sets the flags again.
+            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || p_.inline_guards.count(a) || options_.probes.count(a) || options_.toggles.count(a))
+                return false;
             next = at(a);
             return flow(next.op) == Flow::None;
         });
@@ -748,7 +1251,7 @@ private:
 
     std::string bcv(const Insn &i) { return std::format("{}.w[{}]", vf(i.ft()), i.bc()); }
 
-    void simple(const Insn &i) {
+    void simple(const Insn &i, bool in_slot = false) {
         const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
         const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
         switch (i.op) {
@@ -762,7 +1265,12 @@ private:
         case Movn: if (rd) line(std::format("if ({} != 0) c.r[{}].d[0] = {};", d(rt), rd, d(rs))); break;
         case Syscall:
             flush();
-            line(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
+            if (live_window())
+                line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return; "
+                                 "if (*g_live_soft_epoch != e) [[unlikely]] {{ --c.budget; [[clang::musttail]] return dispatch(c, 0u, depth); }} }}",
+                                 pc(i.pc + 4), pc(i.pc)));
+            else
+                line(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
             break;
         case Break: line(std::format("breakpoint(c, {});", pc(i.pc))); break;
         case Sync: case Cache: case Pref: break;
@@ -840,10 +1348,28 @@ private:
         case Ldr: if (rt) line(std::format("ldr({}, {});", reg(rt), address(i))); break;
         case Lwl: if (rt) line(std::format("lwl({}, {});", reg(rt), address(i))); break;
         case Lwr: if (rt) line(std::format("lwr({}, {});", reg(rt), address(i))); break;
-        case Sdl: line(std::format("sdl({}, {});", reg(rt), address(i))); break;
-        case Sdr: line(std::format("sdr({}, {});", reg(rt), address(i))); break;
-        case Swl: line(std::format("swl({}, {});", reg(rt), address(i))); break;
-        case Swr: line(std::format("swr({}, {});", reg(rt), address(i))); break;
+        case Sdl: case Sdr: case Swl: case Swr:
+        case Sb: case Sh: case Sw: case Sd: case Swc1: {
+            const std::string guard = (!in_slot && live_window())
+                ? intact_guard(i.pc, i.pc + 4, epoch_exit(pc(i.pc + 4), "", pending_ + 1u)) : "";
+            if (!guard.empty()) {
+                line(std::format("if ({}) [[unlikely]] {{ {} }}", store_epoch_expr(i), guard));
+            } else {
+                switch (i.op) {
+                case Sdl: line(std::format("sdl({}, {});", reg(rt), address(i))); break;
+                case Sdr: line(std::format("sdr({}, {});", reg(rt), address(i))); break;
+                case Swl: line(std::format("swl({}, {});", reg(rt), address(i))); break;
+                case Swr: line(std::format("swr({}, {});", reg(rt), address(i))); break;
+                case Sb: line(std::format("st8({}, static_cast<std::uint8_t>({}));", address(i), w(rt))); break;
+                case Sh: line(std::format("st16({}, static_cast<std::uint16_t>({}));", address(i), w(rt))); break;
+                case Sw: line(std::format("st32({}, {});", address(i), w(rt))); break;
+                case Sd: line(std::format("st64({}, {});", address(i), d(rt))); break;
+                case Swc1: line(std::format("st32({}, {});", address(i), f(i.ft()))); break;
+                default: break;
+                }
+            }
+            break;
+        }
         case Lq:
             if (rt) line(std::format("ld128({} & ~15u, {});", address(i), reg(rt)));
             else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch); }}", address(i)));
@@ -856,12 +1382,7 @@ private:
         case Lw: if (rt) line(std::format("set32(c.r[{}], ld32({}));", rt, address(i))); else line(std::format("(void)ld32({});", address(i))); break;
         case Lwu: if (rt) line(std::format("c.r[{}].d[0] = ld32({});", rt, address(i))); else line(std::format("(void)ld32({});", address(i))); break;
         case Ld: if (rt) line(std::format("c.r[{}].d[0] = ld64({});", rt, address(i))); else line(std::format("(void)ld64({});", address(i))); break;
-        case Sb: line(std::format("st8({}, static_cast<std::uint8_t>({}));", address(i), w(rt))); break;
-        case Sh: line(std::format("st16({}, static_cast<std::uint16_t>({}));", address(i), w(rt))); break;
-        case Sw: line(std::format("st32({}, {});", address(i), w(rt))); break;
-        case Sd: line(std::format("st64({}, {});", address(i), d(rt))); break;
         case Lwc1: line(std::format("{} = ld32({});", f(i.ft()), address(i))); break;
-        case Swc1: line(std::format("st32({}, {});", address(i), f(i.ft()))); break;
         case Lqc2:
             if (i.ft()) line(std::format("ld128({} & ~15u, {});", address(i), vf(i.ft())));
             else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch); }}", address(i)));
@@ -964,9 +1485,33 @@ private:
             break;
         case Mtc0:
             if (rd == 25) flush();
-            line(rd == 25 ? std::format("mtperf(c, {}u, {});", i.word & 63u, w(rt)) : std::format("mtc0(c, {}u, {});", rd, w(rt)));
+            if (!in_slot && live_window() && rd == 12) {
+                const std::string guard = intact_guard(i.pc, i.pc + 4, epoch_exit(pc(i.pc + 4), "", pending_ + 1u));
+                if (!guard.empty()) {
+                    line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; mtc0(c, 12u, {}); "
+                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                     w(rt), guard));
+                } else {
+                    line(std::format("mtc0(c, 12u, {});", w(rt)));
+                }
+            } else {
+                line(rd == 25 ? std::format("mtperf(c, {}u, {});", i.word & 63u, w(rt)) : std::format("mtc0(c, {}u, {});", rd, w(rt)));
+            }
             break;
-        case Ei: line("set_interrupts(c, true);"); break;
+        case Ei:
+            if (!in_slot && live_window()) {
+                const std::string guard = intact_guard(i.pc, i.pc + 4, epoch_exit(pc(i.pc + 4), "", pending_ + 1u));
+                if (!guard.empty()) {
+                    line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; set_interrupts(c, true); "
+                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}",
+                                     guard));
+                } else {
+                    line("set_interrupts(c, true);");
+                }
+            } else {
+                line("set_interrupts(c, true);");
+            }
+            break;
         case Di: line("set_interrupts(c, false);"); break;
         case Tlbr: case Tlbwi: case Tlbwr: case Tlbp:
             line(std::format("stop(c, {}, \"{}\");", pc(i.pc), name(i.op)));
@@ -1128,12 +1673,22 @@ private:
     const Links *links_;
     std::string prefix_;
     bool relocatable_;
+    std::uint32_t fixed_base_{};
+    std::uint32_t check_count_{};
     const CodegenOptions &options_;
     Layout layout_;
+    std::map<std::uint32_t, std::size_t> soft_offsets_;
+    std::uint32_t block_start_{};
     std::vector<std::map<std::uint32_t, std::uint16_t>> ids_;
     std::vector<bool> has_code_;
     std::uint32_t base_{};
     std::set<std::uint32_t> labels_;
+    std::map<std::uint32_t, std::uint32_t> inline_slots_;
+    Slots unit_slots_;
+    std::vector<std::uint32_t> unit_soft_vals_, soft_val_idx_, straight_end_;
+    std::map<std::uint32_t, std::uint32_t> extra_soft_idx_;
+    std::map<std::uint32_t, std::optional<std::vector<Span>>> tail_spans_;
+    bool used_soft_vals_{}, used_soft_all_{}, used_hard_ok_{};
     bool flags_dead_{};  // the instruction simple() is writing sets vector-unit flags that nothing can see (vu0_flags_unseen)
     const bool vu0_old_ = [] { const char *e = std::getenv("PS2_VU0_HELPERS"); return e && std::string_view(e) == "old"; }();
     const bool known_off_ = [] { const char *e = std::getenv("PS2_VU0_KNOWN"); return e && std::string_view(e) == "0"; }();
@@ -1141,11 +1696,18 @@ private:
     std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
     std::string *capture_{};
     bool collecting_{};
-    std::set<std::uint32_t> reached_, called_, resumes_;
+    bool indirect_jump_{};
+    std::set<std::uint32_t> fetched_, reached_, called_, resumes_;
     std::uint32_t pending_{};
     std::ostringstream out_;
 };
 
+}
+
+Slots prepare_entries(const Translation &t, const CodegenOptions &options) {
+    Slots slots;
+    Generator(t, options).add_required_entries(&slots);
+    return slots;
 }
 
 void generate(const std::vector<Translation> &translations, const CodegenOptions &options) {
@@ -1175,11 +1737,14 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
             main_units = rows.size();
             continue;
         }
+        if (live && !t.checks.empty())
+            header << "extern const std::uint32_t " << t.prefix << "checks[];\n";
         table << "const std::uint32_t " << t.prefix << "checks[] = {";
         for (const auto &[at, value] : t.checks) table << std::format("{}, {}, ", hex(at), hex(value));
         table << "};\n\n";
         modules << std::format("    {{\"{}\", {}, {}, {}checks, {}u, {}units, {}u}},\n", t.name, hex(t.fixed_base), hex(t.size), t.prefix, t.checks.size(), t.prefix, rows.size());
         if (live && !t.soft.empty()) {
+            header << "extern const std::uint32_t " << t.prefix << "soft[];\n";
             table << "const std::uint32_t " << t.prefix << "soft[] = {";
             for (const std::uint32_t word : t.soft) table << hex(word) << ", ";
             table << "};\n\n";
@@ -1197,9 +1762,11 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         table << "PS2_LIVE_EXPORT const ps2::ModuleInfo *ps2_ee_live_init(const ps2::EeLiveHost *host, std::uint32_t *count) {\n"
                  "    *count = 0;\n"
                  "    if (host->layout != (static_cast<std::uint64_t>(sizeof(ps2::Cpu)) | (static_cast<std::uint64_t>(sizeof(ps2::EeLiveHost)) << 32))) return nullptr;\n"
+                 "    if (!host->soft_epoch) return nullptr;\n"
                  "    ps2::g_ee_host = host;\n"
                  "    ps2::g_live_ram = host->ram;\n"
                  "    ps2::g_live_spr = host->spr;\n"
+                 "    ps2::g_live_soft_epoch = host->soft_epoch;\n"
                  "    ps2::g_watch_on = host->watch_on;\n"
                  "    ps2::g_watch_base = host->watch_base;\n"
                  "    ps2::g_watch_end = host->watch_end;\n";

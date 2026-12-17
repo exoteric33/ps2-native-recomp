@@ -230,16 +230,27 @@ void watch_priority(Clock::time_point since, const Job &job) {
                 " s at below normal priority (the processors are busy): the compiler runs at normal priority from now on");
 }
 
-std::string log_tail(const fs::path &log, std::size_t lines) {
+// Clang can print a long crash report after the diagnostic that explains the failure.
+std::string log_excerpt(const fs::path &log) {
+    constexpr std::size_t kLines = 6, kColumns = 200;
     std::ifstream in(log, std::ios::binary);
-    std::vector<std::string> all;
-    std::string line;
+    std::string line, text;
+    std::string tail[kLines];
+    std::size_t count = 0;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) all.push_back(line);
+        if (line.empty()) continue;
+        if (line.size() > kColumns) line.resize(kColumns);
+        if (count < kLines) text += "\n    " + line;
+        else tail[count % kLines] = line;
+        ++count;
     }
-    std::string text;
-    for (std::size_t i = all.size() > lines ? all.size() - lines : 0; i < all.size(); ++i) text += "\n    " + all[i].substr(0, 200);
+    std::size_t first = kLines;
+    if (count > 2 * kLines) {
+        text += "\n    ...";
+        first = count - kLines;
+    }
+    for (std::size_t i = first; i < count; ++i) text += "\n    " + tail[i % kLines];
     return text;
 }
 
@@ -481,7 +492,7 @@ bool compile_and_link(const Job &job, Timing &timing) {
         if (code != 0) {
             ok = false;
             if (job.cancel && job.cancel->load()) return;
-            say("the compiler stopped with code " + std::to_string(code) + " on " + ps2::os::utf8(job.sources[index].filename()) + ":" + log_tail(log, 6));
+            say("the compiler stopped with code " + std::to_string(code) + " on " + ps2::os::utf8(job.sources[index].filename()) + ":" + log_excerpt(log));
         }
     };
     while ((next < job.sources.size() && ok) || !running.empty()) {
@@ -573,7 +584,7 @@ bool compile_and_link(const Job &job, Timing &timing) {
         }
         release(process);
         if (code != 0) {
-            say("the linker stopped with code " + std::to_string(code) + ":" + log_tail(log, 6));
+            say("the linker stopped with code " + std::to_string(code) + ":" + log_excerpt(log));
             return false;
         }
     }

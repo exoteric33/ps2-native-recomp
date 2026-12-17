@@ -429,6 +429,45 @@ function Get-PlayCommand([string]$name) {
     @{ Exe = $exe; Elf = $elf; Iso = $iso; Card = (Get-GameFile $name "$name.ps2"); Dir = (Join-Path $GamesDir $name); Arguments = $arguments }
 }
 
+# --- Who draws the picture: the classic graphics or PCSX2's renderer. The choice is the 'renderer' line of the game's keys.ini, the same one that
+# 'Renderer' in the game's own F1 menu writes, so both always show the same. Programs built before the new graphics existed, or on a PC where
+# they could not be built, have only the classic ones; port.sh leaves the word 'pcsx2-renderer' in the build folder otherwise.
+$KeysMark = '# written by the app before the first start'   # host\keymap.hpp knows these words: the game then writes the full file around the choice
+$Latin1 = [Text.Encoding]::GetEncoding(28591)   # every byte of the player's file comes back as it was
+$GraphicsText = 'New graphics (faster, new)'
+$GraphicsHint = 'The new graphics are faster and stay fast at higher resolutions, but they are new: if something looks wrong, switch them off. It counts from the next start. In the game: F1, Renderer.'
+
+function Test-NewGraphics([string]$name) {
+    try { (Get-Content -LiteralPath (Join-Path $Root "build\native-$name\.port-config") -Raw -ErrorAction Stop) -match ' pcsx2-renderer' } catch { $false }
+}
+
+# The lines of keys.ini that choose the renderer (the last one wins, as in the game): the number of the line, or -1.
+function Find-RendererLine([string[]]$lines) {
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) { if ($lines[$i] -match '^\s*renderer\s*=') { return $i } }
+    -1
+}
+
+function Get-NewGraphics([string]$name) {
+    $file = Get-GameFile $name 'keys.ini'
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    $lines = [IO.File]::ReadAllText($file, $Latin1) -split "`n"
+    $at = Find-RendererLine $lines
+    ($at -ge 0) -and ($lines[$at] -match '^\s*renderer\s*=\s*pcsx2\s*$')
+}
+
+function Set-NewGraphics([string]$name, [bool]$on) {
+    if ((Get-NewGraphics $name) -eq $on) { return }
+    $file = Get-GameFile $name 'keys.ini'
+    $line = 'renderer = ' + $(if ($on) { 'pcsx2' } else { 'classic' })
+    if (Test-Path -LiteralPath $file) {
+        $lines = [IO.File]::ReadAllText($file, $Latin1) -split "`n"
+        $at = Find-RendererLine $lines
+        if ($at -ge 0) { $lines[$at] = $line + $(if ($lines[$at].EndsWith("`r")) { "`r" } else { '' }); $text = $lines -join "`n" }
+        else { $text = ($lines -join "`n"); if ($text -and -not $text.EndsWith("`n")) { $text += "`n" }; $text += "$line`n" }
+    } else { $text = "$KeysMark`n$line`n" }
+    [IO.File]::WriteAllText($file, $text, $Latin1)
+}
+
 # How many vector programs (VU1 microprograms) were recorded since the last build. ps2run writes every vector program it has to
 # interpret into games\<name>\vu1, one .bin file each and only when that file is not there yet. A build compiles all the files of
 # that folder into the game program (port.sh step 5 and 6), so a .bin file that is newer than build\native-<name>\ps2run.exe was
@@ -1073,7 +1112,7 @@ $U.gamesEmpty = Add-Label $w 'gamesEmpty' 'Nothing built yet. A game you build s
 $U.installProblem = Add-Label $w 'installProblem' '' 40 288 720 150 (New-Font 11.5 $true) $C.Danger
 $U.start = Add-Button $w 'Start' 'Add a game' 240 502 320 58 'primary' 17
 $U.sendReport = Add-Button $w 'SendReport' 'Send a report' 40 510 180 46 'secondary' 11
-$U.privacy = Add-Label $w 'privacy' 'Your games are never uploaded: everything stays in this app''s folder (about 2 GB of disk space is needed).' 40 568 720 22 (New-Font 9.5) $C.Muted 'TopCenter'
+$U.privacy = Add-Label $w 'privacy' "Your games are never uploaded: everything stays in this app's folder (about 2 GB of disk space is needed).`nFree software, GPL-3.0-or-later, no warranty. Source: github.com/exoteric33/ps2-native-recomp" 40 562 720 36 (New-Font 9) $C.Muted 'TopCenter'
 # The games built before: one row each (Play, Extras, and Make it faster while vector programs wait to be compiled). Every built
 # game gets a row. Three rows fit; with more, the rows (gamesContent) move behind the clipping panel (again) when the mouse wheel
 # turns over the list or the scroll bar at its right edge is used, and a row that gets keyboard focus scrolls into view.
@@ -1097,6 +1136,7 @@ $w.Controls.Add($U.gamesBar)
 $U.gamesScroll = New-Object Ps2Ui.ListScroller($U.again, $U.gamesContent, $U.gamesBar)
 $U.gamesScroll.Step = S 36
 $U.fasterButtons = @{}
+$U.graphicsToggles = @{}
 $U.patchMode = ''
 # The notice in the place of the three cards: a newer version is out (Update), or the app was updated and the games should be built
 # again (Build my games again). See Update-Banner.
@@ -1224,15 +1264,26 @@ $U.buildReport = Add-Button $w 'BuildReport' 'Send a report' 252 508 136 52 'sec
 # --- done: the game like a save on a memory card, then Play
 $w = $P['done']
 [void](Add-Label $w 'title' 'Your game is ready' 40 14 720 28 (New-Font 13 $true) $C.Accent)
-$U.doneCard = New-Glass $w 'GameCard' 40 48 720 178 1
+$U.doneCard = New-Glass $w 'GameCard' 40 48 720 206 1
 $U.doneName = Add-Label $U.doneCard 'doneName' '' 76 10 628 40 (New-Font 22 $true) $C.Ink
 $U.doneText = Add-Label $U.doneCard 'doneText' '' 76 52 628 40 (New-Font 11) $C.Muted
 $U.doneChipsLabel = Add-Label $U.doneCard 'doneExtrasLabel' 'Extras:' 76 98 60 26 (New-Font 10.5 $true) $C.Muted 'MiddleLeft'
 $U.doneHint = Add-Label $U.doneCard 'doneHint' '' 76 130 628 42 (New-Font 10) $C.Muted
-$U.play = Add-Button $w 'Play' 'Play' 220 236 360 66 'primary' 22
-$U.shortcut = Add-Button $w 'MakeShortcut' 'Make desktop shortcut' 130 308 260 46 'secondary' 13
-$U.onefile = Add-Button $w 'MakeOneFile' 'Make one file...' 410 308 260 46 'secondary' 13
-$U.doneResult = Add-Label $w 'doneResult' '' 40 358 720 22 (New-Font 11) $C.Muted 'TopCenter'
+# New graphics: only for a program that has them (see Test-NewGraphics).
+$U.graphics = New-Object Ps2Ui.Toggle
+$U.graphics.Name = 'NewGraphics'
+$U.graphics.Text = $GraphicsText
+$U.graphics.AccessibleName = $GraphicsText
+$U.graphics.Font = New-Font 12 $true
+$U.graphics.Location = New-Point 72 170
+$U.graphics.Size = New-Size 320 30
+$U.graphics.Add_CheckedChanged({ param($sender, $e) Switch-Graphics $State.Game $sender })
+$U.doneCard.Controls.Add($U.graphics)
+$U.graphicsNote = Add-Label $U.doneCard 'GraphicsNote' 'Looks wrong? Switch them off, here or with F1.' 396 176 312 22 (New-Font 9) $C.Muted
+$U.play = Add-Button $w 'Play' 'Play' 220 260 360 54 'primary' 22
+$U.shortcut = Add-Button $w 'MakeShortcut' 'Make desktop shortcut' 130 320 260 38 'secondary' 13
+$U.onefile = Add-Button $w 'MakeOneFile' 'Make one file...' 410 320 260 38 'secondary' 13
+$U.doneResult = Add-Label $w 'doneResult' '' 40 361 720 22 (New-Font 11) $C.Muted 'TopCenter'
 # Make it faster: shown only when vector programs were recorded since the last build (see Get-RecordedCount).
 $U.fasterBox = New-Glass $w 'FasterBox' 40 384 720 80
 $U.fasterBox.Visible = $false
@@ -1347,7 +1398,7 @@ function Show-Screen([string]$name) {
         'welcome' { $form.AcceptButton = $U.start; Update-Welcome }
         'choose' { $form.AcceptButton = $U.build; Update-ChooseState }
         'patches' { $form.AcceptButton = $U.patchesDone; Update-PatchScreen }
-        'done' { $form.AcceptButton = $U.play; Update-FasterOffers }
+        'done' { $form.AcceptButton = $U.play; Update-FasterOffers; Update-Graphics }
         'update' { $form.AcceptButton = $null }
         'pack' { $form.AcceptButton = $U.packOpen }
         default { $form.AcceptButton = $null }
@@ -1536,6 +1587,7 @@ function Update-Welcome {
     $U.start.Visible = -not $InstallProblem
     foreach ($old in @($U.gamesContent.Controls)) { $U.gamesContent.Controls.Remove($old); $old.Dispose() }
     $U.fasterButtons = @{}
+    $U.graphicsToggles = @{}
     $games = @(Get-BuiltGames)
     $keepScroll = $U.gamesScroll.Value
     $show = ($games.Count -gt 0 -and -not $InstallProblem)
@@ -1555,7 +1607,7 @@ function Update-Welcome {
         $caption = if ($built) { "Built $built" } else { 'Built' }
         $line = Add-Label $row "GameBuilt-$gameName" $caption 64 36 150 20 (New-Font 9.5) $C.Muted
         $labels = @(Get-ExtraLabels $g)
-        if ($labels.Count -gt 0) { Add-ExtraChips $row $labels (S 216) 36 400 "GameExtra-$gameName" }
+        if ($labels.Count -gt 0) { Add-ExtraChips $row $labels (S 216) 36 388 "GameExtra-$gameName" }
         else { [void](Add-Label $row "GameNoExtras-$gameName" 'no extras' 216 36 100 20 (New-Font 9.5) $C.Muted) }
         $b = Add-Button $row "Play-$gameName" 'Play' 626 9 86 48 'primary' 13
         $b.AccessibleName = "Play $gameName"
@@ -1568,19 +1620,59 @@ function Update-Welcome {
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
+        $focusables = @($b, $e, $o)
+        if (Test-NewGraphics $gameName) {
+            # the two buttons move up, the switch sits under them
+            $o.Location = New-Point 406 6; $o.Size = New-Size 120 27
+            $e.Location = New-Point 532 6; $e.Size = New-Size 88 27
+            $n = New-Object Ps2Ui.Toggle
+            $n.Name = "NewGraphics-$gameName"
+            $n.Text = $GraphicsText
+            $n.AccessibleName = "New graphics for $gameName"
+            $n.Font = New-Font 9.5
+            $n.Location = New-Point 393 35
+            $n.Size = New-Size 230 28
+            $n.Checked = Get-NewGraphics $gameName
+            $Tip.SetToolTip($n, $GraphicsHint)
+            $n.Add_CheckedChanged({ param($sender, $args3) Switch-Graphics $gameName $sender }.GetNewClosure())
+            $row.Controls.Add($n)
+            $U.graphicsToggles[$gameName] = $n
+            $focusables += $n
+        }
         # Next to the title, only while vector programs were recorded since the build: same action as on the Done screen.
         $f = Add-Button $row "Faster-$gameName" 'Make it faster' 248 5 154 30 'secondary' 9.5
         $f.Visible = $false
         $f.Add_Click({ Start-Faster $gameName }.GetNewClosure())
         $U.fasterButtons[$gameName] = $f
         # Tab (or any keyboard focus) on a button of a row that is cut off scrolls the row into view; a mouse click does not move the list.
-        foreach ($focusable in @($b, $e, $o, $f)) {
+        foreach ($focusable in ($focusables + $f)) {
             $focusable.Add_Enter({ param($sender, $args2) if ([Windows.Forms.Control]::MouseButtons -eq 'None') { $U.gamesScroll.ScrollIntoView($sender.Parent) } })
         }
         $y += 72
     }
     $U.gamesScroll.Reset((S ($y - 6)), $keepScroll)
     Update-FasterOffers
+}
+
+# A switch was turned (or set to what the file says, which changes nothing).
+function Switch-Graphics([string]$name, $toggle) {
+    if (-not $name) { return }
+    try { Set-NewGraphics $name $toggle.Checked }
+    catch {
+        Write-AppLog $_.Exception.ToString()
+        [void][Windows.Forms.MessageBox]::Show("The choice could not be saved: $($_.Exception.Message)", $AppTitle, 'OK', 'Information')
+    }
+}
+
+# The switches show what the games' files say: the player may have changed it in the game's menu meanwhile.
+function Update-Graphics {
+    if ($P['done'].Visible -and $State.Game) {
+        $has = Test-NewGraphics $State.Game
+        $U.graphics.Visible = $has
+        $U.graphicsNote.Visible = $has
+        if ($has) { $U.graphics.Checked = Get-NewGraphics $State.Game }
+    }
+    if ($P['welcome'].Visible) { foreach ($gameName in @($U.graphicsToggles.Keys)) { $U.graphicsToggles[$gameName].Checked = Get-NewGraphics $gameName } }
 }
 
 # The Make it faster offers that are on screen: the box of the Done screen and the buttons in the rows of the welcome screen.
@@ -2514,19 +2606,22 @@ function Update-Progress($b) {
                         $kind = 'game'
                         $runtime = @(Get-ChildItem -LiteralPath (Join-Path $Root 'build') -Directory -Filter 'runtime-native-*' -ErrorAction SilentlyContinue |
                             ForEach-Object { Get-NinjaProgress (Join-Path $_.FullName 'ninja.log') } | Where-Object { $_ })
-                        if ($runtime.Count -gt 0) { $b.Ninja = $runtime[0]; $kind = 'runtime' } elseif ($game) { $b.Ninja = $game } else { $b.Ninja = $null }
+                        $renderer = @(Get-ChildItem -LiteralPath (Join-Path $Root 'build') -Directory -Filter 'renderer-native-*' -ErrorAction SilentlyContinue |
+                            ForEach-Object { Get-NinjaProgress (Join-Path $_.FullName 'ninja.log') } | Where-Object { $_ })
+                        if ($renderer.Count -gt 0) { $b.Ninja = $renderer[0]; $kind = 'renderer' } elseif ($runtime.Count -gt 0) { $b.Ninja = $runtime[0]; $kind = 'runtime' } elseif ($game) { $b.Ninja = $game } else { $b.Ninja = $null }
                         if ($b.Ninja) { $b.Ninja.Kind = $kind; $b.LastLine = [DateTime]::Now }   # the compiler's log moved: a sign of life, too
                     }
                     if ($b.Ninja -and $b.Ninja.N -gt 0 -and $b.Ninja.M -gt 0) {
                         if ($b.Step -eq 4) { $g = [Math]::Max($g, 0.45 * $b.Ninja.N / $b.Ninja.M) }
                         if ($b.Ninja.Kind -eq 'runtime') { Set-Status 'Building the PS2 runtime' ('Compiling file {0} of {1}. This is done once and reused by every game.' -f $b.Ninja.N, $b.Ninja.M) }
+                        elseif ($b.Ninja.Kind -eq 'renderer') { Set-Status 'Building the new graphics' ('Compiling file {0} of {1}. This is done once and reused by every game.' -f $b.Ninja.N, $b.Ninja.M) }
                         else { Set-Status 'Compiling the translated game' ('Compiling file {0} of {1}.' -f $b.Ninja.N, $b.Ninja.M) }
                     } elseif ($b.Step -eq 4 -and $b.Testing -gt 0) {
                         # which round runs, and whether the build is alive: a slow round is not a hang
                         Set-Status ('Testing the game: round {0} of at most {1}' -f $b.Testing, $b.TestMax) 'The game is started without a window to find code the first pass missed. Each round can take a minute or more, big games much longer.'
                     } elseif ($b.Step -eq 4 -and $b.Round -gt 0) {
                         Set-Status $StepText[4][0] ("Round $($b.Round) is done. Each round can take a minute or more.")
-                    } elseif ($U.status.Text -like 'Compiling*' -or $U.status.Text -like 'Building the PS2*') {
+                    } elseif ($U.status.Text -like 'Compiling*' -or $U.status.Text -like 'Building the PS2*' -or $U.status.Text -like 'Building the new*') {
                         $text = Get-StepText $b $b.Step
                         Set-Status $text[0] $text[1]
                     }
@@ -3522,7 +3617,7 @@ $form.Add_KeyDown({
 })
 $form.Add_Shown({ $form.Activate() })
 # The game window was in front while it recorded vector programs: look again when this window comes back.
-$form.Add_Activated({ try { Update-FasterOffers } catch { Write-AppLog $_.Exception.ToString() } })
+$form.Add_Activated({ try { Update-FasterOffers; Update-Graphics } catch { Write-AppLog $_.Exception.ToString() } })
 
 # Leftovers of an update that was stopped half way (nothing of them is used), then the quiet look for a newer version.
 foreach ($leftover in 'new', 'old') { try { Remove-Item -LiteralPath (Join-Path $UpdateDir $leftover) -Recurse -Force -ErrorAction Stop } catch { } }

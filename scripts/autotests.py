@@ -420,6 +420,7 @@ def main():
     fetch(options, chosen)
     if options.fetch:
         return 0
+    os.environ.setdefault('PS2_GS_PCSX2', '0')  # the tests compare text; a second renderer would only make each of them link longer
     ensure_tools()
     os.makedirs(out_root, exist_ok=True)
     rev = git_state()

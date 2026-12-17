@@ -38,17 +38,24 @@ fi
 . "$here/cxx.sh"
 . "$here/configure.sh"
 shared_runtime
+shared_renderer
 
 echo "== one-file runner for $name"
-config="static sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
-check_configuration "$pack" PS2_GENERATED
-if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" != "$config" ]; then
-  mkdir -p "$pack"
-  rm -f "$pack/.pack-config"  # written again only when the configuration is whole
-  configure_folder "$pack" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_WIN_STATIC=ON -DPS2_REQUIRE_SDL2=ON || exit 1
-  echo "$config" > "$pack/.pack-config"
-fi
-ps2_ninja "$pack" ps2run || exit 1
+build_pack() {
+  local renderer_args config
+  renderer_arguments
+  config="static sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
+  [ -z "$renderer_lib" ] || config="$config pcsx2-renderer $renderer_lib"
+  check_configuration "$pack" PS2_GENERATED
+  if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" != "$config" ]; then
+    mkdir -p "$pack"
+    rm -f "$pack/.pack-config"  # written again only when the configuration is whole
+    configure_folder "$pack" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_WIN_STATIC=ON -DPS2_REQUIRE_SDL2=ON "${renderer_args[@]}" || return 1
+    echo "$config" > "$pack/.pack-config"
+  fi
+  ps2_ninja "$pack" ps2run
+}
+build_pack || { renderer_drop "$pack" && build_pack; } || exit 1
 [ -f "$pack/ps2run.exe" ] || [ -f "$pack/ps2run" ] || { echo "the runner was not made" >&2; exit 1; }
 echo "== runner ready: build/pack-$name/ps2run.exe"
 case " ${cxx_flags[*]} " in

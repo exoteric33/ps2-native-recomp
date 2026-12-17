@@ -293,18 +293,28 @@ fi
 . "$here/runtime.sh"
 . "$here/build_units.sh"
 
+# PCSX2's renderer is built into the runner beside the classic one, which draws until the player picks the other (F1 menu, keys.ini). It is
+# compiled once for all games (scripts/runtime.sh); PS2_GS_PCSX2=0 leaves it out.
 build_native() {
   . "$here/cxx.sh"
   shared_runtime
+  shared_renderer
+  build_runner || { renderer_drop "$native" && build_runner; } || exit 1
+}
+
+build_runner() {
+  local renderer_args config
+  renderer_arguments
   config="sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
+  [ -z "$renderer_lib" ] || config="$config pcsx2-renderer $renderer_lib"  # nothing added without it, so folders from before keep their configuration; the app looks for the word
   check_configuration "$native" PS2_GENERATED
   if [ ! -f "$native/build.ninja" ] || [ "$(cat "$native/.port-config" 2> /dev/null)" != "$config" ]; then
     rm -f "$native/.port-config"  # written again only when the configuration is whole
-    configure_folder "$native" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_REQUIRE_SDL2=ON || exit 1
+    configure_folder "$native" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_REQUIRE_SDL2=ON "${renderer_args[@]}" || return 1
     echo "$config" > "$native/.port-config"
   fi
   # a unit that crashes the compiler is built again a step lower (scripts/build_units.sh); a real error stops here as before
-  ps2_ninja "$native" ps2run || exit 1
+  ps2_ninja "$native" ps2run || return 1
 }
 
 echo "== [4/6] exploring"

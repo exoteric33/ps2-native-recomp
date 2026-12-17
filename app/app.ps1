@@ -596,8 +596,16 @@ function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$
     if ($swState.State -eq 'error') {
         $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
         $savedPack = ''
+        $packState = 'known'
         try { $g = Read-Game $name; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } }
-        catch { if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" } }
+        catch {
+            $packState = 'unknown'
+            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" }
+        }
+        if ($packState -eq 'unknown') {
+            # the saved pack is unknown: the launcher cannot say there is none, so it stops here
+            return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why`n`nThe saved HD texture pack cannot be read either, so the launcher does not know whether one is set."; NeedSync = $false }
+        }
         if (-not $savedPack) {
             # no pack was ever saved: there is none to lose, the game runs as it is
             return @{ Status = 'none'; Path = ''; Error = ''; NeedSync = $false }
@@ -2302,12 +2310,14 @@ $U.texChoose.Add_Click({
         $State.TexPackCurrentValid = $true
         $State.TexPackTouched = $true
         if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
+            $script:LastTexturePackError = ''
             try { $saved = Set-GameTexturePack $State.TexPackGame $scan.Path }
             catch { $saved = $false; $script:LastTexturePackError = $_.Exception.Message }
             if (-not $saved) {
                 $State.TexPack = $prevPack   # the saved pack stays on screen; the new one is not
                 $State.TexPackTouched = $false
-                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt could not be read or written.`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept.", $AppTitle, 'OK', 'Error')
+                $why = if ($script:LastTexturePackError) { $script:LastTexturePackError } else { Get-TexturePackErrorText }
+                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt could not be read or written.`n$why`n`nThe previous pack is kept.", $AppTitle, 'OK', 'Error')
             }
         }
     } else {
@@ -3388,18 +3398,23 @@ function Complete-Build($b) {
     $tpVal = $b.TexPack
     if ($b.Faster -and -not $tpVal -and $old -and $old.tex_pack) { $tpVal = $old.tex_pack }
     $tpRel = if ($tpVal) { Get-RootRelative (Resolve-AppPath $tpVal) } else { '' }
-    Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
-                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpRel }
     $packSaved = $true
     if ($tpRel) { $packSaved = Sync-TexturePackSwitch $name (Resolve-AppPath $tpRel) }
     elseif ($b.TexPackTouched) { $packSaved = Sync-TexturePackSwitch $name '' }
     $packWarning = ''
+    $tpStored = $tpRel
     if (-not $packSaved) {
         # the game is built, but the runtime setting is not: say so instead of leaving the launcher and the game to disagree
         $packWarning = " The HD texture setting was not saved: switches.txt could not be read or written."
         if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt write failed for '$name': $(Get-TexturePackErrorText)" }
+        # the record must not claim the pack either: keep the one that was saved before
+        $tpStored = ''
+        try { $prev = Read-Game $name; if ($prev -and $prev.tex_pack) { $tpStored = $prev.tex_pack } }
+        catch { if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" } }
     }
-    if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
+    Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
+                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpStored }
+    if ($b.Batch) { Complete-Rebuild $b 'done' $packWarning; return }
     $State.Game = $name
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }
     $lead = if ($b.Faster) { "$name is faster now." } else { "$name is built." }

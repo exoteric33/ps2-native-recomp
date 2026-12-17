@@ -401,13 +401,13 @@ int main()
         std::vector<std::uint8_t> bc2 = make_header(4, 4, 0x1007u, 0x04u);
         std::memcpy(bc2.data() + 84, "DXT3", 4);
         bc2.resize(128 + 16, 0);
-        bc2[128] = 0x80;                   // pixel 0 alpha nibble 0 -> 0x00, pixel 1 nibble 8 -> 0x88
+        bc2[128] = 0x80;                   // pixel 0 alpha nibble 0 -> 0x00, pixel 1 nibble 8 -> 0x44 (the GS 0..128 scale)
         bc2[136] = 0xE0; bc2[137] = 0x07;  // pure green
         bc2[138] = 0xE0; bc2[139] = 0x07;
         const std::filesystem::path bc2_path = write("ps2pcstest_bc2.dds", bc2);
         words.clear();
         check(pcsx2tex::decode_dds_rgba(bc2_path.string(), 1024u, w, h, words) && words.size() == 16 &&
-                  words[0] == 0x0000FF00u && words[1] == 0x8800FF00u,
+                  words[0] == 0x0000FF00u && words[1] == 0x4400FF00u,
               "decode BC2 (DXT3) DDS");
         std::filesystem::remove(bc2_path);
 
@@ -486,7 +486,7 @@ int main()
             const std::filesystem::path p74 = write("ps2pcstest_dx10_74.dds", make_dx10(74u, 4, 4, bc2_blk));
             words.clear();
             check(pcsx2tex::decode_dds_rgba(p74.string(), 64u, w, h, words) && words.size() == 16 &&
-                      words[0] == 0x0000FF00u && words[1] == 0x8800FF00u,
+                      words[0] == 0x0000FF00u && words[1] == 0x4400FF00u,
                   "decode DX10 BC2 (74)");
             std::filesystem::remove(p74);
 
@@ -551,8 +551,8 @@ int main()
             const std::filesystem::path p = write("ps2pcstest_bc7_m2p26.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk, blk + 16)));
             words.clear();
             check(pcsx2tex::decode_dds_rgba(p.string(), 64u, w, h, words) && words.size() == 16 &&
-                      words[6] == 0xFF000000u && words[7] == 0xFF00FF00u &&
-                      words[8] == 0xFF000000u && words[9] == 0xFFFF0000u,
+                      words[6] == 0x80000000u && words[7] == 0x8000FF00u &&
+                      words[8] == 0x80000000u && words[9] == 0x80FF0000u,
                   "decode DX10 BC7 mode 2 partition 26 anchors");
             std::filesystem::remove(p);
         }
@@ -619,9 +619,9 @@ int main()
             const std::filesystem::path p1 = write("ps2pcstest_bc7_m1.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk1, blk1 + 16)));
             const std::filesystem::path p3 = write("ps2pcstest_bc7_m3.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk3, blk3 + 16)));
             const std::filesystem::path p7 = write("ps2pcstest_bc7_m7.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk7, blk7 + 16)));
-            words.clear(); check(pcsx2tex::decode_dds_rgba(p0.string(), 64u, w, h, words) && words[0] == 0xFF8C6B4Au, "decode DX10 BC7 mode 0");
-            words.clear(); check(pcsx2tex::decode_dds_rgba(p1.string(), 64u, w, h, words) && words[0] == 0xFF403020u, "decode DX10 BC7 mode 1");
-            words.clear(); check(pcsx2tex::decode_dds_rgba(p3.string(), 64u, w, h, words) && words[0] == 0xFF403020u, "decode DX10 BC7 mode 3");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p0.string(), 64u, w, h, words) && words[0] == 0x808C6B4Au, "decode DX10 BC7 mode 0");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p1.string(), 64u, w, h, words) && words[0] == 0x80403020u, "decode DX10 BC7 mode 1");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p3.string(), 64u, w, h, words) && words[0] == 0x80403020u, "decode DX10 BC7 mode 3");
             words.clear(); check(pcsx2tex::decode_dds_rgba(p7.string(), 64u, w, h, words) && words[0] == 0x86342C24u, "decode DX10 BC7 mode 7");
             std::filesystem::remove(p0); std::filesystem::remove(p1); std::filesystem::remove(p3); std::filesystem::remove(p7);
         }

@@ -289,7 +289,7 @@ void decode_bc2_block(const std::uint8_t *block, std::uint8_t *out)
     for (int i = 0; i < 8; ++i) alpha_bits |= std::uint64_t(block[i]) << (8 * i);
     for (std::size_t pixel = 0; pixel < 16; ++pixel) {
         const std::uint32_t a4 = static_cast<std::uint32_t>((alpha_bits >> (pixel * 4)) & 0xFu);
-        out[pixel * 4 + 3] = static_cast<std::uint8_t>((a4 << 4) | a4);
+        out[pixel * 4 + 3] = static_cast<std::uint8_t>(((a4 << 4) | a4) >> 1);  // the GS 0..128 alpha scale: the 4-bit value is a step of it
     }
 }
 

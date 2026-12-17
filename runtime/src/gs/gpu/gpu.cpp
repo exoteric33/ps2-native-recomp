@@ -3097,6 +3097,14 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     const auto fsz = std::filesystem::file_size(std::filesystem::path(*file), ec);
     if (!ec) file_bytes = fsz;
     const std::uint64_t decode_budget = static_cast<std::uint64_t>(g_override_capacity) * 4u;  // the pixels one frame may decode
+    if (file_bytes > kPackReadBudgetPerFrame) {
+        // the file is bigger than a frame may read: it can never be decoded, so it is skipped for good
+        std::fprintf(stderr, "[gpu] texture pack: %s is too big to read (%llu bytes, the budget is %llu)\n",
+                     pcsx2tex::pack_log_name(*file).c_str(), static_cast<unsigned long long>(file_bytes),
+                     static_cast<unsigned long long>(kPackReadBudgetPerFrame));
+        mark_pack_failed(*file, false);
+        return 0xFFFFFFFFu;
+    }
     if (g_pack_read_bytes + file_bytes > kPackReadBudgetPerFrame || g_pack_decoded_bytes >= decode_budget) {
         g_pack_wait_frame[*decode_key_ptr] = g_frame_no + 1;  // too much work this frame: the file waits for the next one
         return 0xFFFFFFFFu;

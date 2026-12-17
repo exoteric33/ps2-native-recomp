@@ -1125,14 +1125,90 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
 }
 
 // Fast path for the dominant 3-register PACKED vertex triplet (ST, RGBAQ, XYZF2/XYZ2 -> regs 0x412 / 0x512).
-// Keeps g_state (st, q, rgbaq, queue, count) and g_writes bit-identical to running packed_one() on each qword,
-// while eliminating per-qword register decode, switch dispatch, wrap checks, and rgbaq/st pack-then-unpack.
+// Keeps g_state (st, q, rgbaq, queue, count), g_writes, and g_primitives bit-identical to running packed_one() on
+// each qword, while eliminating per-qword register decode, switch dispatch, wrap checks, rgbaq/st pack-then-unpack,
+// per-vertex 80-byte triangle-strip queue shifts, and 4x8-bit -> 32-bit store-forwarding stalls on Vertex::r..a.
 template <bool Xyzf>
 [[gnu::always_inline]] static inline std::uint32_t packed_run_st_rgbaq_xyz(const std::uint8_t *data, std::uint32_t count) {
     State &s = g_state;
     const std::uint32_t triplets = count / 3u;
     const std::uint8_t *p = data;
+    const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
+    const std::uint32_t uv_u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
+    const std::uint32_t uv_v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
+    const std::uint8_t fixed_fog = static_cast<std::uint8_t>(s.fog >> 56);
+#ifdef PS2_GPU
+    // Fast triangle-strip path (prim == 4, GPU active, no CPU raster or draw trace):
+    // Accumulate up to 64 vertices into a sliding stack buffer with a draw bitmask and submit the entire chunk
+    // in one gpu::draw_strip() call instead of shifting 80 bytes of s.queue[0..1] and crossing into gpu::draw()
+    // on every single vertex.
+    if (prim == 4u && gpu_on() && !cpu_raster() && !trace::any()) [[likely]] {
+        static_assert(offsetof(Vertex, g) == offsetof(Vertex, r) + 1 && offsetof(Vertex, b) == offsetof(Vertex, r) + 2 &&
+                      offsetof(Vertex, a) == offsetof(Vertex, r) + 3);
+        constexpr std::uint32_t kChunk = 64u;
+        Vertex strip[kChunk + 2u];
+        std::uint32_t n = static_cast<std::uint32_t>(std::min(s.count, 2));
+        for (std::uint32_t i = 0; i < n; ++i) strip[i] = s.queue[i];
+        std::uint64_t draw_mask = 0;
+        std::uint64_t w_draw = 0, w_adc = 0, prims_drawn = 0;
+        std::uint64_t last_st = 0;
+        std::uint32_t last_qbits = 0, last_rgba = 0;
+        for (std::uint32_t t = 0; t < triplets; ++t, p += 48) {
+            if (t + 4u < triplets) __builtin_prefetch(p + 192, 0, 1);
+            if (n == kChunk + 2u) [[unlikely]] {
+                if (draw_mask) gpu::draw_strip(s, strip, static_cast<int>(n), draw_mask);
+                draw_mask = 0;
+                strip[0] = strip[kChunk];
+                strip[1] = strip[kChunk + 1u];
+                n = 2u;
+            }
+            Reg128 q0, q1, q2;
+            std::memcpy(&q0, p, 16);
+            std::memcpy(&q1, p + 16, 16);
+            std::memcpy(&q2, p + 32, 16);
+            last_st = q0.d[0];
+            last_qbits = q0.w[2];
+            last_rgba = (q1.w[0] & 0xFFu) | ((q1.w[1] & 0xFFu) << 8) | ((q1.w[2] & 0xFFu) << 16) | ((q1.w[3] & 0xFFu) << 24);
+            const bool adc = (q2.d[1] >> 47) & 1u;
+            if (adc) ++w_adc; else ++w_draw;
+            Vertex &v = strip[n++];
+            v.x = q2.w[0] & 0xFFFFu;
+            v.y = q2.w[1] & 0xFFFFu;
+            v.z = Xyzf ? ((q2.w[2] >> 4) & 0xFFFFFFu) : q2.w[2];
+            v.f = Xyzf ? static_cast<std::uint8_t>((q2.w[3] >> 4) & 0xFFu) : fixed_fog;
+            std::memcpy(&v.r, &last_rgba, 4);
+            const std::uint32_t sbits = static_cast<std::uint32_t>(last_st), tbits = static_cast<std::uint32_t>(last_st >> 32);
+            std::memcpy(&v.q, &last_qbits, 4);
+            std::memcpy(&v.s, &sbits, 4);
+            std::memcpy(&v.t, &tbits, 4);
+            v.u = uv_u;
+            v.v = uv_v;
+            if (n >= 3u && !adc) {
+                draw_mask |= 1ull << (n - 3u);
+                ++prims_drawn;
+            }
+        }
+        if (draw_mask) gpu::draw_strip(s, strip, static_cast<int>(n), draw_mask);
+        s.st = last_st;
+        std::memcpy(&s.q, &last_qbits, 4);
+        s.rgbaq = static_cast<std::uint64_t>(last_rgba) | (static_cast<std::uint64_t>(last_qbits) << 32);
+        g_writes[Xyzf ? 0x04 : 0x05] += w_draw;
+        g_writes[Xyzf ? 0x0C : 0x0D] += w_adc;
+        g_primitives += prims_drawn;
+        if (n >= 2u) {
+            s.queue[0] = strip[n - 2u];
+            s.queue[1] = strip[n - 1u];
+            if (n >= 3u) s.queue[2] = strip[n - 1u];  // keep dead slot bit-identical for save-state SHA-256
+            s.count = 2;
+        } else {
+            for (std::uint32_t i = 0; i < n; ++i) s.queue[i] = strip[i];
+            s.count = static_cast<int>(n);
+        }
+        return triplets * 3u;
+    }
+#endif
     for (std::uint32_t t = 0; t < triplets; ++t, p += 48) {
+        if (t + 4u < triplets) __builtin_prefetch(p + 192, 0, 1);
         Reg128 q0, q1, q2;
         std::memcpy(&q0, p, 16);
         std::memcpy(&q1, p + 16, 16);
@@ -1143,13 +1219,8 @@ template <bool Xyzf>
         s.st = st;
         std::memcpy(&s.q, &qbits, 4);
         // 0x1: RGBAQ
-        const std::uint8_t r = static_cast<std::uint8_t>(q1.w[0]);
-        const std::uint8_t g = static_cast<std::uint8_t>(q1.w[1]);
-        const std::uint8_t b = static_cast<std::uint8_t>(q1.w[2]);
-        const std::uint8_t a = static_cast<std::uint8_t>(q1.w[3]);
-        s.rgbaq = static_cast<std::uint64_t>(r) | (static_cast<std::uint64_t>(g) << 8) |
-                  (static_cast<std::uint64_t>(b) << 16) | (static_cast<std::uint64_t>(a) << 24) |
-                  (static_cast<std::uint64_t>(qbits) << 32);
+        const std::uint32_t rgba = (q1.w[0] & 0xFFu) | ((q1.w[1] & 0xFFu) << 8) | ((q1.w[2] & 0xFFu) << 16) | ((q1.w[3] & 0xFFu) << 24);
+        s.rgbaq = static_cast<std::uint64_t>(rgba) | (static_cast<std::uint64_t>(qbits) << 32);
         // 0x4 (XYZF2) or 0x5 (XYZ2)
         const bool adc = (q2.d[1] >> 47) & 1u;
         ++g_writes[Xyzf ? (adc ? 0x0C : 0x04) : (adc ? 0x0D : 0x05)];
@@ -1158,17 +1229,14 @@ template <bool Xyzf>
         v.x = q2.w[0] & 0xFFFFu;
         v.y = q2.w[1] & 0xFFFFu;
         v.z = Xyzf ? ((q2.w[2] >> 4) & 0xFFFFFFu) : q2.w[2];
-        v.f = Xyzf ? static_cast<std::uint8_t>((q2.w[3] >> 4) & 0xFFu) : static_cast<std::uint8_t>(s.fog >> 56);
-        v.r = r;
-        v.g = g;
-        v.b = b;
-        v.a = a;
+        v.f = Xyzf ? static_cast<std::uint8_t>((q2.w[3] >> 4) & 0xFFu) : fixed_fog;
+        std::memcpy(&v.r, &rgba, 4);
         const std::uint32_t sbits = static_cast<std::uint32_t>(st), tbits = static_cast<std::uint32_t>(st >> 32);
         std::memcpy(&v.q, &qbits, 4);
         std::memcpy(&v.s, &sbits, 4);
         std::memcpy(&v.t, &tbits, 4);
-        v.u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
-        v.v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
+        v.u = uv_u;
+        v.v = uv_v;
         kick(!adc);
     }
     return triplets * 3u;

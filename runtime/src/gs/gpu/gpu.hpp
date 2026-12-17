@@ -26,12 +26,16 @@ struct SurfaceTarget {
 
 extern Mode g_current_mode;  // set by init(); read through mode() on every shape, so it is not a call
 inline Mode mode() { return g_current_mode; }
-bool init(Mode m);
+bool init(Mode m, std::uint32_t scale = 0);  // scale 0: PS2_SCALE
 void draw(const State &s, const Vertex *v, int count);
 void image_begin(const State &s);
 void image_data(const std::uint8_t *data, std::size_t bytes);
 void local_copy(const State &s);
 void load_clut(std::uint64_t tex0, std::uint64_t texclut);
+// Where the upload under way stands: false when none is; else the pixel it is at, counted from the rectangle's corner, and the bytes of that
+// pixel that came already (below one pixel's). image_resume goes on from such a place in a memory that write_state has filled.
+bool image_progress(std::uint32_t &x, std::uint32_t &y, std::uint8_t (&part)[4], std::uint32_t &part_bytes);
+void image_resume(const State &s, std::uint32_t x, std::uint32_t y, const std::uint8_t *part, std::uint32_t part_bytes);
 void flush();
 void texflush();
 void wait_idle();
@@ -53,6 +57,14 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
 bool attach_surface(const SurfaceTarget &target);
 void resize_surface(std::uint32_t width, std::uint32_t height);
 bool has_surface();
+void detach_surface();  // gives the window back, so that another renderer can draw into it (attach_surface takes it again)
+// Another renderer takes over while the game runs (gs.cpp, use_backend): suspend gives the graphics chip's memory back and turns drawing
+// off; the device and the compiled programs stay, so resume only makes empty memory at `scale` (write_state fills it). can_suspend: not
+// while the card path (PS2_GPU_HW), the bench or a profile holds the memory.
+bool can_suspend();
+void suspend();
+bool suspended();
+bool resume(std::uint32_t scale);
 bool present(const DisplaySource &src);
 std::uint32_t scale();
 void set_scale(std::uint32_t s);

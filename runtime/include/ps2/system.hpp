@@ -220,10 +220,10 @@ bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);
 int save_memory_card_after_crash(const char **where);
 
 // --- Keys of a window run (docs/play-keys.md): F5 quick save, F8 quick load, F9 problem report ---
-enum class QuickKey { save, load, report };
+enum class QuickKey { save, load, report, renderer };  // renderer: the game goes on with the other renderer, where the program has two (gs/backend.hpp)
 // Asks for it; any thread may call this. The emulation does the work at the next frame boundary.
 void quick_request(QuickKey key);
-// What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble. Returns the newest message
+// What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble, 5 another renderer draws. Returns the newest message
 // that was not taken yet.
 struct QuickNotice {
     std::string text;

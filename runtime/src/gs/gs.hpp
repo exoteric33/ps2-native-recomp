@@ -86,7 +86,7 @@ struct TripCounts {
 };
 bool trip_match(const std::uint8_t *data, std::uint32_t qwc, TripTicket &ticket);
 std::vector<std::uint8_t> trip_fetch(const TripTicket &ticket);
-bool trip_restore(const TripTicket &ticket, std::uint32_t qwc);
+bool trip_restore(const TripTicket &ticket, std::uint32_t qwc, int path);
 const std::vector<std::uint8_t> &trip_bytes(const TripTicket &ticket);
 TripCounts trip_counts();
 void render_reset();

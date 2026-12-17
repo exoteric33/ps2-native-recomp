@@ -75,3 +75,6 @@ __pycache__/
 
 # Games packed into one file (scripts/extract_disc.py bundle).
 /dist/
+
+# compiled shaders of PCSX2's renderer (PS2_GS_CACHE)
+/gs-cache/

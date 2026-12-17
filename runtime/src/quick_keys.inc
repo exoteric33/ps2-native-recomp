@@ -19,6 +19,7 @@ constexpr std::size_t kKeepQuick = 20;           // quick saves kept in the stat
 constexpr std::size_t kReportLines = 300;        // lines of the log in a report
 constexpr unsigned kSave = 1, kLoad = 2, kReport = 4, kHang = 8;  // kHang: only for tests, see test_keys()
 constexpr unsigned kWide = 16, kNarrow = 32;    // only for tests: widescreen on / off (set_widescreen), see test_keys()
+constexpr unsigned kRenderer = 64;              // the other renderer
 constexpr std::int64_t kGiveUpMs = 4000;         // a request the emulation has not answered in this time is dropped (the game hangs)
 
 std::atomic<unsigned> g_requests{0};
@@ -949,9 +950,9 @@ struct TestKey {
     bool done = false;  // pressed once only: a load goes back in time and would press it again
 };
 
-// PS2_TEST_KEYS=<frame>:<save|load|report|hang|wide|narrow>[,<frame>:<key>...] presses the keys at those frames, for tests without a
-// window. "hang" makes the emulation thread stand still for 12 seconds, to see what the window does when the game hangs; "wide" and
-// "narrow" switch widescreen on and off (the quick menu's switch). Not for players.
+// PS2_TEST_KEYS=<frame>:<save|load|report|renderer|hang|wide|narrow>[,<frame>:<key>...] presses the keys at those frames, for tests
+// without a window. "hang" makes the emulation thread stand still for 12 seconds, to see what the window does when the game hangs;
+// "wide" and "narrow" switch widescreen on and off (the quick menu's switch). Not for players.
 std::vector<TestKey> &test_keys() {
     static std::vector<TestKey> keys = [] {
         std::vector<TestKey> list;
@@ -964,8 +965,8 @@ std::vector<TestKey> &test_keys() {
             const std::size_t colon = item.find(':');
             if (colon != std::string::npos) {
                 const std::string what = item.substr(colon + 1);
-                const unsigned bits = what == "save" ? kSave : what == "load" ? kLoad : what == "report" ? kReport : what == "hang" ? kHang
-                                    : what == "wide" ? kWide : what == "narrow" ? kNarrow : 0u;
+                const unsigned bits = what == "save" ? kSave : what == "load" ? kLoad : what == "report" ? kReport : what == "renderer" ? kRenderer
+                                    : what == "hang" ? kHang : what == "wide" ? kWide : what == "narrow" ? kNarrow : 0u;
                 if (bits) list.push_back({std::strtoull(item.c_str(), nullptr, 10), bits});
             }
             at = end + 1;
@@ -1003,6 +1004,15 @@ bool vblank_tick() {
     return g_requests.load(std::memory_order_relaxed) != 0;
 }
 
+// the game goes on with the other renderer
+void change_renderer() {
+    sync_vu_thread();
+    const bool other = !gs::backend_on();
+    std::string why;
+    if (gs::use_backend(other, why)) notice(5, std::string("Renderer: ") + (other ? "PCSX2" : "classic"));
+    else notice(4, "Renderer not changed: " + why);
+}
+
 // on the emulation thread, at the safe point
 void service() {
     const unsigned want = g_requests.exchange(0);
@@ -1011,6 +1021,7 @@ void service() {
     if (want & kReport) report(false);
     if (want & kSave) save();
     if (want & kLoad) load();
+    if (want & kRenderer) change_renderer();
     std::fprintf(stderr, "[keys] the game stood still for %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - start).count());
 }
 
@@ -1095,6 +1106,9 @@ void quick_request(QuickKey key) {
     if (key == QuickKey::load) {
         bit = quick::kLoad;
         text = "Loading (F8)...";
+    } else if (key == QuickKey::renderer) {
+        bit = quick::kRenderer;
+        text = "Changing the renderer...";
     } else if (key == QuickKey::report) {
         bit = quick::kReport;
         text = "Writing a report (F9)...";

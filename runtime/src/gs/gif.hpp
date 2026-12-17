@@ -12,6 +12,7 @@ struct TripTicket;
 namespace ps2::gif {
 
 void state(ps2::state::Stream &s);
+void renderer_changed(bool other);  // gs.cpp, use_backend, on the drawing thread: our walk over the packets hands its place to the other renderer's, or takes it back
 
 void reset();
 void stats();

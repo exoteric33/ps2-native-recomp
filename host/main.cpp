@@ -9,6 +9,10 @@
 #include "ps2/iop_live.hpp"
 #include "ps2/vu_live.hpp"
 #include "switch_file.hpp"
+#ifdef PS2_GS_PCSX2
+#include "../runtime/src/gs/backend.hpp"
+#include "../runtime/src/gs/pcsx2/pcsx2_gs.hpp"
+#endif
 
 #include "big_stack_thread.hpp"
 #ifdef PS2_WINDOW
@@ -731,6 +735,9 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     while (!done.load())
         if (ps2::render_pending(false, pictures.empty() ? none : save, nullptr, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
     emulation.join();
+#ifdef PS2_GS_PCSX2
+    ps2::gs::close_backend();
+#endif
     std::fflush(nullptr);
     std::_Exit(result);
 }
@@ -758,6 +765,9 @@ int main(int argc, char **argv) {
     start_card_helper();
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
+#ifdef PS2_GS_PCSX2
+    ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+#endif
 #ifdef _WIN32
     // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.
     timeBeginPeriod(1);
@@ -1011,6 +1021,19 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[mc] no memory card in slot 1, so the game cannot save: start it with --memcard %s (the app's card for this game; a new file is made)\n",
                          ps2::os::utf8((game_dir / (ps2::os::utf8(game_dir.filename()) + ".ps2")).lexically_normal()).c_str());
     }
+#ifdef PS2_GS_PCSX2
+    {   // PCSX2's renderer looks up the picture fixes for this game by its serial (a game packed into one file: the disc's program has it)
+        std::string serial = disc_serial(program_location);
+        if (serial.empty()) serial = disc_serial(program);
+        if (serial.empty()) {  // started with another program of the disc (Gran Turismo 4's core.elf): the disc names its boot program
+            std::string boot, why;
+            std::vector<std::uint8_t> elf;
+            const bool open = ps2::disc::is_open() || (!ps2::g_options.disc_path.empty() && ps2::disc::open(ps2::g_options.disc_path));
+            if (open && ps2::disc::read_boot_elf(boot, elf, why)) serial = disc_serial(boot);
+        }
+        ps2::gs::pcsx2::set_game(serial, 0, "");
+    }
+#endif
     // The window says which game runs: PS2_WINDOW_TITLE when a launcher sets it, else the disc's serial.
     if (window && ps2::os::env("PS2_WINDOW_TITLE").empty())
         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
@@ -1117,5 +1140,11 @@ int main(int argc, char **argv) {
         log_machine();
         return run_threads_headless(emulate);
     }
+#ifdef PS2_GS_PCSX2
+    const int result = emulate();
+    ps2::gs::close_backend();
+    return result;
+#else
     return emulate();
+#endif
 }

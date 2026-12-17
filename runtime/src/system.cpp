@@ -2,6 +2,7 @@
 #include "gs/gif.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
+#include "gs/backend.hpp"
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"

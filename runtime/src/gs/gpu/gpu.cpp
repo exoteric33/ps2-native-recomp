@@ -5230,7 +5230,22 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
 
 static bool compile_pipelines();
 
-bool init(Mode m) {
+// The graphics chip's memory at the scale of now: at the start, and again after another renderer drew for a while (resume).
+static void make_memory() {
+    g_copy_words = (1u << 20) * g_scale * g_scale;
+    g_field_words = (1u << 19) * g_scale * g_scale;
+    g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+    g_tables = make_buffer(g_swizzle.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    wgpuQueueWriteBuffer(g_queue, g_tables, 0, g_swizzle.data(), g_swizzle.size() * 4);
+    g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
+    g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
+    g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
+    g_decoded = make_buffer(decoded_words * 4, WGPUBufferUsage_Storage | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0));  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
+    g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+}
+
+bool init(Mode m, std::uint32_t wanted_scale) {
     if (m == Mode::off) return false;
     if (const std::string v = os::env("PS2_BATCH_LOG"); !v.empty()) {
         g_batch_log = true;
@@ -5322,12 +5337,12 @@ bool init(Mode m) {
         }
     }
     if (const char *scale = std::getenv("PS2_SCALE")) g_scale = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(scale)), 1u, 4u);
+    if (wanted_scale) g_scale = std::clamp<std::uint32_t>(wanted_scale, 1u, 4u);
     ps2::set_video_scale(g_scale);
     // PS2_SHARP_2D: how upscaled 2D art (text, icons, menus) is filtered, see SHARP in gs.wgsl: 0 plain bilinear, 1 sharp (the
     // default), 2 sharpest
     if (const char *sharp = std::getenv("PS2_SHARP_2D")) g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
     g_scale_edges = os::env("PS2_SCALE_EDGES") != "0";
-    g_copy_words = (1u << 20) * g_scale * g_scale;
     if (const int tile = std::atoi(os::env("PS2_TILE").c_str()); tile == 4 || tile == 8 || tile == 16) g_tile = tile;
     g_strips = os::env("PS2_GPU_STRIPS") == "1";
     // PS2_GPU_STRIPS_RATIO: a batch gets lists per strip when they hold at most this many times the entries of its lists per tile (4 or more: always)
@@ -5341,27 +5356,15 @@ bool init(Mode m) {
     const bool split_intel_default = strips_env.empty() && g_vendor_id == 0x8086;
     g_split = (strips_env == "2" || split_intel_default) && (g_tile == 4 || g_tile == 8) && !hw::enabled();
     g_split_why = split_intel_default ? "Intel default; PS2_GPU_STRIPS=0 turns it off" : "PS2_GPU_STRIPS=2";
-    g_field_words = (1u << 19) * g_scale * g_scale;
-    g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
-    std::vector<std::uint32_t> tables;
-    swizzle_tables(tables);
-    g_swizzle = tables;
+    swizzle_tables(g_swizzle);
     if (!os::env("PS2_EXACT_SELFTEST").empty()) exact_selftest();
-    g_tables = make_buffer(tables.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    wgpuQueueWriteBuffer(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
-    g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
-    g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
-    g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     init_tex_overrides();
-    const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (g_tex_overrides_enabled ? kDecodedOverrideWords : 0);
-    const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (g_tex_overrides_enabled ? WGPUBufferUsage_CopyDst : 0);
-    g_decoded = make_buffer(decoded_words * 4, decoded_usage);  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
+    make_memory();
     if (const char *decode = std::getenv("PS2_DECODE")) g_decode = std::atoi(decode) != 0;
     if (const char *cache = std::getenv("PS2_DECODE_CACHE")) g_dec_on = std::atoi(cache) != 0, g_dec_small = std::atoi(cache) != 2;  // 0 off, 2 not for small batches
     g_dec_stat = !os::env("PS2_DECODE_CACHE_STAT").empty();
     dec_reset();
     g_cache_copy.assign(kCacheWords, 0);
-    g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     if (g_timestamps) {
         WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
         qd.type = WGPUQueryType_Timestamp;
@@ -5962,6 +5965,26 @@ void image_data(const std::uint8_t *data, std::size_t bytes) {
         return;
     }
     im.pending.insert(im.pending.end(), data, data + bytes);
+}
+
+bool image_progress(std::uint32_t &x, std::uint32_t &y, std::uint8_t (&part)[4], std::uint32_t &part_bytes) {
+    flush_image();
+    const Image &im = g_image;
+    if (!im.active || !im.rrw) return false;
+    x = im.done % im.rrw;
+    y = im.done / im.rrw;
+    part_bytes = static_cast<std::uint32_t>(std::min<std::size_t>(im.pending.size(), sizeof part));
+    std::copy_n(im.pending.begin(), part_bytes, part);
+    return true;
+}
+
+void image_resume(const State &s, std::uint32_t x, std::uint32_t y, const std::uint8_t *part, std::uint32_t part_bytes) {
+    g_image = Image{};
+    image_begin(s);
+    Image &im = g_image;
+    im.done = std::min(y * im.rrw + x, im.total);
+    im.pending.assign(part, part + part_bytes);
+    im.active = im.done < im.total;
 }
 
 void local_copy(const State &s) {
@@ -6585,6 +6608,28 @@ void resize_surface(std::uint32_t width, std::uint32_t height) {
 
 bool has_surface() { return g_surface != nullptr; }
 
+template <typename T> static void release(T &handle, void (*drop)(T)) {
+    if (handle) drop(handle);
+    handle = nullptr;
+}
+
+void detach_surface() {
+    if (!g_surface) return;
+    wait_idle();
+    release(g_blit_group, wgpuBindGroupRelease);
+    release(g_blit_params, wgpuBufferRelease);
+    release(g_blit, wgpuRenderPipelineRelease);
+    wgpuSurfaceUnconfigure(g_surface);
+    release(g_surface, wgpuSurfaceRelease);
+#ifndef __EMSCRIPTEN__
+    wgpuDevicePoll(g_device, true, nullptr);  // the swap chain goes now: a window takes only one
+#endif
+    g_have_previous = false;
+    ++g_picture_epoch;
+}
+
+bool can_suspend() { return !hw::enabled() && !g_live && !hwcache::g_on && !g_bench.configured && !g_profile_out; }
+
 // PS2_PRESENT_LOG=1: once a second, where the window thread spent its time handing pictures to the screen (milliseconds per picture).
 // "acquire" is the wait for the next picture of the swap chain: it is long when the graphics chip is still busy with the earlier ones.
 struct PresentLog {
@@ -7183,6 +7228,78 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     height = src.height * g_scale;
     rgba.resize(static_cast<std::size_t>(width) * height);
     read_back(g_scratch, rgba.size() * 4, rgba.data());
+    return true;
+}
+
+static bool g_suspended = false;
+
+bool suspended() { return g_suspended; }
+
+void suspend() {
+    if (g_mode == Mode::off) return;
+    detach_surface();
+    finish_downloads();
+    wait_idle();
+    finish_tiles(false);
+    drop_stream();
+    for (bool waiting = true; waiting;) {  // pictures on their way to display_async
+        waiting = false;
+        for (Copy &c : g_copies) waiting = waiting || (c.busy && !c.ready);
+        if (waiting) pump();
+    }
+    for (Copy &c : g_copies) {
+        if (c.ready) wgpuBufferUnmap(c.buffer);
+        release(c.buffer, wgpuBufferRelease);
+        c = Copy{};
+    }
+    for (PendingDownload &p : g_pending) {
+        release(p.buffer, wgpuBufferRelease);
+        p = PendingDownload{};
+    }
+    for (TripCopy &t : g_trip) {
+        release(t.buffer, wgpuBufferRelease);
+        t = TripCopy{};
+    }
+    release(g_overlay.group, wgpuBindGroupRelease);
+    release(g_overlay.pixels, wgpuBufferRelease);
+    g_overlay.capacity = 0;
+    g_overlay.on = false;
+    release(g_group, wgpuBindGroupRelease);
+    for (WGPUBuffer *b : {&g_vram, &g_tables, &g_params, &g_data, &g_clut, &g_scratch, &g_cache, &g_decoded, &g_readback}) release(*b, wgpuBufferRelease);
+    g_params_size = g_data_size = 0;
+    // what the upload cache held went with its memory
+    flush_pending_vram_copies();
+    g_cache_index.clear();
+    g_cache_ring.clear();
+    g_cache_seen.clear();
+    g_cache_head = 0;
+    g_image = Image{};
+    g_last_src = {};
+    g_same.valid = false;
+    g_mode = g_current_mode = Mode::off;
+    g_suspended = true;
+#ifndef __EMSCRIPTEN__
+    wgpuDevicePoll(g_device, true, nullptr);
+#endif
+}
+
+bool resume(std::uint32_t wanted_scale) {
+    if (!g_suspended) return false;
+    wanted_scale = std::clamp<std::uint32_t>(wanted_scale, 1u, 4u);
+    const bool other_scale = wanted_scale != g_scale;
+    g_scale = wanted_scale;
+    if (other_scale) {
+        tiles::configure(static_cast<int>(g_scale), g_tile, g_strips, g_strip_ratio);
+        g_strips = tiles::strips() != 0;
+        if (!compile_pipelines()) return false;
+    }
+    make_memory();
+    if (!g_vram || !g_scratch || !g_decoded || !g_readback) return false;
+    dec_reset();
+    ensure_capacity();
+    ps2::set_video_scale(g_scale);
+    g_mode = g_current_mode = Mode::primary;
+    g_suspended = false;
     return true;
 }
 

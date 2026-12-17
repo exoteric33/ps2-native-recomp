@@ -52,6 +52,7 @@
 #include "ps2/os.hpp"
 #include "ps2/video.hpp"
 #include "stretch.hpp"
+#include "../runtime/src/gs/backend.hpp"
 #ifdef PS2_GPU
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
 #endif
@@ -161,6 +162,7 @@ bool g_block_input[4] = {};
 int g_stick_step[4] = {};  // the left stick moving the highlight: -1 up, 1 down, 0 near the middle
 // The inner resolution (PS2_SCALE): the one of this run, and the one keys.ini holds for the next start (the menu changes that one).
 int g_scale_now = 1, g_scale_next = 1;
+bool g_renderer_locked = false, g_other_renderer = false;  // PS2_GS was set before the start; PCSX2's renderer drew when the scale was last looked at
 bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini does not count
 // The filter of upscaled 2D art (PS2_SHARP_2D: 0 soft, 1 sharp, 2 sharpest), the same way: this run's and keys.ini's for the next start.
 int g_sharp_now = 1, g_sharp_next = 1;
@@ -530,6 +532,14 @@ void load_keys() {
     keymap::Config config = keymap::defaults();
     std::vector<std::string> problems;
     if (have) keymap::parse(text, config, problems);
+    // The app may write its choice of the renderer before the game's first start: then the file becomes the full one with that choice.
+    if (have && text.starts_with(keymap::kAppMark)) {
+        if (std::FILE *out = ps2::os::open(g_keys_path, "w")) {
+            const std::string full = keymap::with_renderer(keymap::default_file_text(), config.renderer == 1);
+            std::fwrite(full.data(), 1, full.size(), out);
+            std::fclose(out);
+        }
+    }
     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
     g_keys = config;
     if (!g_look_forced && config.look >= 0) g_look = config.look;
@@ -877,6 +887,12 @@ void rewrite_keys_file(const std::function<std::string(const std::string &)> &ch
 // F2: the next look (step -1: the one before, from the quick menu). The title says which one, and the choice goes into keys.ini (the
 // other lines of the file stay as they are).
 void cycle_look(int step = 1) {
+    if (ps2::gs::backend_on()) {  // PCSX2's renderer has no such looks
+        g_notice_text = "Picture look (F2): not with this renderer";
+        g_notice_until = SDL_GetTicks() + 4000;
+        refresh_title();
+        return;
+    }
     g_look = (g_look + step + keymap::kLookCount) % keymap::kLookCount;
     g_keys.look = g_look;
     apply_video_options();
@@ -901,14 +917,38 @@ void window_pixels(int &w, int &h) {
     else SDL_GetWindowSizeInPixels(g_window, &w, &h);
 }
 
+// How far the menu's resolution goes: the painter's memory for more than 4x would be too large, PCSX2's renderer takes 8.
+int max_scale() {
+    const ps2::gs::Backend *b = ps2::gs::backend_on() ? ps2::gs::g_backend.load() : nullptr;
+    return b ? static_cast<int>(b->max_scale) : 4;
+}
+
+// The resolution of now into keys.ini for the next start.
+void keep_scale(int scale) {
+    g_keys.scale = scale;
+    rewrite_keys_file([scale](const std::string &t) { return keymap::with_scale(t, scale); }, "resolution");
+}
+
+// The panel to the one who draws the window, nullptr: none.
+void show_panel(const quickmenu::Picture *p) {
+    const std::uint32_t *rgba = p ? p->rgba.data() : nullptr;
+    const std::uint32_t w = p ? static_cast<std::uint32_t>(p->width) : 0, h = p ? static_cast<std::uint32_t>(p->height) : 0;
+    const std::uint32_t x = p ? static_cast<std::uint32_t>(p->x) : 0, y = p ? static_cast<std::uint32_t>(p->y) : 0;
+    if (const ps2::gs::Backend *b = ps2::gs::backend()) {
+        b->overlay(rgba, w, h, x, y);
+        return;
+    }
+#ifdef PS2_GPU
+    ps2::gs::gpu::set_overlay(rgba, w, h, x, y);
+#endif
+}
+
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
     g_overlay_on = g_menu.is_open() || !g_note_text.empty();
     if (!g_overlay_on) {
-#ifdef PS2_GPU
-        if (g_gpu_present) ps2::gs::gpu::set_overlay(nullptr, 0, 0, 0, 0);
-#endif
+        if (g_gpu_present) show_panel(nullptr);
         return;
     }
     int w = 0, h = 0;
@@ -917,6 +957,7 @@ void menu_paint(bool show_again = true) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
+        v.renderer = ps2::gs::backend_on() ? "PCSX2" : "classic";
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_locked = false;
@@ -936,13 +977,10 @@ void menu_paint(bool show_again = true) {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
     }
     const quickmenu::Picture &p = g_menu_picture;
-#ifdef PS2_GPU
     if (g_gpu_present) {
-        ps2::gs::gpu::set_overlay(p.rgba.data(), static_cast<std::uint32_t>(p.width), static_cast<std::uint32_t>(p.height), static_cast<std::uint32_t>(p.x),
-                                  static_cast<std::uint32_t>(p.y));
+        show_panel(&p);
         return;
     }
-#endif
     if (!g_renderer) return;
     if (!g_menu_texture || g_menu_texture_w != p.width || g_menu_texture_h != p.height) {
         if (g_menu_texture) SDL_DestroyTexture(g_menu_texture);
@@ -971,7 +1009,8 @@ void menu_show_again() {
     g_menu_redraw = false;
 #ifdef PS2_GPU
     if (g_gpu_present) {
-        ps2::gs::gpu::present_again();
+        if (const ps2::gs::Backend *b = ps2::gs::backend()) b->present_again();
+        else ps2::gs::gpu::present_again();
         return;
     }
 #endif
@@ -988,6 +1027,8 @@ void open_menu(const char *why) {
     g_note_text.clear();
     g_key_note.clear();
     g_menu.open();
+    g_menu.set_picture_entries(!ps2::gs::backend_on());
+    g_menu.set_renderer_entry(ps2::gs::offered_backend() && g_gpu_present);
     g_menu.set_key_rows(keymap::kChangeableCount);
     g_menu_hold.store(true, std::memory_order_release);
     g_menu_opened_ticks = SDL_GetTicks();
@@ -1101,13 +1142,18 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
+    case Command::renderer:  // two of them: left, right and Enter all mean the other one
+        close_menu("Renderer");
+        g_note_wanted = true;
+        ps2::quick_request(ps2::QuickKey::renderer);
+        return;
     case Command::look: cycle_look(step); break;
     case Command::scale:
-        g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + 4) % 4 + 1;
+        g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + max_scale()) % max_scale() + 1;
         ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_next));
-        g_keys.scale = g_scale_next;
-        rewrite_keys_file([](const std::string &t) { return keymap::with_scale(t, g_scale_next); }, "resolution");
-        set_notice("Resolution " + std::to_string(g_scale_next) + "x" + (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
+        keep_scale(g_scale_next);
+        set_notice("Resolution " + std::to_string(g_scale_next) + "x" +
+                   (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
         break;
     case Command::sharp_2d:
@@ -1299,6 +1345,12 @@ bool menu_event(const SDL_Event &e) {
 void show_notice() {
     ps2::QuickNotice n;
     if (ps2::quick_notice(n)) {
+        if (n.kind == 5) {  // the choice stays for the next start
+            const int renderer = ps2::gs::backend_on();
+            g_keys.renderer = renderer;
+            rewrite_keys_file([renderer](const std::string &t) { return keymap::with_renderer(t, renderer); }, "renderer");
+            if (g_renderer_locked) n.text += " (PS2_GS still sets the next start)";
+        }
         g_notice_text = n.text;
         g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);
         if (g_note_wanted && n.kind > 0) {  // the answer to a save or load that the menu asked for: shown over the picture for a moment
@@ -1310,7 +1362,7 @@ void show_notice() {
             }
         }
         if (n.kind == 2 && g_pipe) g_pipe->flush();  // the sound from before the load (the tone comes on top of the game's sound, so it stays)
-        if (g_beep_on && n.kind > 0) g_beep_request = n.kind;
+        if (g_beep_on && n.kind > 0 && n.kind < 5) g_beep_request = n.kind;
         refresh_title();
     } else if (!g_notice_text.empty() && static_cast<Sint32>(SDL_GetTicks() - g_notice_until) >= 0) {
         g_notice_text.clear();
@@ -1573,10 +1625,12 @@ void show_speed() {
     static double cpu_start = 0.0, gpu_start = 0.0;
     const std::uint64_t now = SDL_GetPerformanceCounter();
     const int cur_scale = static_cast<int>(ps2::video_scale());
+    const bool other = ps2::gs::backend_on();
     if (cur_scale != g_scale_now) {
-        g_scale_now = g_scale_next = g_keys.scale = cur_scale;
-        rewrite_keys_file([cur_scale](const std::string &t) { return keymap::with_scale(t, cur_scale); }, "resolution");
+        g_scale_now = g_scale_next = cur_scale;
+        if (other == g_other_renderer) keep_scale(cur_scale);  // else the painter cut it to its 4x for this run, or the other one has its own back
     }
+    g_other_renderer = other;
     if (!start) {
         start = now;
         cpu_start = process_cpu_seconds();
@@ -1930,9 +1984,19 @@ bool open_window(bool fullscreen) {
     // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
     // when the graphics start (run_window, after this), so setting it here is in time.
     g_scale_locked = !ps2::os::env("PS2_SCALE").empty();
-    if (!g_scale_locked && g_keys.scale >= 1 && g_keys.scale <= 4) {
+    if (!g_scale_locked && g_keys.scale >= 1) {
         ps2::os::set_env("PS2_SCALE", std::to_string(g_keys.scale));
         std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
+    }
+    // Who draws, the same way: PS2_GS when it is set, else the 'renderer' line of keys.ini, else the painter.
+    g_renderer_locked = !ps2::os::env("PS2_GS").empty();
+    if (!g_renderer_locked && g_keys.renderer == 1) {
+        if (const char *name = ps2::gs::offered_backend()) {
+            ps2::os::set_env("PS2_GS", name);
+            std::fprintf(stderr, "[video] renderer %s from %s\n", name, g_keys_path.c_str());
+        } else {
+            std::fprintf(stderr, "[video] %s asks for the pcsx2 renderer, which is not in this program: the classic one draws\n", g_keys_path.c_str());
+        }
     }
     // The picture pace (ps2/pace.hpp): the 'pace' line of keys.ini, unless PS2_PACE is set. The runtime reads it at boot, after this.
     if (!g_keys.pace.empty() && ps2::os::env("PS2_PACE").empty()) {
@@ -1951,6 +2015,8 @@ bool open_window(bool fullscreen) {
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
 #endif
+    const bool hidden = ps2::os::env("PS2_WINDOW_HIDDEN") == "1";  // for tests while somebody works on the PC: the window is never shown
+    if (hidden) flags |= SDL_WINDOW_HIDDEN;
     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
     const std::string initial_title = g_game_title.empty() ? g_speed_title : g_game_title + "   |   " + g_speed_title;
     g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
@@ -1958,12 +2024,14 @@ bool open_window(bool fullscreen) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
-    SDL_ShowWindow(g_window);
-    SDL_RaiseWindow(g_window);
+    if (!hidden) {
+        SDL_ShowWindow(g_window);
+        SDL_RaiseWindow(g_window);
+    }
 #ifdef _WIN32
     SDL_SysWMinfo wm_info;
     SDL_VERSION(&wm_info.version);
-    if (SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
+    if (!hidden && SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
         ShowWindow(static_cast<HWND>(wm_info.info.win.window), SW_SHOWNORMAL);
         SetForegroundWindow(static_cast<HWND>(wm_info.info.win.window));
     }
@@ -2133,7 +2201,9 @@ int run_window(const std::function<int()> &emulate) {
     ps2::init_graphics();
 #endif
     g_gpu_present = attach_gpu();
-    std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
+    g_other_renderer = ps2::gs::backend_on();
+    if (g_other_renderer) g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());  // PS2_SCALE can say more than the painter's 4
+    std::fprintf(stderr, "[window] %s\n", !g_gpu_present ? "presenting through SDL" : ps2::gs::backend_on() ? "presented by PCSX2's renderer" : "presenting through WebGPU");
     if (!g_gpu_present && !create_renderer()) return 1;
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {
@@ -2217,6 +2287,7 @@ int run_window(const std::function<int()> &emulate) {
         if (idle) waits().idle.store(waits().idle.load() + WaitLog::ms(t1));
     }
     emulation.join();
+    ps2::gs::close_backend();
     ps2::flush_memory_card();
     finish_audio();
 #ifdef __APPLE__

@@ -13,7 +13,7 @@
 namespace quickmenu {
 
 enum class Command {
-    none, resume, save, load, look, scale, sharp_2d, overscan, widescreen, fullscreen, keys, quit,
+    none, resume, save, load, look, renderer, scale, sharp_2d, overscan, widescreen, fullscreen, keys, quit,
     change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
     key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
     key_defaults   // keys page: put back the default keys (asked once, like Quit)
@@ -22,6 +22,7 @@ enum class Command {
 // What the entries show; the window fills it in before each drawing.
 struct Values {
     std::string look;       // "Sharp + smooth edges"
+    std::string renderer;   // "classic", "PCSX2": who draws
     int scale_now = 1;      // the inner resolution the game runs at
     int scale_next = 1;     // the one written in keys.ini for the next start
     bool scale_locked = false;  // PS2_SCALE is set: keys.ini does not count
@@ -57,6 +58,9 @@ public:
     bool select_at(int x, int y);
     // --- the keys page (Change keys): the same panel, one line per button ---
     bool on_keys_page() const { return page_ == Page::keys; }
+    // the renderer that draws does not know the picture look, the 2D filter and the overscan crop (PCSX2's): they are dim and passed over
+    void set_picture_entries(bool usable) { picture_entries_ = usable; }
+    void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim
     void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)
     bool capturing() const { return capturing_; }        // a line waits for the next key or mouse button
     int key_row() const { return selected_; }            // the highlighted line (a button of the controller, in the order of keys.ini)
@@ -69,6 +73,8 @@ public:
 private:
     bool open_ = false;
     int selected_ = 0;
+    bool picture_entries_ = true, renderer_entry_ = false;
+    bool usable(int entry) const;
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back
     enum class Page { main, keys } page_ = Page::main;
     int main_selected_ = 0;    // the main page's highlight while the keys page is shown

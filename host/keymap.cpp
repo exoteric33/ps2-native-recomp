@@ -161,6 +161,10 @@ std::string with_look(const std::string &file_text, int look) { return with_line
 
 std::string with_scale(const std::string &file_text, int scale) { return with_line(file_text, "scale", "scale = " + std::to_string(scale)); }
 
+const char *renderer_word(int renderer) { return renderer == 1 ? "pcsx2" : "classic"; }
+
+std::string with_renderer(const std::string &file_text, int renderer) { return with_line(file_text, "renderer", std::string("renderer = ") + renderer_word(renderer)); }
+
 const char *sharp_2d_word(int sharp) {
     static const char *const kWords[] = {"soft", "sharp", "sharpest"};
     return kWords[sharp >= 0 && sharp <= 2 ? sharp : 1];
@@ -281,8 +285,14 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         }
         if (name == "scale") {
             const std::string v = squash(value);
-            if (v == "1" || v == "2" || v == "3" || v == "4") config.scale = v[0] - '0';
-            else bad("scale is 1, 2, 3 or 4, ignored");
+            if (v.size() == 1 && v[0] >= '1' && v[0] <= '8') config.scale = v[0] - '0';
+            else bad("scale is a number from 1 to 8, ignored");
+            continue;
+        }
+        if (name == "renderer") {
+            const std::string v = squash(value);
+            if (v == "classic" || v == "pcsx2") config.renderer = v == "pcsx2";
+            else bad("renderer is classic or pcsx2, ignored");
             continue;
         }
         if (name == "sharp2d") {
@@ -396,9 +406,12 @@ std::string default_file_text() {
         "#   soft          a smooth blend, like an old TV\n"
         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
         "look = " + std::string(look_word(kDefaultLook)) + "\n"
-        "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip). Used when the game\n"
-        "# starts; the quick menu (F1) writes it here. The environment variable PS2_SCALE, when it is set, wins over this line.\n"
+        "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip), up to 8 with the pcsx2\n"
+        "# renderer. Used when the game starts; the quick menu (F1) writes it here. PS2_SCALE, when it is set, wins over this line.\n"
         "# scale = 1\n"
+        "\n# Who draws the picture: classic (our own, the default) or pcsx2 (PCSX2's, in programs built with it). Used when the game starts;\n"
+        "# the quick menu (F1) changes it while the game runs and writes it here. PS2_GS, when it is set, wins over this line.\n"
+        "# renderer = classic\n"
         "\n# Text, icons and menus drawn at the console's own size, when the inner resolution is above 1: soft (plain bilinear, as\n"
         "# before), sharp (the default: each texel keeps its colour, its edges stay smooth) or sharpest. Used when the game starts;\n"
         "# the quick menu (F1) writes it here. PS2_SHARP_2D (0, 1, 2), when it is set, wins over this line.\n"

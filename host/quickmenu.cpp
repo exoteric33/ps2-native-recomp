@@ -107,12 +107,12 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 12;
-constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::scale,
+constexpr int kEntries = 13;
+constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::renderer, Command::scale,
                                          Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
                                          Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -141,15 +141,23 @@ struct Canvas {
     }
 };
 
-std::string entry_text(int i, const Values &v, bool quit_armed) {
+bool of_the_picture(Command c) { return c == Command::look || c == Command::sharp_2d || c == Command::overscan; }
+
+std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
+    if (kCommands[i] == Command::renderer) return usable ? "Renderer:  < " + v.renderer + " >" : "Renderer: only one in this program";
+    if (!usable) {
+        const char *name = kCommands[i] == Command::look ? "Picture look" : kCommands[i] == Command::sharp_2d ? "Text and menus" : "Overscan crop";
+        return std::string(name) + ": not with this renderer";
+    }
     switch (kCommands[i]) {
     case Command::resume: return "Resume";
     case Command::save: return "Quick save";
     case Command::load: return "Quick load";
     case Command::look: return "Picture look:  < " + v.look + " >";
     case Command::scale: {
-        const char *label = v.scale_next == 1 ? "1x (480p)" : v.scale_next == 2 ? "2x (720p)" : v.scale_next == 3 ? "3x (1080p)" : "4x (4K)";
-        return std::string("Resolution:  < ") + label + " >";
+        static const char *const kSize[] = {" (480p)", " (720p)", " (1080p)", " (4K)"};
+        const int n = std::max(v.scale_next, 1);
+        return "Resolution:  < " + std::to_string(n) + "x" + (n <= 4 ? kSize[n - 1] : "") + " >";
     }
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
@@ -173,6 +181,8 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
 }
 
 }  // namespace
+
+bool Menu::usable(int entry) const { return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]); }
 
 int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
 
@@ -209,6 +219,7 @@ void Menu::move(int delta) {
     defaults_armed_ = false;
     const int n = count();
     selected_ = (selected_ + delta % n + n) % n;
+    while (page_ == Page::main && !usable(selected_)) selected_ = (selected_ + (delta < 0 ? n - 1 : 1)) % n;
     if (page_ == Page::keys) fit();
 }
 
@@ -248,8 +259,8 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::overscan || c == Command::widescreen ||
-                   c == Command::fullscreen
+    return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::overscan ||
+                   c == Command::widescreen || c == Command::fullscreen
                ? c
                : Command::none;
 }
@@ -267,6 +278,7 @@ bool Menu::select_at(int x, int y) {
     }
     if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_ || y < entry_y_ || y >= entry_y_ + kEntries * entry_h_) return false;
     const int now = (y - entry_y_) / entry_h_;
+    if (!usable(now)) return false;
     if (now != selected_) quit_armed_ = false;
     selected_ = now;
     return true;
@@ -342,17 +354,18 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
         draw_keys(window_width, window_height, values, out);
         return;
     }
-    static const std::string kTitleText = "Quick menu - the game waits", kHint = "Enter / Cross: OK     F1 / Esc / Circle: back";
+    static const std::string kTitleText = "Quick menu - the game waits", kHint = "Enter / Cross: OK     F1 / Esc / Circle: back",
+                             kLicense[] = {"Free software, GPL-3.0-or-later, no warranty", "Source: github.com/exoteric33/ps2-native-recomp"};
     std::string lines[kEntries];
-    std::size_t chars = std::max(kTitleText.size(), kHint.size());
+    std::size_t chars = std::max({kTitleText.size(), kHint.size(), kLicense[0].size(), kLicense[1].size()});
     for (int i = 0; i < kEntries; ++i) {
-        lines[i] = entry_text(i, values, quit_armed_);
+        lines[i] = entry_text(i, values, quit_armed_, usable(i));
         chars = std::max(chars, lines[i].size() + 5);  // room for the dim key at the right end
     }
     // everything in font pixels first; one font pixel is `s` window pixels, as big as fits in about 80 % of the window
     const int pad = 8, bar_h = 14, bar_pad = 5;
     const int units_w = 2 * pad + 2 * bar_pad + static_cast<int>(chars) * 6;
-    const int units_h = pad + 8 + 12 + kEntries * bar_h + 11 + 8 + pad;
+    const int units_h = pad + 8 + 12 + kEntries * bar_h + 11 + 8 + 2 * 11 + pad;
     const int s = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);
     out.width = units_w * s;
     out.height = units_h * s;
@@ -377,7 +390,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     for (int i = 0; i < kEntries; ++i) {
         const bool lit = i == selected_;
         if (lit) c.fill(pad * s, y, out.width - 2 * pad * s, bar_h * s, kBar);
-        c.text((pad + bar_pad) * s, y + 3 * s, s, lines[i], lit ? kBarText : kText);
+        c.text((pad + bar_pad) * s, y + 3 * s, s, lines[i], lit ? kBarText : usable(i) ? kText : kDim);
         const std::string key = kKeys[i];
         c.text(out.width - (pad + bar_pad) * s - static_cast<int>(key.size()) * 6 * s + s, y + 3 * s, s, key, lit ? kBarDim : kDim);
         y += bar_h * s;
@@ -386,6 +399,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     c.fill(pad * s, y, out.width - 2 * pad * s, std::max(1, s / 2), kFrame);
     y += 6 * s;
     c.text((pad + bar_pad) * s, y, s, kHint, kDim);
+    for (const std::string &line : kLicense) c.text((pad + bar_pad) * s, y += 11 * s, s, line, kDim);
 }
 
 void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out) {

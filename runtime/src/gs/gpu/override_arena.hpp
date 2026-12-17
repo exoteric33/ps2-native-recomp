@@ -80,11 +80,13 @@ public:
         free_.insert(free_.begin() + static_cast<std::ptrdiff_t>(at), {rel, words, true});
         if (at > 0 && free_[at - 1].rel + free_[at - 1].words == free_[at].rel) {
             free_[at - 1].words += free_[at].words;
+            free_[at - 1].written = free_[at - 1].written || free_[at].written;
             free_.erase(free_.begin() + static_cast<std::ptrdiff_t>(at));
             --at;
         }
         if (at + 1 < free_.size() && free_[at].rel + free_[at].words == free_[at + 1].rel) {
             free_[at].words += free_[at + 1].words;
+            free_[at].written = free_[at].written || free_[at + 1].written;
             free_.erase(free_.begin() + static_cast<std::ptrdiff_t>(at + 1));
         }
     }

@@ -1,0 +1,32 @@
+ps2-native-recomp
+Copyright (c) 2026 Samir Nuri (ps2-web-recomp, where the recompiler, the runtime and the tools started)
+Copyright (c) 2026 exoteric33 and contributors
+Copyright (C) 2002-2026 PCSX2 Dev Team (the graphics part in pcsx2-gs)
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details. The full text is in
+LICENSE.
+
+This notice covers every file that does not name another license, so the project's own files carry no header of their own.
+
+Why GPL: pcsx2-gs comes from PCSX2 (https://github.com/PCSX2/pcsx2), GPL-3.0-or-later, a few files for ARM processors
+GPL-3.0 only. A program that contains it has to be under the same license as a whole.
+
+The recompiler, the runtime and the tools were published under the MIT license before this change. That permission stays valid for
+those versions; its text and copyright notices are in LICENSE-MIT.txt and have to be kept.
+
+Parts by others in the project's own files, under their own licenses (all allow use in a GPL program):
+  runtime/src/ipu/tables.hpp            MPEG tables adapted from Play!, Copyright (c) 2006-2026 Jean-Philip Desjardins,
+                                        BSD 2-clause, text in runtime/src/ipu/NOTICE
+  runtime/src/gs/gpu/gpu.cpp            inflate_rfc1951, altered from puff, Copyright (C) 2002-2013 Mark Adler, zlib license,
+                                        text in the file
+  tools/ps2_disc_toolkit/containers.py  CHD format after MAME, Copyright (c) Aaron Giles, MAMEdev and contributors, BSD 3-clause,
+                                        text in the file
+The memory card code (scripts/mcformat.py, runtime/src/iop) follows mymc by Ross Ridge, which is in the public domain.
+Libraries inside pcsx2-gs keep their own licenses, next to their files.
+
+Downloaded from their own release pages when you build, not part of this source: wgpu-native (MIT or Apache-2.0), SDL2 (zlib),
+Microsoft's DirectX Shader Compiler (dxcompiler.dll and dxil.dll, Microsoft's own terms: for use on your own PC) and the build tools.

@@ -112,6 +112,7 @@ const T_OFFZ16: u32 = 12288u;
 const T_OFFZ16S: u32 = 16384u;
 const T_OFF8: u32 = 20480u;
 const T_OFF4: u32 = 28672u;
+const T_LOD: u32 = T_OFF4 + 128u * 128u;
 
 const CLUT_ENTRIES: u32 = 512u;
 
@@ -995,10 +996,10 @@ fn level_setup(s: Setup, n: u32) -> Setup {
     return l;
 }
 
-fn blend_levels(a: u32, b: u32, f: f32) -> u32 {
-    let x = vec4<f32>(vec4<u32>(a & 0xFFu, (a >> 8u) & 0xFFu, (a >> 16u) & 0xFFu, a >> 24u));
-    let y = vec4<f32>(vec4<u32>(b & 0xFFu, (b >> 8u) & 0xFFu, (b >> 16u) & 0xFFu, b >> 24u));
-    let o = vec4<u32>(clamp(x + (y - x) * f + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+fn blend_levels(a: u32, b: u32, f: u32) -> u32 {
+    let x = vec4<u32>(a & 0xFFu, (a >> 8u) & 0xFFu, (a >> 16u) & 0xFFu, a >> 24u);
+    let y = vec4<u32>(b & 0xFFu, (b >> 8u) & 0xFFu, (b >> 16u) & 0xFFu, b >> 24u);
+    let o = (x * (16u - f) + y * f) >> vec4<u32>(4u);
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
 }
 
@@ -1024,40 +1025,35 @@ fn mip_levels(s: Setup) -> bool {
 
 struct Pick {
     level: u32,
-    frac: f32,
+    frac: u32,
     linear: u32,
 }
 
-// The GS's level of detail (GS User's Manual, TEX1; raster.cpp, pick_level): LOD = K with LCM = 1, else (log2(1/|Q|) << L) + K, K a signed
-// 7.4 number. LOD <= 0 magnifies (MMAG, level 0); LOD > 0 reduces (MMIN): *_MIPMAP_NEAREST take the level nearest to LOD, *_MIPMAP_LINEAR
-// blend the two levels around it by its fraction, never past MXL; NEAREST_* / LINEAR_* is the filter inside a level. Only the choice: the
-// sampling stays in one place in plot(), because every copy of sample() makes the program longer to translate (FXC took minutes with six).
+// Keep the level of detail in sixteenths through the choice of filter, level and blend weight (lod.hpp, raster.cpp).
+// Sampling stays in one place in plot(): each copy of sample() makes the shader slower to compile (FXC took minutes with six).
 fn mip_pick(s: Setup, q: f32) -> Pick {
-    let lk = f32(bitcast<i32>(((s.mip >> 16u) & 0xFFFu) << 20u) >> 20u) / 16.0;
-    var lod = lk;
+    var lod = bitcast<i32>(((s.mip >> 16u) & 0xFFFu) << 20u) >> 20u;
     if ((s.mip & 1u) == 0u) {
-        lod = log2(1.0 / abs(q)) * f32(1u << ((s.mip >> 8u) & 3u)) + lk;
+        let bits = bitcast<u32>(q);
+        let l = (s.mip >> 8u) & 3u;
+        let exponent = i32((bits >> 23u) & 255u) - 127;
+        let steps = tables[T_LOD + ((bits >> 16u) & 127u)];
+        lod -= (16i << l) * exponent + i32((steps >> (8u * l)) & 255u);
     }
-    let mxl = (s.mip >> 1u) & 7u;
+    if (lod <= 0) {
+        return Pick(0u, 0u, (s.mip >> 4u) & 1u);
+    }
     let mmin = (s.mip >> 5u) & 7u;
-    if (!(lod > 0.0)) {
-        return Pick(0u, 0.0, (s.mip >> 4u) & 1u);
-    }
     if (mmin < 2u) {
-        return Pick(0u, 0.0, mmin & 1u);
+        return Pick(0u, 0u, mmin & 1u);
     }
     let linear = select(0u, 1u, mmin >= 4u);
-    if (mxl == 0u) {
-        return Pick(0u, 0.0, linear);
-    }
+    let mxl = (s.mip >> 1u) & 7u;
+    let capped = min(u32(lod), 16u * mxl);
     if ((mmin & 1u) == 0u) {
-        return Pick(u32(min(floor(lod + 0.5), f32(mxl))), 0.0, linear);
+        return Pick((capped + 8u) >> 4u, 0u, linear);
     }
-    let whole = floor(lod);
-    if (whole >= f32(mxl)) {
-        return Pick(mxl, 0.0, linear);
-    }
-    return Pick(u32(whole), lod - whole, linear);
+    return Pick(capped >> 4u, capped & 15u, linear);
 }
 
 fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
@@ -1252,7 +1248,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         }
         // One level (two when *_MIPMAP_LINEAR blends): without mipmap words that is level 0 with the setup as it is, as before.
         var base = s;
-        var p = Pick(0u, 0.0, 0u);
+        var p = Pick(0u, 0u, 0u);
         if (HAS_MIP && s.mip != 0u) {
             p = mip_pick(s, q);
             if (p.linear != 0u) {
@@ -1261,7 +1257,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
                 base.flags = base.flags & ~F_BILINEAR;
             }
         }
-        let levels = select(1u, 2u, p.frac > 0.0);
+        let levels = select(1u, 2u, p.frac != 0u);
         var t = 0u;
         for (var i = 0u; i < levels; i = i + 1u) {
             let n = p.level + i;

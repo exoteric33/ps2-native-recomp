@@ -1,8 +1,7 @@
 // No game, no graphics adapter: mip_span (runtime/src/gs/gpu/mip_span.hpp) must never leave out a mip level that the draw program reads.
 // Random and awkward triangles, lines, sprites and points are sampled with the float arithmetic of shade_at and mip_pick in gs.wgsl (with and
 // without fused multiply-adds, 1x to 4x, the edge clamp of upscaled 2D pieces), and the level of every sample is looked up in the span.
-// The chip may round log2 and 1 / Q a little (WGSL allows 3 units in the last place, 2^-21 near 1) and flush very small numbers to 0, so every
-// level is picked for the least, the plain and the greatest result. ninja ps2mipspantest; arguments: shapes in thousands (800), seed.
+// ninja ps2mipspantest; arguments: shapes in thousands (800), seed.
 // MIP_SPAN_OTHER=<file>: check the function in that file instead (a patch under review).
 #include "gs/gpu/mip_span.hpp"
 #include "gs/gpu/setup.hpp"
@@ -51,35 +50,18 @@ float edge_at(float ax, float ay, float bx, float by, float qx, float qy) {
 bool edge_in(float w, std::uint32_t inclusive) { return w > 0.0f || (w == 0.0f && inclusive != 0); }
 float at(const std::uint32_t *rec, int i) { return std::bit_cast<float>(rec[i]); }
 
-// The levels mip_pick takes for this Q (a mask), over what a chip may make of log2(1 / |Q|).
+// The levels mip_pick reads at one interpolated Q. The chip can flush a subnormal to zero.
 std::uint32_t picks(const std::uint32_t *mip, float q) {
-    const float lk = static_cast<float>(static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20) / 16.0f;
-    const std::uint32_t mxl = (mip[0] >> 1) & 7u, mmin = (mip[0] >> 5) & 7u;
-    std::uint32_t mask = 0;
-    const auto pick = [&](float lod) {
-        if (!(lod > 0.0f) || mmin < 2u || mxl == 0u) mask |= 1u;
-        else if (!(mmin & 1u)) mask |= 1u << static_cast<std::uint32_t>(std::min(std::floor(lod + 0.5f), static_cast<float>(mxl)));
-        else {
-            const float whole = std::floor(lod);
-            if (whole >= static_cast<float>(mxl)) mask |= 1u << mxl;
-            else mask |= (lod - whole > 0.0f ? 3u : 1u) << static_cast<std::uint32_t>(whole);
-        }
+    const int k16 = static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20;
+    const auto mxl = (mip[0] >> 1) & 7u, mmin = (mip[0] >> 5) & 7u, l = (mip[0] >> 8) & 3u;
+    if (mmin < 2 || !mxl) return 1;
+    const auto pick = [&](float v) {
+        const int lod = mip[0] & 1u ? k16 : lod16(lod_bin(v == 0 ? 1.0f : v), l, k16);
+        const float level = std::clamp(lod / 16.0f, 0.0f, static_cast<float>(mxl));
+        if (!(mmin & 1u)) return 1u << static_cast<unsigned>(std::round(level));
+        return (1u << static_cast<unsigned>(std::floor(level))) | (1u << static_cast<unsigned>(std::ceil(level)));
     };
-    if (mip[0] & 1u) {
-        pick(lk);
-        return mask;
-    }
-    const float steps = static_cast<float>(1u << ((mip[0] >> 8) & 3u));
-    const auto with = [&](float v) {
-        if (v == 0.0f) v = 1.0f;
-        const float inverse = 1.0f / std::fabs(v);
-        const float l = std::log2(inverse), e = std::isfinite(l) ? std::max(std::fabs(l) * 3.0f * FLT_EPSILON, 0x1p-21f) : 0.0f;
-        for (const float x : {l - e, l, l + e}) pick(x * steps + lk);
-        if (inverse < FLT_MIN) pick(std::log2(0.0f) * steps + lk);
-    };
-    with(q);
-    if (std::fabs(q) < FLT_MIN) with(0.0f);
-    return mask;
+    return pick(q) | (std::fabs(q) < FLT_MIN ? pick(0) : 0u);
 }
 
 void sample(Count &c, const std::uint32_t *mip, const std::uint32_t *rec, float q, std::uint32_t span, bool &bad, std::uint32_t scale, float px, float py) {
@@ -123,7 +105,7 @@ std::uint32_t random_mip() {
            ((static_cast<std::uint32_t>(k) & 0xFFFu) << 16);
 }
 
-// A Q at or next to where the level changes (LOD a multiple of one half), or anything up to the limits of a float.
+// Near a step of the table, a half level or anywhere up to the limits of a float.
 float random_q(std::uint32_t mip) {
     const float k = static_cast<float>(static_cast<std::int32_t>(((mip >> 16) & 0xFFFu) << 20) >> 20) / 16.0f, steps = static_cast<float>(1u << ((mip >> 8) & 3u));
     float q;
@@ -133,15 +115,51 @@ float random_q(std::uint32_t mip) {
     case 2: q = std::bit_cast<float>(rnd.next()); break;
     case 3: q = 1.0f; break;
     case 4: case 5: case 6: q = std::ldexp(1.0f + rnd.unit(), static_cast<int>(rnd.below(24)) - 16); break;
+    case 7: case 8: case 9:
+        q = std::ldexp(1.0f + static_cast<float>(rnd.below(128)) / 128, static_cast<int>(rnd.below(24)) - 16);
+        break;
     default: q = std::exp2(-(static_cast<float>(rnd.below(14)) * 0.5f - k) / steps); break;
     }
     for (std::uint32_t n = rnd.below(3); n-- > 0;) q = std::nextafter(q, rnd.below(2) ? 1e38f : 0.0f);
     return q;
 }
 
+void span_of(const std::uint32_t *mip, const std::uint32_t *rec, std::uint32_t scale, std::uint32_t &lo, std::uint32_t &hi) {
+#ifdef MIP_SPAN_OTHER
+    g_scale = scale;
+    mip_span(mip, rec, lo, hi);
+#else
+    gpu::mip_span(mip, rec, scale, lo, hi);
+#endif
+}
+
+// A line can cross bin 115 even when both ends pick the same level. Check the actual bounds too: a full span always covers every sample.
+bool check_span(unsigned kind, float a, float b, unsigned l, int k16, unsigned mmin, unsigned want_lo, unsigned want_hi) {
+    const std::uint32_t mip[] = {0x80000000u | (3u << 1) | (mmin << 5) | (l << 8) | ((static_cast<unsigned>(k16) & 0xFFFu) << 16)};
+    std::uint32_t rec[28] = {};
+    rec[1] = kind == kSprite ? 1u : kind == kLine ? 2u : 0u;
+    rec[6] = rec[9] = rec[10] = std::bit_cast<std::uint32_t>(1.0f);  // unit right triangle
+    rec[17] = std::bit_cast<std::uint32_t>(a);
+    rec[20] = rec[23] = std::bit_cast<std::uint32_t>(b);
+    std::uint32_t lo = 9, hi = 9;
+    span_of(mip, rec, 1, lo, hi);
+    if (lo == want_lo && hi == want_hi) return true;
+    std::printf("%s: Q %g to %g, L %u K %d/16 MMIN %u: span %u..%u, want %u..%u\n", kNames[kind], a, b, l, k16, mmin, lo, hi, want_lo, want_hi);
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    // A sprite takes its second Q directly. Interpolating equal values in a line or triangle can round down across a step.
+    if (!check_span(kSprite, 1, 0x1.f6p-10f, 0, -121, 4, 2, 2) ||
+        !check_span(kSprite, 1, 0x1.f8p-10f, 0, -121, 4, 1, 1) ||
+        !check_span(kLine, 0x1.58p0f, 0x1.58p0f, 0, 14, 2, 0, 1) ||
+        !check_span(kTriangle, 0x1.58p0f, 0x1.58p0f, 0, 14, 2, 0, 1) ||
+        !check_span(kLine, 0x1.e5p0f, 0x1.e9p0f, 0, 22, 2, 0, 1) ||
+        !check_span(kLine, 0x1.dfp0f, 0x1.e7p0f, 0, 22, 2, 0, 1) ||
+        !check_span(kLine, 0x1.e5p0f, 0x1.e9p0f, 1, 46, 3, 1, 2) ||
+        !check_span(kLine, 0x1.e3p0f, 0x1.e7p0f, 1, 45, 3, 0, 1)) return 1;
     const std::uint64_t shapes = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 800) * 1000;
     if (argc > 2) rnd.s ^= std::strtoull(argv[2], nullptr, 10) * 0x9E3779B97F4A7C15ull;
     for (std::uint64_t n = 0; n < shapes; ++n) {
@@ -195,12 +213,7 @@ int main(int argc, char **argv) {
             }
         }
         std::uint32_t lo = 9, hi = 9;
-#ifdef MIP_SPAN_OTHER
-        g_scale = scale;
-        mip_span(mip, rec, lo, hi);
-#else
-        gpu::mip_span(mip, rec, scale, lo, hi);
-#endif
+        span_of(mip, rec, scale, lo, hi);
         const std::uint32_t mxl = (mip[0] >> 1) & 7u;
         if (lo > hi || hi > mxl) {
             std::printf("a span of %u to %u with MXL %u\n", lo, hi, mxl);

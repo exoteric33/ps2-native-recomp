@@ -1,12 +1,14 @@
-// No game data: the GS's mipmapping (TEX1, MIPTBP1/2; docs/mipmap.md) in the software reference (raster.cpp) and the draw program (gs.wgsl).
+// No game data: the GS's mipmapping (TEX1, MIPTBP1/2) in the software reference (raster.cpp) and the draw program (gs.wgsl).
 // A triangle whose Q falls from 1 to 1/64 across it (so log2(1/Q) runs from 0 to 6) is drawn over a texture whose seven levels each have one
-// colour of their own; the colour of every pixel then says which level it read. Checked against the level the TEX1 formula gives at that pixel,
+// colour of their own; the colour of every pixel then says which level it read. Checked against the measured GS steps and known transitions,
 // for LCM 0 and 1, MXL limits, L and K, MTBA, and the blend between levels; patterned levels compare the two renderers with each other.
 // ninja ps2mipmaptest. Without a graphics adapter only the software reference is checked.
 #include "gs/gs.hpp"
 #include "gs/gpu/gpu.hpp"
+#include "gs/lod.hpp"
 #include "gs/raster.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -82,33 +84,34 @@ State make_state(const Case &c) {
 
 constexpr float kQFar = 1.0f / 64.0f;
 
-void make_vertices(Vertex v[3]) {
+void make_vertices(Vertex v[3], float constant_q) {
     const float xs[3] = {0, 256, 0}, ys[3] = {0, 0, 64}, qs[3] = {1.0f, kQFar, 1.0f}, ss[3] = {0, 4, 0}, ts[3] = {0, 0, 1};
     for (int i = 0; i < 3; ++i) {
         v[i] = Vertex{};
         v[i].x = static_cast<std::uint32_t>(xs[i] * 16.0f);
         v[i].y = static_cast<std::uint32_t>(ys[i] * 16.0f);
         v[i].r = v[i].g = v[i].b = v[i].a = 0x80;
-        v[i].q = qs[i];
-        v[i].s = ss[i] * qs[i];
-        v[i].t = ts[i] * qs[i];
+        v[i].q = constant_q != 0 ? constant_q : qs[i];
+        v[i].s = ss[i] * v[i].q;
+        v[i].t = ts[i] * v[i].q;
     }
 }
 
-// The level of detail at pixel x (Q falls linearly with x, as the renderers interpolate it at the pixel's corner)
-float lod_at(const Case &c, std::uint32_t x) {
-    const float k = static_cast<float>(c.k16) / 16.0f;
-    if (c.lcm) return k;
-    const float w2 = static_cast<float>(x) / 256.0f;
-    const float q = 1.0f + (kQFar - 1.0f) * w2;
-    return std::log2(1.0f / q) * static_cast<float>(1 << c.l) + k;
+// The ramp has Q = (16384 - 63*x) / 16384. Locate its bin arithmetically, independently of the bit extraction in both renderers.
+int lod_at(const Case &c, std::uint32_t x) {
+    if (c.lcm) return c.k16;
+    int exponent;
+    const float mantissa = std::frexp(1.0f + (kQFar - 1.0f) * (static_cast<float>(x) / kW), &exponent);
+    const auto bin = static_cast<unsigned>(mantissa * 256) - 128;
+    const auto step = (kLodSteps[bin] >> (8 * c.l)) & 255u;
+    return c.k16 + (1 - exponent) * (16 << c.l) - static_cast<int>(step);
 }
 
 std::uint32_t blend(std::uint32_t a, std::uint32_t b, float f) {
     std::uint32_t out = 0;
     for (int ch = 0; ch < 32; ch += 8) {
         const float x = static_cast<float>((a >> ch) & 0xFFu), y = static_cast<float>((b >> ch) & 0xFFu);
-        out |= static_cast<std::uint32_t>(x + (y - x) * f + 0.5f) << ch;
+        out |= static_cast<std::uint32_t>(x + (y - x) * f) << ch;
     }
     return out;
 }
@@ -120,11 +123,11 @@ bool close(std::uint32_t a, std::uint32_t b, int tol) {
 }
 
 // Draws the case with both renderers; returns the frames (software, chip)
-void draw_both(const Case &c, std::vector<std::uint32_t> &cpu, std::vector<std::uint32_t> &chip) {
+void draw_both(const Case &c, std::vector<std::uint32_t> &cpu, std::vector<std::uint32_t> &chip, float constant_q = 0) {
     clear_frame();
     const State s = make_state(c);
     Vertex v[3];
-    make_vertices(v);
+    make_vertices(v, constant_q);
     ++g_setup_generation;  // the chip keeps its setup until the registers change (gs::write counts that)
     if (have_gpu) {
         std::vector<std::uint32_t> words(kMemorySize / 4), clut(512, 0);
@@ -146,7 +149,10 @@ void draw_both(const Case &c, std::vector<std::uint32_t> &cpu, std::vector<std::
             std::memcpy(&a, mem.data() + w * 4, 4);
             differ += a != reinterpret_cast<const std::uint32_t *>(memory())[w] ? 1 : 0;
         }
-        if (differ) std::fprintf(stderr, "  %s: the chip's memory differs from the processor's in %d words outside the frame\n", c.name, differ);
+        if (differ) {
+            ++failed;
+            std::fprintf(stderr, "  %s: the chip's memory differs from the processor's in %d words outside the frame\n", c.name, differ);
+        }
         chip.assign(kW * kH, 0);
         for (std::uint32_t y = 0; y < kH; ++y)
             for (std::uint32_t x = 0; x < kW; ++x) {
@@ -157,59 +163,49 @@ void draw_both(const Case &c, std::vector<std::uint32_t> &cpu, std::vector<std::
     }
 }
 
-// Every drawn pixel against the colour the formula gives (one-colour levels)
-void check_levels(const Case &c) {
+// A constant Q checks the table itself against a known result. The ramp checks every pixel, including ties.
+void check_levels(const Case &c, float constant_q = 0, int expected_lod16 = 0) {
     write_levels(false);
     std::vector<std::uint32_t> cpu, chip;
-    draw_both(c, cpu, chip);
-    int drawn = 0, bad[2] = {0, 0}, skipped = 0, levels_seen = 0;
-    bool seen[7] = {};
+    draw_both(c, cpu, chip, constant_q);
+    int bad[2] = {};
     for (std::uint32_t y = 0; y < kH; ++y)
         for (std::uint32_t x = 0; x < kW; ++x) {
-            if (!cpu[y * kW + x] && (chip.empty() || !chip[y * kW + x])) continue;
-            ++drawn;
-            const float lod = lod_at(c, x);
-            const bool linear_between = c.mmin >= 2 && (c.mmin & 1u) && c.mxl > 0;
-            std::uint32_t want;
-            int tol = 0;
-            if (lod <= 0.0f || c.mmin < 2 || c.mxl == 0) {
-                want = level_colour(0);
-                if (std::fabs(lod) < 0.01f) ++skipped;
-            } else if (!linear_between) {
-                const float r = std::floor(lod + 0.5f);
-                if (std::fabs(lod + 0.5f - r) < 0.01f) {  // on the edge between two levels: the float log2 of either side may win
-                    ++skipped;
-                    continue;
-                }
-                const int n = static_cast<int>(std::fmin(r, static_cast<float>(c.mxl)));
-                want = level_colour(n);
-                seen[n] = true;
-            } else {
-                const float whole = std::floor(lod);
-                if (whole >= static_cast<float>(c.mxl)) {
-                    want = level_colour(static_cast<int>(c.mxl));
-                } else {
-                    const int n = static_cast<int>(whole);
-                    want = blend(level_colour(n), level_colour(n + 1), lod - whole);
-                    seen[n] = true;
-                }
-                tol = 3;
+            const int lod = constant_q != 0 ? expected_lod16 : lod_at(c, x);
+            const float capped = std::clamp(lod / 16.0f, 0.0f, static_cast<float>(c.mxl));
+            const int n = static_cast<int>(capped);
+            std::uint32_t want = 0;
+            if (x * kH + y * kW < kW * kH) {
+                if (c.mmin < 2) want = level_colour(0);
+                else if (!(c.mmin & 1u)) want = level_colour(static_cast<int>(std::round(capped)));
+                else if (capped == n) want = level_colour(n);
+                else want = blend(level_colour(n), level_colour(n + 1), capped - n);
             }
             const std::uint32_t got[2] = {cpu[y * kW + x], chip.empty() ? want : chip[y * kW + x]};
             for (int r = 0; r < 2; ++r) {
-                if (close(got[r], want, tol)) continue;
+                if (got[r] == want) continue;
                 if (bad[r]++ < 3)
-                    std::fprintf(stderr, "  %s %s: pixel %u,%u lod %.3f got %08X want %08X\n", c.name, r ? "chip" : "software", x, y, lod, got[r], want);
+                    std::fprintf(stderr, "  %s %s: pixel %u,%u lod %d/16 got %08X want %08X\n", c.name, r ? "chip" : "software", x, y, lod, got[r], want);
             }
         }
-    for (bool b : seen) levels_seen += b ? 1 : 0;
-    const bool ok = drawn > 4000 && !bad[0] && !bad[1];
+    const bool ok = !bad[0] && !bad[1];
     if (!ok) ++failed;
-    std::printf("%s %-44s drawn %d, wrong: software %d, chip %s, on a level edge %d, levels seen %d\n", ok ? "ok  " : "FAIL", c.name, drawn, bad[0],
-                have_gpu ? std::to_string(bad[1]).c_str() : "-", skipped, levels_seen);
+    std::printf("%s %-44s wrong: software %d, chip %s\n", ok ? "ok  " : "FAIL", c.name, bad[0], have_gpu ? std::to_string(bad[1]).c_str() : "-");
 }
 
-// Patterned levels: the two renderers must agree (nearly: a pixel on a level edge may go either way)
+// Both sides of LOD 0 read level 0. At (0, 0) MMAG averages the checkerboard and MMIN takes the first texel.
+void check_filter(const Case &c, float q, std::uint32_t want) {
+    write_levels(true);
+    std::vector<std::uint32_t> cpu, chip;
+    draw_both(c, cpu, chip, q);
+    const bool ok = cpu[0] == want && (chip.empty() || chip[0] == want);
+    if (!ok) ++failed;
+    std::printf("%s %-44s software %08X", ok ? "ok  " : "FAIL", c.name, cpu[0]);
+    if (have_gpu) std::printf(", chip %08X", chip[0]);
+    std::printf(", want %08X\n", want);
+}
+
+// Bilinear filtering can differ by one in a channel when the chip fuses a multiply and add.
 void check_agree(const Case &c) {
     if (!have_gpu) return;
     write_levels(true);
@@ -219,12 +215,12 @@ void check_agree(const Case &c) {
     for (std::size_t i = 0; i < cpu.size(); ++i) {
         if (!cpu[i] && !chip[i]) continue;
         ++drawn;
-        if (!close(cpu[i], chip[i], 3)) {
+        if (!close(cpu[i], chip[i], 1)) {
             if (off < 3) std::fprintf(stderr, "  %s: pixel %zu,%zu software %08X chip %08X\n", c.name, i % kW, i / kW, cpu[i], chip[i]);
             ++off;
         }
     }
-    const bool ok = drawn > 4000 && off * 200 <= drawn;
+    const bool ok = drawn > 4000 && !off;
     if (!ok) ++failed;
     std::printf("%s %-44s drawn %d, software and chip differ on %d\n", ok ? "ok  " : "FAIL", c.name, drawn, off);
 }
@@ -258,6 +254,18 @@ int main(int argc, char **argv) {
     check_levels({"LCM 0, blend between levels, MXL 6", 0, 6, 0, 3, 0, 0, 0, true});
     check_levels({"LCM 0, blend between levels, MXL 2", 0, 2, 0, 3, 0, 0, 0, true});
     check_levels({"MTBA: levels 1-3 found without MIPTBP1", 0, 3, 0, 2, 1, 0, 0, false});
+    // A continuous log2 picks level 1 on both sides. The GS still reads level 2 until mantissa bin 124.
+    check_levels({"LCM 0, K -121/16, last bin at level 2", 0, 3, 0, 4, 0, 0, -121, true}, 0x1.f6p-10f, 24);
+    check_levels({"LCM 0, K -121/16, first bin at level 1", 0, 3, 0, 4, 0, 0, -121, true}, 0x1.f8p-10f, 23);
+    check_levels({"LCM 0, bin 114, L 0", 0, 3, 0, 3, 0, 0, 22, true}, 0x1.e4p0f, 7);
+    check_levels({"LCM 0, bin 115, L 0", 0, 3, 0, 3, 0, 0, 22, true}, 0x1.e6p0f, 8);
+    check_levels({"LCM 0, bin 115, L 1, negative Q", 0, 3, 0, 3, 0, 1, 37, true}, -0x1.e6p0f, 8);
+    check_levels({"LCM 0, bin 115, L 2", 0, 3, 0, 5, 0, 2, 67, true}, 0x1.e6p0f, 8);
+    check_levels({"LCM 0, bin 115, L 3", 0, 3, 0, 5, 0, 3, 126, true}, 0x1.e6p0f, 8);
+    check_levels({"LCM 1, K 17/16, truncate blended channels", 1, 3, 0, 3, 0, 0, 17, true});
+    check_filter({"LOD 0, MMAG linear", 0, 3, 1, 2, 0, 0, 0, true}, 0x1.fep-1f, 0x80808080u);
+    check_filter({"LOD 1/16, MMIN nearest", 0, 3, 1, 2, 0, 0, 0, true}, 0x1.f6p-1f, level_colour(0));
+    check_filter({"LOD 0, MXL 0, MMAG linear", 0, 0, 1, 0, 0, 0, 0, true}, 0x1.fep-1f, 0x80808080u);
     check_agree({"agree: LINEAR_MIPMAP_LINEAR, patterned", 0, 6, 1, 5, 0, 0, 0, true});
     check_agree({"agree: NEAREST_MIPMAP_NEAREST, patterned", 0, 6, 0, 2, 0, 0, 0, true});
     check_agree({"agree: no mipmaps, MMAG 1 MMIN 0, K -3", 0, 0, 1, 0, 0, 0, -48, true});

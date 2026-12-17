@@ -11,7 +11,7 @@
 namespace ps2::vu::jit {
 
 const char *const kImportNames[kImports] = {
-    "mac", "status", "clip", "force_mac", "efu", "kick", "top", "itop", "interpret",
+    "mac", "status", "clip", "force_mac", "efu", "kick", "store", "finish", "top", "itop", "interpret",
 };
 
 namespace {
@@ -25,7 +25,7 @@ struct ImportType {
 };
 
 constexpr ImportType kImportTypes[kImports] = {
-    {1, true}, {1, true}, {1, true}, {2, false}, {4, false}, {1, false}, {0, true}, {0, true}, {2, false},
+    {1, true}, {1, true}, {1, true}, {2, false}, {4, false}, {2, false}, {2, false}, {0, false}, {0, true}, {0, true}, {2, false},
 };
 
 enum Local : std::uint32_t {
@@ -403,7 +403,7 @@ private:
     }
 
     bool hops_interp(std::uint32_t pc) const {
-        return e_handoff_.count(pc) != 0 || (!(word(pc + 4) & 0x80000000u) && !lowers_.at(pc).supported);
+        return e_handoff_.count(pc) != 0;
     }
 
     std::vector<std::int64_t> successors(std::uint32_t pc) {
@@ -641,11 +641,39 @@ private:
         }
     }
 
+    void if_kick() {
+        c_.i32c(layout_.entry);
+        c_.load(offsetof(Entry, packet) + offsetof(Kick, cycle));
+        c_.open_if();
+    }
+
+    void save_waits(std::uint32_t pc) {
+        const auto &waits = plan_.exits[pc >> 3];
+        if (waits.empty()) return;
+        c_.i32c(layout_.entry);
+        c_.i32c(1);
+        c_.store8(offsetof(Entry, busy));
+        for (unsigned i = 0; i < kPipeSize; ++i) {
+            if (!waits[0][i]) continue;
+            c_.i32c(layout_.entry);
+            c_.i32c(waits[0][i]);
+            c_.store8(offsetof(Entry, pending) + i);
+        }
+    }
+
     template <typename F>
-    void qword(F index) {
+    void qword(F index, bool store = false) {
         c_.get(kMem);
         index();
-        c_.i32c(1023);
+        if (store) {
+            c_.tee(kTmp);
+            if_kick();
+            c_.get(kTmp);
+            c_.get(kT);
+            c_.call(kStore);
+            c_.end();
+        }
+        c_.i32c(kVu1Qwords - 1);
         c_.op(kOpAnd);
         c_.i32c(4);
         c_.op(kOpShl);
@@ -1328,7 +1356,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
             });
             break;
         case 0x35:
-            qword([&] { vi(it); });
+            qword([&] { vi(it); }, true);
             c_.set(kTmp);
             lanes_store(dest, fs);
             set_vi(it, [&] {
@@ -1353,7 +1381,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                 c_.i32c(1);
                 c_.op(kOpSub);
             });
-            qword([&] { vi(it); });
+            qword([&] { vi(it); }, true);
             c_.set(kTmp);
             lanes_store(dest, fs);
             break;
@@ -1448,7 +1476,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                 }
             break;
         case 0x3F:
-            qword([&] { vi(is); });
+            qword([&] { vi(is); }, true);
             c_.set(kTmp);
             vi(it);
             c_.set(kTmp2);
@@ -1529,6 +1557,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
         case 0x69: set_vi(it, [&] { c_.call(kItop); }); break;
         case 0x6C:
             vi(is);
+            c_.get(kT);
             c_.call(kKick);
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
@@ -1573,7 +1602,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
         if (ft) lanes_copy(dest, ft);
         break;
     case 0x01:
-        qword([&] { offset(it); });
+        qword([&] { offset(it); }, true);
         c_.set(kTmp);
         lanes_store(dest, fs);
         break;
@@ -1588,7 +1617,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
             }
         break;
     case 0x05:
-        qword([&] { offset(is); });
+        qword([&] { offset(is); }, true);
         c_.set(kTmp);
         vi(it);
         c_.set(kTmp2);
@@ -1772,6 +1801,7 @@ void Translator::fsset(std::uint32_t w) {
 
 void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
     if (hops_interp(pc)) {
+        save_waits(pc);
         leave(pc);
         return;
     }
@@ -1903,6 +1933,7 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
         if (prev_j) {
             c_.get(kPrevPendj);
             c_.open_if();
+            save_waits(pc);
             c_.get(kPrevJpc);
             c_.set(kExit);
             br(fallback_depth());
@@ -1942,8 +1973,13 @@ void Translator::prologue() {
     fl();
     c_.i32c(0);
     c_.store8(kOffQPending);
-    c_.i32c(16);
+    c_.i32c(kStartCycle);
     c_.set(kT);
+    if_kick();
+    c_.i32c(layout_.entry);
+    c_.load(offsetof(Entry, cycle));
+    c_.set(kT);
+    c_.end();
     for (unsigned i = 1; i < 16; ++i) {
         if (!(vi_used_ & (1u << i))) continue;
         c_.get(kR);
@@ -1965,14 +2001,12 @@ void Translator::prologue() {
 bool Translator::run(std::vector<std::uint8_t> &out) {
     pcs_ = reachable(code_, kMask, entry_);
     if (pcs_.empty() || branch_in_delay_slot(code_, kMask, entry_)) return false;
-    // Stalls that depend on the path taken are left to the interpreter, which counts them as they happen.
-    plan_ = stall_plan(code_, kMask, pcs_, entry_);
-    if (!plan_.ok || plan_.any_tracked) return false;
     in_.insert(pcs_.begin(), pcs_.end());
     for (std::uint32_t pc : pcs_) {
         LowerInfo l;
         if (!(word(pc + 4) & 0x80000000u)) l = analyze_lower(word(pc), pc);
         if (branch_in_delay_slot(code_, kMask, pc)) l.supported = false;
+        if (!l.supported) e_handoff_.insert(pc);
         any_status_ = any_status_ || l.reads_status;
         any_flags_ = any_flags_ || l.reads_flags;
         lowers_[pc] = l;
@@ -1992,6 +2026,9 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
         }
     }
     if (hops_interp(entry_)) return false;
+    // Stalls that depend on the path taken are left to the interpreter, which counts them as they happen.
+    plan_ = stall_plan(code_, kMask, pcs_, entry_, nullptr, e_handoff_);
+    if (!plan_.ok || plan_.any_tracked) return false;
     for (std::uint32_t pc : pcs_) live_in_[pc] = false;
     for (bool changed = true; changed;) {
         changed = false;
@@ -2117,6 +2154,7 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
     }
     c_.byte(0x0B);
     write_back_vi();
+    store_t();
     c_.get(kR);
     c_.get(kExit);
     c_.tail(kInterpret);
@@ -2124,6 +2162,9 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
     c_.byte(0x0B);
     write_back_vi();
     flush_q();
+    if_kick();
+    c_.call(kFinish);
+    c_.end();
     c_.get(kR);
     c_.get(kExit);
     c_.store(kOffTpc);

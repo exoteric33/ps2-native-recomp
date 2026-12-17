@@ -481,7 +481,7 @@ int main(int argc, char **argv) {
     const fs::path out = argv[1];
     std::ofstream native(out / "native.cpp");
     native << "#include <stdexcept>\n#include <chrono>\n#include <cstdio>\n#include <cstdlib>\n#include \"cases.h\"\n"
-              "namespace ps2::vu { std::uint32_t entry() { return 0; } void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
+              "namespace ps2::vu { void kick(Kick &, std::uint32_t) { std::abort(); } Entry &entry() { static Entry e; return e; } void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
               "using namespace ps2; using namespace ps2::vuops;\n";
     constexpr std::uint32_t nop = 0x8000033C, unop = 0x000002FF, end = 0x40000000;
     const auto addi = [](unsigned it, unsigned is, unsigned imm) { return (8u << 25) | (it << 16) | (is << 11) | imm; };

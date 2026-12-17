@@ -19,12 +19,47 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <vector>
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
 
 namespace ps2::vu {
 
+constexpr std::uint32_t kVu1Qwords = 1024;
+constexpr std::uint32_t kStartCycle = 16;
+
+// PATH1 reads the packet while VU1 runs. Before a store reuses a quadword the GIF has read, send that prefix
+// from memory. The tail stays live for stores that reach it first. Most packets go in one piece at the next
+// XGKICK or the end of the program.
+struct Kick {
+    static constexpr std::uint32_t kCycles = 2;  // model one quadword every two issue cycles, the tag first
+    std::uint32_t address = 0, cycle = 0, pc = 0;
+    std::uint32_t sent = 0, end = 0;  // the end of the last tag and its data, in quadwords from address
+    bool eop = false;
+
+    bool active() const { return cycle != 0; }
+
+    std::uint32_t progress(std::uint32_t now) const { return (now - cycle) / kCycles; }
+
+    std::uint32_t before_store(std::uint32_t index, std::uint32_t now) const {
+        const std::uint32_t offset = (index - address) & (kVu1Qwords - 1);
+        return active() && offset < progress(now) ? progress(now) : 0;
+    }
+};
+
+constexpr unsigned kPipeVi = 128, kPipeQ = 144, kPipeP = 145, kPipeSize = 146;
+using PipeState = std::array<std::uint8_t, kPipeSize>;
+
+// A jump to another compiled function or the interpreter continues the same VU1 run.
+struct Entry {
+    std::uint32_t pc = 0, cycle = kStartCycle;
+    Kick packet;
+    bool busy = false;
+    PipeState pending{};
+};
+
+void kick(Kick &packet, std::uint32_t limit = kVu1Qwords);
 void kick(int unit, std::uint32_t address);
 std::uint32_t top();
 std::uint32_t itop();
@@ -32,7 +67,7 @@ std::uint32_t itop(int unit);  // VU0 reads VIF0; the no-argument form retains t
 // Where the VU1 program that is running was started in the code memory. A compiled VU1 program stands for every copy of its code at any
 // address (program_key_moved), so it works out how far the copy that runs is from the one it was made from and adds that to the
 // addresses it hands back (the program counter, the return address of a call, the place the interpreter goes on at).
-std::uint32_t entry();
+Entry &entry();
 void interpret(int unit, std::uint32_t pc);
 // AOT VU0 checks for a host stop at the same interval as the reference loop.
 bool stopped();
@@ -66,11 +101,11 @@ void register_programs(const Program *programs, std::uint32_t count);
 // linked to the runner: it gets these in a table when it is loaded, and the stop switch (g_stop).
 struct LiveHost {
     void (*interpret)(int unit, std::uint32_t pc);
-    void (*kick)(int unit, std::uint32_t address);
+    void (*kick)(Kick &packet, std::uint32_t limit);
     std::uint32_t (*top)();
     std::uint32_t (*itop)();
     std::uint32_t (*itop_unit)(int unit);
-    std::uint32_t (*entry)();
+    Entry &(*entry)();
     const std::atomic<bool> *stop;
     bool (*stopped)();
     std::uint64_t (*vu0_key)(std::uint32_t entry);
@@ -228,6 +263,7 @@ inline bool waits_p(std::uint32_t lo, std::uint32_t hi) {
 struct VfUse {
     std::uint8_t lanes_read[16] = {}, lanes_written[8] = {};
     std::uint8_t nr = 0, nw = 0, vi_load = 0, q_wait = 0, q_set = 0, p_wait = 0, p_set = 0;
+    bool store = false;
     std::uint16_t vi_reads = 0;
     void read_vi(unsigned r) { vi_reads = static_cast<std::uint16_t>(vi_reads | ((1u << (r & 15u)) & ~1u)); }
     void read(unsigned r, unsigned m) {
@@ -284,6 +320,7 @@ inline VfUse vf_use(std::uint32_t lo, std::uint32_t hi) {
     const unsigned ldest = (lo >> 21) & 15u, lft = (lo >> 16) & 31u, lfs = (lo >> 11) & 31u, fsf = 8u >> ((lo >> 21) & 3u), ftf = 8u >> ((lo >> 23) & 3u);
     const unsigned it = (lo >> 16) & 15u, is = (lo >> 11) & 15u, major = lower_major(lo);
     if (major == 0x00 || major == 0x08 || major == 0x09 || major == 0x18 || major == 0x1A || major == 0x1B || major == 0x24 || major == 0x25 || (major >= 0x2C && major <= 0x2F)) u.read_vi(is);
+    u.store = major == 0x01 || major == 0x05;
     if (major == 0x01) u.read_vi(it);
     if (major == 0x04 || major == 0x05 || major == 0x28 || major == 0x29) u.read_vi(is);
     if (major == 0x05 || major == 0x28 || major == 0x29) u.read_vi(it);
@@ -296,7 +333,8 @@ inline VfUse vf_use(std::uint32_t lo, std::uint32_t hi) {
     if (major == 0x40 && (lo & 0x3Cu) == 0x3Cu) {
         const unsigned index = ((lo >> 6) & 31u) * 4u + (lo & 3u);
         if (index == 0x34 || index == 0x36 || index == 0x3D || index == 0x3E || index == 0x3F || index == 0x6C) u.read_vi(is);
-        if (index == 0x35 || index == 0x37 || index == 0x3F) u.read_vi(it);
+        u.store = index == 0x35 || index == 0x37 || index == 0x3F;
+        if (u.store) u.read_vi(it);
         if (index == 0x3E) u.vi_load = it;
     }
     if (major == 0x00) u.write(lft, ldest);
@@ -350,9 +388,6 @@ inline std::uint32_t issue_cycle(const VfUse &u, std::uint32_t cycle, const std:
 // integer registers 128 to 143, the quotient 144); the stall is the longest of those minus the cycle the instruction gets
 // anyway. Where two paths reach an instruction with different states and the stalls differ, the compiled program keeps the
 // index of the state it is in (`tracked`).
-constexpr unsigned kPipeVi = 128, kPipeQ = 144, kPipeP = 145, kPipeSize = 146;
-using PipeState = std::array<std::uint8_t, kPipeSize>;
-
 inline unsigned pipe_stall(const PipeState &s, const VfUse &u) {
     unsigned wait = 0;
     for (unsigned i = 0; i < u.nr; ++i) wait = std::max<unsigned>(wait, s[u.lanes_read[i]]);
@@ -384,6 +419,7 @@ struct StallPlan {
     std::vector<std::uint8_t> tracked;                 // by pc / 8: the stall depends on the path
     std::vector<std::vector<std::uint8_t>> by_state;   // by pc / 8, tracked ones: the stall in each state
     std::vector<Edge> edges;                           // the edges into tracked instructions
+    std::vector<std::vector<PipeState>> exits;         // remaining latencies when handing off to another program or the interpreter
 
     const Edge *edge(std::uint32_t from, std::uint32_t to) const {
         for (const Edge &e : edges)
@@ -395,13 +431,14 @@ struct StallPlan {
 // `jump_targets` (VU0 programs compiled with their subroutines, vurecomp_gen.cpp): where a jump through a register (JR, JALR) can go
 // from its delay slot. Without it such a jump leaves the program, as for VU1.
 inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const std::vector<std::uint32_t> &pcs, std::uint32_t entry,
-                            const std::vector<std::uint32_t> *jump_targets = nullptr) {
+                            const std::vector<std::uint32_t> *jump_targets = nullptr, const std::set<std::uint32_t> &handoffs = {}) {
     constexpr std::size_t kMaxStates = 24, kMaxSteps = 200000;
     const std::size_t slots = (mask + 1u) / 8u;
     StallPlan plan;
     plan.stall.assign(slots, 0);
     plan.tracked.assign(slots, 0);
     plan.by_state.resize(slots);
+    plan.exits.resize(slots);
     entry &= mask;
     std::vector<VfUse> use(slots);
     std::vector<std::uint32_t> lower(slots, 0), upper(slots, 0);
@@ -467,6 +504,10 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             for (int i = 0; i < 3; ++i) w[i] |= o.w[i];
         }
     };
+    const auto jump_slot = [&](std::uint32_t pc) {
+        const auto prev = ((pc - 8u) & mask) >> 3;
+        return mask == 16383u && in[prev] && !(upper[prev] & 0xC0000000u) && is_jump_register(lower[prev]);
+    };
     std::vector<Need> reads(slots), near1(slots), near2(slots);
     std::vector<std::uint8_t> q_distance(slots, 255), p_distance(slots, 255);
     for (std::uint32_t pc : pcs) {
@@ -476,6 +517,11 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         for (unsigned m = u.vi_reads; m; m &= m - 1u) reads[at].set(kPipeVi + static_cast<unsigned>(__builtin_ctz(m)));
         if (u.q_wait) q_distance[at] = 0;
         if (u.p_wait) p_distance[at] = 0;
+        // The next program can read any register. Keep outstanding results until the handoff.
+        if (jump_slot(pc) || handoffs.count(pc)) {
+            for (auto &word : reads[at].w) word = ~0ull;
+            q_distance[at] = p_distance[at] = 0;
+        }
     }
     for (int round = 0; round < 2; ++round) {
         std::vector<Need> &from = round ? near1 : reads, &to = round ? near2 : near1;
@@ -544,6 +590,19 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         std::vector<std::uint8_t> stalls;
         for (const PipeState &s : v) stalls.push_back(static_cast<std::uint8_t>(pipe_stall(s, use[at])));
         plan.stall[at] = stalls[0];
+        if (jump_slot(pc) || handoffs.count(pc)) {
+            bool busy = false;
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                // A register jump runs its slot here. At an unsupported pair the interpreter runs the pair itself.
+                auto pending = handoffs.count(pc) ? v[i] : pipe_step(v[i], use[at], stalls[i]);
+                for (auto &wait : pending) {
+                    if (wait <= 1) wait = 0;
+                    else busy = true;
+                }
+                plan.exits[at].push_back(pending);
+            }
+            if (!busy) plan.exits[at].clear();
+        }
         if (v.size() > 1) {
             plan.tracked[at] = 1;
             plan.any_tracked = true;
@@ -992,7 +1051,7 @@ PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
 // The MAC, status and clip flags an instruction sets can be read four cycles later, and `t` counts cycles, not instructions:
 // it is the cycle the current pair issued at, after the stalls of ps2::vu::issue_cycle (or of the compiled program's plan).
 struct FlagPipe {
-    std::uint32_t t = 16;
+    std::uint32_t t = vu::kStartCycle;
     std::uint32_t mac_ts[8] = {}, mac_v[8] = {}, status_v[8] = {}, clip_ts[8] = {}, clip_v[8] = {};
     unsigned mh = 0, ch = 0;
     std::uint32_t q_value = 0, q_ready = 0;
@@ -1194,7 +1253,7 @@ struct FlagPipeV : FlagPipe {
     }
 };
 
-template <std::uint32_t Mask = 1023u>
+template <std::uint32_t Mask = vu::kVu1Qwords - 1>
 PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & Mask) * 16u; }
 PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
@@ -1486,17 +1545,17 @@ struct VuDaz {
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
-inline __attribute__((noinline)) void vkick(unsigned csr, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick(unsigned csr, vu::Kick &packet, std::uint32_t limit = vu::kVu1Qwords) {
     _mm_setcsr(csr);
-    vu::kick(unit, address);
+    vu::kick(packet, limit);
     _mm_setcsr(csr | kMxcsrVu);
 }
 // The last XGKICK of a run: no add, subtract or multiply follows it on any path (the generator says so), so MXCSR stays as the caller
 // has it for the rest of the body.
-inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     _mm_setcsr(daz.csr);
     daz.on = false;
-    vu::kick(unit, address);
+    vu::kick(packet);
 }
 inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     _mm_setcsr(csr);
@@ -1554,15 +1613,15 @@ struct VuDaz {
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
-inline __attribute__((noinline)) void vkick(unsigned, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick(unsigned, vu::Kick &packet, std::uint32_t limit = vu::kVu1Qwords) {
     vround_caller();
-    vu::kick(unit, address);
+    vu::kick(packet, limit);
     vround_body();
 }
-inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     vround_caller();
     daz.on = false;
-    vu::kick(unit, address);
+    vu::kick(packet);
 }
 inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     vround_caller();
@@ -1570,5 +1629,19 @@ inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index,
     vround_body();
 }
 #endif
+
+// Aliasing a packet already in flight is rare. Save live vectors in the callee on that path only.
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+__attribute__((preserve_all))
+#endif
+inline __attribute__((noinline, cold)) void kick_prefix(vu::Kick &packet, std::uint32_t count, VuDaz *daz) {
+    if (daz && daz->on) vkick(daz->csr, packet, count);
+    else vu::kick(packet, count);
+}
+
+PS2_VU_INLINE std::uint8_t *store_qword(std::uint8_t *mem, vu::Kick &packet, std::uint32_t now, VuDaz *daz, std::uint32_t index) {
+    if (const auto count = packet.before_store(index, now)) kick_prefix(packet, count, daz);
+    return qword(mem, index);
+}
 
 }

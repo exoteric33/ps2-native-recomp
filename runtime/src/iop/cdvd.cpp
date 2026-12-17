@@ -72,10 +72,11 @@ struct StreamState {
     bool active = false;
 } g_st;
 
-// PS2_TRACE_CD=1 prints every stream call (sceCdSt*) of the IOP, and every sceCdRead of an IOP module with its answer (started, or
-// refused because a read still runs, and whose), when each read ends, the blocking sceCdSync waits, sceCdGetError and sceCdCallback.
+// PS2_TRACE_CD=1 prints every stream call (sceCdSt*) of the IOP, and every sceCdRead and sceCdSeek of an IOP module with its answer (started, or
+// refused because a command still runs, and whose), when each read or seek ends, the blocking sceCdSync and sceCdDiskReady(0) waits, sceCdGetError
+// and sceCdCallback.
 // A game's own sound driver that reads the disc itself (Atelier Iris' EzADPCM/EzBGM, public issue 258: "over ERROR_RETRY") shows there
-// what it asked for and what it got. Polls (sceCdSync 1 and 17) are left out: a driver may poll thousands of times.
+// what it asked for and what it got. Polls (sceCdSync 1 and 17, sceCdDiskReady 1) are left out: a driver may poll thousands of times.
 bool trace_cd() {
     static const bool on = std::getenv("PS2_TRACE_CD") != nullptr;
     return on;

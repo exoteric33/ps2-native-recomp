@@ -226,7 +226,24 @@ void install_cdvd() {
         block(c, kWaitHle, 0);
     });
     def("cdvdman", 12, "sceCdGetDiskType", [](Cpu &c) { c.r[2] = 0x14; });
-    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) { c.r[2] = 2; });
+    // #13 sceCdDiskReady(mode): mode 1 (non-blocking) returns SCECdNotReady (6) while an N-command
+    // (sceCdRead / sceCdSeek) is still running and SCECdComplete (2) when idle; mode 0 blocks until
+    // the running command finishes and then returns SCECdComplete (2). SingStar's SINGSTRM.IRX polls
+    // sceCdDiskReady(1) to decide when an async sceCdRead has finished before DMAing the IOP buffer
+    // to the EE; always returning 2 made it DMA stale ADPCM data instead of the IPU movie header and
+    // fire overlapping sceCdReads.
+    def("cdvdman", 13, "sceCdDiskReady", [](Cpu &c) {
+        const std::uint32_t mode = arg(c, 0);
+        if (mode == 1) {
+            c.r[2] = g_cd.busy ? 6u : 2u;  // SCECdNotReady / SCECdComplete
+            return;
+        }
+        c.r[2] = 2u;  // SCECdComplete
+        if (!g_cd.busy || !current()) return;
+        if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s DiskReady mode %u: thread %d waits for the read of lsn %u\n", trace_seconds(), mode, trace_thread(), g_cd.read_lsn);
+        g_cd.sync_waiters.push_back(current()->id);
+        block(c, kWaitHle, 0);
+    });
     def("cdvdman", 14, "sceCdTrayReq", [](Cpu &c) {
         // Share the tray-check flag with cdvdfsv's EE S-command 5 via cd_tray_req().
         const std::uint32_t traycnt = cd_tray_req(arg(c, 0));

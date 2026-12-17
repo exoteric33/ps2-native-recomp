@@ -107,11 +107,12 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 11;
-constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,       Command::load, Command::look,        Command::scale,
-                                         Command::sharp_2d, Command::overscan,   Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
+constexpr int kEntries = 12;
+constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::scale,
+                                         Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
+                                         Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "F11", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -160,6 +161,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
         static const char *const kCrop[] = {"off", "3%", "5%", "7%", "10%"};
         return std::string("Overscan crop:  < ") + kCrop[v.overscan >= 0 && v.overscan <= 4 ? v.overscan : 0] + " >";
     }
+    case Command::widescreen:
+        if (v.widescreen_built) return "Widescreen: 16:9 (built into this game)";
+        return std::string("Widescreen:  < ") + (v.widescreen ? "16:9" : "4:3") + " >";
     case Command::fullscreen: return std::string("Full screen: ") + (v.fullscreen ? "on" : "off");
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
@@ -244,7 +248,10 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::overscan || c == Command::fullscreen ? c : Command::none;
+    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::overscan || c == Command::widescreen ||
+                   c == Command::fullscreen
+               ? c
+               : Command::none;
 }
 
 bool Menu::select_at(int x, int y) {

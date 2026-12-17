@@ -712,8 +712,8 @@ void install_thbase() {
 
     // 46 GetThreadStackFreeSize(thid): KE_ILLEGAL_CONTEXT in an interrupt handler, KE_UNKNOWN_THID for a bad id (0 means the running
     // thread). The console's thread manager fills a new stack with 0xFF and returns how much of it was never touched. This kernel
-    // does not fill stacks (a game can depend on what is in there), so it returns the room that is left below the thread's stack
-    // pointer: the same figure at the moment of the call, never smaller than the console's lowest-ever figure.
+    // fills it too (create_thread), but returns the room that is left below the thread's stack pointer: the same figure at the moment
+    // of the call, never smaller than the console's lowest-ever figure.
     def("thbase", 46, "GetThreadStackFreeSize", [](Cpu &c) {
         if (in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(-100); return; }
         const int id = static_cast<int>(arg(c, 0));

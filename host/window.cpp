@@ -924,6 +924,8 @@ void menu_paint(bool show_again = true) {
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
         v.overscan = g_overscan;
+        v.widescreen = ps2::widescreen_wanted();
+        v.widescreen_built = ps2::g_options.widescreen_built;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
         if (g_menu.on_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
@@ -1125,6 +1127,21 @@ void menu_command(quickmenu::Command c, int step) {
         apply_video_options();
         set_notice(std::string("Overscan crop: ") + kCrop[g_overscan]);
         std::fprintf(stderr, "[menu] overscan crop: %s\n", kCrop[g_overscan]);
+        break;
+    }
+    case Command::widescreen: {
+        // takes effect at the game's next frame (the 16:9 stretch and the game's widescreen words together; ps2::set_widescreen)
+        if (ps2::g_options.widescreen_built) {
+            set_notice("Widescreen: 16:9 is built into this game");
+            std::fprintf(stderr, "[menu] widescreen: 16:9 is built into this game, not switched\n");
+            break;
+        }
+        const bool on = !ps2::widescreen_wanted();
+        ps2::set_widescreen(on);
+        g_keys.widescreen = on ? 1 : 0;
+        set_notice(std::string("Widescreen: ") + (on ? "16:9" : "4:3"));
+        std::fprintf(stderr, "[menu] widescreen %s\n", on ? "on" : "off");
+        rewrite_keys_file([on](const std::string &t) { return keymap::with_widescreen(t, on); }, "widescreen setting");
         break;
     }
     case Command::fullscreen: toggle_fullscreen(); break;
@@ -1392,10 +1409,14 @@ void poll() {
 }
 
 void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
-    if (w != g_tex_w || h != g_tex_h) {
-        if (g_texture) SDL_DestroyTexture(g_texture);
-        g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
-        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
+    static bool tex_wide = false;
+    if (w != g_tex_w || h != g_tex_h || tex_wide != ps2::g_options.widescreen) {
+        if (w != g_tex_w || h != g_tex_h) {
+            if (g_texture) SDL_DestroyTexture(g_texture);
+            g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
+        }
+        tex_wide = ps2::g_options.widescreen;  // the quick menu can switch it while the game runs
+        SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (tex_wide ? 9 : 3) / (tex_wide ? 16 : 4));
         g_tex_w = w;
         g_tex_h = h;
     }
@@ -1899,6 +1920,13 @@ bool open_window(bool fullscreen) {
         if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
     }
     load_keys();
+    // Widescreen: the 'widescreen' line of keys.ini (the quick menu writes it) wins over --widescreen, so the player's last choice stays.
+    if (g_keys.widescreen >= 0 && ps2::g_options.widescreen_built) {
+        std::fprintf(stderr, "[video] widescreen = %s in %s is ignored: this game's 16:9 patch is built in\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());
+    } else if (g_keys.widescreen >= 0) {
+        ps2::g_options.widescreen = g_keys.widescreen != 0;
+        std::fprintf(stderr, "[video] widescreen %s from %s\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());
+    }
     // The inner resolution: PS2_SCALE when it is set, else the 'scale' line of keys.ini (the quick menu writes it), else 1. It is read
     // when the graphics start (run_window, after this), so setting it here is in time.
     g_scale_locked = !ps2::os::env("PS2_SCALE").empty();

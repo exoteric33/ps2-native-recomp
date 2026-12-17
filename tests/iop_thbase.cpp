@@ -116,6 +116,16 @@ int main() {
     const std::uint32_t spin = g_base + 0x1C0;
     const int A = kernel::create_thread(spin, 0x1000, 20, 0, 0, 0);
     const int B = kernel::create_thread(spin, 0x1000, 30, 0, 0, 0);
+    // The thread manager fills a new stack with 0xFF up to 0x30 bytes below its top, unless TH_NO_FILLSTACK (0x00100000) is set (ps2sdk threadman).
+    if (const kernel::Thread *tb = kernel::thread(B)) {
+        check_eq(iop::ram32(tb->stack), 0xFFFFFFFFu, "new thread stack bottom filled with 0xFF");
+        check_eq(iop::ram32(tb->stack + tb->stack_size - 0x34u), 0xFFFFFFFFu, "new thread stack filled up to 0x30 below its top");
+    }
+    {
+        const int nofill = kernel::create_thread(spin, 0x1000, 40, 0, 0x02100000u, 0);
+        if (const kernel::Thread *tn = kernel::thread(nofill)) check(iop::ram32(tn->stack) != 0xFFFFFFFFu, "TH_NO_FILLSTACK leaves the stack as it was");
+        kernel::delete_thread(nofill);
+    }
     kernel::start_thread(A, 0);
     run();
     check_eq(status(A), kernel::kRun, "thread A runs");

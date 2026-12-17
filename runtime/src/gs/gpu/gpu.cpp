@@ -45,6 +45,7 @@
 #include "trusted.hpp"
 #include "hwcache.hpp"
 #include "hwstat.hpp"
+#include "mip_span.hpp"
 
 extern const char kGsShader[];
 extern const char kBlitShader[];
@@ -592,6 +593,7 @@ struct Batch {
     std::vector<std::uint32_t> mips;  // kMipWords per setup, the same index as `setups` (make_mip)
     bool any_mip = false;             // a setup of the batch has mipmap words that are not zero: the table goes to the chip
     std::uint32_t setup_serial = 0;  // the cache serial of the setup that is the last one of `setups`; 0: none (see draw)
+    std::uint8_t setup_mip_mask = 0; // bitmask of mip levels already recorded in g_batch_reads for the current setup
     std::uint64_t key = ~0ull;
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = 0, zpsm = 0;
@@ -3596,13 +3598,15 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *setup = b.setups.data() + rec[0] * kSetupWords;
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
+        std::uint32_t mip_lo = 0, mip_hi = 0;
+        if (top) mip_span(mip, rec, g_scale, mip_lo, mip_hi);
         if (!(setup[0] & 2u) || (!top && reads_own_word(rec, setup))) continue;
         const std::uint32_t tpsm = setup[14];
         const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
         const bool fb_untouched = upper_byte && !b.fb_writes_upper;
         const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
         int u0, v0, u1, v1;
-        if (top) {  // a shape that reads mip levels: the whole of every level it can reach (mip_range), never a rectangle of pages
+        if (top) {  // a setup with mip levels: the whole of every level the shape can reach (mip_span), never a rectangle of pages
             u0 = v0 = 0;
             u1 = std::max(1 << (setup[15] & 0xFFu), static_cast<int>(setup[18] >> 16) + 1) - 1;
             v1 = std::max(1 << (setup[15] >> 8), static_cast<int>(setup[19] >> 16) + 1) - 1;
@@ -3619,24 +3623,20 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         }
         const Range rectangle = region(setup[12], setup[13], setup[14], u0, v0, u1, v1);  // the whole texture when read_rect cannot say
         if (top) {
-            // Test each mip level's byte range individually rather than unioning disjoint levels into
-            // one convex-hull interval, which would falsely span across the frame or depth buffer.
-            bool any_hit = false;
-            for (std::uint32_t n = 0; n <= top; ++n) {
+            // Test only the mip levels this primitive can actually reach (mip_span), individually,
+            // so disjoint or unallocated mip levels do not falsely overlap the frame or depth buffer.
+            for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
                 const Range lvl = n == 0 ? rectangle : mip_level_range(setup, mip, n);
                 if (b.zwrite && !z_untouched && lvl.overlaps(z.lo, z.hi)) {
                     shared.add(std::max(lvl.lo, z.lo), std::min(lvl.hi, z.hi));
                     rect = false;
                     reads_z = true;
-                    any_hit = true;
                 }
                 if (!fb_untouched && lvl.overlaps(fb.lo, fb.hi)) {
                     shared.add(std::max(lvl.lo, fb.lo), std::min(lvl.hi, fb.hi));
                     rect = false;
-                    any_hit = true;
                 }
             }
-            (void)any_hit;
             continue;
         }
         const bool repeat = (rec[1] & kKindMask) == 1 && region_repeat(setup);
@@ -6234,6 +6234,7 @@ void draw(const State &st, const Vertex *v, int count) {
         break;
     }
     case 1: case 2: {
+        if (v[0].x == v[1].x && v[0].y == v[1].y) return;  // no pixel: the line's first pixel is its last, which is left out (raster.cpp, line)
         std::memset(rec, 0, sizeof rec);
         const float x0 = sx(v[0]), y0 = sy(v[0]), x1 = sx(v[1]), y1 = sy(v[1]);
         const int steps = static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0)));
@@ -6328,6 +6329,11 @@ void draw(const State &st, const Vertex *v, int count) {
         }
     }
     const Range &tex = cache.tex;
+    std::uint32_t mip_lo = 0, mip_hi = 0;
+    if ((flags & 2u) && cache.mip_top) {
+        mip_span(cache.mip, rec, g_scale, mip_lo, mip_hi);
+        if (g_live) mip_lo = 0;  // the card path reads the base level whatever the level of detail
+    }
     if (flags & 2u) {
         if (!b.prims.empty()) {
             batch_ranges();
@@ -6346,10 +6352,12 @@ void draw(const State &st, const Vertex *v, int count) {
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
             if (cache.mip_top) {
-                // Check each mip level individually so disjoint levels do not falsely overlap fb/z.
-                // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
+                // Check only the mip levels this primitive can actually reach (mip_span), individually,
+                // so disjoint or unallocated mip levels do not falsely cut batches.
+                // The rectangle and word-set tests below know only the base level and its one filter and sampling place: a setup with mip levels is cut off
+                // whenever any reachable level was drawn on, also when only the base level is reachable.
                 bool mip_hit = false;
-                for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
+                for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
                     if (written(cache.mip_levels[n])) { mip_hit = true; break; }
                 }
                 if (mip_hit) {
@@ -6423,6 +6431,7 @@ void draw(const State &st, const Vertex *v, int count) {
         b.fb_writes_upper = false;
         b.route = sroute;
         b.rx1 = -2;
+        b.setup_mip_mask = 0;
     }
     b.zte = b.zte || zte;
     if (may_write_z) {
@@ -6451,15 +6460,21 @@ void draw(const State &st, const Vertex *v, int count) {
             }
         }
         b.setup_serial = cache.serial;
+        b.setup_mip_mask = 0;
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
-    if (new_setup && (flags & 2u)) {
-        for (std::uint32_t n = 0; n <= cache.mip_top; ++n) {
-            const Range &lvl = cache.mip_levels[n];
-            if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
-                bool known = false;
-                for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
-                if (!known) g_batch_reads.push_back(lvl);
+    if (flags & 2u) {
+        const std::uint8_t want = static_cast<std::uint8_t>(((1u << (mip_hi + 1u)) - 1u) & ~((1u << mip_lo) - 1u));
+        if (new_setup || (want & ~b.setup_mip_mask)) {
+            for (std::uint32_t n = mip_lo; n <= mip_hi; ++n) {
+                if (!new_setup && (b.setup_mip_mask & (1u << n))) continue;
+                b.setup_mip_mask |= static_cast<std::uint8_t>(1u << n);
+                const Range &lvl = cache.mip_levels[n];
+                if (g_batch_reads.empty() || g_batch_reads.back().lo != lvl.lo || g_batch_reads.back().hi != lvl.hi) {
+                    bool known = false;
+                    for (const Range &t : g_batch_reads) known = known || (t.lo <= lvl.lo && lvl.hi <= t.hi);
+                    if (!known) g_batch_reads.push_back(lvl);
+                }
             }
         }
     }

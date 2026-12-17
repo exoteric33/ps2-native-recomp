@@ -547,6 +547,10 @@ void sprite(const Setup &s, const Vertex *v) {
 }
 
 void line(const Setup &s, const Vertex *v) {
+    // A line whose two ends are the same point covers no pixel: the GS draws a line from its first pixel up to, but not including, its
+    // last (the loop below does the same), and here the first is the last. A report for Ace Combat 04 (no disc here, not checked) says
+    // it draws twenty such lines over its briefing's "NOW LOADING" screen, which came out as five white dots.
+    if (v[0].x == v[1].x && v[0].y == v[1].y) return;
     const float x0 = (static_cast<float>(v[0].x) - static_cast<float>(s.ofx)) / 16.0f, y0 = (static_cast<float>(v[0].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x1 = (static_cast<float>(v[1].x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(v[1].y) - static_cast<float>(s.ofy)) / 16.0f;
     Attr a = attr_of(s, v[0]), b = attr_of(s, v[1]);

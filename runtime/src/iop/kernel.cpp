@@ -356,6 +356,12 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.entry = entry;
     t.stack_size = (stack_size + 0xFFu) & ~0xFFu;
     t.stack = alloc(t.stack_size, 1);
+    // The console's thread manager fills a new stack with 0xFF, all but its top 0x30 bytes, unless the thread asks for no fill
+    // (TH_NO_FILLSTACK, 0x00100000): ps2sdk's thbase.h and threadman/src/thbase.c (AFL-2.0). A driver can read a stack word it never
+    // wrote and work only with the fill: Rayman 2: Revolution's UBISOUND.IRX left the sound muted without it (issue #256).
+    constexpr std::uint32_t kNoFillStack = 0x00100000u;
+    if (t.stack && t.stack_size > 0x30u && !(attr & kNoFillStack))
+        for (std::uint32_t i = 0; i < t.stack_size - 0x30u; ++i) write8(t.stack + i, 0xFFu);
     t.priority = t.init_priority = priority;
     t.gp = gp;
     t.attr = attr;

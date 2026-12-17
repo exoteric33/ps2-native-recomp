@@ -1010,9 +1010,9 @@ fn blend_levels(a: u32, b: u32, f: f32) -> u32 {
 
 // Whether a setup's pixels can read a mip level above 0 (as mip_top_of in gpu.cpp): MXL > 0, a *_MIPMAP_* reduction filter, and with LCM = 1 a
 // K above 0. A setup whose mipmap words only give reduction a filter of its own (MMIN 0 or 1, or MXL 0) reads level 0 like any other, and
-// sprites keep the console-centre sampling of `point` (shade_at): Digital Devil Saga squeezes a 384-line picture into 160 lines with LCM = 1,
-// K = 0, MMAG bilinear, MMIN nearest (so always MMAG, level 0), and without that sampling the finer rows of the last line blended in texture
-// row 384, memory past the picture (a line along the bottom of its movies at 2x and 3x).
+// sprites keep the sampling of `point` (shade_at): Digital Devil Saga squeezes a 384-line picture into 160 lines with LCM = 1, K = 0, MMAG
+// bilinear, MMIN nearest (so always MMAG, level 0); the finer rows of its last line must not blend in texture row 384, memory past the
+// picture (a line along the bottom of its movies at 2x and 3x), which the clamp to the sprite's own pixels in shade_at prevents.
 fn mip_levels(s: Setup) -> bool {
     if (!HAS_MIP || s.mip == 0u) {
         return false;
@@ -1654,10 +1654,14 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let near_y = abs(abs(dv) - abs(dy)) <= abs(dy) * 0.05;
             let exact = abs(du) >= abs(dx) * 0.999 && abs(dv) >= abs(dy) * 0.999;
             rt_copy = SCALE > 1u && has(s, F_TME) && direct && s.dec == 0xFFFFFFFFu && near_x && near_y && !exact;
-            if (point && abs(du) >= abs(dx) * 0.999) {
+            // A sprite drawn one texel to one pixel reads at the console pixel's corner, as at native size. A picture shrunk onto
+            // the screen does not: snapped, every sample of a pixel read the same spot and the picture came out at the console's
+            // resolution in blocks of SCALE x SCALE (Digital Devil Saga's movies, 384 lines squeezed into 160, at 4x). Its
+            // samples keep their own places; the clamp below keeps them on the texels the sprite covers.
+            if (point && near_x && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }
-            if (point && abs(dv) >= abs(dy) * 0.999) {
+            if (point && near_y && abs(dv) >= abs(dy) * 0.999) {
                 uy = f32(y);
             }
             let cx = f32(x);

@@ -74,6 +74,57 @@ bool gaps_are(const std::vector<std::uint64_t> &r, std::uint64_t gap) {
     return true;
 }
 
+// Which thread a hold is for: the old rule (the current thread, whatever it is; 0 in the idle loop) and the one now.
+using ThreadRule = int (*)(bool in_handler, int current, bool current_runs, int busiest);
+int old_rule(bool in_handler, int current, bool, int) { return in_handler ? -1 : current; }
+
+// A game like Ghost Recon 2 in its log (#141): its main thread (1) does the picture's work and starts the drawing, then waits in
+// the idle loop for the next vertical blank; the copy into the shown buffer is drawn while no thread runs (a transfer that goes on from
+// a timed event, or VU1's drawing handed on when the processor idles). A helper thread (3, higher priority) runs first after every
+// vertical blank. The kernel's hold is modelled as kernel.cpp has it: asked at the sign (pace_hold), served at the next safe point of
+// the thread it is for (pace_serve), dropped once its refresh has come. Returns the refreshes of the copies.
+struct Threads {
+    ps2::pace::Hold hold;
+    ps2::pace::Count copies;
+    ps2::pace::Busy busy;
+    ThreadRule rule = old_rule;
+    std::uint64_t until = 0, held_until[4] = {};
+    int pin = 0, served = 0, helper_held = 0;
+
+    // A safe point (kernel service) of thread `t` in refresh `r`: true when it is held from here.
+    bool safe_point(int t, std::uint64_t r) {
+        busy.ran(t);
+        if (!until) return false;
+        if (r >= until) return until = 0, false;
+        if (pin < 0) pin = t;
+        if (t != pin) return false;
+        held_until[t] = until;
+        until = 0;
+        ++served;
+        if (t == 3) ++helper_held;
+        return true;
+    }
+    void copy_sign(std::uint64_t r, bool in_handler, int current, bool current_runs) {
+        copies.picture(r);
+        if (const std::uint64_t u = hold.copied(r)) until = u, pin = rule(in_handler, current, current_runs, busy.busiest());
+    }
+};
+
+std::vector<std::uint64_t> idle_copier(Threads &k, int refreshes) {
+    std::vector<std::uint64_t> copied;
+    for (std::uint64_t r = 1; r <= static_cast<std::uint64_t>(refreshes); ++r) {
+        k.busy.refresh();                                                   // the vertical blank
+        if (k.held_until[3] <= r) k.safe_point(3, r);                       // the helper runs first, one time slice
+        if (k.held_until[1] > r) continue;                                  // main is held through this refresh
+        bool held = false;
+        for (int slice = 0; slice < 10 && !held; ++slice) held = k.safe_point(1, r);
+        if (held) continue;
+        k.copy_sign(r, false, 0, false);                                    // main waits in the idle loop; the copy is drawn now
+        copied.push_back(r);
+    }
+    return copied;
+}
+
 }  // namespace
 
 int main() {
@@ -134,6 +185,43 @@ int main() {
             flips.picture(refresh);
         }
         check(k.copies.pictures == 0 && flips.pictures == 60, "two buffers: no copy sign, 60 swaps in 60 refreshes");
+    }
+
+    // Which thread a hold is for (pace.hpp, hold_thread).
+    check(ps2::pace::hold_thread(true, 1, true, 1) == -1, "hold thread: a sign in an interrupt handler holds the thread that runs after it");
+    check(ps2::pace::hold_thread(false, 4, true, 1) == 4, "hold thread: a sign in a running thread holds that thread (as before)");
+    check(ps2::pace::hold_thread(false, 0, false, 1) == 1, "hold thread: a sign while no thread runs holds the thread that ran the most lately");
+    check(ps2::pace::hold_thread(false, 0, false, 0) == -1, "hold thread: no thread ran yet (after a load): the thread that runs next");
+    {
+        ps2::pace::Busy b;
+        for (int i = 0; i < 10; ++i) b.ran(1);
+        b.ran(3);
+        b.refresh();
+        b.ran(3);
+        check(b.busiest() == 1, "busy: the thread with the most time slices over the last refreshes, not the one that ran last");
+    }
+
+    // A one-buffer game whose copy is drawn while it waits in the idle loop (Ghost Recon 2's log in #141: held 115 times in 8020 refreshes,
+    // 2200 gaps of 1 refresh). The old rule held "thread 0", which never runs: the game was never held.
+    {
+        Threads before;
+        before.hold.every = 2;
+        const std::vector<std::uint64_t> r = idle_copier(before, 60);
+        check(gaps_are(r, 1) && before.served == 0, "idle copier, old rule: still a picture every refresh, the hold is never served (the bug in #141)");
+    }
+    {
+        Threads now;
+        now.hold.every = 2;
+        now.rule = ps2::pace::hold_thread;
+        const std::vector<std::uint64_t> r = idle_copier(now, 60);
+        check(gaps_are(r, 2), "idle copier, 'pace = 30 copy': a picture every second refresh");
+        check(now.served >= 28 && now.helper_held == 0, "idle copier: held once for every picture, always the main thread, never the helper");
+        check(now.copies.gaps[1] >= 28 && now.copies.gaps[0] <= 1, "idle copier: the count sees the gaps of 2");
+    }
+    {
+        Threads off;
+        off.rule = ps2::pace::hold_thread;
+        check(gaps_are(idle_copier(off, 60), 1) && off.served == 0, "idle copier, pace off: a picture every refresh, never held");
     }
 
     // The setting's words.

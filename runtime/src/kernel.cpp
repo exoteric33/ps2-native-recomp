@@ -141,6 +141,15 @@ std::uint64_t g_pace_until = 0;
 int g_pace_thread = 0;
 std::uint64_t g_pace_decoded = 0;  // the decoder's commands at the last refresh
 int g_pace_held = 0;  // threads in kWaitPace (a hint for on_vblank_start, counted again there)
+// The copy sign's hold: which thread ran the most lately (for a sign that comes while no thread runs), the refresh
+// whose vertical blank the kernel has seen (a sign in a later refresh comes from the vertical blank's own work: VU1's drawing handed on
+// refreshes late), and for the end line where each counted sign came from and how many holds were asked.
+pace::Busy g_pace_busy;
+bool g_pace_busy_on = false;
+std::uint64_t g_pace_vblank = 0;
+std::uint64_t g_copy_where[4] = {};  // in the running thread, in an interrupt handler, while no thread ran, at the vertical blank
+std::uint64_t g_pace_asked = 0;
+pace::Count g_vif1_count;  // refreshes in which a VIF1 transfer ended (a drawing list the game sent): the frames the game itself submits, whatever the sign says
 
 template <typename Map>
 int lowest_free(const Map &map, int limit, int first = 1) {
@@ -313,6 +322,7 @@ void run_intc(Cpu &c, unsigned cause) {
 
 void run_dmac(Cpu &c, unsigned channel) {
     hw::dmac_ack(channel);
+    if (channel == 1) g_vif1_count.picture(frame_count());
     static const bool trace = std::getenv("PS2_TRACE_DMA") != nullptr;
     if (trace) std::fprintf(stderr, "[dmac] interrupt ch%u thread %d\n", channel, g_current);
     const std::vector<Handler> handlers = g_dmac_handlers;
@@ -650,6 +660,8 @@ void reset() {
     g_pace_until = 0;
     g_pace_thread = 0;
     g_pace_held = 0;
+    g_pace_busy = {};
+    g_pace_vblank = frame_count();
     // The console's setup word (the layout of ps2sdk's ConfigParam): screen type in bits 1-2 (2 is 16:9), "the system language is not
     // Japanese" in bit 4, version in bits 13-15 (2 is a console that knows the Japanese flag), language in bits 16-20. A game that
     // picks its text from it shows Japanese when it is 0 (Silent Hill 2 does, on its US disc). PS2_LANGUAGE=<n> picks another one (1 English,
@@ -736,6 +748,7 @@ static void pace_release() {
 
 void service(Cpu &c) {
     if (g_in_handler) return;
+    if (g_pace_busy_on && g_current) [[unlikely]] g_pace_busy.ran(g_current);
     run_alarms(c);
     if (interrupts_enabled()) {
         for (unsigned guard = 0; guard < 16; ++guard) {
@@ -780,6 +793,8 @@ void take_pending(Cpu &c) {
 
 void on_vblank_start() {
     ++g_pace_count.refreshes;
+    g_pace_vblank = frame_count();
+    if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
     if (g_pace.every > 1 || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
         const std::uint64_t decoded = ipu::decode_commands();
@@ -802,6 +817,7 @@ void wake_idle() { g_reschedule = true; }
 void pace_setup(int every, pace::Sign sign, const char *source) {
     g_pace.every = every > 1 ? every : 1;
     g_pace_sign = sign;
+    g_pace_busy_on = g_pace.every > 1 && sign == pace::Sign::copy;
     const char *seen = sign == pace::Sign::copy ? ", a new picture seen as the game drawing into the shown buffer" : "";
     if (g_pace.every > 1) std::fprintf(stderr, "[pace] holding the game to one picture every %d refreshes%s (%s)\n", g_pace.every, seen, source);
     else if (source && *source) std::fprintf(stderr, "[pace] off (%s)\n", source);
@@ -811,10 +827,18 @@ int pace_every() { return g_pace.every; }
 pace::Sign pace_sign() { return g_pace_sign; }
 
 // A new picture by the sign the setting names (`until` from pace::Hold): the hold of a game with a picture pace.
+// The swap sign is a processor write (DISPFB), so a thread or a handler made it; the copy sign may come while no thread runs (pace.hpp,
+// hold_thread).
 static void pace_hold(std::uint64_t until) {
     if (!until) return;
+    ++g_pace_asked;
     g_pace_until = until;
-    g_pace_thread = g_in_handler ? -1 : g_current;
+    if (g_pace_sign == pace::Sign::copy) {
+        const Thread *t = current();
+        g_pace_thread = pace::hold_thread(g_in_handler, g_current, t && t->status == kRun, g_pace_busy.busiest());
+    } else {
+        g_pace_thread = g_in_handler ? -1 : g_current;
+    }
     g_reschedule = true;  // served at the next safe point (service), at most one time slice later
 }
 
@@ -824,10 +848,19 @@ void pace_picture() {
     if (g_pace.every > 1 && g_pace_sign == pace::Sign::flip) pace_hold(g_pace.picture(frame));
 }
 
+// A sign in a refresh whose vertical blank the kernel has not seen yet comes from the vertical blank's own work before it (system.cpp
+// vblank: PATH1's FRAME writes of a game that sends no PATH1 SIGNAL are handed on there, refreshes after VU1 drew them). Holding on it
+// cannot keep an even pace (the game has drawn on since: holds at the wrong refreshes, gaps of 1 and 5), so it is counted, not held.
 void pace_copy() {
     const std::uint64_t frame = frame_count();
+    const bool late = frame != g_pace_vblank;
+    const std::uint64_t before = g_copy_count.pictures;
     g_copy_count.picture(frame);
-    if (g_pace.every > 1 && g_pace_sign == pace::Sign::copy) pace_hold(g_pace.copied(frame));
+    if (g_copy_count.pictures != before) {
+        const Thread *t = current();
+        ++g_copy_where[late ? 3 : g_in_handler ? 1 : t && t->status == kRun ? 0 : 2];
+    }
+    if (g_pace.every > 1 && g_pace_sign == pace::Sign::copy && !late) pace_hold(g_pace.copied(frame));
 }
 
 std::uint64_t pace_pictures() { return g_pace_count.pictures; }
@@ -859,6 +892,19 @@ void pace_report() {
         std::snprintf(sign, sizeof sign, ", seen as the game drawing into the shown buffer: it copies its pictures into one buffer, which changed %llu times",
                       static_cast<unsigned long long>(n.pictures));
         line(c, sign);
+        // where the sign came from: what a tester's log needs to tell why a copy game is or is not held
+        std::fprintf(stderr, "[pace] the game drew into the shown buffer: in its running thread %llu times, in an interrupt handler %llu, while no thread ran %llu, "
+                             "at the vertical blank (VU1's drawing, handed on late, not held) %llu; holds asked %llu, served %llu\n",
+                     static_cast<unsigned long long>(g_copy_where[0]), static_cast<unsigned long long>(g_copy_where[1]),
+                     static_cast<unsigned long long>(g_copy_where[2]), static_cast<unsigned long long>(g_copy_where[3]),
+                     static_cast<unsigned long long>(g_pace_asked), static_cast<unsigned long long>(n.holds));
+        // The sign counts refreshes with a write into the shown buffer, not frames: a frame whose writes fall in two refreshes counts twice.
+        // The refreshes in which a VIF1 transfer ended are the game's own drawing lists (Ghost Recon 2: one per 2 refreshes in gameplay).
+        const pace::Count &v = g_vif1_count;
+        std::fprintf(stderr, "[pace] VIF1 transfers ended in %llu of %llu refreshes (the game's own frames; one every %.2f); gaps of 1 refresh %llu, 2 %llu, 3 %llu, 4 or more %llu\n",
+                     static_cast<unsigned long long>(v.pictures), static_cast<unsigned long long>(n.refreshes),
+                     v.pictures ? static_cast<double>(n.refreshes) / static_cast<double>(v.pictures) : 0.0, static_cast<unsigned long long>(v.gaps[0]),
+                     static_cast<unsigned long long>(v.gaps[1]), static_cast<unsigned long long>(v.gaps[2]), static_cast<unsigned long long>(v.gaps[3]));
         return;
     }
     if (!n.pictures) {
@@ -1629,6 +1675,8 @@ void state(ps2::state::Stream &s) {
         g_pace_thread = 0;
     }
     if (s.loading()) {
+        g_pace_busy = {};  // not saved (pace.hpp, Busy): the first copy hold after a load goes to the thread that runs next
+        g_pace_vblank = frame_count();
         g_pace_held = 0;
         for (const auto &[id, t] : g_threads) g_pace_held += t.wait == kWaitPace;
     }

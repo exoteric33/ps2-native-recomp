@@ -595,7 +595,13 @@ function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$
     $swState = Read-TexturePackSwitchState $name
     if ($swState.State -eq 'error') {
         $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
-        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why`n`nIt could not be read (another program may be using it)."; NeedSync = $false }
+        $savedPack = ''
+        try { $g = Read-Game $name; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } } catch { }
+        if (-not $savedPack) {
+            # no pack was ever saved: there is none to lose, the game runs as it is
+            return @{ Status = 'none'; Path = ''; Error = ''; NeedSync = $false }
+        }
+        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why"; NeedSync = $false }
     }
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
@@ -2270,7 +2276,7 @@ function Update-TexPackScreen {
         $st = Read-TexturePackSwitchState $State.TexPackGame
         if ($st.State -eq 'error') {
             $why = if ($st.Error) { $st.Error } else { Get-TexturePackErrorText }
-            $U.texNote.Text = $U.texNote.Text + "`r`n" + "switches.txt cannot be read now ($why): the saved pack is shown and used when it can be read."
+            $U.texNote.Text = $U.texNote.Text + "`r`n" + "switches.txt cannot be read now ($why): the saved pack is shown, but the next launch runs without HD textures until the file can be read."
         }
     }
 }
@@ -2295,9 +2301,11 @@ $U.texChoose.Add_Click({
         $State.TexPackCurrentValid = $true
         $State.TexPackTouched = $true
         if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
-            if (-not (Set-GameTexturePack $State.TexPackGame $scan.Path)) {
+            try { $saved = Set-GameTexturePack $State.TexPackGame $scan.Path }
+            catch { $saved = $false; $script:LastTexturePackError = $_.Exception.Message }
+            if (-not $saved) {
                 $State.TexPack = $prevPack   # the saved pack stays on screen; the new one is not
-                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt could not be written (another program may be using it).`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
+                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt could not be read or written.`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept.", $AppTitle, 'OK', 'Error')
             }
         }
     } else {
@@ -2314,9 +2322,12 @@ $U.texClear.Add_Click({
     $State.TexPack = ''
     $State.TexPackTouched = $true
     if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
-        if (-not (Set-GameTexturePack $State.TexPackGame '')) {
+        try { $saved = Set-GameTexturePack $State.TexPackGame '' }
+        catch { $saved = $false; $script:LastTexturePackError = $_.Exception.Message }
+        if (-not $saved) {
             $State.TexPack = $prevPack
-            [void][Windows.Forms.MessageBox]::Show("The change could not be saved: switches.txt could not be written (another program may be using it).`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
+            $State.TexPackTouched = $false
+            [void][Windows.Forms.MessageBox]::Show("The change could not be saved: switches.txt could not be read or written.`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept.", $AppTitle, 'OK', 'Error')
         }
     }
     Update-TexPackScreen
@@ -3377,12 +3388,20 @@ function Complete-Build($b) {
     $tpRel = if ($tpVal) { Get-RootRelative (Resolve-AppPath $tpVal) } else { '' }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
                   pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpRel }
-    if ($tpRel) { [void](Sync-TexturePackSwitch $name (Resolve-AppPath $tpRel)) }
-    elseif ($b.TexPackTouched) { [void](Sync-TexturePackSwitch $name '') }
+    $packSaved = $true
+    if ($tpRel) { $packSaved = Sync-TexturePackSwitch $name (Resolve-AppPath $tpRel) }
+    elseif ($b.TexPackTouched) { $packSaved = Sync-TexturePackSwitch $name '' }
+    $packWarning = ''
+    if (-not $packSaved) {
+        # the game is built, but the runtime setting is not: say so instead of leaving the launcher and the game to disagree
+        $packWarning = " The HD texture setting was not saved: switches.txt could not be read or written."
+        if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt write failed for '$name': $(Get-TexturePackErrorText)" }
+    }
     if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
     $State.Game = $name
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }
     $lead = if ($b.Faster) { "$name is faster now." } else { "$name is built." }
+    $lead += $packWarning
     Show-Ready $name "$lead Play opens the game in its own window; close that window to stop it."
 }
 

@@ -215,13 +215,18 @@ try {
     [IO.File]::WriteAllText($swFile, "# keep me`r`nPS2_SCALE=3`r`nPS2_TEX_PACK=old\\path`r`n", (New-Object Text.UTF8Encoding($false)))
     $lockFs = [IO.File]::Open($swFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
+        # app.json names a pack: it stays on screen while switches.txt cannot be read
+        $savedGame = Read-Game $gName
+        $savedGame.tex_pack = 'my_pack'
+        Write-Game $savedGame
         $lockedState = Read-TexturePackSwitchState $gName
         $syncOk = Sync-TexturePackSwitch $gName $targetPack
         Check 'locked switches.txt read returns error state and aborts sync without truncating' ($lockedState.State -eq 'error' -and -not $syncOk)
         # app.json still names a pack: it stays on screen while switches.txt cannot be read
-        Check 'locked switches.txt keeps the saved pack on screen' ((Get-GameTexturePack $gName) -eq (Resolve-AppPath (Read-Game $gName).tex_pack))
+        Check 'locked switches.txt keeps the saved pack on screen' ((Get-GameTexturePack $gName) -eq (Resolve-AppPath 'my_pack'))
+        Check 'the HD textures chip stays on while switches.txt is locked' ((Get-ExtraLabels (Read-Game $gName)) -contains 'HD textures')
         $lockedLaunch = Resolve-LaunchTexturePack $gName
-        Check 'locked switches.txt reports the error and the launch asks before starting without it' ($lockedLaunch.Status -eq 'error' -and $lockedLaunch.Error -match 'switches.txt')
+        Check 'locked switches.txt reports the error and the launch asks before starting without it' ($lockedLaunch.Status -eq 'error' -and $lockedLaunch.Error -match 'switches.txt' -and $lockedLaunch.Error -match [regex]::Escape($lockedState.Error))
         # a save that cannot reach switches.txt keeps the old pack and reports the failure
         $saveOk = Set-GameTexturePack $gName $targetPack
         Check 'a save with a locked switches.txt fails and keeps the previous pack' (-not $saveOk -and (Read-Game $gName).tex_pack -ne '')

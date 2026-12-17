@@ -77,7 +77,7 @@ jobs:
           ROOT="$PWD"
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
-          ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest ps2arenatest chdunpack
+          ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest ps2arenatest ps2pcstest chdunpack
           ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
@@ -96,6 +96,7 @@ jobs:
           build/ci/ps2romdirtest
           build/ci/ps2cardfilestest
           build/ci/ps2arenatest
+          build/ci/ps2pcstest
           "$CXX_BIN" -std=c++20 -O2 tests/stretch_test.cpp host/stretch.cpp -o build/ci/stretchtest
           build/ci/stretchtest
           "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
@@ -134,6 +135,20 @@ jobs:
           path: games/_autotests/
           if-no-files-found: ignore
           retention-days: 3
+
+  app-helpers:
+    # The launcher's helper functions (tests/app-tex-pack.ps1) run on Windows with PowerShell 5.1. The job is advisory: the test has never
+    # run in CI, so a failure here is reported and does not stop the build until it is known to pass.
+    name: app helper tests (Windows, advisory)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: App helper tests (PowerShell 5.1)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/app-tex-pack.ps1
 
   web:
     # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop

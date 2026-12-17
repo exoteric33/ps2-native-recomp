@@ -61,6 +61,16 @@ int main()
     check(arena.reserve(8, 2, "y", 0, b, rel, reused, evicted), "the freed range holds the next block");
     check(b && b->rel == 0 && reused, "the next block takes the range the freed block left");
 
+    // A request that cannot fit leaves the replacements that are there alone: the room is checked before a block is thrown away.
+    arena.configure(16);
+    evicted.clear();
+    check(arena.reserve(8, 2, "protected", 0, a, rel, reused, evicted), "reserve the block the frame in the making draws");
+    check(arena.reserve(4, 1, "old", 0, b, rel, reused, evicted), "reserve the block drawn earlier");
+    evicted.clear();
+    check(!arena.reserve(12, 2, "too big", 0, c, rel, reused, evicted), "a request that cannot fit is refused");
+    check(evicted.empty() && arena.resident() == 2, "the block that does not make room is not thrown away");
+    check(b && b->rel == 8 && b->pack_key == "old", "the old block is still there");
+
     std::printf(failures ? "FAILURES %d\n" : "OK\n", failures);
     return failures ? 1 : 0;
 }

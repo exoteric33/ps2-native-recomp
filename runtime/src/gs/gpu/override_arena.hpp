@@ -90,16 +90,10 @@ public:
     // there. The evicted blocks are reported so the caller can drop the replacements that pointed at them.
     bool reserve(std::uint32_t words, std::uint64_t frame, const std::string &pack_key, std::uint64_t tex_key,
                  OverrideBlock *&out_block, std::uint32_t &out_rel, bool &reused, std::vector<OverrideBlock> &evicted) {
-        while (!take(words, out_rel, reused)) {
-            if (words > capacity_) return false;  // it can never fit
-            OverrideBlock *victim = nullptr;
-            for (const auto &b : blocks_) {
-                if (b->last_frame >= frame) continue;
-                if (!victim || b->last_frame < victim->last_frame) victim = b.get();
-            }
-            if (!victim) return false;  // every block is in use by the frame in the making
-            evicted.push_back(*victim);
-            release(victim);
+        if (words > capacity_) return false;  // it can never fit
+        if (!take(words, out_rel, reused)) {
+            if (!make_room(words, frame, evicted)) return false;  // the room cannot be made: the replacements that are there stay
+            if (!take(words, out_rel, reused)) return false;
         }
         auto block = std::make_unique<OverrideBlock>();
         block->rel = out_rel;
@@ -113,6 +107,47 @@ public:
     }
 
 private:
+    // Makes room for a request by evicting the blocks drawn least recently (never one the frame in the making draws). The victims are
+    // chosen before any of them is released: a request that cannot fit leaves the replacements that are there alone.
+    bool make_room(std::uint32_t words, std::uint64_t frame, std::vector<OverrideBlock> &evicted) {
+        std::vector<OverrideBlock *> victims;
+        for (const auto &b : blocks_) {
+            if (b->last_frame < frame) victims.push_back(b.get());
+        }
+        std::stable_sort(victims.begin(), victims.end(),
+                         [](const OverrideBlock *a, const OverrideBlock *b) { return a->last_frame < b->last_frame; });
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;  // the room the arena has, and the room the victims would add
+        for (const auto &r : free_) spans.push_back({r.rel, r.rel + r.words});
+        std::size_t need = 0;
+        for (std::size_t n = 0; n < victims.size(); ++n) {
+            spans.push_back({victims[n]->rel, victims[n]->rel + victims[n]->words});
+            if (largest_span(spans) >= words) { need = n + 1; break; }
+        }
+        if (!need) return false;  // the room cannot be made
+        for (std::size_t n = 0; n < need; ++n) {
+            evicted.push_back(*victims[n]);
+            release(victims[n]);
+        }
+        return true;
+    }
+
+    // The longest run of words the ranges cover (the ranges that touch each other count as one).
+    static std::uint32_t largest_span(std::vector<std::pair<std::uint32_t, std::uint32_t>> spans) {
+        if (spans.empty()) return 0;
+        std::sort(spans.begin(), spans.end());
+        std::uint32_t best = 0, start = spans[0].first, end = spans[0].second;
+        for (std::size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i].first <= end) {
+                end = std::max(end, spans[i].second);
+            } else {
+                best = std::max(best, end - start);
+                start = spans[i].first;
+                end = spans[i].second;
+            }
+        }
+        return std::max(best, end - start);
+    }
+
     struct FreeRange {
         std::uint32_t rel = 0;
         std::uint32_t words = 0;

@@ -131,6 +131,7 @@ bool load_library(const fs::path &path, std::size_t &count) {
     crash::note_live_library(crash::Thread::LiveVu, reinterpret_cast<const void *>(init));  // a crash in it is named as live VU code
     static const LiveHost host = {
         &ps2::vu::interpret,
+        &ps2::vu::interpret_pipe,
         &ps2::vu::kick,
         &ps2::vu::top,
         static_cast<std::uint32_t (*)()>(&ps2::vu::itop),

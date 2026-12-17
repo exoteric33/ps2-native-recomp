@@ -23,6 +23,10 @@
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
 
+namespace ps2::vuops {
+struct FlagPipe;
+}
+
 namespace ps2::vu {
 
 void kick(int unit, std::uint32_t address);
@@ -34,6 +38,9 @@ std::uint32_t itop(int unit);  // VU0 reads VIF0; the no-argument form retains t
 // addresses it hands back (the program counter, the return address of a call, the place the interpreter goes on at).
 std::uint32_t entry();
 void interpret(int unit, std::uint32_t pc);
+// Continue from a compiled VU1 JR/JALR exit with the caller's live 4-cycle FlagPipe intact
+// so jump targets that read MAC/STATUS/CLIP within 4 cycles see exact pipeline latency.
+void interpret_pipe(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe);
 // AOT VU0 checks for a host stop at the same interval as the reference loop.
 bool stopped();
 // The flag stopped() reads (ps2::halted(), set when the window is closed). Compiled VU1 programs read it every 256 rounds of their
@@ -66,6 +73,7 @@ void register_programs(const Program *programs, std::uint32_t count);
 // linked to the runner: it gets these in a table when it is loaded, and the stop switch (g_stop).
 struct LiveHost {
     void (*interpret)(int unit, std::uint32_t pc);
+    void (*interpret_pipe)(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe);
     void (*kick)(int unit, std::uint32_t address);
     std::uint32_t (*top)();
     std::uint32_t (*itop)();
@@ -384,6 +392,7 @@ struct StallPlan {
     std::vector<std::uint8_t> tracked;                 // by pc / 8: the stall depends on the path
     std::vector<std::vector<std::uint8_t>> by_state;   // by pc / 8, tracked ones: the stall in each state
     std::vector<Edge> edges;                           // the edges into tracked instructions
+    std::vector<std::vector<PipeState>> exit_pipe;     // by pc / 8 (JR/JALR delay slots when keep_exit_pipe=true): post-slot PipeState per state
 
     const Edge *edge(std::uint32_t from, std::uint32_t to) const {
         for (const Edge &e : edges)
@@ -395,13 +404,14 @@ struct StallPlan {
 // `jump_targets` (VU0 programs compiled with their subroutines, vurecomp_gen.cpp): where a jump through a register (JR, JALR) can go
 // from its delay slot. Without it such a jump leaves the program, as for VU1.
 inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const std::vector<std::uint32_t> &pcs, std::uint32_t entry,
-                            const std::vector<std::uint32_t> *jump_targets = nullptr) {
+                            const std::vector<std::uint32_t> *jump_targets = nullptr, bool keep_exit_pipe = false) {
     constexpr std::size_t kMaxStates = 24, kMaxSteps = 200000;
     const std::size_t slots = (mask + 1u) / 8u;
     StallPlan plan;
     plan.stall.assign(slots, 0);
     plan.tracked.assign(slots, 0);
     plan.by_state.resize(slots);
+    if (keep_exit_pipe) plan.exit_pipe.resize(slots);
     entry &= mask;
     std::vector<VfUse> use(slots);
     std::vector<std::uint32_t> lower(slots, 0), upper(slots, 0);
@@ -477,6 +487,20 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         if (u.q_wait) q_distance[at] = 0;
         if (u.p_wait) p_distance[at] = 0;
     }
+    // When preserving register-stall latencies across JR/JALR pipe hops, treat every VF lane, VI reg, and P as live at the JR/JALR delay slot.
+    std::vector<std::uint8_t> jr_slot;
+    if (keep_exit_pipe) {
+        jr_slot.assign(slots, 0);
+        for (std::uint32_t pc : pcs) {
+            const std::uint32_t prev = (pc - 8u) & mask;
+            const std::size_t p = prev >> 3, at = pc >> 3;
+            if (in[p] && !(upper[p] & 0xC0000000u) && is_jump_register(lower[p])) {
+                jr_slot[at] = 1;
+                for (unsigned i = 0; i < kPipeQ; ++i) reads[at].set(i);
+                p_distance[at] = 0;
+            }
+        }
+    }
     for (int round = 0; round < 2; ++round) {
         std::vector<Need> &from = round ? near1 : reads, &to = round ? near2 : near1;
         for (std::uint32_t pc : pcs) {
@@ -548,6 +572,10 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             plan.tracked[at] = 1;
             plan.any_tracked = true;
             plan.by_state[at] = stalls;
+        }
+        if (keep_exit_pipe && jr_slot[at]) {
+            plan.exit_pipe[at].reserve(v.size());
+            for (std::size_t i = 0; i < v.size(); ++i) plan.exit_pipe[at].push_back(pipe_step(v[i], use[at], stalls[i]));
         }
         const Next s = successors(pc);
         for (unsigned k = 0; k < s.size(); ++k) {
@@ -998,6 +1026,8 @@ struct FlagPipe {
     std::uint32_t q_value = 0, q_ready = 0;
     bool q_pending = false;
     std::uint32_t p_ready = 0;  // the cycle a WAITP or the next EFU instruction may issue at (issue_cycle)
+    std::uint8_t vf_rem[128] = {};  // remaining cycles (0..4) until each VF lane is ready across a JR/JALR pipe hop
+    std::uint8_t vi_rem[16] = {};   // remaining cycles (0..4) until each VI load is ready across a JR/JALR pipe hop
 
     PS2_VU_INLINE std::uint32_t begin_q(Vu0Regs &r) {
         flush_q(r);

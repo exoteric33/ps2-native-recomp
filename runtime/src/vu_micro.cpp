@@ -852,7 +852,7 @@ void vu0_yield(std::uint32_t mask) {
     g_vu0_wait_fn = g_vu0_running_fn;
 }
 
-void run_fast(int n, std::uint32_t address);
+void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe = nullptr);
 
 std::unordered_map<std::uint64_t, ProgramFn> g_programs;
 std::unordered_map<std::uint64_t, ProgramFn> g_vu0_programs;
@@ -1247,6 +1247,20 @@ void interpret(int unit, std::uint32_t pc) {
     g_chaining = false;
 }
 
+void interpret_pipe(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe) {
+    if (unit == 1 && g_capture) {
+        *g_capture = pc;
+        return;
+    }
+    if (unit != 1) {
+        run_reference(unit, pc);
+        return;
+    }
+    // Bridge the remaining cycles of the caller's 4-cycle FlagPipe in run_fast,
+    // which hands back to compiled code via interpret() once the pipe drains.
+    run_fast(1, pc, pipe);
+}
+
 // PS2_VU_TIME=1: the time stamp counter ticks spent in each compiled vector program, printed when the runner ends (a headless
 // run of N frames from a state: the same work every time, so two builds can be compared program by program).
 std::uint64_t time_stamp() {
@@ -1511,17 +1525,37 @@ bool note_unended(int n, std::uint32_t address) {
     return true;
 }
 
-void run_fast(int n, std::uint32_t address) {
+void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe) {
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
     if (g_scan[n]) scan_flags(n, u.code, u.code_mask + 1);
     const bool flags = g_flags_used[n], clock = g_clock_used[n];
     Decoded *cache = g_decoded[n];
     vuops::FlagPipe pipe;
-    pipe.start(r);
+    std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
+    std::uint32_t init_ready_max = 0;
+    if (initial_pipe) {
+        pipe = *initial_pipe;
+        init_ready_max = std::max(pipe.q_ready, pipe.p_ready);
+        for (unsigned i = 0; i < 128u; ++i) {
+            if (pipe.vf_rem[i]) {
+                const std::uint32_t ready = pipe.t + pipe.vf_rem[i];
+                vf_ready[i >> 2][i & 3u] = ready;
+                init_ready_max = std::max(init_ready_max, ready);
+            }
+        }
+        for (unsigned i = 0; i < 16u; ++i) {
+            if (pipe.vi_rem[i]) {
+                const std::uint32_t ready = pipe.t + pipe.vi_rem[i];
+                vi_ready[i] = ready;
+                init_ready_max = std::max(init_ready_max, ready);
+            }
+        }
+    } else {
+        pipe.start(r);
+    }
     u.pipe = &pipe;
     u.start = address & u.code_mask;
-    std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
     UpperOut out;
@@ -1533,6 +1567,19 @@ void run_fast(int n, std::uint32_t address) {
     const std::uint32_t limit = step_limit(n);
     for (std::uint32_t steps = 0; steps < limit; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        // When entered via interpret_pipe to bridge a compiled JR/JALR with in-flight FlagPipe or register-stall
+        // entries, hand back to compiled code as soon as the 4-cycle pipeline has caught up and we are not in a
+        // branch delay slot, E-bit delay slot, pending XGKICK, or pending Q write.
+        if (initial_pipe && steps > 0 && n == 1 && !ending && !u.xgkick_pending && !pipe.q_pending
+            && npc == ((pc + 8u) & u.code_mask)
+            && init_ready_max <= pipe.t + 1u
+            && pipe.mac_ts[(pipe.mh - 1u) & 7u] + 4u <= pipe.t + 1u
+            && pipe.clip_ts[(pipe.ch - 1u) & 7u] + 4u <= pipe.t + 1u) {
+            if (lookup(pc)) {
+                interpret(1, pc);
+                return;
+            }
+        }
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);

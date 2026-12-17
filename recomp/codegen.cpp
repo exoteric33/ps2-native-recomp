@@ -415,7 +415,7 @@ private:
     struct Next {
         enum Kind { Jump, Call, Return, Indirect, IndirectCall };
         Kind kind;
-        std::uint32_t pc;   // Jump, Call: the target
+        std::uint32_t pc;   // Jump, Call: the target. Indirect: the address of the jr.
         std::uint32_t ret;  // Call, IndirectCall: where the callee returns to
         std::string var;    // Return, Indirect, IndirectCall: the variable that holds the target
         bool known() const { return kind == Jump || kind == Call; }
@@ -431,6 +431,12 @@ private:
         resumes_.clear();
         slot_flow(branch.pc, Next{Next::Jump, branch.pc + 4, 0, {}}, 0);
         collecting_ = false;
+    }
+
+    // Compare with the jr itself. In a chain of branches its delay slot can be anywhere.
+    std::string jr_check(const std::string &target, std::uint32_t from) const {
+        if (options_.live_stamp) return "";
+        return std::format("if (c.budget < 0 && {0} <= {1} && preempt(c)) {{ c.pc = {0} | kUnwind; return; }} ", target, pc(from));
     }
 
     void transfer(const Next &n, std::uint32_t from) {
@@ -452,8 +458,8 @@ private:
             line(std::format("c.pc = {}; return;", n.var));
             break;
         case Next::Indirect:
-            line(std::format("c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth);",
-                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_))));
+            line(std::format("{4}c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth);",
+                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), jr_check(n.var, n.pc)));
             break;
         case Next::IndirectCall:
             line(std::format("c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return;", n.var, pc(n.ret)));
@@ -507,7 +513,7 @@ private:
             break;
         case Jr:
             head = std::format("const std::uint32_t {} = {};", dst, w(x.rs()));
-            to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst};
+            to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, p, 0, dst};
             break;
         case Jalr:
             head = std::format("const std::uint32_t {} = {};", dst, w(x.rs()));
@@ -633,7 +639,7 @@ private:
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; return; }}", w(31), slot));
             } else {
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
-                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
+                                 w(i.rs()), slot + jr_check("t", a), pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
             }
             break;
         case Flow::CallRegister: {

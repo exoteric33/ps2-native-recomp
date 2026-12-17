@@ -53,7 +53,6 @@ int main()
     check(evicted.empty() && a && a->rel == 12, "the new block takes the range the arena had left");
 
     // A block freed by hand leaves its range for the next one.
-    arena.reset();
     arena.configure(16);
     evicted.clear();
     check(arena.reserve(8, 1, "x", 7, a, rel, reused, evicted), "reserve a block to free by hand");

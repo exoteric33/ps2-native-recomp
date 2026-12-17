@@ -276,6 +276,15 @@ function Resolve-SwitchLine([string]$raw) {
     $line
 }
 
+# Why the last read or write of a game's switches.txt failed: the dialogs show it, the log keeps it too.
+$script:LastTexturePackError = ''
+
+function Get-TexturePackErrorText {
+    $why = Get-Variable -Name LastTexturePackError -ValueOnly -ErrorAction SilentlyContinue
+    if ($why) { return $why }
+    'no further detail'
+}
+
 function Read-TexturePackSwitchState([string]$name) {
     $file = Get-SwitchFilePath $name
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ State = 'absent'; Value = '' } }
@@ -318,8 +327,9 @@ function Read-TexturePackSwitchState([string]$name) {
             $fs.Dispose()
         }
     } catch {
+        $script:LastTexturePackError = $_.Exception.Message
         if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt read failed for '$name': $($_.Exception.Message)" }
-        return @{ State = 'error'; Value = '' }
+        return @{ State = 'error'; Value = ''; Error = $_.Exception.Message }
     }
     @{ State = $state; Value = $found }
 }
@@ -348,6 +358,7 @@ function Get-GameRelativePackPath([string]$name, [string]$folder) {
 # Updates only PS2_TEX_PACK in switches.txt. Reads with BOM detection (any UTF-16LE file is rewritten as UTF-8
 # without BOM with all comments and other switches preserved, which host/switch_file.cpp reads identically).
 function Sync-TexturePackSwitch([string]$name, [string]$folder) {
+    $script:LastTexturePackError = ''
     $file = Get-SwitchFilePath $name
     $kept = New-Object 'Collections.Generic.List[string]'
     $existed = Test-Path -LiteralPath $file -PathType Leaf
@@ -369,6 +380,7 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
                 $fs.Dispose()
             }
         } catch {
+            $script:LastTexturePackError = $_.Exception.Message
             if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt read failed for '$name': $($_.Exception.Message)" }
             return $false
         }
@@ -390,6 +402,7 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
             return $true
         } catch {
             if (Test-Path -LiteralPath $tmp -PathType Leaf) { try { [IO.File]::Delete($tmp) } catch { } }
+            $script:LastTexturePackError = $_.Exception.Message
             if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt write failed for '$name': $($_.Exception.Message)" }
             return $false
         }
@@ -398,6 +411,7 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
             Remove-Item -LiteralPath $file -Force -ErrorAction Stop
             return $true
         } catch {
+            $script:LastTexturePackError = $_.Exception.Message
             if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt remove failed for '$name': $($_.Exception.Message)" }
             return $false
         }
@@ -414,8 +428,8 @@ function Resolve-GameTexturePackPath([string]$name, [string]$raw) {
 
 function Get-GameTexturePack([string]$name) {
     $st = Read-TexturePackSwitchState $name
-    # switches.txt is what the game reads; an unreadable one is surfaced by Resolve-LaunchTexturePack, never replaced by app.json
-    if ($st.State -eq 'error') { return '' }
+    # switches.txt is what the game reads; when it cannot be read the last saved pack (app.json) stays on screen and the launch asks
+    # before it starts without it (Resolve-LaunchTexturePack)
     if ($st.State -eq 'disabled') { return '' }
     if ($st.State -eq 'path') { return Resolve-GameTexturePackPath $name $st.Value }
     $game = Read-Game $name
@@ -580,7 +594,8 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
 function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216) {
     $swState = Read-TexturePackSwitchState $name
     if ($swState.State -eq 'error') {
-        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name' (it is in use by another program). Close that program and try again."; NeedSync = $false }
+        $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
+        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why`n`nIt could not be read (another program may be using it)."; NeedSync = $false }
     }
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
@@ -1650,6 +1665,7 @@ $help = New-Glass $w 'TexHelpCard' 40 310 720 176
 [void](Add-Label $help 'texHelpTitle' 'Good to know' 16 12 688 24 (New-Font 11.5 $true) $C.Accent)
 $texHelpText = "Extract .zip or .7z packs first, then pick the extracted folder (for example SCUS-97142\replacements). If you pick the parent folder, its replacements subfolder is chosen automatically.`r`n" +
                "Supports PCSX2 .dds (uncompressed, BC1/BC2/BC3/BC7) and .png packs at 1x, 2x, 4x, or 8x resolution.`r`n" +
+               "Most packs are 4x the game's own textures: run the game at the matching internal resolution (F1 > Resolution 4x) to see the detail.`r`n" +
                "Applies right away with no rebuild, both from Play and from desktop shortcuts (saved as PS2_TEX_PACK in games\<name>\switches.txt).`r`n" +
                "Works on the default renderer (inactive if PS2_GPU_HW=1 is set in switches.txt)."
 [void](Add-Label $help 'texHelpBody' $texHelpText 16 40 688 128 (New-Font 10) $C.Muted)
@@ -1921,10 +1937,7 @@ function Start-Game([string]$name) {
     $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
     try { $launchPack = Resolve-LaunchTexturePack $name } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
     $extraArgs = ' --tex-pack 0'
-    if ($launchPack.Status -eq 'error') {
-        [void][Windows.Forms.MessageBox]::Show($launchPack.Error, $AppTitle, 'OK', 'Error')
-        return $false
-    } elseif ($launchPack.Status -eq 'missing' -or $launchPack.Status -eq 'invalid') {
+    if ($launchPack.Status -eq 'error' -or $launchPack.Status -eq 'missing' -or $launchPack.Status -eq 'invalid') {
         $answer = [Windows.Forms.MessageBox]::Show("$($launchPack.Error)`n`nPlay without HD textures?", $AppTitle, 'YesNo', 'Question')
         if ($answer -ne 'Yes') { return $false }
     } elseif ($launchPack.Status -eq 'ok') {
@@ -2184,7 +2197,7 @@ function Open-TexPackScreen([string]$from, [string]$gameName) {
     Show-Screen 'texpack'
 }
 
-function Update-TexPackScreen {
+function Update-TexPackScreenCore {
     $name = if ($State.TexPackGame) { $State.TexPackGame } else { 'this game' }
     $U.texGame.Text = 'For "{0}". Uses a PCSX2 HD texture pack without rebuilding the game.' -f $name
     $current = $State.TexPack
@@ -2250,6 +2263,18 @@ function Update-TexPackScreen {
     }
 }
 
+# The screen above the saved pack: when switches.txt cannot be read the pack stays on screen, and the warning says so.
+function Update-TexPackScreen {
+    Update-TexPackScreenCore
+    if ($State.TexPackGame) {
+        $st = Read-TexturePackSwitchState $State.TexPackGame
+        if ($st.State -eq 'error') {
+            $why = if ($st.Error) { $st.Error } else { Get-TexturePackErrorText }
+            $U.texNote.Text = $U.texNote.Text + "`r`n" + "switches.txt cannot be read now ($why): the saved pack is shown and used when it can be read."
+        }
+    }
+}
+
 $U.texChoose.Add_Click({
     $dialog = New-Object Windows.Forms.FolderBrowserDialog
     $dialog.Description = 'Choose the PCSX2 HD texture pack folder (for example SCUS-97142\replacements)'
@@ -2263,6 +2288,7 @@ $U.texChoose.Add_Click({
     $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
     try { $scan = Scan-TexturePack $picked } finally { $form.Cursor = [Windows.Forms.Cursors]::Default }
     if ($scan.Ok) {
+        $prevPack = $State.TexPack
         $State.TexPack = $scan.Path
         $State.TexPackScan = $scan
         $State.TexPackCandidateScan = $null
@@ -2270,8 +2296,8 @@ $U.texChoose.Add_Click({
         $State.TexPackTouched = $true
         if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
             if (-not (Set-GameTexturePack $State.TexPackGame $scan.Path)) {
-                $State.TexPack = Get-GameTexturePack $State.TexPackGame
-                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt is in use by another program.`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
+                $State.TexPack = $prevPack   # the saved pack stays on screen; the new one is not
+                [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt could not be written (another program may be using it).`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
             }
         }
     } else {
@@ -2284,12 +2310,13 @@ $U.texClear.Add_Click({
     $State.TexPackScan = $null
     $State.TexPackCandidateScan = $null
     $State.TexPackCurrentValid = $true
+    $prevPack = $State.TexPack
     $State.TexPack = ''
     $State.TexPackTouched = $true
     if ($State.TexPackFrom -ne 'choose' -and $State.TexPackGame) {
         if (-not (Set-GameTexturePack $State.TexPackGame '')) {
-            $State.TexPack = Get-GameTexturePack $State.TexPackGame
-            [void][Windows.Forms.MessageBox]::Show("The change could not be saved: switches.txt is in use by another program.`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
+            $State.TexPack = $prevPack
+            [void][Windows.Forms.MessageBox]::Show("The change could not be saved: switches.txt could not be written (another program may be using it).`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept. Close that program and try again.", $AppTitle, 'OK', 'Error')
         }
     }
     Update-TexPackScreen

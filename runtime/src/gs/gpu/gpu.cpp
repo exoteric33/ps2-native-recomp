@@ -1563,6 +1563,7 @@ struct TexIndexEntry {
     bool tracked = false;
     bool modified = false;
     bool dirty = false;
+    std::uint32_t fail_frame = 0;  // the frame whose upload did not fit the arena: the file is not decoded again before the next one
 };
 
 std::unordered_map<std::uint64_t, TexIndexEntry> g_tex_index;
@@ -2186,7 +2187,10 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
 
 static bool g_pack_debug = false;
 static unsigned g_pack_lookups = 0, g_pack_hits = 0, g_pack_misses = 0;
+static unsigned g_pack_evictions = 0;  // the replacements the arena pushed out to make room for others
 static std::unordered_set<std::string> g_pack_png_high_alpha;
+// The pack files whose upload did not fit this frame: they wait for the next one instead of being decoded again for every draw.
+static std::unordered_map<std::string, std::uint32_t> g_pack_wait_frame;
 
 void init_tex_overrides() {
     g_tex_index.clear();
@@ -2212,6 +2216,8 @@ void init_tex_overrides() {
     g_pack_lookups = 0;
     g_pack_hits = 0;
     g_pack_misses = 0;
+    g_pack_evictions = 0;
+    g_pack_wait_frame.clear();
     g_pack_png_high_alpha.clear();
 
     const std::string dbg_opt = os::env("PS2_PACK_DEBUG");
@@ -2781,6 +2787,7 @@ bool upload_override_words(const std::vector<std::uint32_t> &words, std::uint32_
     bool reused = false;
     std::vector<OverrideBlock> evicted;
     const bool got = g_override_arena.reserve(word_count, g_frame_no, pack_key, tex_key, out_alloc, rel, reused, evicted);
+    g_pack_evictions += static_cast<unsigned>(evicted.size());
     for (const OverrideBlock &a : evicted) {  // the replacements that left must not point at their block any more
         if (!a.pack_key.empty()) {
             g_pack_decoded.erase(a.pack_key);
@@ -2801,7 +2808,7 @@ bool upload_override_words(const std::vector<std::uint32_t> &words, std::uint32_
         }
         return false;
     }
-    g_override_full_logged = false;
+    if (!reused && evicted.empty()) g_override_full_logged = false;  // the arena has room again: a later full arena is news
     if (reused) wait_idle(false);  // a pending draw may still read the pixels the block takes
     post::drain();
     out_offset = kCachedWords + kDecodedWords + rel;
@@ -3044,6 +3051,8 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     std::uint32_t pack_w = 0, pack_h = 0;
     std::vector<std::uint32_t> words;
     std::string decode_err;
+    const auto wait = g_pack_wait_frame.find(*decode_key_ptr);
+    if (wait != g_pack_wait_frame.end() && wait->second >= g_frame_no) return 0xFFFFFFFFu;  // the arena was full: this file waits for the next frame
     const bool is_png = file->size() >= 4 &&
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 4])) == '.' &&
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 3])) == 'p' &&
@@ -3153,7 +3162,11 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
 
     std::uint32_t dec_offset = 0;
     OverrideBlock *alloc = nullptr;
-    if (!upload_override_words(words, dec_offset, alloc, *decode_key_ptr)) return 0xFFFFFFFFu;
+    if (!upload_override_words(words, dec_offset, alloc, *decode_key_ptr)) {
+        g_pack_wait_frame[*decode_key_ptr] = g_frame_no;  // the arena was full: the file waits for the next frame
+        return 0xFFFFFFFFu;
+    }
+    g_pack_wait_frame.erase(*decode_key_ptr);
     const std::uint32_t dec = dec_offset | (hd_shift << 28);
     g_pack_decoded[*decode_key_ptr] = PackDecoded{dec, alloc};
     if (g_pack_debug) std::fprintf(stderr, "[gpu] texture pack: %s -> %ux%u\n", pcsx2tex::pack_log_name(*file).c_str(), pack_w, pack_h);
@@ -3182,6 +3195,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
         if (e.alloc) e.alloc->last_frame = g_frame_no;
         return e.cached_dec;
     }
+    if (e.fail_frame && e.fail_frame >= g_frame_no) return 0xFFFFFFFFu;  // the arena was full: the file waits for the next frame
 
     std::uint32_t png_w = 0, png_h = 0;
     std::vector<std::uint32_t> words;
@@ -3209,7 +3223,11 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     OverrideBlock *alloc = nullptr;
     g_override_arena.release(e.alloc);  // the pixels of a changed file leave the arena
     e.alloc = nullptr;
-    if (!upload_override_words(words, dec_offset, alloc, {}, it->first)) return 0xFFFFFFFFu;
+    if (!upload_override_words(words, dec_offset, alloc, {}, it->first)) {
+        e.fail_frame = g_frame_no;  // the arena was full: the file waits for the next frame
+        return 0xFFFFFFFFu;
+    }
+    e.fail_frame = 0;
     e.cached_dec = dec_offset | (hd_shift << 28);
     e.alloc = alloc;
     e.dirty = false;
@@ -6887,9 +6905,9 @@ void stats() {
                  static_cast<unsigned long long>(g_mip_setups), static_cast<unsigned long long>(g_mip_shapes), static_cast<unsigned long long>(g_filter_setups),
                  static_cast<unsigned long long>(g_filter_shapes));
     if (!g_tex_pack.empty()) {
-        std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB)",
+        std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB), %u evictions",
                      g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
-                     static_cast<unsigned>(g_override_arena.used() >> 8), static_cast<unsigned>(g_override_capacity >> 8));
+                     static_cast<unsigned>(g_override_arena.used() >> 8), static_cast<unsigned>(g_override_capacity >> 8), g_pack_evictions);
         if (!g_pack_png_high_alpha.empty()) std::fprintf(stderr, ", %zu high-alpha PNGs", g_pack_png_high_alpha.size());
         std::fprintf(stderr, "\n");
     }

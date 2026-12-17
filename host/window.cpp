@@ -957,7 +957,7 @@ void menu_paint(bool show_again = true) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
-        v.renderer = ps2::gs::backend_on() ? "PCSX2" : "classic";
+        v.renderer = ps2::gs::backend_on() ? "new (PCSX2)" : "classic";
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_locked = false;

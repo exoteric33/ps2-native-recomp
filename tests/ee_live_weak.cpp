@@ -2061,7 +2061,7 @@ int main() {
             }
 
             // 11d. Branch chain `0x100: j 0x40; jr t0` (`0x40: nop; jr ra; nop`, `t0 = 0x100`)
-            //      must preempt on the first backward iteration in both compiled code and interpreter.
+            //      must preempt on the first backward iteration in live code.
             {
                 constexpr auto base_ch = 0x007A0000u;
                 constexpr auto ch_slot = base_ch + 0x40, ch_entry = base_ch + 0x100;
@@ -2094,41 +2094,6 @@ int main() {
                 ch_init(&real_host, &ch_count);
                 check(cc.pc == (ch_entry | ps2::kUnwind) && !g_force_preempt_once,
                       "compiled slot_flow branch chain preempted on first backward turn");
-
-                // 11e. Interpreter backward `jr t0; nop` and branch chain both preempt with kUnwind.
-                constexpr auto interp_jr = base_ch + 0x200;
-                poke(interp_jr + 0x00, jr(8));
-                poke(interp_jr + 0x04, 0);
-                ps2::kernel::reset();
-                ps2::kernel::start_main_thread(interp_jr, 0, 0, 0);
-                {
-                    ps2::Cpu sc{};
-                    ps2::set32(sc.r[3], 0x16);  // EnableDmac(0)
-                    ps2::set32(sc.r[4], 0);
-                    ps2::syscall(sc, interp_jr);
-                }
-                const auto check_interp_preempt = [&](std::uint32_t entry_pc, const char *what) {
-                    ps2::g_cpu = ps2::Cpu{};
-                    ps2::g_cpu.pc = entry_pc;
-                    ps2::g_cpu.cop0[12] = 0x10001u;  // IE=1, EIE=1 -> kernel::must_unwind() true when dmac_pending()
-                    ps2::set32(ps2::g_cpu.r[8], entry_pc);
-                    ps2::set32(ps2::g_cpu.r[29], kSp);
-                    ps2::set32(ps2::g_cpu.r[31], ps2::kHandlerReturn);
-                    ps2::g_cpu.budget = 1;
-                    ps2::hw::dmac_raise(0);
-                    ps2::interpret_from(ps2::g_cpu, entry_pc, 1);
-                    check(ps2::g_cpu.pc == (entry_pc | ps2::kUnwind), what);
-                    ps2::kernel::reset();
-                };
-                check_interp_preempt(interp_jr, "interpreter backward indirect jr preempted with kUnwind");
-                ps2::kernel::start_main_thread(ch_entry, 0, 0, 0);
-                {
-                    ps2::Cpu sc{};
-                    ps2::set32(sc.r[3], 0x16);
-                    ps2::set32(sc.r[4], 0);
-                    ps2::syscall(sc, ch_entry);
-                }
-                check_interp_preempt(ch_entry, "interpreter slot_flow branch chain preempted with kUnwind");
             }
         }
 

@@ -719,18 +719,11 @@ private:
         return std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pre, dst);
     }
 
-    std::string indirect_jump(const std::string &var, std::uint32_t from) const {
-        std::string pre;
-        if (live_window())
-            pre = std::format("if (c.budget < 0 && {0} <= {1}) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
-                              "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
-                              "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
-                              var, pc(from));
-        else
-            pre = std::format("if (c.budget < 0 && {0} <= {1} && preempt(c)) {{ c.pc = {0} | kUnwind; return; }} ", var, pc(from));
-        return std::format("{0}c.pc = {1}; if ({1} - {2} < {3}u) {{ entry = {4}[({1} - {2}) >> 2]; if (entry) goto dispatch_entry; }} "
-                           "[[clang::musttail]] return dispatch(c, 0u, depth);",
-                           pre, var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)));
+    std::string live_jr_check(const std::string &var, std::uint32_t from) const {
+        return std::format("if (c.budget < 0 && {0} <= {1}) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
+                           "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                           "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
+                           var, pc(from));
     }
 
     std::string call_to(std::uint32_t t, std::uint32_t ret, bool ret_may_back = false) {
@@ -790,10 +783,9 @@ private:
     struct Next {
         enum Kind { Jump, Call, Return, Indirect, IndirectCall };
         Kind kind;
-        std::uint32_t pc;    // Jump, Call: the target
-        std::uint32_t ret;   // Call, IndirectCall: where the callee returns to
-        std::string var;     // Return, Indirect, IndirectCall: the variable that holds the target
-        std::uint32_t from;  // PC of the branch/jump instruction that created this transfer
+        std::uint32_t pc;   // Jump, Call: the target. Indirect: the address of the jr.
+        std::uint32_t ret;  // Call, IndirectCall: where the callee returns to
+        std::string var;    // Return, Indirect, IndirectCall: the variable that holds the target
         bool known() const { return kind == Jump || kind == Call; }
     };
 
@@ -807,11 +799,11 @@ private:
         called_.clear();
         resumes_.clear();
         indirect_jump_ = false;
-        slot_flow(branch.pc, Next{Next::Jump, branch.pc + 4, 0, {}, branch.pc}, 0);
+        slot_flow(branch.pc, Next{Next::Jump, branch.pc + 4, 0, {}}, 0);
         collecting_ = false;
     }
 
-    void transfer(const Next &n) {
+    void transfer(const Next &n, std::uint32_t from) {
         if (collecting_) {
             if (n.known()) reached_.insert(n.pc);
             if (n.kind == Next::Call) called_.insert(n.pc);
@@ -822,28 +814,30 @@ private:
             if (n.kind == Next::Indirect) indirect_jump_ = true;
             return;
         }
+        if (live_window() && n.kind == Next::Indirect) line(live_jr_check(n.var, n.pc));
         switch (n.kind) {
         case Next::Jump:
-            line(jump(n.pc, n.from));
+            line(jump(n.pc, from));
             break;
         case Next::Call:
-            line(call_to(n.pc, n.ret, n.ret <= n.from));
-            line(jump(n.ret, n.from));
+            line(call_to(n.pc, n.ret, n.ret <= from));
+            line(jump(n.ret, from));
             break;
         case Next::Return:
             line(std::format("c.pc = {}; return;", n.var));
             break;
         case Next::Indirect:
-            line(indirect_jump(n.var, n.from));
+            line(std::format("c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth);",
+                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_))));
             break;
         case Next::IndirectCall:
             if (check_hard_ret(n.ret))
                 line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return; "
                                  "if (*g_live_soft_epoch != e) [[unlikely]] {{ {2} }} }}",
-                                 n.var, pc(n.ret), epoch_exit(pc(n.ret), n.ret <= n.from ? "true" : "")));
+                                 n.var, pc(n.ret), epoch_exit(pc(n.ret), n.ret <= from ? "true" : "")));
             else
                 line(std::format("c.pc = {0}; call(c, {0}, depth + 1u); if (c.pc != {1}) [[unlikely]] return;", n.var, pc(n.ret)));
-            line(jump(n.ret, n.from));
+            line(jump(n.ret, from));
             break;
         }
     }
@@ -859,7 +853,7 @@ private:
         const std::string unsupported = std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(p));
         const Insn x = fetch(p);
         if (x.op == Invalid && depth > 0 && slot_outside(p)) {
-            runtime_slot(pc(p), next);
+            runtime_slot(pc(p), next, p);
             return;
         }
         if (collecting_ && p >= p_.base && p < p_.end) fetched_.insert(p);
@@ -868,12 +862,12 @@ private:
             return;
         }
         if (!has_delay_slot(x.op)) {
-            const std::string back = next.known() ? (next.pc <= next.from ? "true" : "") : std::format("({} <= {})", where(next), pc(next.from));
+            const std::string back = next.known() ? (next.pc <= p ? "true" : "") : std::format("({} <= {})", where(next), pc(next.pc));
             if (x.op != Syscall) {
                 if (!collecting_ && live_window() && (may_interrupt(x) || may_mmio_interrupt(x)) && next.kind != Next::Return) {
                     const std::string exit = (next.kind == Next::Call || next.kind == Next::IndirectCall)
                         ? std::format("call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; {}",
-                                      where(next), pc(next.ret), epoch_exit(pc(next.ret), next.ret <= next.from ? "true" : ""))
+                                      where(next), pc(next.ret), epoch_exit(pc(next.ret), next.ret <= p ? "true" : ""))
                         : epoch_exit(where(next), back);
                     const std::optional<std::uint32_t> target = (next.kind == Next::Call || next.kind == Next::IndirectCall)
                         ? std::optional<std::uint32_t>{next.ret}
@@ -900,7 +894,7 @@ private:
                     line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return; "
                                      "if (*g_live_soft_epoch != e) [[unlikely]] {{ call(c, {0}, depth + 1u); if (c.pc != {2}) [[unlikely]] return; "
                                      "{3} }} }}",
-                                     where(next), pc(p), pc(next.ret), epoch_exit(pc(next.ret), next.ret <= next.from ? "true" : "")));
+                                     where(next), pc(p), pc(next.ret), epoch_exit(pc(next.ret), next.ret <= p ? "true" : "")));
                 } else {
                     line(std::format("{{ const std::uint64_t e = *g_live_soft_epoch; c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return; "
                                      "if (*g_live_soft_epoch != e) [[unlikely]] {{ {2} }} }}",
@@ -909,7 +903,7 @@ private:
             } else {
                 line(std::format("c.pc = {0}; syscall(c, {1}); if (c.pc != {0}) return;", where(next), pc(p)));
             }
-            transfer(next);
+            transfer(next, p);
             return;
         }
 
@@ -918,27 +912,27 @@ private:
         const std::string link = std::format("c.r[31].sd[0] = static_cast<std::int32_t>({});", pc(ret));
         const bool likely = flow(x.op) == Flow::BranchLikely || x.op == Bltzall || x.op == Bgezall;
         std::string cond, head;
-        Next to{Next::Jump, target, 0, {}, p};
+        Next to{Next::Jump, target, 0, {}};
         switch (x.op) {
         case J:
             break;
         case Jal:
             head = link;
-            to = Next{Next::Call, target, ret, {}, p};
+            to = Next{Next::Call, target, ret, {}};
             break;
         case Jr:
             head = std::format("const std::uint32_t {} = {};", dst, w(x.rs()));
-            to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst, p};
+            to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, p, 0, dst};
             break;
         case Jalr:
             head = std::format("const std::uint32_t {} = {};", dst, w(x.rs()));
             if (x.rd()) head += std::format(" c.r[{}].sd[0] = static_cast<std::int32_t>({});", x.rd(), pc(ret));
-            to = Next{Next::IndirectCall, 0, ret, dst, p};
+            to = Next{Next::IndirectCall, 0, ret, dst};
             break;
         case Bltzal: case Bgezal: case Bltzall: case Bgezall:
             cond = condition(x);
             head = link;
-            to = Next{Next::Call, target, ret, {}, p};
+            to = Next{Next::Call, target, ret, {}};
             break;
         default:
             cond = condition(x);
@@ -951,16 +945,16 @@ private:
         if (!cond.empty()) line(std::format("if ({}) {{", go));
         if (x.op == Bc1f || x.op == Bc1t) slot_flow(p + 4, to, depth + 1);
         else if (next.known()) slot_flow(next.pc, to, depth + 1);
-        else runtime_slot(next.var, to);
+        else runtime_slot(next.var, to, p);
         if (!cond.empty()) {
             line("} else {");
             if (!likely) {
-                transfer(next);
+                transfer(next, p);
             } else {
                 Next skipped = next;
                 if (next.known()) skipped.pc += 4;
                 else skipped.var = std::format("({} + 4u)", next.var);
-                transfer(skipped);
+                transfer(skipped, p);
             }
             line("}");
         }
@@ -971,26 +965,26 @@ private:
     // blez in its slot, both to a jr ra; that jr ra then has the caller's instruction after the call as its slot).
     // The instruction is not known here, so the dispatcher runs it (dispatch.cpp: an entry with bit 1 set) and the transfer follows; a
     // c.pc other than the destination afterwards means the game was stopped or a syscall there went elsewhere.
-    void runtime_slot(const std::string &at, const Next &to) {
+    void runtime_slot(const std::string &at, const Next &to, std::uint32_t p) {
         if (collecting_) {
             if (live_window() && to.known()) resumes_.insert(to.pc);
-            transfer(to);
+            transfer(to, p);
             return;
         }
         const std::string dst = where(to);
         if (live_window() && to.kind != Next::Return) {
-            const std::string back = to.known() ? (to.pc <= to.from ? "true" : "") : std::format("({} <= {})", dst, pc(to.from));
+            const std::string back = to.known() ? (to.pc <= p ? "true" : "") : std::format("({} <= {})", dst, pc(to.pc));
             line("{ const std::uint64_t e = *g_live_soft_epoch;");
             line(std::format("c.pc = {}; dispatch(c, {} | 2u, depth); if (c.pc != {}) [[unlikely]] return;", at, dst, dst));
             if (to.kind == Next::Call || to.kind == Next::IndirectCall)
                 line(std::format("if (*g_live_soft_epoch != e) [[unlikely]] {{ call(c, {}, depth + 1u); if (c.pc != {}) [[unlikely]] return; {} }} }}",
-                                 dst, pc(to.ret), epoch_exit(pc(to.ret), to.ret <= to.from ? "true" : "")));
+                                 dst, pc(to.ret), epoch_exit(pc(to.ret), to.ret <= p ? "true" : "")));
             else
                 line(std::format("if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}", epoch_exit(dst, back)));
         } else {
             line(std::format("c.pc = {}; dispatch(c, {} | 2u, depth); if (c.pc != {}) [[unlikely]] return;", at, dst, dst));
         }
-        transfer(to);
+        transfer(to, p);
     }
 
     // A delay loop: the branch at i goes back to t over nothing but one `addiu rX, rX, -1` and nops, its delay slot is a nop,
@@ -1028,10 +1022,10 @@ private:
                              x, cost));
         pending_ = 0;
         if (complex_slot(ds) || (ds.op == Invalid && slot_outside(ds.pc))) {
-            slot_flow(a, Next{Next::Jump, a + 4, 0, {}, a}, 0);
+            slot_flow(a, Next{Next::Jump, a + 4, 0, {}}, 0);
             return;
         }
-        const std::string slot = delay(ds);
+        std::string slot = delay(ds);
         const bool slot_irq = live_window() && may_interrupt(ds);
         const bool slot_store = live_window() && may_mmio_interrupt(ds);
         const bool slot_epoch = slot_irq || slot_store;
@@ -1115,11 +1109,13 @@ private:
         case Flow::JumpRegister:
             if (i.rs() == 31) {
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; return; }}", w(31), slot));
-            } else if (slot_epoch) {
-                line(std::format("{{ const std::uint32_t t = {}; {} {} }}",
-                                 w(i.rs()), run_slot_guard(intact_guard(a, std::nullopt, epoch_exit("t", std::format("t <= {}", pc(a))))), indirect_jump("t", a)));
             } else {
-                line(std::format("{{ const std::uint32_t t = {}; {} {} }}", w(i.rs()), slot, indirect_jump("t", a)));
+                if (live_window()) {
+                    if (slot_epoch) slot = run_slot_guard(intact_guard(a, std::nullopt, epoch_exit("t", std::format("t <= {}", pc(a)))));
+                    slot += live_jr_check("t", a);
+                }
+                line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
+                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
             }
             break;
         case Flow::CallRegister: {

@@ -1348,13 +1348,15 @@ template <bool Xyzf>
         g_writes[Xyzf ? 0x04 : 0x05] += w_draw;
         g_writes[Xyzf ? 0x0C : 0x0D] += w_adc;
         g_primitives += prims_drawn;
+        // only the fields: the padding behind `f` is whatever was on the stack here, and a save state holds the queue byte for byte
+        const auto keep = [&s](int slot, const Vertex &from) { std::memcpy(&s.queue[slot], &from, offsetof(Vertex, f) + sizeof from.f); };
         if (n >= 2u) {
-            s.queue[0] = strip[n - 2u];
-            s.queue[1] = strip[n - 1u];
-            if (n >= 3u) s.queue[2] = strip[n - 1u];  // keep dead slot bit-identical for save-state SHA-256
+            keep(0, strip[n - 2u]);
+            keep(1, strip[n - 1u]);
+            if (n >= 3u) keep(2, strip[n - 1u]);  // keep dead slot bit-identical for save-state SHA-256
             s.count = 2;
         } else {
-            for (std::uint32_t i = 0; i < n; ++i) s.queue[i] = strip[i];
+            for (std::uint32_t i = 0; i < n; ++i) keep(static_cast<int>(i), strip[i]);
             s.count = static_cast<int>(n);
         }
         return triplets * 3u;

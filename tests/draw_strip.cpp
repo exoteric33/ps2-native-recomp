@@ -174,6 +174,9 @@ std::vector<Part> everything(bool lists) {
     auto &state = part("GS state");
     state = {s.prim, s.rgbaq, s.st, s.uv, s.fog, gp::f2u(s.q), static_cast<std::uint64_t>(s.count)};
     for (const Vertex &v : s.queue) state.insert(state.end(), {v.x, v.y, v.z, v.r, v.g, v.b, v.a, v.f, v.u, v.v, gp::f2u(v.q), gp::f2u(v.s), gp::f2u(v.t)});
+    std::uint8_t raw[sizeof s.queue];   // a save state holds the queue with its padding
+    std::memcpy(raw, &s.queue, sizeof raw);
+    part("vertex queue bytes").assign(raw, raw + sizeof raw);
     return out;
 }
 
@@ -191,7 +194,7 @@ std::vector<Part> play(const std::vector<Step> &steps, bool batched, bool lists)
     std::fill(std::begin(gp::g_rendered), std::end(gp::g_rendered), false);
     gp::g_mip_shapes = gp::g_filter_shapes = gp::g_mip_setups = gp::g_filter_setups = 0;
     gp::g_decoded_used = 0;
-    g_state = State{};
+    std::memset(static_cast<void *>(&g_state), 0, sizeof g_state);
     const std::uint64_t before = ps2::gs::primitives_drawn();
     for (const Step &s : steps) {
         if (s.run.empty()) {

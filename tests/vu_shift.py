@@ -3,11 +3,12 @@
 
 The key of a VU1 program (ps2::vu::program_key_moved) does not hold the address of its code, so one piece of code that the game lays at many
 places is one program, built once from the first copy that was recorded. The generated function finds how far the copy that runs is from
-that one (`sh`, from vu::entry()) and adds it to every address it hands on. This test builds small programs that do hand addresses on, lays
+that one (`sh`, from vu::entry().pc) and adds it to every address it hands on. This test builds small programs that do hand addresses on, lays
 each at several places (also across the end of the code memory, where the addresses wrap), and runs them twice through the real runtime
 (runtime/src/vu_micro.cpp): once in the interpreter and once with the compiled program registered, which was made from the copy at the first
 place only. Both runs must leave the same integer registers, TPC and data memory, and the compiled run must really have used the compiled
-program (it makes no more calls to the interpreter than the program's own way out needs).
+program (it makes no more calls to the interpreter than the program's own way out needs). For XGKICK, check the data sent to the GIF
+against the expected packet as well: both paths used to copy the same stale vertices.
 
 Also checked, in the generator's process: the key is the same for the same code at every place, differs when one word of it differs, and the
 old key (program_key) differs between places, which is what this replaces.
@@ -42,11 +43,18 @@ inline std::uint32_t ilw(unsigned dest, unsigned it, unsigned is, unsigned imm) 
 // a branch from pair `from` to pair `to` (their numbers in the program); op 0x21 is BAL (it = the link register), 0x28 is IBEQ
 inline std::uint32_t branch(unsigned op, unsigned is, unsigned it, int from, int to) { return (op << 25) | (is << 11) | (it << 16) | (static_cast<unsigned>(to - from - 1) & 0x7FFu); }
 inline std::uint32_t jalr(unsigned it, unsigned is) { return (0x25u << 25) | (is << 11) | (it << 16); }
+inline std::uint32_t sq(unsigned fs, unsigned offset) { return (1u << 25) | (15u << 21) | (1u << 16) | (fs << 11) | offset; }
+inline std::uint32_t add_w(unsigned fd) { return (1u << 21) | (12u << 16) | (12u << 11) | (fd << 6) | 0x28u; }  // ADD.w fd, vf12, vf12
+
+constexpr std::uint32_t kKick = 0x80000EFC, kSqi = 0x81E24B7D;  // XGKICK vi1, SQI vf9, (vi2++)
+constexpr std::uint32_t kEmpty = 0x8000, kTag = kEmpty | 9, kOne = kEmpty | 1;  // EOP and NLOOP
 
 struct Case {
     const char *name;
     std::vector<Pair> pairs;
     int jump_to = -1;  // the pair a JALR goes to: its address, divided by 8, is put at the start of the data memory
+    std::vector<std::uint32_t> packet = {};  // low word of each quadword the GIF must see
+    std::uint32_t tag = kTag;
 };
 
 inline std::vector<Case> cases() {
@@ -91,6 +99,50 @@ inline std::vector<Case> cases() {
         {iaddiu(4, 0, 5), kUnop | kEnd},                // 4
         {iaddiu(5, 0, 6), kUnop},                       // 5
     }});
+    // Both the code and the data can wrap. The fourth vertex is stored in the branch's delay slot (WRC II Extreme).
+    c.push_back({"kick across a branch", {
+        {kKick, kUnop}, {sq(3, 3), kUnop}, {sq(5, 5), kUnop}, {sq(7, 7), kUnop},
+        {branch(0x29, 1, 0, 4, 7), kUnop}, {sq(9, 9), kUnop}, {sq(0, 3), kUnop},
+        {kLnop, kUnop | kEnd}, kNop,
+    }, -1, {kTag, 0, 0, 3, 0, 5, 0, 7, 0, 9}});
+    // The GIF has read the tag and then the first register when they are reused, but the last register is still ahead of it.
+    c.push_back({"reuse the start of a packet", {
+        {kKick, kUnop}, kNop, {sq(10, 0), kUnop}, kNop, {sq(1, 1), kUnop}, {kSqi, kUnop},
+        {kKick, kUnop}, {kKick, kUnop | kEnd}, kNop,
+    }, -1, {kTag, 0, 0, 0, 0, 0, 0, 0, 0, 9, kEmpty, kEmpty}});
+    c.push_back({"kick on the E bit", {
+        {kKick, kUnop | kEnd}, {kSqi, kUnop},
+    }, -1, {kTag, 0, 0, 0, 0, 0, 0, 0, 0, 9}});
+    // The target continues in the interpreter, after the compiled part has already reused the tag.
+    c.push_back({"kick through register call", {
+        {ilw(8, 11, 0, 0), kUnop}, {sq(0, 4), kUnop}, {kKick, kUnop}, {jalr(14, 11), kUnop}, {sq(10, 0), kUnop}, kNop,
+        {kLnop, kUnop | kEnd}, {kSqi, kUnop},
+    }, 6, {kTag, 0, 0, 0, 0, 0, 0, 0, 0, 9}});
+    // SQ waits for vf1.w from the jump slot. By then the GIF has read the first register, including its x lane.
+    c.push_back({"stall across a jump", {
+        {ilw(8, 11, 0, 0), kUnop}, {sq(0, 4), kUnop}, {jalr(14, 11), kUnop}, {kKick, add_w(1)}, kNop,
+        {sq(1, 1), kUnop | kEnd}, {kSqi, kUnop},
+    }, 5, {kTag, 0, 0, 0, 0, 0, 0, 0, 0, 9}});
+    // The target can start the packet itself while the result from the jump slot is still pending.
+    c.push_back({"kick after a jump", {
+        {ilw(8, 11, 0, 0), kUnop}, {sq(0, 4), kUnop}, {jalr(14, 11), kUnop}, {kLnop, add_w(10)}, kNop,
+        {kKick, kUnop}, {sq(10, 0), kUnop | kEnd}, {kSqi, kUnop},
+    }, 5, {kTag, 0, 0, 0, 0, 0, 0, 0, 0, 9}});
+    // Waiting for vf1 before the kick gives vf10 time to finish. The next SQ can then replace the tag.
+    c.push_back({"stall before the kick", {
+        {ilw(8, 11, 0, 0), kUnop}, {sq(0, 4), kUnop}, {jalr(14, 11), kUnop}, {kLnop, add_w(1)}, kNop,
+        {kLnop, add_w(10)}, {sq(1, 1), kUnop}, {kKick, kUnop}, {sq(10, 0), kUnop | kEnd}, {kSqi, kUnop},
+    }, 5, {kEmpty}});
+    // The interpreter takes over at the first branch. The wait for vf3 makes the SQ one cycle too late.
+    c.push_back({"stall across a double branch", {
+        {kKick, kUnop}, kNop, {kLnop, add_w(3)}, {branch(0x28, 1, 0, 3, 7), kUnop}, {branch(0x28, 1, 0, 4, 7), kUnop},
+        {sq(3, 2), kUnop | kEnd}, {kSqi, kUnop}, {kLnop, kUnop | kEnd}, kNop,
+    }, -1, {kTag, 0, 0, 0, 0, 0, 0, 0, 0, 9}});
+    // Reuse the first tag before writing the second. Walking the whole packet at either store gets one of them wrong.
+    constexpr auto isw = (5u << 25) | (8u << 21) | (3u << 16) | (1u << 11);  // ISW.x vi3, 0(vi1)
+    c.push_back({"two tags", {
+        {kKick, kUnop}, kNop, {isw, kUnop}, {sq(11, 2), kUnop}, {sq(3, 3), kUnop}, {kKick, kUnop | kEnd}, kNop,
+    }, -1, {1, 0, kOne, 3, kEmpty}, 1});
     return c;
 }
 
@@ -169,6 +221,7 @@ RUN = r'''
 #include "ps2/system.hpp"
 #include "ps2/vu_ops.hpp"
 #include "vu_micro.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -176,7 +229,13 @@ namespace ps2 {
 alignas(64) std::uint8_t g_vu0_code[4096], g_vu0_mem[4096], g_vu1_code[16384], g_vu1_mem[16384];
 Cpu g_cpu;
 Options g_options;
-namespace gif { void transfer(int, const std::uint8_t *, std::uint32_t) {} void end_runaway_kick(std::uint32_t) {} }
+namespace gif {
+std::vector<std::uint32_t> packet;
+void transfer(int, const std::uint8_t *data, std::uint32_t count) {
+    for (std::uint32_t i = 0; i < count; ++i) std::memcpy(&packet.emplace_back(), data + 16 * i, 4);
+}
+void end_runaway_kick(std::uint32_t) {}
+}
 namespace gs::queue {
 Ring &vu() { static Ring ring; return ring; }
 Role &role() { static Role r = Role::Emulation; return r; }
@@ -208,12 +267,31 @@ int main(int argc, char **argv) {
                 std::memcpy(g_vu1_mem, &target, 4);
             }
             vu::code_changed(1);
-            vu::regs(1) = Vu0Regs{};
+            Vu0Regs &r = vu::regs(1);
+            r = Vu0Regs{};
+            gif::packet.clear();
+            if (!c.packet.empty()) {
+                constexpr unsigned qwords = sizeof g_vu1_mem / 16;
+                r.vi[1] = qwords - 4;
+                r.vi[2] = (r.vi[1] + 9) % qwords;
+                r.vi[3] = sc::kEmpty;
+                const std::uint32_t tag[] = {c.tag, 1u << 28};  // NREG = 1
+                std::memcpy(g_vu1_mem + 16 * r.vi[1], tag, sizeof tag);
+                for (unsigned i = 1; i <= 9; i += 2) r.vf[i].w[0] = i;
+                r.vf[10].w[0] = sc::kEmpty;
+                r.vf[11].w[0] = sc::kOne;
+                r.vf[11].w[1] = tag[1];
+            }
             gen::g_compiled_calls = 0;
             vu::run(1, place);
-            const Vu0Regs &r = vu::regs(1);
             std::printf("%s @%04X: tpc %04X vi", c.name, place, r.tpc);
             for (int i = 0; i < 16; ++i) std::printf(" %04X", r.vi[i]);
+            if (gif::packet != c.packet) {
+                const auto [got, want] = std::mismatch(gif::packet.begin(), gif::packet.end(), c.packet.begin(), c.packet.end());
+                std::printf(" FAIL packet at quadword %zu", static_cast<std::size_t>(got - gif::packet.begin()));
+                if (got != gif::packet.end()) std::printf(" got %X", *got);
+                if (want != c.packet.end()) std::printf(" expected %X", *want);
+            }
             std::printf(" compiled calls %llu\n", gen::g_compiled_calls);
         }
     return 0;
@@ -264,9 +342,10 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
     for r, c in zip(reference, compiled):
         state_r, calls_r = r.rsplit(' compiled calls ', 1)
         state_c, calls_c = c.rsplit(' compiled calls ', 1)
-        if state_r != state_c:
+        wrong_packet = 'FAIL packet' in state_r or 'FAIL packet' in state_c
+        if wrong_packet or state_r != state_c:
             bad += 1
-            print('FAIL the compiled program leaves another state')
+            print('FAIL the GIF read the wrong data' if wrong_packet else 'FAIL the compiled program leaves another state')
             print('  interpreter: ' + state_r)
             print('  compiled:    ' + state_c)
         elif calls_r != '0' or calls_c != '1':
@@ -276,4 +355,4 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
         sys.exit(f'{bad} of {len(reference)} runs differ or did not use the compiled program')
     for line in compiled[:4]:
         print('  e.g. ' + line)
-    print(f'{len(reference)} runs (4 programs at 4 places each, one of them across the end of the code memory): the same registers and TPC in the interpreter and in the program made from the first place, which was called in every one of them')
+    print(f'{len(reference)} runs including code and data wrap: matching registers, TPC and GIF packets in the interpreter and the compiled programs')

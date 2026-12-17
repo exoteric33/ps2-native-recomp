@@ -68,9 +68,9 @@ int main(int, char **argv) {
            "namespace ps2::vu { unsigned g_hops = 0, g_hop_pc = 0, g_entry = 0, g_kicks = 0; "
            "std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; "
            "void interpret(int, std::uint32_t pc) { ++g_hops; g_hop_pc = pc; } "
-           "void kick(int, std::uint32_t) { ++g_kicks; } "
+           "void kick(Kick &, std::uint32_t) { ++g_kicks; } "
            "bool stopped() { return g_stop_flag.load(std::memory_order_relaxed); } "
-           "std::uint32_t entry() { return g_entry; } }\n"
+           "Entry &entry() { static Entry e; e = {}; e.pc = g_entry; return e; } }\n"
            "using namespace ps2; using namespace ps2::vuops;\n";
     std::string table = "static void (*const kFns[])(Vu0Regs &, std::uint8_t *) = {\n";
     const auto check_jit = [](const Program &p, bool want_ok, const char *what) -> bool {

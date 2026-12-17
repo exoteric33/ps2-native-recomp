@@ -45,7 +45,7 @@ constexpr unsigned kEsqrt = 0x78, kEsin = 0x7C;
 int main(int, char **argv) {
     std::ofstream out(argv[1]);
     out << "#include \"ps2/vu_ops.hpp\"\n#include <cstdio>\n"
-           "namespace ps2::vu { unsigned g_hops = 0; void interpret(int, std::uint32_t) { ++g_hops; } std::uint32_t entry() { return 0; } }\n"
+           "namespace ps2::vu { unsigned g_hops = 0; void interpret(int, std::uint32_t) { ++g_hops; } void kick(Kick &, std::uint32_t) { std::abort(); } Entry &entry() { static Entry e; return e; } }\n"
            "using namespace ps2; using namespace ps2::vuops;\n";
     std::string table = "static void (*const kFns[])(Vu0Regs &, std::uint8_t *) = {\n";
     for (int test = 0; test < 4; ++test) {

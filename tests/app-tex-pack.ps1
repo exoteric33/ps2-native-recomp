@@ -230,6 +230,12 @@ try {
         # a save that cannot reach switches.txt keeps the old pack and reports the failure
         $saveOk = Set-GameTexturePack $gName $targetPack
         Check 'a save with a locked switches.txt fails and keeps the previous pack' (-not $saveOk -and (Read-Game $gName).tex_pack -ne '')
+        # a game without a saved pack runs as it is: no question, no noise
+        $noPackGame = Read-Game $gName
+        $noPackGame.tex_pack = ''
+        Write-Game $noPackGame
+        $noPackLaunch = Resolve-LaunchTexturePack $gName
+        Check 'a game without a saved pack runs without the HD texture question when switches.txt is locked' ($noPackLaunch.Status -eq 'none' -and -not $noPackLaunch.Error)
     } finally {
         $lockFs.Dispose()
     }

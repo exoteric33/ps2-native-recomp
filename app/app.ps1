@@ -596,12 +596,13 @@ function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$
     if ($swState.State -eq 'error') {
         $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
         $savedPack = ''
-        try { $g = Read-Game $name; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } } catch { }
+        try { $g = Read-Game $name; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } }
+        catch { if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" } }
         if (-not $savedPack) {
             # no pack was ever saved: there is none to lose, the game runs as it is
             return @{ Status = 'none'; Path = ''; Error = ''; NeedSync = $false }
         }
-        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why"; NeedSync = $false }
+        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why`n`nThe saved HD texture pack ($savedPack) cannot be used for this launch."; NeedSync = $false }
     }
     $game = Read-Game $name
     $packDir = Get-GameTexturePack $name
@@ -2276,7 +2277,7 @@ function Update-TexPackScreen {
         $st = Read-TexturePackSwitchState $State.TexPackGame
         if ($st.State -eq 'error') {
             $why = if ($st.Error) { $st.Error } else { Get-TexturePackErrorText }
-            $U.texNote.Text = $U.texNote.Text + "`r`n" + "switches.txt cannot be read now ($why): the saved pack is shown, but the next launch runs without HD textures until the file can be read."
+            $U.texNote.Text = $U.texNote.Text + "`r`n" + "switches.txt cannot be read now ($why): the saved pack is shown, but the launch asks whether to run the game without HD textures until the file can be read."
         }
     }
 }
@@ -2305,6 +2306,7 @@ $U.texChoose.Add_Click({
             catch { $saved = $false; $script:LastTexturePackError = $_.Exception.Message }
             if (-not $saved) {
                 $State.TexPack = $prevPack   # the saved pack stays on screen; the new one is not
+                $State.TexPackTouched = $false
                 [void][Windows.Forms.MessageBox]::Show("The texture pack could not be saved: switches.txt could not be read or written.`n$(Get-TexturePackErrorText)`n`nThe previous pack is kept.", $AppTitle, 'OK', 'Error')
             }
         }

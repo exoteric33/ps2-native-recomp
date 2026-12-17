@@ -5560,6 +5560,30 @@ static bool compile_pipelines() {
     return true;
 }
 
+// What the shapes of a setup can do to the pixels they cover: write depth, and write colour where they leave the depth alone (draw, draw_strip).
+struct SetupWrites {
+    bool depth, colour_without_depth;
+};
+[[gnu::always_inline]] inline SetupWrites setup_writes(const std::uint32_t *setup, std::uint32_t flags) {
+    const bool zte = flags & 512u;
+    const std::uint32_t atst = setup[7] & 7u, afail = (setup[7] >> 4) & 3u, ztst = (setup[7] >> 8) & 3u;
+    const bool ate = flags & 64u;
+    const bool z_possible = !(zte && ztst == 0u);
+    const bool base_z = zte && !(flags & 32u);
+    const bool can_pass = !ate || atst != 0u;
+    const bool can_fail = ate && atst != 1u;
+    const auto fb_writes = [&](std::uint32_t mask) {
+        return setup[3] == PSMCT24 ? (mask & 0x00FFFFFFu) != 0x00FFFFFFu
+             : (setup[3] == PSMCT16 || setup[3] == PSMCT16S) ? (mask & 0x80F8F8F8u) != 0x80F8F8F8u
+             : mask != 0xFFFFFFFFu;
+    };
+    const bool may_write_z = z_possible && base_z && (can_pass || (can_fail && afail == 2u));
+    const bool pass_fb_no_z = can_pass && !base_z && fb_writes(setup[4]);
+    const bool fail_fb_no_z = can_fail && (afail == 1u || afail == 3u) &&
+                              fb_writes(setup[4] | (afail == 3u ? 0xFF000000u : 0u));
+    return {may_write_z, z_possible && (pass_fb_no_z || fail_fb_no_z)};
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
@@ -5693,22 +5717,7 @@ void draw(const State &st, const Vertex *v, int count) {
         if (g_batch_log) note_cut(why, setup, prim, minx, miny, maxx, maxy, b.prims.size() / kPrimWords, b.fbp, b.fpsm, b.zbp, b.zpsm, b.zwrite, b.minx, b.miny, b.maxx, b.maxy);
     };
     const bool zte = flags & 512u;
-    const std::uint32_t atst = setup[7] & 7u, afail = (setup[7] >> 4) & 3u, ztst = (setup[7] >> 8) & 3u;
-    const bool ate = flags & 64u;
-    const bool z_possible = !(zte && ztst == 0u);
-    const bool base_z = zte && !(flags & 32u);
-    const bool can_pass = !ate || atst != 0u;
-    const bool can_fail = ate && atst != 1u;
-    const auto fb_writes = [&](std::uint32_t mask) {
-        return setup[3] == PSMCT24 ? (mask & 0x00FFFFFFu) != 0x00FFFFFFu
-             : (setup[3] == PSMCT16 || setup[3] == PSMCT16S) ? (mask & 0x80F8F8F8u) != 0x80F8F8F8u
-             : mask != 0xFFFFFFFFu;
-    };
-    const bool may_write_z = z_possible && base_z && (can_pass || (can_fail && afail == 2u));
-    const bool pass_fb_no_z = can_pass && !base_z && fb_writes(setup[4]);
-    const bool fail_fb_no_z = can_fail && (afail == 1u || afail == 3u) &&
-                              fb_writes(setup[4] | (afail == 3u ? 0xFF000000u : 0u));
-    const bool may_write_colour_without_z = z_possible && (pass_fb_no_z || fail_fb_no_z);
+    const auto [may_write_z, may_write_colour_without_z] = setup_writes(setup, flags);
     const std::uint64_t key = cache.key;
     if (b.key != ~0ull && b.key != key) {
         g_why = kWhyKey;
@@ -5941,8 +5950,8 @@ void draw(const State &st, const Vertex *v, int count) {
 
 // Batched triangle-strip submission: hoists strip-invariant state, setup-cache, hazard, and capacity checks
 // out of the per-triangle loop and writes triangle records directly into g_batch.prims. Falls back to
-// per-triangle draw() whenever mipmaps, upscaled bilinear source checks, fb/z texture overlap, or live/trace
-// modes are active so output is bit-for-bit identical.
+// per-triangle draw() whenever mipmaps, upscaled texture checks (kUpscaledSource, the centred 1:1 copies), fb/z texture
+// overlap, a shared fb/z page, or live/trace modes are active so output is bit-for-bit identical (tests/draw_strip.cpp).
 void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_mask) {
     if (verts < 3 || !draw_mask) return;
     const auto fallback = [&](int start) {
@@ -5975,12 +5984,25 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
     if (i > verts - 3) return;
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
-    if (cache.mip_top || (g_scale > 1 && (flags & 2u) && (flags & 16384u))) {
+    if (cache.mip_top || (g_scale > 1 && (flags & 2u) && ((flags & 16384u) || !cache.mip[0]))) {
         fallback(i);
         return;
     }
     const int scax0 = static_cast<int>(setup[10] & 0xFFFFu), scax1 = static_cast<int>(setup[10] >> 16);
     const int scay0 = static_cast<int>(setup[11] & 0xFFFFu), scay1 = static_cast<int>(setup[11] >> 16);
+    const int sx0 = std::max(scax0, 0), sy0 = std::max(scay0, 0);
+    const int sx1 = std::min(scax1, 2047), sy1 = std::min(scay1, 2047);
+    const SetupWrites writes = setup_writes(setup, flags);
+    if (b.zwrite && writes.colour_without_depth) {
+        // draw() cuts the batch before a shape whose colour lands on pages that still wait for depth writes (zpages); no such page anywhere in
+        // the scissor box: no triangle of the strip needs the question.
+        PageMask depth = b.zpages;
+        if (writes.depth) add_pages(depth, b.zbp, b.fbw, b.zpsm, sx0, sy0, sx1, sy1);
+        if (overlaps_pages(page_mask(b.fbp, b.fbw, b.fpsm, sx0, sy0, sx1, sy1), depth)) {
+            fallback(i);
+            return;
+        }
+    }
     if (flags & 2u) {
         // Verify once that cache.tex cannot overlap either the batch's existing fb/z ranges or any
         // pixel within the strip's scissor box; otherwise fall back to per-triangle hazard checks.
@@ -5990,8 +6012,6 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
         const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
         const bool fb_untouched = upper_byte && !b.fb_writes_upper;
         const Range &tex = cache.tex;
-        const int sx0 = std::max(scax0, 0), sy0 = std::max(scay0, 0);
-        const int sx1 = std::min(scax1, 2047), sy1 = std::min(scay1, 2047);
         if (sx0 <= sx1 && sy0 <= sy1) {
             if (!fb_untouched) {
                 const Range fb_max = region(b.fbp, b.fbw, b.fpsm, sx0, sy0, sx1, sy1);
@@ -6037,6 +6057,7 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
         dst[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
         dst += kPrimWords;
         ++shapes;
+        if (writes.depth) add_pages(b.zpages, b.zbp, b.fbw, b.zpsm, minx, miny, maxx, maxy);
         if (minx < minx_b) minx_b = minx;
         if (miny < miny_b) miny_b = miny;
         if (maxx > maxx_b) maxx_b = maxx;

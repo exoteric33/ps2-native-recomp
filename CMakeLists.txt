@@ -478,6 +478,13 @@ if(NOT EMSCRIPTEN)
     # no game needed: ninja ps2drawsetuptest
     add_executable(ps2drawsetuptest EXCLUDE_FROM_ALL tests/draw_setup.cpp)
     target_include_directories(ps2drawsetuptest PRIVATE runtime/include runtime/src)
+    # triangle strips set up in one go (gpu::draw_strip) against one gpu::draw per triangle: records, batches, lists and GS state bit for
+    # bit; gpu.cpp is compiled into the test, so no graphics chip and no game needed: ninja ps2drawstriptest
+    if(EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+        add_executable(ps2drawstriptest EXCLUDE_FROM_ALL tests/draw_strip.cpp)
+        target_include_directories(ps2drawstriptest PRIVATE runtime/include runtime/src "${PS2_WGPU_DIR}/include")
+        target_link_libraries(ps2drawstriptest PRIVATE ps2runtime)
+    endif()
     # the tile lists of a drawing batch (runtime/src/gs/gpu/tiles.cpp) against the way they were built before, word for word; also times
     # batches recorded from a game. No game needed: ninja ps2tilelisttest
     add_executable(ps2tilelisttest EXCLUDE_FROM_ALL tests/tile_lists.cpp)

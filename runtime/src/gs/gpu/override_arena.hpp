@@ -66,12 +66,15 @@ public:
     void release(OverrideBlock *block) {
         if (!block) return;
         const std::uint32_t rel = block->rel, words = block->words;
+        bool found = false;
         for (std::size_t i = 0; i < blocks_.size(); ++i) {
             if (blocks_[i].get() == block) {
                 blocks_.erase(blocks_.begin() + static_cast<std::ptrdiff_t>(i));
+                found = true;
                 break;
             }
         }
+        if (!found) return;  // the block is not in the arena: its range must not go to the free list a second time
         std::size_t at = 0;
         while (at < free_.size() && free_[at].rel < rel) ++at;
         free_.insert(free_.begin() + static_cast<std::ptrdiff_t>(at), {rel, words, true});

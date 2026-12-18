@@ -5,7 +5,7 @@ Commands:
   inspect <image>
   extract <image> <out_dir>
   verify  <image> <out_dir>
-  bundle  --game <name> --os linux|windows|all --out <file>   (one file per game)
+  bundle  --game <name> --os linux|windows|all --out <file>   (portable game bundle)
 """
 
 import argparse
@@ -358,6 +358,7 @@ def main(argv=None):
     p_bnd.add_argument('--translations', default=None, help='Optional translations folder containing *.json dictionaries')
     p_bnd.add_argument('--ee-live', default=None, help='Optional ee-live folder containing pre-compiled overlay libraries')
     p_bnd.add_argument('--vu1-live', default=None, help='Optional vu1-live folder containing pre-compiled VU1 libraries')
+    p_bnd.add_argument('--tex-pack', default=None, help='Optional PCSX2 texture replacement pack folder to bundle')
     p_bnd.add_argument('--game-id', default=None, help='Optional short game identifier (default: --game or disc_id from disc_info.json)')
     p_bnd.add_argument('--store', action='store_true', help='Keep the disc data uncompressed (the PS2PACK1 format of before; bigger, for comparisons)')
 
@@ -387,6 +388,7 @@ def main(argv=None):
             translations_dir=args.translations,
             ee_live_dir=args.ee_live,
             vu1_live_dir=args.vu1_live,
+            tex_pack_dir=args.tex_pack,
             game_id=args.game_id,
             store=args.store,
         )

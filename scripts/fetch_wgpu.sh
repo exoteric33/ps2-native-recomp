@@ -7,7 +7,7 @@ version=${1:-$pinned}
 sha256=${2:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 target="$here/third_party/wgpu-native"
-os=$(uname -s | sed "s/Darwin/macos/;s/Linux/linux/;s/MINGW.*/windows/;s/MSYS.*/windows/")
+os=$(uname -s | sed "s/Darwin/macos/;s/Linux/linux/;s/MINGW.*/windows/;s/MSYS.*/windows/;s/CYGWIN.*/windows/")
 arch=$(uname -m | sed "s/arm64/aarch64/")
 [ "$os" = windows ] && arch=$arch-gnu
 if [ -z "$sha256" ] && [ "$version" = "$pinned" ]; then
@@ -31,6 +31,27 @@ url="https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-$os-$
 fetch_download wgpu-native "$target" wgpu.zip "$url" "$sha256" || exit 1
 got=$(fetch_sha256 "$target/wgpu.zip")
 if [ "$got" != "$sha256" ]; then rm -f "$target/wgpu.zip"; echo "wgpu-native: wrong SHA-256 $got (expected $sha256)" >&2; exit 1; fi
-if command -v unzip > /dev/null; then unzip -o -q "$target/wgpu.zip" -d "$target"; else (cd "$target" && tar -xf wgpu.zip); fi
-rm "$target/wgpu.zip"
+stage="$target/.unpack.$$"
+rm -rf "$stage"
+mkdir -p "$stage"
+if command -v unzip > /dev/null; then
+  unzip -o -q "$target/wgpu.zip" -d "$stage" || { rm -rf "$stage" "$target/wgpu.zip"; exit 1; }
+else
+  (cd "$stage" && tar -xf ../wgpu.zip) || { rm -rf "$stage" "$target/wgpu.zip"; exit 1; }
+fi
+if [ ! -f "$stage/lib/libwgpu_native.a" ]; then
+  echo "wgpu-native: archive is missing lib/libwgpu_native.a" >&2
+  rm -rf "$stage" "$target/wgpu.zip"
+  exit 1
+fi
+rm -rf "$target/lib" "$target/include" "$target/wgpu-native-meta" "$target/.platform"
+for entry in lib include wgpu-native-meta; do
+  [ ! -e "$stage/$entry" ] || mv "$stage/$entry" "$target/$entry"
+done
+rm -rf "$stage" "$target/wgpu.zip"
+if [ "$version" = "$pinned" ]; then
+  printf '%s %s\n' "$os-$arch" "$version" > "$target/.platform"
+else
+  printf '%s %s custom\n' "$os-$arch" "$version" > "$target/.platform"
+fi
 echo "wgpu-native $version in $target"

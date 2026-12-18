@@ -20,8 +20,8 @@ namespace ps2::gs::gpu {
 //   2 texels on each side — 1 texel for the bilinear filter's spare tap (floor(u - 0.5) .. +1) plus 1 texel for
 //   floating-point rounding between barycentric interpolation (with or without FMA) and corner evaluation.
 inline bool triangle_read_rect(const std::uint32_t *rec, const std::uint32_t *setup, int &u0, int &v0, int &u1, int &v1) {
-    const int tw = 1 << (setup[15] & 0xFFu);
-    const int th = 1 << (setup[15] >> 8);
+    const int tw = 1 << std::min<std::uint32_t>(setup[15] & 0xFFu, 10u);
+    const int th = 1 << std::min<std::uint32_t>((setup[15] >> 8) & 0xFFu, 10u);
     const int full_w = std::max(tw, static_cast<int>(setup[18] >> 16) + 1);
     const int full_h = std::max(th, static_cast<int>(setup[19] >> 16) + 1);
     u0 = 0;

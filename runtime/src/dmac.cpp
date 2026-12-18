@@ -93,13 +93,13 @@ std::uint8_t *vu_window(std::uint32_t address, bool write) {
 }
 
 const std::uint8_t *source(std::uint32_t address) {
-    if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 1));
+    if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 16));
     if (const std::uint8_t *vu = vu_window(address, false)) [[unlikely]] return vu;
     return g_ram + (address & (kRamSize - 16));
 }
 
 std::uint8_t *target(std::uint32_t address) {
-    if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 1));
+    if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 16));
     if (std::uint8_t *vu = vu_window(address, true)) [[unlikely]] return vu;
     return g_ram + (address & (kRamSize - 16));
 }
@@ -108,7 +108,7 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
     if (!qwc) return;
     static std::vector<std::uint8_t> buffer;
     const std::size_t bytes = static_cast<std::size_t>(qwc) * 16;
-    const std::size_t room = (address & 0x80000000u) ? kScratchpadSize - (address & (kScratchpadSize - 1)) : kRamSize - (address & (kRamSize - 16));
+    const std::size_t room = (address & 0x80000000u) ? kScratchpadSize - (address & (kScratchpadSize - 16)) : kRamSize - (address & (kRamSize - 16));
     const std::uint8_t *data = source(address);
     if (bytes > room || ch == 9 || ((address & 0x80000000u) == 0 && (address & 0x7FFF0000u) == 0x11000000u)) {  // a VU memory is small: copy by quadword
         buffer.resize(bytes);
@@ -121,7 +121,7 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
     case 2: gif::transfer(3, data, qwc); break;
     case 9:
         for (std::uint32_t i = 0; i < qwc; ++i)
-            std::memcpy(g_spr + ((g_ch[9].sadr + i * 16) & (kScratchpadSize - 1)), data + i * 16, 16);
+            std::memcpy(g_spr + ((g_ch[9].sadr + i * 16) & (kScratchpadSize - 16)), data + i * 16, 16);
         g_ch[9].sadr = (g_ch[9].sadr + qwc * 16) & (kScratchpadSize - 1);
         break;
     default:
@@ -292,10 +292,10 @@ void spr_to_ram(Channel &c, std::uint32_t qwc) {
     const bool wrap = mfifo_channel() >= 0;
     for (std::uint32_t i = 0; i < qwc; ++i) {
         const std::uint32_t at = wrap ? ring(c.madr + i * 16) : c.madr + i * 16;
-        std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 1)), 16);
+        std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 16)), 16);
         if (g_watch_on) [[unlikely]] {
             char via[48];
-            std::snprintf(via, sizeof via, "dma:spr_to_ram from 0x%08X", kScratchpadBase + ((c.sadr + i * 16) & (kScratchpadSize - 1)));
+            std::snprintf(via, sizeof via, "dma:spr_to_ram from 0x%08X", kScratchpadBase + ((c.sadr + i * 16) & (kScratchpadSize - 16)));
             watch_span(at, 16, via);
         }
     }
@@ -323,7 +323,7 @@ void run_from_spr_chain() {
     }
     for (int guard = 0; !end && guard < 1'000'000; ++guard) {
         std::uint64_t tag;
-        std::memcpy(&tag, g_spr + (c.sadr & (kScratchpadSize - 1)), 8);
+        std::memcpy(&tag, g_spr + (c.sadr & (kScratchpadSize - 16)), 8);
         c.sadr = (c.sadr + 16) & (kScratchpadSize - 1);
         c.chcr = (c.chcr & 0xFFFFu) | (static_cast<std::uint32_t>(tag >> 16) << 16);
         const std::uint32_t qwc = static_cast<std::uint32_t>(tag) & 0xFFFFu;
@@ -478,7 +478,7 @@ void run_chain(int ch) {
         } else if (tte && ch == 9) {
             // toSPR with the tag transfer enabled copies the whole 16-byte tag into the scratchpad ahead of its data (the game
             // reads its list at SADR+16). The tag goes to the SPR address the transfer is at, which then moves on by one quadword.
-            std::memcpy(g_spr + (c.sadr & (kScratchpadSize - 1)), tagp, 16);
+            std::memcpy(g_spr + (c.sadr & (kScratchpadSize - 16)), tagp, 16);
             c.sadr = (c.sadr + 16) & (kScratchpadSize - 1);
         }
         bool end = false;
@@ -561,10 +561,12 @@ void run_chain(int ch) {
     finish(ch);
 }
 
-bool words_mask_path3(const std::uint8_t *p, std::uint32_t words) {
+// Scans up to `words` (<=16) starting at `addr`; source(a)+(a&12u) intentionally wraps modulo RAM/SPR/VU windows so reads never go out of bounds.
+bool words_mask_path3(std::uint32_t addr, std::uint32_t words) {
     for (std::uint32_t i = 0; i < words; ++i) {
+        const std::uint32_t a = addr + i * 4u;
         std::uint32_t w;
-        std::memcpy(&w, p + i * 4, 4);
+        std::memcpy(&w, source(a) + (a & 12u), 4);
         if (((w >> 24) & 0x7Fu) == 0x06u && (w & 0x8000u)) return true;
     }
     return false;
@@ -575,26 +577,27 @@ bool words_mask_path3(const std::uint8_t *p, std::uint32_t words) {
 bool vif1_starts_with_mskpath3(const Channel &c) {
     if (chain_mode(c)) {
         if (c.qwc) {
-            const std::uint32_t n = std::min<std::uint32_t>(c.qwc * 4, 16u);
-            return words_mask_path3(source(c.madr), n);
+            const std::uint32_t n = std::min<std::uint32_t>(c.qwc, 4u) * 4u;
+            return words_mask_path3(c.madr & ~15u, n);
         }
-        const std::uint8_t *tagp = source(c.tadr);
-        if ((c.chcr & 0x40u) && words_mask_path3(tagp + 8, 2)) return true;
+        const std::uint32_t tadr = c.tadr & ~15u;
+        const std::uint8_t *tagp = source(tadr);
+        if ((c.chcr & 0x40u) && words_mask_path3(tadr + 8u, 2u)) return true;
         std::uint64_t tag;
         std::memcpy(&tag, tagp, 8);
         const std::uint32_t qwc = static_cast<std::uint32_t>(tag) & 0xFFFFu;
         const std::uint32_t id = static_cast<std::uint32_t>(tag >> 28) & 7u;
-        std::uint32_t data = c.tadr + 16;
+        std::uint32_t data = tadr + 16u;
         if (id == 0 || id == 3 || id == 4) data = (static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u) | (static_cast<std::uint32_t>(tag >> 63) << 31);
         if (qwc) {
-            const std::uint32_t n = std::min<std::uint32_t>(qwc * 4, 16u);
-            return words_mask_path3(source(data), n);
+            const std::uint32_t n = std::min<std::uint32_t>(qwc, 4u) * 4u;
+            return words_mask_path3(data & ~15u, n);
         }
         return false;
     }
     if (!c.qwc) return false;
-    const std::uint32_t n = std::min<std::uint32_t>(c.qwc * 4, 16u);
-    return words_mask_path3(source(c.madr), n);
+    const std::uint32_t n = std::min<std::uint32_t>(c.qwc, 4u) * 4u;
+    return words_mask_path3(c.madr & ~15u, n);
 }
 
 void start(int ch) {

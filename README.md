@@ -43,7 +43,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 - **Widescreen and other patches** from PCSX2's community, picked in the app.
 - **Smooth sound** when a game runs below full speed: it is stretched instead of chopped.
 - **Nothing left out:** game code the first build did not see is translated while you play and kept for the next start.
-- **One file to take along:** *Make one file* packs your built game and its disc into one file for another PC.
+- **Portable copy to take along:** *Make portable* packs your built game, its disc, and any selected HD texture pack into a portable copy (`.exe`, plus `.ps2pack` for games over 4 GB) for another PC.
 
 ## How far it is
 
@@ -82,7 +82,6 @@ in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [Ho
 
 Not promises, just where this can go:
 
-- **More in the quick menu (F1):** resolution, picture look and 16:9.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
 - **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
@@ -244,7 +243,9 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 ## Playing
 
 - **F1** opens the quick menu (or hold Select, then Start on a controller): keys, quick save and load, full screen. Keys can be
-  changed there or in `keys.ini`.
+  changed there or in `keys.ini`. Its **Texture pack** row (under Resolution) switches a loaded PCSX2 pack, and live
+  `PS2_TEX_OVERRIDES` PNGs with it, on and off for the current run only; the next start follows `--tex-pack` / `PS2_TEX_PACK`.
+  The row reads "none in use" when no pack loaded or `PS2_GPU_HW=1` is set.
 - Keyboard and mouse: **W A S D** is the left stick, the mouse buttons, **Space**, **E**, **Q**, **F** and **Shift** are the
   game's buttons (the F1 card shows which is which), **Esc** is Start.
 - A game controller works too (any controller SDL knows).
@@ -519,3 +520,35 @@ PS2_TEX_OVERRIDES=tex_dump ./ps2run game.elf --window
 
 Set `PS2_TEX_OVERRIDES=<folder>` (or `PS2_TEX_OVERRIDE_DIR=<folder>`) to load modified `.png` files from that folder at 1x, 2x, 4x, or 8x resolution. Only files whose size or modification time differs from the `textures_index.tsv` baseline are loaded; set `PS2_TEX_HOT_RELOAD=1` to poll tracked files every 120 frames while the game runs. Screen copies and dynamic text pages are runtime snapshots that should not be edited.
 
+#### PCSX2 HD texture packs
+
+1. Extract your pack archive so the folder (or its `replacements` subfolder) contains `<hash>-<bits>.dds` or `.png` files, such as `SCUS-97142/replacements/`.
+2. Enable it without rebuilding:
+   - **Windows app (`Start.cmd` / `app/app.ps1`):** choose the folder from **Add a game**, **Textures...**, or **Texture pack...** (`switches.txt` stores `PS2_TEX_PACK`; use `PS2_TEX_PACK=0` to disable an existing override cleanly). The Windows app always passes the selected pack explicitly (or `--tex-pack 0` when none is selected), overriding any inherited `PS2_TEX_PACK` environment variable.
+   - **CLI / environment:** pass `--tex-pack <folder>` to `ps2run` (overrides `switches.txt`) or set `PS2_TEX_PACK=<folder>` in `games\<name>\switches.txt` (read by window/SDL2 builds; headless no-SDL2 builds ignore `switches.txt`) or the environment:
+
+```sh
+./ps2run game.elf --tex-pack SCUS-97142/replacements --window
+```
+
+3. Run the game; matched textures load on first use at `1x`, `2x`, `4x`, or `8x` resolution.
+
+- **Resolution:** most packs are `4x` the game's own textures. A replacement covers the same picture area as the texture it replaces, so at the default `1x` internal resolution that picture is minified and reads softer than the plain texture; match the internal resolution to the pack (`PS2_SCALE=4`, or the quick menu's *Resolution*) and the detail shows — as long as the window is big enough to hold the scaled picture (2560x1792 for 448-line NTSC or 2560x1920 for 480-line at 4x; use `F11` or `--fullscreen` on a high-DPI display): once the picture is more than 1/16 larger than the window, the present blit box-averages it down to fit and the extra detail goes with it.
+
+- **Pack alpha scale:**
+  - Pack alpha uses the standard `0..255` range (`0xFF` = opaque, matching upstream PCSX2 `GSTextureReplacementLoaders.cpp` `PNGLoader` and `GSState.cpp` `alpha_minmax`) across `.png`, uncompressed 32-bit DDS, BC2, BC3, and BC7, and is folded into the GS `0..128` scale (`(a * 128 + 127) / 255`, `0x80` = opaque) — the same rule as `PS2_TEX_OVERRIDES`.
+  - Alpha defaults to `0x80` for alpha-less formats (24-bit RGB DDS, `BGRX8`, BC1 opaque pixels, BC7 modes without alpha, and RGB PNGs).
+- **Naming and lookup:**
+  - **Filenames:** `<texture hash>[-<palette hash>][-r<W>x<H>]-<bits>` with a trailing 8-digit lowercase hex `<bits>` token (`%08x`); hashes emit unpadded (`PRIx64`) and accept 1–16 hex digits, with legacy bit-14 (`TCC`) clearing, legacy `-r<hex64>` region tags, and unpaletted fallbacks for indexed textures.
+  - **Mipmap gating:** active for `MMIN 2..5` only; reserved `MMIN 6/7` stay linearly on level 0 per `IsMinLinear()`, and `PS2_MIPMAP=0` disables mipmapping ([docs/mipmap.md](docs/mipmap.md)).
+  - **Fixed LOD (`LCM=1`/`FST=1`):** uses rounded `b = clamp((K + 8) >> 4, 0, min(MXL, 6))` for `K > 0`, or prefers base `0` first with a Full `0..min(MXL, 6)` fallback for `K <= 0`.
+  - **Variable LOD (`LCM=0`, `FST=0`):** intentionally scans base levels from highest resolution (`b = 0`) down to `min(MXL, 6)`, trying Full `b..min(MXL, 6)` before Basic single-level `b` at each `b` as a superset of PCSX2's single `m_lod.x`.
+  - **Region clamping:** shifts `CLAMP` bounds per selected mip base and shrinks child levels relative to that base ([docs/mipmap.md](docs/mipmap.md)).
+- **Formats:** Both `.dds` and `.png` pack files are indexed (`.dds` wins when both exist for the same name; duplicate same-extension names pick the lexicographically first path deterministically). DDS supports uncompressed 24/32-bit RGB(A), BC1 (`DXT1`), BC2 (`DXT3`; `DXT2` decodes identically without un-premultiplying RGB), BC3 (`DXT4`/`DXT5`), and DX10 (`RGBA8`, `BGRA8`, `BGRX8`, `BC1`, `BC2`, `BC3`, `BC7`). Unsupported or oversized files are skipped with a message on `stderr`.
+- **Loading, bounds, and failures:** Packs scan at start-up only and decode files on first use (no hot reload; modifying files later does not invalidate cached decodes). Symlinks (files and directories), non-regular entries, unrecognized `.dds`/`.png` filenames, shadowed `.png` or duplicate files, and paths outside the pack root are skipped and reported on `stderr` (with up to 16 per-file lines when `PS2_PACK_DEBUG=1`), within caps of `65536` replacements, `262144` scanned entries, and `16 MiB` of stored paths. If `<folder>` is unreadable or a cap is exceeded, the pack clears, a `[gpu]` message prints to `stderr`, and the game runs without replacements. A pack that keeps producing files that cannot be decoded is stopped as a whole: after `16384` bad files (or `16384` bad placements) no further pack file is decoded, so a broken pack cannot spend the frame on it.
+- **Runtime behavior and budget:** Matching replacements apply as a single-level texture (`mip[0]` cleared to `0`, embedded DDS mipmaps ignored, and `b > 0` matches resampled to base size when needed) and take precedence over `PS2_TEX_OVERRIDES`. Replacements are skipped on GPU-rendered pages and Z pixel formats, and are inactive under `PS2_GPU_HW=1` (a startup notice prints on `stderr` when loaded with `PS2_GPU_HW=1`). Decoded textures share the override arena (`8192` px max per image side; `1024 x 1024` max base PS2 texture; a replacement bigger than the arena is skipped). The arena takes the room the device's storage buffer limit leaves over the kept textures, up to `512 MiB` (`19 Mi` words before the device is known). A replacement that does not fit evicts the ones drawn least recently (never one the frame in the making draws) until its room is there, and their ranges go to the next one; a replacement that can never fit leaves the replacements that are there alone. The evicted replacement is decoded again when it is drawn next, the pack evictions are counted in the shutdown summary, and one frame reads at most `64 MiB` of pack files (a single file larger than `64 MiB` is permanently skipped) and decodes at most `4 MiB` of pixels per frame (a single larger replacement up to the arena size still decodes on an otherwise idle frame).
+- **Diagnostics and tests:** Set `PS2_PACK_DEBUG=1` for skipped-file details at load, `[gpu] pack scan/skip/miss` probes, and per-file decode logs (`PS2_PACK_DEBUG=0` disables debug output); `PS2_DECODE_CACHE=0` disables the decode cache while keeping pack hash memoization active. On normal shutdown with GPU rendering active and a pack loaded, `[gpu] texture pack: <lookups>, <hits>, <misses>, <decoded> (<used> / <capacity> KiB), <evictions>` prints automatically. From a build configured with `third_party/wgpu-native` (`scripts/setup.sh`), run:
+
+```sh
+ninja ps2pcstest ps2arenatest ps2mipmaptest && ./ps2pcstest && ./ps2arenatest && ./ps2mipmaptest && ./ps2mipmaptest --cpu
+```

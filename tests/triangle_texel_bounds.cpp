@@ -160,6 +160,18 @@ void test_fallbacks_and_tightness() {
         pack_triangle(rec, stq, 1u);
         check(!triangle_read_rect(rec, setup, u0, v0, u1, v1), "sprite kind returns false in triangle_read_rect");
     }
+
+    // Oversized tw/th shifts must clamp cleanly to 10 (1024x1024) without shift UB.
+    {
+        pack_setup(setup, true, 255u, 255u, 1u, 1u, 0u, 0u, 0u, 0u);
+        const float stq[9] = {0.0f, 0.0f, 1.0f, 16.0f, 0.0f, 1.0f, 0.0f, 16.0f, 1.0f};
+        pack_triangle(rec, stq, 1u);
+        check(!triangle_read_rect(rec, setup, u0, v0, u1, v1) && u1 == 1023 && v1 == 1023,
+              "oversized tw/th in setup[15] clamp cleanly to 1024");
+        setup[15] = 0xFFFFFFFFu;
+        check(!triangle_read_rect(rec, setup, u0, v0, u1, v1) && u1 == 1023 && v1 == 1023,
+              "all-ones setup[15] clamps cleanly to 1024");
+    }
 }
 
 void test_random_triangles() {

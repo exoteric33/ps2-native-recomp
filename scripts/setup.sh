@@ -158,7 +158,7 @@ case "$(uname -s)" in
         exit 1
       fi
     fi ;;
-  MINGW*|MSYS*)
+  MINGW*|MSYS*|CYGWIN*)
     # /c/... form from pwd: MinGit (the app's bash) has no cygpath, and a C:/... entry would split PATH at its colon
     portable="$(cd "$ROOT" && pwd)/tools/portable"
     # tools downloaded earlier only fill gaps: the ones already on PATH (the app's, or a developer's own) keep winning
@@ -255,12 +255,14 @@ if [ "$web" = 1 ] && [ ! -f "$EMSDK/emsdk_env.sh" ]; then
   "$EMSDK/emsdk" activate "$EMSDK_VERSION"
 fi
 
-if [ ! -f "$ROOT/third_party/wgpu-native/lib/libwgpu_native.a" ]; then
+. "$ROOT/scripts/configure.sh"
+
+if ! wgpu_matches_host; then
   echo "== fetching wgpu-native for the native runner"
   "$ROOT/scripts/fetch_wgpu.sh"
 fi
 
-case "$(uname -s)" in MINGW*|MSYS*)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
   if [ ! -f "$ROOT/third_party/sdl2/lib/libSDL2.dll.a" ]; then
     echo "== fetching SDL2 for the native runner"
     "$ROOT/scripts/fetch_sdl2.sh"
@@ -272,7 +274,6 @@ case "$(uname -s)" in MINGW*|MSYS*)
   fi;;
 esac
 
-. "$ROOT/scripts/configure.sh"
 check_configuration "$ROOT/build/tools" CMAKE_BUILD_TYPE
 configure_folder "$ROOT/build/tools" CMAKE_BUILD_TYPE -DCMAKE_BUILD_TYPE=Release -DPS2_REQUIRE_SDL2=ON "${cxx_flags[@]}" || exit 1
 ninja -C "$ROOT/build/tools" eerecomp vurecomp

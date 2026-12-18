@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Builds the program a single-file pack of a game needs: the game's runner linked fully static (no SDL2.dll or other DLL beside it),
+# Builds the program a portable pack of a game needs: the game's runner linked fully static (no SDL2.dll or other DLL beside it),
 # build/pack-<name>/ps2run.exe. It is the same runner as build/native-<name> (same flags, same generated code, same shared runtime
 # library) configured with -DPS2_WIN_STATIC=ON in a folder of its own, so the normal build and Play are never touched.
 # The game has to be built first (generated/<name> is made by port.sh). Run it again after a rebuild: ninja only compiles what changed.
-# Used by the app's "Make one file" button; by hand:  bash scripts/pack_runner.sh <name>
+# Used by the app's "Make portable" button; by hand:  bash scripts/pack_runner.sh <name>
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Git Bash turns a /c/dir path into C:/dir for a Windows program (cmake, ninja, clang, python), but not when the path holds an
@@ -19,7 +19,9 @@ fi
 generated="$ROOT/generated/$name"
 pack="$ROOT/build/pack-$name"
 [ -d "$generated" ] || { echo "$name is not built yet (no generated/$name): build it first" >&2; exit 1; }
-[ -x "$ROOT/build/tools/eerecomp" ] || [ -x "$ROOT/build/tools/eerecomp.exe" ] || { echo "the translator tools are missing: build a game once first" >&2; exit 1; }
+exe=
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) exe=.exe ;; esac
+[ -x "$ROOT/build/tools/eerecomp$exe" ] || { echo "the translator tools are missing: build a game once first" >&2; exit 1; }
 
 py=()
 for candidate in python3 python "py -3"; do
@@ -39,7 +41,7 @@ fi
 . "$here/configure.sh"
 shared_runtime
 
-echo "== one-file runner for $name"
+echo "== portable runner for $name"
 config="static sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
 check_configuration "$pack" PS2_GENERATED
 if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" != "$config" ]; then
@@ -49,8 +51,8 @@ if [ ! -f "$pack/build.ninja" ] || [ "$(cat "$pack/.pack-config" 2> /dev/null)" 
   echo "$config" > "$pack/.pack-config"
 fi
 ps2_ninja "$pack" ps2run || exit 1
-[ -f "$pack/ps2run.exe" ] || [ -f "$pack/ps2run" ] || { echo "the runner was not made" >&2; exit 1; }
-echo "== runner ready: build/pack-$name/ps2run.exe"
+[ -f "$pack/ps2run$exe" ] || [ -f "$pack/ps2run.exe" ] || [ -f "$pack/ps2run" ] || { echo "the runner was not made" >&2; exit 1; }
+echo "== runner ready: build/pack-$name/ps2run$exe"
 case " ${cxx_flags[*]} " in
   *"-mavx2"*) echo "   it needs a processor with AVX2, like this PC's (most since 2013 to 2015); on an older one it says so and ends. PS2_AVX2=0 builds one for any PC" ;;
 esac

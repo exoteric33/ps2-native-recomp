@@ -119,7 +119,7 @@ int usage() {
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--widescreen-patches file] [--patches file]\n"
-                 "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
+                 "              [--tex-pack dir|0] [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n");
     return 2;
 }
 
@@ -666,12 +666,18 @@ static std::vector<std::string> g_switch_lines;
     for (std::size_t got; text.size() < (1u << 16) && (got = std::fread(buffer, 1, sizeof buffer, f)) > 0;) text.append(buffer, got);
     std::fclose(f);
     const switch_file::Parsed parsed = switch_file::parse(text);
+    const std::filesystem::path base_dir = file.parent_path();
     std::string taken, ignored;
     const auto add = [](std::string &list, const std::string &item) { list += (list.empty() ? "" : "; ") + item; };
     for (const auto &[name, value] : parsed.switches) {
+        std::string resolved = value;
+        if (name == "PS2_TEX_PACK" && !value.empty() && value != "0" && !base_dir.empty()) {
+            const std::filesystem::path raw_path = ps2::os::path(value);
+            if (raw_path.is_relative()) resolved = ps2::os::utf8((base_dir / raw_path).lexically_normal());
+        }
         if (!ps2::os::env(name.c_str()).empty()) add(ignored, name + " (also set outside the file: that one counts)");
-        else if (!ps2::os::set_env(name.c_str(), value)) add(ignored, name + " (the system refused it)");
-        else taken += (taken.empty() ? "" : " ") + name + "=" + for_log(short_path(value));
+        else if (!ps2::os::set_env(name.c_str(), resolved)) add(ignored, name + " (the system refused it)");
+        else taken += (taken.empty() ? "" : " ") + name + "=" + for_log(short_path(resolved));
     }
     for (const std::string &note : parsed.ignored) add(ignored, note);
     g_switch_lines.push_back(taken.empty() ? "[switches] " + shown + " sets no switch" : "[switches] from " + shown + ": " + taken);
@@ -846,6 +852,21 @@ int main(int argc, char **argv) {
 #else
     ps2::crash::test_parse(ps2::os::env("PS2_CRASH_TEST").c_str());  // as in the block above, a runner without a window
 #endif
+    for (int i = from_disc ? 1 : 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--tex-pack") {
+            if (i + 1 >= argc) return usage();
+            if (!ps2::os::set_env("PS2_TEX_PACK", argv[++i])) {
+                std::fprintf(stderr, "[run] warning: failed to set PS2_TEX_PACK from --tex-pack\n");
+            }
+        } else if ((a == "--arg" || a == "--frames" || a == "--misses" || a == "--language" || a == "--patches" ||
+                    a == "--disc" || a == "--game-dir" || a == "--memcard" || a == "--frames-dir" || a == "--frame-every" ||
+                    a == "--frame-at" || a == "--press" || a == "--axis" || a == "--save-state" || a == "--load-state" ||
+                    a == "--record" || a == "--replay" || a == "--rtc" || a == "--quick-dir") &&
+                   i + 1 < argc) {
+            ++i;
+        }
+    }
     log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
     // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
     // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
@@ -891,6 +912,7 @@ int main(int argc, char **argv) {
         else if (a == "--widescreen-patches" && i + 1 < argc) {
             if (!ps2::load_widescreen_patches(argv[++i])) return usage();
         }
+        else if (a == "--tex-pack" && i + 1 < argc) ++i;
         else if (a == "--trace-io") ps2::g_options.trace_io = true;
         else if (a == "--trace-threads") ps2::g_options.trace_threads = true;
         else if (a == "--disc" && i + 1 < argc) ps2::g_options.disc_path = argv[++i];
@@ -985,6 +1007,10 @@ int main(int argc, char **argv) {
     game_dir = game_dir.lexically_normal();
     ps2::g_options.game_dir = ps2::os::utf8(game_dir);
     const std::filesystem::path data_dir = game_dir.empty() ? program_file.parent_path() : game_dir;
+    if (use_self_bundle && ps2::os::env("PS2_TEX_PACK").empty()) {
+        const std::string bundled_pack = ps2::disc::ensure_bundle_live_cache("tex-pack");
+        if (!bundled_pack.empty()) (void)ps2::os::set_env("PS2_TEX_PACK", bundled_pack);
+    }
 
 #ifdef PS2_WINDOW
     // Playing records the vector programs that are not compiled into this build into the vu1 and vu0 folders of the game that

@@ -151,6 +151,13 @@ bool g_beep_on = true;
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
 std::atomic<bool> g_menu_hold{false};
+std::atomic<std::uint64_t> g_audio_quiet_until{0};  // frame until which note_audio() ignores underruns after an intentional pause
+
+void quiet_audio_after_pause() {
+    const std::uint64_t until = ps2::frames_run() + 60;
+    std::uint64_t cur = g_audio_quiet_until.load(std::memory_order_relaxed);
+    while (cur < until && !g_audio_quiet_until.compare_exchange_weak(cur, until, std::memory_order_relaxed)) {}
+}
 std::string g_key_note;  // the keys page's message line: what the last change did
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
@@ -594,6 +601,7 @@ void key_card_answer(int chosen) {
     if (chosen == kCardSave || chosen == kCardLoad) {
         close_menu_if_open("a button of the key card");  // the card was opened from the menu, which still holds the game
         g_note_wanted = true;
+        quiet_audio_after_pause();
         ps2::quick_request(chosen == kCardSave ? ps2::QuickKey::save : ps2::QuickKey::load);
     }
 #ifdef _WIN32
@@ -923,6 +931,9 @@ void menu_paint(bool show_again = true) {
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
+        v.tex_pack_loaded = ps2::tex_pack_loaded();
+        v.tex_pack_on = ps2::tex_pack_on();
+        g_menu.set_tex_pack_usable(v.tex_pack_loaded);
         v.overscan = g_overscan;
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
@@ -1009,6 +1020,7 @@ void close_menu(const char *why) {
     SDL_ShowCursor(SDL_DISABLE);
     apply_mouse_mode();
     std::fprintf(stderr, "[menu] the quick menu closes (%s) after %.1f s; the game goes on\n", why, (SDL_GetTicks() - g_menu_opened_ticks) / 1000.0);
+    quiet_audio_after_pause();
     g_menu_hold.store(false, std::memory_order_release);
 }
 
@@ -1094,21 +1106,34 @@ void menu_command(quickmenu::Command c, int step) {
     case Command::save:
         close_menu("Quick save");
         g_note_wanted = true;  // the answer ("Saved") is shown over the picture
+        quiet_audio_after_pause();
         ps2::quick_request(ps2::QuickKey::save);
         return;
     case Command::load:
         close_menu("Quick load");
         g_note_wanted = true;
+        quiet_audio_after_pause();
         ps2::quick_request(ps2::QuickKey::load);
         return;
     case Command::look: cycle_look(step); break;
     case Command::scale:
         g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + 4) % 4 + 1;
+        quiet_audio_after_pause();
         ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_next));
         g_keys.scale = g_scale_next;
         rewrite_keys_file([](const std::string &t) { return keymap::with_scale(t, g_scale_next); }, "resolution");
         set_notice("Resolution " + std::to_string(g_scale_next) + "x" + (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
+        break;
+    case Command::tex_pack:
+        // this run only: the pack stays loaded, so switching it back on needs no reload (the next start follows --tex-pack / PS2_TEX_PACK)
+        if (!ps2::tex_pack_loaded()) {
+            set_notice("No texture pack in use (none loaded at start, or PS2_GPU_HW=1)");
+            break;
+        }
+        ps2::set_tex_pack_on(!ps2::tex_pack_on());
+        set_notice(std::string("Texture pack ") + (ps2::tex_pack_on() ? "on" : "off") + " for this run (PNG overrides follow it)");
+        std::fprintf(stderr, "[menu] texture pack switched %s\n", ps2::tex_pack_on() ? "on" : "off");
         break;
     case Command::sharp_2d:
         if (g_sharp_locked) {
@@ -1244,6 +1269,7 @@ bool menu_event(const SDL_Event &e) {
         case SDL_SCANCODE_F9:
             if (!e.key.repeat) {
                 close_menu("F9");
+                quiet_audio_after_pause();
                 ps2::quick_request(ps2::QuickKey::report);
             }
             break;
@@ -1367,9 +1393,9 @@ void poll() {
             if (is_help_key(e.key.keysym.scancode))
                 show_key_card((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode) + " went down").c_str());
             if (e.key.keysym.scancode == SDL_SCANCODE_F2) cycle_look();
-            if (e.key.keysym.scancode == SDL_SCANCODE_F5) ps2::quick_request(ps2::QuickKey::save);
-            else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
-            else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
+            if (e.key.keysym.scancode == SDL_SCANCODE_F5) { quiet_audio_after_pause(); ps2::quick_request(ps2::QuickKey::save); }
+            else if (e.key.keysym.scancode == SDL_SCANCODE_F8) { quiet_audio_after_pause(); ps2::quick_request(ps2::QuickKey::load); }
+            else if (e.key.keysym.scancode == SDL_SCANCODE_F9) { quiet_audio_after_pause(); ps2::quick_request(ps2::QuickKey::report); }
         }
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
             int w = 0, h = 0;
@@ -1684,6 +1710,7 @@ void hold_for_menu() {
     const double since = audio_seconds();
     while (g_menu_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
+    quiet_audio_after_pause();
     g_last = 0;
 }
 
@@ -1836,12 +1863,19 @@ void write_audio_dumps() {
 
 // once per video frame (from pace): the dump files, and a line when the sound had to stop for lack of sound
 void note_audio() {
-    static std::uint64_t seen = 0, last_report = 0;
+    static std::uint64_t seen = 0, last_report = 0, last_frame = 0, quiet_until = 0;
     write_audio_dumps();
     pushlog().add(1, 0, audio_seconds());
     const std::uint64_t dry = g_pipe->stats().dry;
     const std::uint64_t now = SDL_GetPerformanceCounter();
-    if (dry > seen && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
+    // The game held still (quick menu, save, load, a resolution change): the sound queue empties on purpose, so the first second after it
+    // is not reported as the game running slower than real time. Gameplay stalls without a pause hook still report.
+    const std::uint64_t frame = ps2::frames_run();
+    const std::uint64_t paused_until = g_audio_quiet_until.load(std::memory_order_relaxed);
+    if (paused_until > quiet_until) quiet_until = paused_until;
+    if (frame <= last_frame || frame > last_frame + 10) quiet_until = std::max(quiet_until, frame + 60);
+    last_frame = frame;
+    if (dry > seen && frame >= quiet_until && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
         std::fprintf(stderr, "[audio] the sound ran dry at frame %llu (%llu times so far): the game runs slower than real time%s\n", static_cast<unsigned long long>(ps2::frames_run()),
                      static_cast<unsigned long long>(dry), g_pipe->config().stretch ? " than the sound can be stretched to" : "");
         last_report = now;

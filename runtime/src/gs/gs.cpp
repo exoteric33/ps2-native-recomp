@@ -506,8 +506,7 @@ void swizzle_tables(std::vector<std::uint32_t> &out) {
 
 // The base pointer (in 256-byte blocks) and buffer width of mip levels 0 to 6 (GS User's Manual: TEX0, TEX1 MTBA, MIPTBP1/2; docs/mipmap.md).
 // MIPTBP1 holds levels 1 to 3 and MIPTBP2 levels 4 to 6, each as a 14-bit base pointer and a 6-bit width, 20 bits a level.
-// With MTBA = 1 the chip works out levels 1 to 3 itself; the rule used here (each level right after the one before, the buffer width halved)
-// is the natural packing and a guess in its details: the manual's restrictions on that mode are not checked.
+// With MTBA = 1, the GS derives levels 1 to 3 from TBP0 and TW (when color format and 5 <= TW <= maxTex), ignoring TH and TBW (matches PCSX2 GSState.cpp).
 void mip_levels(const Context &c, std::uint32_t bp[7], std::uint32_t bw[7]) {
     bp[0] = static_cast<std::uint32_t>(c.tex0) & 0x3FFFu;
     bw[0] = static_cast<std::uint32_t>(c.tex0 >> 14) & 0x3Fu;
@@ -519,12 +518,20 @@ void mip_levels(const Context &c, std::uint32_t bp[7], std::uint32_t bw[7]) {
     }
     if (!((c.tex1 >> 9) & 1u)) return;
     const std::uint32_t psm = static_cast<std::uint32_t>(c.tex0 >> 20) & 0x3Fu;
-    const std::uint32_t tw = std::min<std::uint32_t>(static_cast<std::uint32_t>(c.tex0 >> 26) & 0xFu, 10u), th = std::min<std::uint32_t>(static_cast<std::uint32_t>(c.tex0 >> 30) & 0xFu, 10u);
+    const std::uint32_t tw = static_cast<std::uint32_t>(c.tex0 >> 26) & 0xFu;
+    // Storage bpp per GSLocalMemory::m_psm[psm].bpp (24-bit and H/HL/HH textures occupy 32-bit storage blocks in VRAM).
+    const std::uint32_t bpp = (psm == 0x02u || psm == 0x0Au) ? 16u : (psm == 0x13u) ? 8u : (psm == 0x14u) ? 4u : 32u;
+    const std::uint32_t max_tex = (bpp < 32u) ? 10u : 9u;
+    if (tw < 5u || tw > max_tex || (psm & 0x30u) == 0x30u) return;
+    std::uint32_t cur_bp = bp[0];
+    std::uint32_t cur_bw = std::max(1u, (1u << tw) >> 6);
+    std::uint32_t tex_size = ((1u << tw) * (1u << tw) * (bpp >> 2)) >> 9;
     for (std::uint32_t n = 1; n <= 3; ++n) {
-        const std::uint32_t w = 1u << (tw > n - 1 ? tw - (n - 1) : 0u), h = 1u << (th > n - 1 ? th - (n - 1) : 0u);
-        const std::uint32_t bytes = w * h * bits_per_pixel(psm) / 8u;
-        bp[n] = (bp[n - 1] + std::max(1u, (bytes + 255u) / 256u)) & 0x3FFFu;
-        bw[n] = std::max(1u, bw[n - 1] / 2u);
+        cur_bp = (cur_bp + tex_size) & 0x3FFFu;
+        cur_bw = std::max(cur_bw >> 1, 1u);
+        bp[n] = cur_bp;
+        bw[n] = cur_bw;
+        tex_size = std::max(tex_size >> 2, 1u);
     }
 }
 
@@ -1261,9 +1268,10 @@ std::atomic<std::uint32_t> g_downloads{0};
 //    sent as a ticket; the drawing thread puts the saved depth back when that upload is the download's rectangle and format and has
 //    had no data yet, and otherwise uploads the real bytes, read from the copy.
 // Only rectangles that are whole pages of PSMZ32, PSMZ16 or PSMZ16S, downloaded in one piece into main memory, on the compute path,
-// where page guards exist (Windows, Linux). On by default on Windows since a player's Digital Devil Saga confirmed it (#122: no hang,
-// no touch, same pictures, the frame 9.4 to 5.5 ms); off by default on Linux until it has been checked on more machines (#173);
-// elsewhere guard() says no anyway. PS2_DEPTH_TRIP=0 turns it off (every depth download waits, as before), =1 on;
+// where page guards exist (Windows and Linux). On by default on Windows since a player's Digital Devil Saga confirmed it (#122: no hang,
+// no touch, same pictures, the frame 9.4 to 5.5 ms); off by default on Linux until it has been checked on more machines (#173), and
+// elsewhere, where guard() takes the waiting path. Linux opts in with PS2_DEPTH_TRIP=1; PS2_DEPTH_TRIP=0 turns it off (every depth
+// download waits, as before) on either platform;
 // PS2_DEPTH_TRIP_LOG=1 prints what it did once in a while.
 namespace {
 namespace trip {
@@ -1273,7 +1281,7 @@ constexpr std::uint32_t kSlots = gpu::kTripSlots;
 bool enabled() {
     static const bool on = [] {
         const char *v = std::getenv("PS2_DEPTH_TRIP");
-        if (!v || !*v) {  // the default: on on Windows, off on Linux for now (read on first use, so switches.txt is seen)
+        if (!v || !*v) {  // the default: on on Windows only, off elsewhere (including Linux; read on first use, so switches.txt is seen)
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
             return true;
 #else
@@ -1359,7 +1367,7 @@ std::atomic<std::uint32_t> g_armed_count{0};  // slots that are not free
 std::uint32_t g_next_id = 0;
 
 struct Counts {
-    std::atomic<std::uint32_t> kept{0}, restored{0}, uploaded{0}, resolved{0}, touches{0};
+    std::atomic<std::uint32_t> kept{0}, restored{0}, uploaded{0}, resolved{0}, touches{0}, render_early{0};
 } g_counts;
 
 bool log_every() {  // PS2_DEPTH_TRIP_LOG=2: after every event (tests/depth_trip.py)
@@ -1371,6 +1379,8 @@ bool log_every() {  // PS2_DEPTH_TRIP_LOG=2: after every event (tests/depth_trip
 }
 
 void report() {
+    if (g_counts.render_early.exchange(0, std::memory_order_relaxed))
+        std::fprintf(stderr, "[depth-trip] the drawing thread touched a download it has not reached yet\n");
     if (!log_on()) return;
     static std::atomic<std::uint32_t> last{0};
     const std::uint32_t kept = g_counts.kept.load();
@@ -1439,7 +1449,8 @@ std::vector<std::uint8_t> fetch(std::uint32_t k, std::uint32_t id) {
             if (!s.have_real) decode(k);
             return s.real;
         }
-        std::fprintf(stderr, "[depth-trip] the drawing thread touched a download it has not reached yet\n");
+        // fetch() is reachable from the SIGSEGV guard handler, so record the diagnostic via an atomic flag rather than calling fprintf here.
+        g_counts.render_early.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
     if (queue::role() == queue::Role::Vu) queue::outbox().flush();  // its held batch may hold the download
@@ -1460,7 +1471,7 @@ bool share_pages(const Armed &a, const Armed &b) { return a.page_lo < b.page_hi 
 // released, then all of them are written into main memory and their guards dropped at once. A group another thread is making right
 // is waited for (on its count, not on the mutex). So no thread ever waits for the drawing thread while holding g_mutex.
 template <class Pick>
-void resolve(Pick pick) {
+void resolve(Pick pick, bool allow_report = true) {
     for (;;) {
         std::uint32_t mine[kSlots], ids[kSlots], n = 0, theirs = kSlots, seen = 0;
         {
@@ -1513,7 +1524,7 @@ void resolve(Pick pick) {
             Armed &a = g_armed[theirs];
             for (std::uint32_t f = a.freed.load(); f == seen; f = a.freed.load()) queue::wait(a.freed, f, queue::Wait::Download);
         }
-        report();
+        if (allow_report) report();
     }
 }
 
@@ -1526,7 +1537,7 @@ bool on_fault(std::uintptr_t address) {
     g_counts.touches.fetch_add(1);
     const auto covers = [&](const Armed &a) { return address >= reinterpret_cast<std::uintptr_t>(a.page_lo) && address < reinterpret_cast<std::uintptr_t>(a.page_hi); };
     for (;;) {
-        resolve(covers);
+        resolve(covers, false);  // never call report()/fprintf inside the SIGSEGV handler stack; deferred g_counts flush from normal callers
         std::lock_guard lock(g_mutex);
         bool held = false;
         for (const Armed &a : g_armed) held = held || (a.state.load() != kFree && covers(a));

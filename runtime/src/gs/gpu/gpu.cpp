@@ -6217,6 +6217,10 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
         ++i;
     }
     if (i > verts - 3) return;
+    if (b.has_self_read) {  // draw() asks for every further shape whether the grown box makes frame and depth pages meet or wrap
+        fallback(i);
+        return;
+    }
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
     if (cache.mip_top || (g_scale > 1 && (flags & 2u) && ((flags & 16384u) || !cache.mip[0]))) {

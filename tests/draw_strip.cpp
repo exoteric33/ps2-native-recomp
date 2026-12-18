@@ -3,7 +3,7 @@
 // the next shape (box, depth pages, texture ranges), the commands, the tile lists and the GS state must be the same, bit for bit.
 // Random strips of 1 to 400 vertices over several packets, next to lists and fans, with vertices that do not draw, culled and empty
 // triangles, random scissors, registers that change between packets, textures over and beside the frame and depth buffers, a depth
-// buffer in the frame buffer's pages, scales 1 to 3. gpu.cpp is compiled into this test, so it needs no graphics chip and no game:
+// buffer in the frame buffer's pages, triangles that read the very pixel they draw, scales 1 to 3. gpu.cpp is compiled into this test, so it needs no graphics chip and no game:
 // ninja ps2drawstriptest && ./ps2drawstriptest
 #include "gs/gpu/gpu.cpp"
 
@@ -41,10 +41,10 @@ std::uint64_t f64(float a, float b) {
 
 constexpr std::uint32_t kOffset = 1728 << 4;
 
-Step vertices(std::uint32_t prim, std::uint32_t count, std::uint32_t tw, std::uint32_t th) {
+Step vertices(std::uint32_t prim, std::uint32_t count, std::uint32_t tw, std::uint32_t th, bool own_pixel) {
     Step s;
     s.xyzf = rnd(2) == 0;
-    const int kind = static_cast<int>(rnd(4));   // 0: 2D quads, texels centred on pixels; 1: small triangles; 2: big ones; 3: mostly outside the scissor
+    const int kind = own_pixel && rnd(2) ? 4 : static_cast<int>(rnd(4));   // 0: 2D quads, texels centred on pixels; 1: small triangles; 2: big ones; 3: mostly outside the scissor; 4: each texel its own pixel
     const std::uint32_t adc_in = pick({1u << 30, 3u, 12u});
     const float depth = static_cast<float>(rnd(1u << 24));
     int x = static_cast<int>(rnd(600)), y = static_cast<int>(rnd(400));
@@ -52,7 +52,13 @@ Step vertices(std::uint32_t prim, std::uint32_t count, std::uint32_t tw, std::ui
         int px, py;   // 12.4
         std::uint32_t z;
         float u, v, q = 1.0f;
-        if (kind == 0) {
+        if (kind == 4) {
+            px = (x + static_cast<int>(i / 2) * 16) * 16;
+            py = (y + static_cast<int>(i & 1u) * 24) * 16;
+            z = static_cast<std::uint32_t>(depth);
+            u = (static_cast<float>(px) / 16.0f + 0.5f) / static_cast<float>(1u << tw);
+            v = (static_cast<float>(py) / 16.0f + 0.5f) / static_cast<float>(1u << th);
+        } else if (kind == 0) {
             px = (x + static_cast<int>(i / 2) * 16) * 16;
             py = (y + static_cast<int>(i & 1u) * 24) * 16;
             z = static_cast<std::uint32_t>(depth);
@@ -93,6 +99,7 @@ std::vector<Step> make_case() {
     const std::uint32_t fbp = pick({0u, 0u, 70u}), zbp = pick({140u, 140u, 0u, 70u, 35u});   // in pages; 0 and 70 can lie in the frame buffer
     const std::uint32_t fpsm = pick({0u, 0u, 1u, 2u}), zpsm = pick({0u, 1u, 2u});
     std::uint32_t tw = 6, th = 6;
+    bool own_pixel = false;   // the texture is the frame buffer itself, nearest texel
     reg(0x18, kOffset | (static_cast<std::uint64_t>(kOffset) << 32));
     reg(0x1A, 1);
     const auto setup = [&](std::uint32_t what) {
@@ -102,7 +109,14 @@ std::vector<Step> make_case() {
             const std::uint32_t ate = rnd(3) == 0, atst = rnd(8), afail = rnd(4), ztst = pick({1u, 2u, 2u, 3u, 0u});
             reg(0x47, ate | (atst << 1) | (64u << 4) | (afail << 12) | (1u << 16) | (ztst << 17));
         }
-        if (what & 8) {
+        own_pixel = (what & 8) ? rnd(4) == 0 : own_pixel;
+        if ((what & 8) && own_pixel) {
+            tw = 10;
+            th = 9;
+            reg(0x06, fbp * 32u | (10ull << 14) | (static_cast<std::uint64_t>(fpsm) << 20) | (10ull << 26) | (9ull << 30) | (1ull << 34));
+            reg(0x14, 0);
+            reg(0x08, pick({0u, 5u}));
+        } else if (what & 8) {
             const std::uint32_t tbp = pick({0u, 70u, 140u, 141u, 300u, 300u, 300u, 400u}) * 32u, psm = pick({0u, 0u, 1u, 2u, 0x1Bu});
             tw = 5 + rnd(4);
             th = 5 + rnd(4);
@@ -128,7 +142,7 @@ std::vector<Step> make_case() {
             reg(0x00, prim | (rnd(2) << 3) | (pick({0u, 1u, 1u, 1u}) << 4) | (rnd(2) << 5) | (rnd(2) << 6));
         }
         if (rnd(8) == 0) reg(0x0A, static_cast<std::uint64_t>(rnd(256)) << 56);
-        steps.push_back(vertices(prim, pick({1u + rnd(4), 3u + rnd(20), 62u + rnd(8), 126u + rnd(8), 1u + rnd(400)}), tw, th));
+        steps.push_back(vertices(prim, pick({1u + rnd(4), 3u + rnd(20), 62u + rnd(8), 126u + rnd(8), 1u + rnd(400)}), tw, th, own_pixel));
     }
     return steps;
 }
@@ -144,7 +158,7 @@ std::vector<Part> everything(bool lists) {
     const auto &b = gp::g_batch;
     auto &records = part("shape records");
     for (std::size_t i = 0; i < gp::g_shapes.words.used; ++i) records.push_back(gp::g_shapes.words[i]);
-    part("batch limits") = {gp::g_shapes.begin, b.shape_count, b.key, b.any_mip, b.zte, b.zwrite, b.fb_writes_upper, b.texflushes};
+    part("batch limits") = {gp::g_shapes.begin, b.shape_count, b.key, b.any_mip, b.zte, b.zwrite, b.fb_writes_upper, b.texflushes, b.has_self_tex, b.has_self_read};
     part("batch box") = {static_cast<std::uint64_t>(b.minx), static_cast<std::uint64_t>(b.miny), static_cast<std::uint64_t>(b.maxx), static_cast<std::uint64_t>(b.maxy)};
     part("batch depth pages").assign(b.zpages.bits, b.zpages.bits + 8);
     part("setups").assign(b.setups.begin(), b.setups.end());
@@ -234,6 +248,7 @@ void check(std::uint64_t seed, const std::vector<Step> &steps, bool lists) {
 int main(int argc, char **argv) {
     const std::uint64_t cases = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 4000;
     gp::g_current_mode = gp::Mode::primary;
+    gp::g_self_tex_shader = true;   // as with the built-in shader
     gp::g_dec_on = false;   // the decode cache remembers textures from one way of drawing to the next
     ps2::gs::swizzle_tables(gp::g_swizzle);
     const bool lists = !gp::tiles::threaded();
@@ -259,7 +274,7 @@ int main(int argc, char **argv) {
         steps.push_back({0x40, 639u << 16 | (447ull << 48), {}, false});
         steps.push_back({0x47, 1u << 16 | (1u << 17), {}, false});
         steps.push_back({0x00, 4u | 8u, {}, false});
-        for (int i = 0; i < 700; ++i) steps.push_back(vertices(4, 100 + rnd(250), 6, 6));
+        for (int i = 0; i < 700; ++i) steps.push_back(vertices(4, 100 + rnd(250), 6, 6, false));
         check(1000000 + n, steps, lists);
     }
     std::printf("%s: %d different\n", g_failures ? "FAILED" : "passed", g_failures);

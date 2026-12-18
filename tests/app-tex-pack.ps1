@@ -14,7 +14,7 @@ $helperNames = @(
     'Sync-TexturePackSwitch', 'Resolve-GameTexturePackPath', 'Get-GameTexturePack', 'Set-GameTexturePack', 'Get-TexturePackErrorText',
     'Get-RegionTokenSize', 'Test-RegionToken', 'Get-TexturePackFileKey', 'Test-TexturePackFileName',
     'Test-HasTextureFiles', 'Scan-TexturePack', 'Resolve-LaunchTexturePack',
-    'Get-TexPackSummary', 'ConvertTo-Arg', 'Get-PinnedWgpuVersion', 'Test-SetupNeeded',
+    'Get-TexPackSummary', 'Format-Size', 'ConvertTo-Arg', 'Get-PinnedWgpuVersion', 'Test-SetupNeeded',
     'Get-ExtraKind', 'Get-ExtraLabels'
 )
 foreach ($name in $helperNames) {
@@ -299,7 +299,7 @@ try {
     $lpPathCap = Resolve-LaunchTexturePack $gName -MaxPathBytes 1
     Check 'Resolve-LaunchTexturePack rejects saved pack over MaxPathBytes' ($lpPathCap.Status -eq 'invalid' -and ($lpPathCap.Error -match 'path storage'))
     $lpSizeCap = Resolve-LaunchTexturePack $gName -MaxFileBytes 1
-    Check 'Resolve-LaunchTexturePack rejects saved pack with only oversized files' ($lpSizeCap.Status -eq 'invalid' -and ($lpSizeCap.Error -match '64 MiB'))
+    Check 'Resolve-LaunchTexturePack rejects saved pack with only oversized files' ($lpSizeCap.Status -eq 'invalid' -and ($lpSizeCap.Error -match 'per-file limit'))
     # Oversized .dds shadows a small .png of the same key (runtime resolves duplicates before decode size check)
     $shadowDir = Join-Path $Root 'packs\shadow_oversize'
     New-Item -ItemType Directory -Force -Path $shadowDir | Out-Null

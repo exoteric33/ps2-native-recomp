@@ -590,7 +590,8 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
         $err = "Pack path storage exceeds $MaxPathBytes bytes. The runtime ignores packs above $MaxPathBytes path bytes; move the pack to a shorter path or choose a single game's replacements folder."
     } elseif ($valid -eq 0) {
         if ($oversized -gt 0) {
-            $err = "Found $oversized texture pack file(s), but each exceeds the runtime 64 MiB per-file limit."
+            $limitText = Format-Size $MaxFileBytes
+            $err = "Found $oversized texture pack file(s), but each exceeds the runtime $limitText per-file limit."
         } elseif ($otherImg -gt 0) {
             $err = "Found $otherImg image file(s), but none use PCSX2 texture pack names (<hash>-<bits>.dds or .png)."
         } elseif ($archives -gt 0) {
@@ -2264,7 +2265,7 @@ function Update-TexPackScreenCore {
             $U.texStatus.ForeColor = $C.Good
             $notes = @()
             if ($scan.Duplicates -gt 0) { $notes += "$($scan.Duplicates) shadowed duplicate(s)" }
-            if ($scan.Oversized -gt 0) { $notes += "$($scan.Oversized) over 64 MiB limit" }
+            if ($scan.Oversized -gt 0) { $notes += "$($scan.Oversized) over $(Format-Size 67108864) limit" }
             $otherSkipped = $scan.Skipped - $scan.Oversized
             if ($otherSkipped -gt 0) { $notes += "$otherSkipped other file(s) skipped" }
             $extra = if ($notes.Count -gt 0) { ' (' + ($notes -join ', ') + ')' } else { '' }

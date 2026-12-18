@@ -1791,7 +1791,8 @@ bool inflate_rfc1951(const std::uint8_t *src, std::size_t src_len, std::vector<s
 }
 
 bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold_alpha,
-                     std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words) {
+                     std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words,
+                     std::string *error = nullptr) {
     std::ifstream f(os::path(path), std::ios::binary | std::ios::ate);
     if (!f) return false;
     const auto sz = f.tellg();
@@ -1832,8 +1833,11 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
         }
         pos += 12 + clen;
     }
-    if (!w || !h || w > 8192u || h > 8192u || static_cast<std::uint64_t>(w) * h > max_words ||
-        bit_depth != 8 || interlace != 0 || idat.size() < 6) return false;
+    if (!w || !h || w > 8192u || h > 8192u || bit_depth != 8 || interlace != 0 || idat.size() < 6) return false;
+    if (static_cast<std::uint64_t>(w) * h > max_words) {
+        if (error) *error = "exceeds decoded buffer budget";
+        return false;
+    }
     const std::size_t bpp = (color_type == 6) ? 4 : (color_type == 2) ? 3 : (color_type == 4) ? 2 : (color_type == 0 || color_type == 3) ? 1 : 0;
     if (!bpp) return false;
     const std::size_t z_start = (idat[0] & 0x0Fu) == 8 && (idat[1] & 0x20u) ? 6 : 2;
@@ -3117,11 +3121,11 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 2])) == 'n' &&
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 1])) == 'g';
     const bool ok = is_png
-        ? decode_png_rgba(*file, max_words, true, pack_w, pack_h, words)
+        ? decode_png_rgba(*file, max_words, true, pack_w, pack_h, words, &decode_err)
         : pcsx2tex::decode_dds_rgba(*file, max_words, pack_w, pack_h, words, &decode_err);
     g_pack_read_bytes += file_bytes;  // the file was read
     if (!ok) {
-        if (max_words < g_override_capacity) {
+        if (max_words < g_override_capacity && decode_err == "exceeds decoded buffer budget") {
             // the frame's budget cut the decode short: the file waits for the next frame (it may be a good file)
             g_pack_wait_frame[*decode_key_ptr] = g_frame_no + 1;
             return 0xFFFFFFFFu;
@@ -3282,6 +3286,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
             e.alloc = nullptr;
             alloc = nullptr;
             if (!upload_override_words(words, dec_offset, alloc, {}, it->first)) {
+                // shortcut: re-decodes the file every 30 frames while the arena stays full; upgrade to keeping the decoded pixels if the stall shows
                 e.fail_frame = g_frame_no + 30;
                 e.cached_dec = 0xFFFFFFFFu;
                 return 0xFFFFFFFFu;
@@ -3292,6 +3297,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
                 std::fprintf(stderr, "[gpu] live override: arena full, deferring %s (keeping previous pixels)\n",
                              e.active_path.c_str());
             }
+            // shortcut: re-decodes the file every 30 frames while the arena stays full; upgrade to keeping the decoded pixels if the stall shows
             e.fail_frame = g_frame_no + 30;
             if (e.alloc) e.alloc->last_frame = g_frame_no;
             return e.cached_dec;

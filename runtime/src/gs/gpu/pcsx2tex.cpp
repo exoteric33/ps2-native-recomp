@@ -702,11 +702,13 @@ const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std
         if (!matched && b_exact != 0u) matched = try_cand(0u, level_count);
         if (!matched && b_exact != 0u) matched = try_cand(0u, 1u);
     } else {
-        // Variable LOD (LCM=0, FST=0): try PCSX2 Full mode (b..MXL), then Basic mode (single level b).
-        for (std::uint32_t b = 0; b < level_count && !matched; ++b)
+        // Variable LOD (LCM=0, FST=0): prefer the highest-resolution base level b first;
+        // at each b, try PCSX2 Full mode (b..MXL) before Basic single-level (b, 1).
+        for (std::uint32_t b = 0; b < level_count && !matched; ++b) {
             matched = try_cand(b, level_count - b);
-        for (std::uint32_t b = 0; b + 1u < level_count && !matched; ++b)
-            matched = try_cand(b, 1u);
+            if (!matched && b + 1u < level_count)
+                matched = try_cand(b, 1u);
+        }
     }
     if (!matched && have_diag) out_name = diag_name;
     return matched;

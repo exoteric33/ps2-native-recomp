@@ -44,8 +44,10 @@ inline std::string pack_log_name(const std::string &text) {
     return parent.empty() ? last : parent + "/" + last;
 }
 
-// Pack alpha arrives as 0..255 (PNG, BC3, BC7, 32-bit DDS) and goes into the decoded buffer in the GS's 0..128
-// units, where 0x80 is opaque: one rule for every pack format, the one the PS2_TEX_OVERRIDES fold uses.
+// Pack alpha arrives as 0..255 (upstream PCSX2 GSTextureReplacementLoaders.cpp PNGLoader keeps RGBA 0..255
+// and GSState.cpp alpha_minmax defaults to {0,255}; 0x80 filler is used only for alpha-less RGB) and goes
+// into the decoded buffer in the GS's 0..128 units, where 0x80 is opaque: one rule for every pack format,
+// matching the PS2_TEX_OVERRIDES fold.
 inline constexpr std::uint32_t pack_alpha_to_gs(std::uint32_t a) { return (a * 128u + 127u) / 255u; }
 
 // Resource caps for Pack::load so a large or untrusted folder cannot exhaust memory or stall startup.

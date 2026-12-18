@@ -889,13 +889,23 @@ int main()
                   "fixed-LOD K<=0 prefers Basic base level 0 over Full chain");
         }
 
-        // Blocker 4: Variable LOD (LCM=0) finds Basic single-level replacement for b=1..2, preferring Full when both exist.
+        // Blocker 4: Variable LOD (LCM=0) prefers highest-res base level b first, and Full over Basic at the same b.
         reset_dir();
         make_stub(pdir / (pcsx2tex::filename(basic_lvl1, false) + ".dds"));
         check(mpack.load(pdir.string()), "load variable-LOD Basic level 1 pack");
         hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, false, 0, matched_name, matched_lvl);
         check(hit && matched_lvl == 1u && matched_name == basic_lvl1,
               "variable-LOD Basic mode matches single level b=1");
+        // Regression: a Basic-dumped pack with both level 0 and smallest mip level (b=MXL, count=1) must pick level 0,
+        // never stretching the tiny b=MXL mip over the full-res base texture.
+        pcsx2tex::Name basic_lvl3;
+        pcsx2tex::hash_mip_candidate(lmems, base_s, no_clamp, 3u, 1u, 0u, basic_lvl3);
+        make_stub(pdir / (pcsx2tex::filename(basic_lvl3, false) + ".dds"));
+        make_stub(pdir / (pcsx2tex::filename(basic_lvl0, false) + ".dds"));
+        check(mpack.load(pdir.string()), "load variable-LOD Basic level 0 + level 3 pack");
+        hit = pcsx2tex::lookup_mip_pack(mpack, lmems, 4u, base_s, no_clamp, 0u, false, false, 0, matched_name, matched_lvl);
+        check(hit && matched_lvl == 0u && matched_name == basic_lvl0,
+              "variable-LOD prefers Basic level 0 over smallest mip level b=MXL");
         make_stub(pdir / (pcsx2tex::filename(basic_lvl2, false) + ".dds"));
         make_stub(pdir / (pcsx2tex::filename(full_lvl0, false) + ".dds"));
         check(mpack.load(pdir.string()), "load mixed Full+Basic pack");

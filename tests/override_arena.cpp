@@ -71,6 +71,19 @@ int main()
     check(evicted.empty() && arena.resident() == 2, "the block that does not make room is not thrown away");
     check(b && b->rel == 8 && b->pack_key == "old", "the old block is still there");
 
+    // Thousands of small fragmented replacements exercise the linear-map/batch-eviction path without quadratic re-sorting.
+    arena.configure(2048);
+    evicted.clear();
+    bool reserved_all = true;
+    for (std::uint32_t i = 0; i < 2048; ++i) {
+        if (!arena.reserve(1, 1, "small", 0, a, rel, reused, evicted)) { reserved_all = false; break; }
+    }
+    check(reserved_all && arena.resident() == 2048, "reserve 2048 small blocks");
+    evicted.clear();
+    check(arena.reserve(2048, 2, "joined", 0, d, rel, reused, evicted), "join 2048 evicted blocks in one batch");
+    check(evicted.size() == 2048 && arena.resident() == 1 && arena.used() == 2048 && d && d->rel == 0,
+          "batch eviction returns every range and preserves accounting");
+
     std::printf(failures ? "FAILURES %d\n" : "OK\n", failures);
     return failures ? 1 : 0;
 }

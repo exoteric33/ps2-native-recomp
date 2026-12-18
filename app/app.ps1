@@ -574,6 +574,10 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
     foreach ($sz in $seenSizes.Values) {
         if ($sz -gt $MaxFileBytes) { $oversized++ }
     }
+    [long]$usableBytes = 0
+    foreach ($sz in $seenSizes.Values) {
+        if ($sz -le $MaxFileBytes) { $usableBytes += $sz }
+    }
     $valid = $seenPaths.Count - $oversized
     $multiGame = ($repDirs -gt 1)
     $truncated = $tooManyEntries -or $tooManyFiles -or $tooManyPathBytes
@@ -600,7 +604,7 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
             $err = 'No .dds or .png texture pack files were found in this folder.'
         }
     }
-    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks + $oversized); Oversized = $oversized; Archives = $archives; Truncated = $truncated; Error = $err }
+    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks + $oversized); Oversized = $oversized; Archives = $archives; Truncated = $truncated; Bytes = $usableBytes; Error = $err }
 }
 
 function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216, [long]$MaxFileBytes = 67108864) {
@@ -3756,12 +3760,12 @@ function Get-PackPlan([string]$name) {
     $texPack = Get-GameTexturePack $name
     $texPackSize = [int64]0
     if ($texPack -and (Test-Path -LiteralPath $texPack -PathType Container)) {
-        try {
-            foreach ($f in [IO.Directory]::EnumerateFiles($texPack, '*', [IO.SearchOption]::AllDirectories)) {
-                $ext = [IO.Path]::GetExtension($f)
-                if ($ext -ieq '.png' -or $ext -ieq '.dds') { $texPackSize += (New-Object IO.FileInfo($f)).Length }
-            }
-        } catch { }
+        $scan = Scan-TexturePack $texPack
+        if (-not $scan.Ok) {
+            return @{ Error = "The selected HD texture pack cannot be included:`n$($scan.Error)`n`nFix the pack selection with Texture pack... and try again." }
+        }
+        $texPack = $scan.Path
+        $texPackSize = $scan.Bytes
     } else {
         $texPack = ''
     }
@@ -3789,7 +3793,8 @@ function Start-PackAsk([string]$name) {
         [void][Windows.Forms.MessageBox]::Show('A build is still running. Wait until it is done.', $AppTitle, 'OK', 'Information')
         return
     }
-    $plan = Get-PackPlan $name
+    $form.UseWaitCursor = $true
+    try { $plan = Get-PackPlan $name } finally { $form.UseWaitCursor = $false }
     if ($plan.ContainsKey('Error')) { [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information'); return }
     $size = Format-Size ($plan.Size + 70MB)
     $text = "Make a portable copy of '$name'?`n`nThis packs the game into a portable copy you can run on another PC. The disc is packed smaller on the way, so it is a little smaller than the disc (at most about $size). Only for your own copy."
@@ -3893,8 +3898,13 @@ function Complete-Pack($b) {
     } else {
         "Size: {0}. Copy this file to another PC and double-click it: nothing else is needed.`n`n" -f (Format-Size $size)
     }
+    $firstStart = if ($b.Pack.TexPack) {
+        "The first start extracts the included texture pack into saves/cache and can take longer for a large pack. Keep enough free disk for another copy of it."
+    } else {
+        "The first start can take up to ten seconds."
+    }
     $U.packDetail.Text = $how +
-        "Its saves and settings are kept in a folder called 'saves' next to the file. The first start can take up to ten seconds.`n`n" +
+        "Its saves and settings are kept in a folder called 'saves' next to the file. $firstStart`n`n" +
         "This is only for your own copy of the game: please do not share it.`n`n" +
         "The temporary copy of the disc files was deleted again; $($b.Name) here in the app is as it was."
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }

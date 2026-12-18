@@ -234,6 +234,17 @@ std::shared_ptr<LoadedBundle> g_active_bundle;
 std::string g_bundle_problem;  // why a split pack could not be opened, in plain words (bundle_problem())
 bool g_probed_self = false;
 
+std::string safe_game_id(const std::string &id) {
+    std::string out;
+    out.reserve(id.size());
+    for (char c : id) {
+        out += ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+                   ? c
+                   : '_';
+    }
+    return out.empty() ? "ps2game" : out;
+}
+
 std::uint64_t fnv1a_bytes(const void *data, std::size_t len, std::uint64_t h = 0xCBF29CE484222325ull) {
     const auto *p = static_cast<const std::uint8_t *>(data);
     for (std::size_t i = 0; i < len; ++i) {
@@ -331,7 +342,7 @@ std::shared_ptr<LoadedBundle> parse_bundle_file(const std::string &exe_path) {
     bundle->info.layer1_start = footer.layer1_start;
     bundle->info.version = version;
     footer.game_id[sizeof(footer.game_id) - 1] = '\0';
-    bundle->info.game_id = footer.game_id[0] ? std::string(footer.game_id) : std::string("ps2game");
+    bundle->info.game_id = safe_game_id(footer.game_id[0] ? std::string(footer.game_id) : std::string("ps2game"));
     bundle->toc_hash = fnv1a_bytes(toc_buf.data(), toc_buf.size(), fnv1a_bytes(&footer, sizeof(footer)));
 
     std::vector<std::pair<Ps2BundleTocEntryHeader, std::string>> entries;
@@ -623,57 +634,84 @@ std::string ensure_bundle_live_cache(const std::string &subdir) {
 
     const std::string prefix = subdir + "/";
     const std::vector<std::string> keys = list_bundle_assets(prefix);
-    if (keys.empty()) return {};
+    if (keys.empty() || keys.size() > 65536) return {};
 
-    std::uint64_t hash = 0;
+    std::shared_ptr<LoadedBundle> bundle;
     {
         std::lock_guard<std::mutex> lock(g_bundle_mutex);
-        if (g_active_bundle) hash = g_active_bundle->toc_hash;
+        bundle = g_active_bundle;
     }
-    char hash_hex[20];
-    std::snprintf(hash_hex, sizeof(hash_hex), "%016llx", static_cast<unsigned long long>(hash));
+    if (!bundle) return {};
 
-    std::error_code ec;
-    std::filesystem::path cache_base;
-    const std::string saves_dir = bundle_writable_data_dir();
-    if (!saves_dir.empty()) {
-        cache_base = os::path(saves_dir) / "cache";
-    } else {
-        cache_base = std::filesystem::temp_directory_path(ec) / "ps2recomp_cache";
-    }
-
-    const std::filesystem::path target_dir = cache_base / (info.game_id + "-" + hash_hex) / subdir;
-    const std::filesystem::path marker = target_dir / ".extracted_ok";
-    if (std::filesystem::is_regular_file(marker, ec)) {
-        return os::utf8(target_dir);
-    }
-
-    std::filesystem::create_directories(target_dir, ec);
+    std::uint64_t hash = bundle->toc_hash;
+    std::uint64_t total_bytes = 0;
     std::vector<std::uint8_t> buf;
-    std::size_t extracted = 0;
     for (const std::string &k : keys) {
         const std::string rel = k.substr(prefix.size());
-        if (rel.empty() || rel.find("..") != std::string::npos) continue;
-        if (!read_bundle_asset(k, buf)) continue;
-        const std::filesystem::path dst = target_dir / os::path(rel);
-        std::filesystem::create_directories(dst.parent_path(), ec);
-        if (std::FILE *out = os::open(os::utf8(dst), "wb")) {
-            if (!buf.empty()) (void)std::fwrite(buf.data(), 1, buf.size(), out);
-            std::fclose(out);
-            ++extracted;
+        const std::filesystem::path relp = os::path(rel);
+        if (rel.empty() || relp.is_absolute() || relp.has_root_name() || relp.has_root_directory() ||
+            rel.find(':') != std::string::npos || rel.find("..") != std::string::npos) {
+            std::fprintf(stderr, "[disc-bundle] rejected asset path: %s\n", k.c_str());
+            return {};
         }
+        const auto asset = bundle->assets.find(k);
+        if (asset == bundle->assets.end() || asset->second.byte_length > (64u << 20)) return {};
+        total_bytes += asset->second.byte_length;
+        if (total_bytes > (1ull << 30) || !read_bundle_asset(k, buf)) return {};
+        hash = fnv1a_bytes(buf.data(), buf.size(), hash);
     }
 
-    if (extracted > 0) {
-        if (std::FILE *m = os::open(os::utf8(marker), "wb")) {
-            std::fputs("ok\n", m);
-            std::fclose(m);
-        }
-        std::fprintf(stderr, "[disc-bundle] extracted %zu bundled %s file(s) to %s\n",
-                     extracted, subdir.c_str(), os::utf8(target_dir).c_str());
-        return os::utf8(target_dir);
+    char hash_hex[20];
+    std::snprintf(hash_hex, sizeof(hash_hex), "%016llx", static_cast<unsigned long long>(hash));
+    std::error_code ec;
+    const std::string saves_dir = bundle_writable_data_dir();
+    const std::filesystem::path cache_base = !saves_dir.empty()
+        ? os::path(saves_dir) / "cache"
+        : std::filesystem::temp_directory_path(ec) / "ps2recomp_cache";
+    const std::filesystem::path target_dir = cache_base / (info.game_id + "-" + hash_hex) / subdir;
+    // A cache hit reads and hashes the source assets, but never writes a temporary copy.
+    if (std::filesystem::is_regular_file(target_dir / ".extracted_ok", ec)) return os::utf8(target_dir);
+
+    const std::filesystem::path tmp_dir = cache_base / info.game_id / (".extract-" + subdir + ".tmp");
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    std::size_t extracted = 0;
+    bool ok = true;
+    for (const std::string &k : keys) {
+        const std::string rel = k.substr(prefix.size());
+        if (!read_bundle_asset(k, buf)) { ok = false; break; }
+        const std::filesystem::path dst = tmp_dir / os::path(rel);
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        const auto root_text = std::filesystem::weakly_canonical(tmp_dir, ec).string();
+        const auto dst_text = std::filesystem::weakly_canonical(dst, ec).string();
+        const std::string root_prefix = root_text + std::string(1, std::filesystem::path::preferred_separator);
+        if (ec || dst_text.rfind(root_prefix, 0) != 0) { ok = false; break; }
+        std::FILE *out = os::open(os::utf8(dst), "wb");
+        if (!out) { ok = false; break; }
+        const std::size_t written = buf.empty() ? 0 : std::fwrite(buf.data(), 1, buf.size(), out);
+        const int close_rc = std::fclose(out);
+        if (written != buf.size() || close_rc != 0) { ok = false; break; }
+        ++extracted;
     }
-    return {};
+    if (!ok || extracted != keys.size()) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::fprintf(stderr, "[disc-bundle] extraction of bundled %s failed (%zu of %zu files)\n",
+                     subdir.c_str(), extracted, keys.size());
+        return {};
+    }
+    {
+        std::FILE *m = os::open(os::utf8(tmp_dir / ".extracted_ok"), "wb");
+        if (!m) { std::filesystem::remove_all(tmp_dir, ec); return {}; }
+        std::fputs("ok\n", m);
+        if (std::fclose(m) != 0) { std::filesystem::remove_all(tmp_dir, ec); return {}; }
+    }
+    std::filesystem::remove_all(target_dir, ec);
+    std::filesystem::create_directories(target_dir.parent_path(), ec);
+    std::filesystem::rename(tmp_dir, target_dir, ec);
+    if (ec) { std::filesystem::remove_all(tmp_dir, ec); return {}; }
+    std::fprintf(stderr, "[disc-bundle] extracted %zu bundled %s file(s) to %s\n",
+                 extracted, subdir.c_str(), os::utf8(target_dir).c_str());
+    return os::utf8(target_dir);
 }
 
 }  // namespace ps2::disc

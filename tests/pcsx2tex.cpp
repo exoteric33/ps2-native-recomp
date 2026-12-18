@@ -1041,6 +1041,27 @@ int main()
             return png;
         };
 
+        const auto make_variant = [&](std::uint8_t color_type, const std::vector<std::uint8_t> &raw,
+                                      const std::vector<std::uint8_t> &trns) {
+            std::vector<std::uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+            std::vector<std::uint8_t> ihdr;
+            append_be32(ihdr, 2);
+            append_be32(ihdr, 1);
+            ihdr.insert(ihdr.end(), {8, color_type, 0, 0, 0});
+            append_chunk(png, "IHDR", ihdr);
+            if (!trns.empty()) append_chunk(png, "tRNS", trns);
+            std::uint32_t s1 = 1u, s2 = 0u;
+            for (std::uint8_t byte : raw) { s1 = (s1 + byte) % 65521u; s2 = (s2 + s1) % 65521u; }
+            std::vector<std::uint8_t> idat = {0x78, 0x01, 0x01,
+                static_cast<std::uint8_t>(raw.size()), 0,
+                static_cast<std::uint8_t>(~raw.size()), static_cast<std::uint8_t>((~raw.size()) >> 8)};
+            idat.insert(idat.end(), raw.begin(), raw.end());
+            append_be32(idat, (s2 << 16) | s1);
+            append_chunk(png, "IDAT", idat);
+            append_chunk(png, "IEND", {});
+            return png;
+        };
+
         std::uint32_t pw = 0, ph = 0;
         std::vector<std::uint32_t> pwords;
         std::string perr;
@@ -1053,6 +1074,23 @@ int main()
                   pwords[0] == (0xCCu | (0x22u << 8) | (0x11u << 16) | (0x80u << 24)) &&
                   pwords[1] == (0x10u | (0x20u << 8) | (0xEEu << 16) | (0x00u << 24)),
               "decode_png_rgba decodes valid RGBA8 PNG and folds alpha to GS 0..128");
+
+        write_bytes(pfile, make_variant(0, {0, 0x40, 0x41}, {0, 0x40}));
+        check(pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords, &perr) &&
+                  pwords.size() == 2 && pwords[0] == 0x00404040u && pwords[1] == 0x80414141u,
+              "grayscale tRNS makes only the keyed sample transparent");
+        check(pcsx2tex::decode_png_rgba(pfile.string(), 16, false, pw, ph, pwords, &perr) &&
+                  pwords.size() == 2 && pwords[1] == 0x80414141u,
+              "grayscale tRNS leaves non-matching samples opaque without folding");
+
+        write_bytes(pfile, make_variant(2, {0, 0x11, 0x22, 0x33, 0x11, 0x22, 0x34},
+                                        {0, 0x11, 0, 0x22, 0, 0x33}));
+        check(pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords, &perr) &&
+                  pwords.size() == 2 && pwords[0] == 0x00332211u && pwords[1] == 0x80342211u,
+              "RGB tRNS makes only the keyed color transparent");
+        check(pcsx2tex::decode_png_rgba(pfile.string(), 16, false, pw, ph, pwords, &perr) &&
+                  pwords.size() == 2 && pwords[1] == 0x80342211u,
+              "RGB tRNS leaves non-matching colors opaque without folding");
 
         // Valid 2x1 RGBA8 PNG compressed with fixed Huffman (btype=1)
         {

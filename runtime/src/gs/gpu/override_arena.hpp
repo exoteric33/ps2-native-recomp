@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -121,36 +123,58 @@ private:
         }
         std::stable_sort(victims.begin(), victims.end(),
                          [](const OverrideBlock *a, const OverrideBlock *b) { return a->last_frame < b->last_frame; });
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> spans;  // the room the arena has, and the room the victims would add
-        for (const auto &r : free_) spans.push_back({r.rel, r.rel + r.words});
+        // Merge each victim into the interval map once: no re-sorting of the whole span list per victim.
+        std::map<std::uint32_t, std::uint32_t> merged;
+        std::uint32_t largest = 0;
+        for (const auto &r : free_) {
+            merged[r.rel] = r.rel + r.words;
+            largest = std::max(largest, r.words);
+        }
+        const auto add_span = [&](std::uint32_t start, std::uint32_t end) {
+            auto it = merged.lower_bound(start);
+            if (it != merged.begin()) {
+                auto prev = std::prev(it);
+                if (prev->second >= start) {
+                    start = prev->first;
+                    end = std::max(end, prev->second);
+                    merged.erase(prev);
+                }
+            }
+            it = merged.lower_bound(start);
+            while (it != merged.end() && it->first <= end) {
+                end = std::max(end, it->second);
+                it = merged.erase(it);
+            }
+            merged[start] = end;
+            largest = std::max(largest, end - start);
+        };
         std::size_t need = 0;
         for (std::size_t n = 0; n < victims.size(); ++n) {
-            spans.push_back({victims[n]->rel, victims[n]->rel + victims[n]->words});
-            if (largest_span(spans) >= words) { need = n + 1; break; }
+            add_span(victims[n]->rel, victims[n]->rel + victims[n]->words);
+            if (largest >= words) { need = n + 1; break; }
         }
         if (!need) return false;  // the room cannot be made
+        std::unordered_set<OverrideBlock *> gone;
         for (std::size_t n = 0; n < need; ++n) {
             evicted.push_back(*victims[n]);
-            release(victims[n]);
+            gone.insert(victims[n]);
+            free_.push_back({victims[n]->rel, victims[n]->words, true});
         }
-        return true;
-    }
-
-    // The longest run of words the ranges cover (the ranges that touch each other count as one).
-    static std::uint32_t largest_span(std::vector<std::pair<std::uint32_t, std::uint32_t>> spans) {
-        if (spans.empty()) return 0;
-        std::sort(spans.begin(), spans.end());
-        std::uint32_t best = 0, start = spans[0].first, end = spans[0].second;
-        for (std::size_t i = 1; i < spans.size(); ++i) {
-            if (spans[i].first <= end) {
-                end = std::max(end, spans[i].second);
+        blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
+                                     [&](const auto &b) { return gone.count(b.get()) != 0; }),
+                      blocks_.end());
+        std::sort(free_.begin(), free_.end(), [](const FreeRange &a, const FreeRange &b) { return a.rel < b.rel; });
+        std::vector<FreeRange> joined;
+        for (const FreeRange &r : free_) {
+            if (!joined.empty() && joined.back().rel + joined.back().words == r.rel) {
+                joined.back().words += r.words;
+                joined.back().written = joined.back().written || r.written;
             } else {
-                best = std::max(best, end - start);
-                start = spans[i].first;
-                end = spans[i].second;
+                joined.push_back(r);
             }
         }
-        return std::max(best, end - start);
+        free_.swap(joined);
+        return true;
     }
 
     struct FreeRange {

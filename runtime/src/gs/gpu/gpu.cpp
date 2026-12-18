@@ -2886,7 +2886,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         mark_pack_failed(*file, false);
         return 0xFFFFFFFFu;
     }
-    g_pack_decoded_bytes += static_cast<std::uint64_t>(words.size()) * 4u;  // the pixels the decode produced
+    const std::uint64_t source_bytes = static_cast<std::uint64_t>(words.size()) * 4u;
     const std::uint32_t target_w = region_w ? region_w : tex_w;
     const std::uint32_t target_h = region_h ? region_h : tex_h;
     const std::uint32_t matched_tw = setup.tw > matched_level ? setup.tw - matched_level : 0u;
@@ -2942,6 +2942,21 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         mark_pack_failed(*decode_key_ptr, decode_key_ptr != file);
         return 0xFFFFFFFFu;
     }
+    const std::uint64_t final_words = (region_w || region_h)
+        ? static_cast<std::uint64_t>(tex_w << hd_shift) * (tex_h << hd_shift)
+        : static_cast<std::uint64_t>(words.size());
+    if (final_words > g_override_capacity) {
+        std::fprintf(stderr, "[gpu] texture pack: %s needs %llu decoded words (over budget)\n",
+                     pcsx2tex::pack_log_name(*file).c_str(), static_cast<unsigned long long>(final_words));
+        mark_pack_failed(*decode_key_ptr, decode_key_ptr != file);
+        return 0xFFFFFFFFu;
+    }
+    // Charge the largest intermediate/final image, so tiny region sources cannot bypass the frame budget by expanding hugely.
+    const std::uint64_t charge_bytes = std::max(source_bytes, final_words * 4u);
+    if (g_pack_decoded_bytes != 0 && charge_bytes > decode_budget - std::min(decode_budget, g_pack_decoded_bytes)) {
+        g_pack_wait_frame[*decode_key_ptr] = g_frame_no + 1;
+        return 0xFFFFFFFFu;
+    }
     if (region_w || region_h) {
         if (setup.region_minx + target_w > tex_w || setup.region_miny + target_h > tex_h) {
             std::fprintf(stderr, "[gpu] texture pack: region %ux%u at (%u,%u) exceeds %ux%u for %s\n",
@@ -2966,6 +2981,7 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         words.swap(full_words);
     }
 
+    g_pack_decoded_bytes += charge_bytes;
     std::uint32_t dec_offset = 0;
     OverrideBlock *alloc = nullptr;
     if (!upload_override_words(words, dec_offset, alloc, *decode_key_ptr)) {

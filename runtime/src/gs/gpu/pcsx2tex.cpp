@@ -1157,6 +1157,10 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
             r = recon[i * 4]; g = recon[i * 4 + 1]; b = recon[i * 4 + 2]; a = recon[i * 4 + 3];
         } else if (color_type == 2) {
             r = recon[i * 3]; g = recon[i * 3 + 1]; b = recon[i * 3 + 2];
+            if (trns.size() >= 6 &&
+                r == ((static_cast<std::uint32_t>(trns[0]) << 8) | trns[1]) &&
+                g == ((static_cast<std::uint32_t>(trns[2]) << 8) | trns[3]) &&
+                b == ((static_cast<std::uint32_t>(trns[4]) << 8) | trns[5])) a = 0;
         } else if (color_type == 3) {
             const std::size_t idx = recon[i];
             if (idx * 3 + 2 < plte.size()) {
@@ -1167,6 +1171,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
             r = g = b = recon[i * 2]; a = recon[i * 2 + 1];
         } else {
             r = g = b = recon[i];
+            if (trns.size() >= 2 && r == ((static_cast<std::uint32_t>(trns[0]) << 8) | trns[1])) a = 0;
         }
         const std::uint32_t ps2_a = fold_alpha ? pack_alpha_to_gs(a) : static_cast<std::uint32_t>(a);
         out_words[i] = static_cast<std::uint32_t>(r) | (static_cast<std::uint32_t>(g) << 8) |

@@ -270,6 +270,49 @@ def _align_up_file(f, align: int) -> int:
     return pos
 
 
+def _texture_pack_files(tex_pack_dir: str):
+    """Return the usable (path, relative-name) replacements, with runtime duplicate and safety rules."""
+    pack_root = os.path.realpath(tex_pack_dir)
+    candidates = {}
+    for root_dir, dirnames, filenames in os.walk(pack_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(root_dir, d)))
+        for fname in sorted(filenames):
+            low = fname.lower()
+            if not (low.endswith(".png") or low.endswith(".dds")):
+                continue
+            fpath = os.path.join(root_dir, fname)
+            if os.path.islink(fpath) or not os.path.isfile(fpath):
+                continue
+            real = os.path.realpath(fpath)
+            try:
+                if os.path.commonpath((pack_root, real)) != pack_root:
+                    continue
+            except ValueError:
+                continue
+            if os.path.getsize(fpath) > 64 * 1024 * 1024:
+                print(f"[bundle] skipped over-64-MiB texture: {fpath}")
+                continue
+            rel = os.path.relpath(fpath, pack_root).replace("\\", "/")
+            if rel.startswith("..") or "/../" in rel or rel.startswith("/"):
+                continue
+            key = os.path.splitext(os.path.basename(rel))[0]
+            old = candidates.get(key)
+            # Match the runtime: DDS beats PNG; equal extensions use the lexicographically first path.
+            if (old is None or (low.endswith(".dds") and old[1].lower().endswith(".png"))
+                    or (os.path.splitext(old[1])[1].lower() == os.path.splitext(rel)[1].lower() and rel < old[1])):
+                candidates[key] = (fpath, rel)
+    if len(candidates) > 65536:
+        raise ValueError("texture pack exceeds 65536 usable replacements")
+    path_bytes = 0
+    result = []
+    for fpath, rel in sorted(candidates.values(), key=lambda item: item[1]):
+        path_bytes += len(rel.encode("utf-8"))
+        if path_bytes > 16 * 1024 * 1024:
+            raise ValueError("texture pack path data exceeds 16 MiB")
+        result.append((fpath, rel))
+    return result
+
+
 def _copy_file_into_bundle(src_path: str, dst_file, align: int = 64) -> Tuple[int, int]:
     offset = _align_up_file(dst_file, align)
     size = 0
@@ -567,6 +610,7 @@ def build_single_file_bundle(
     ee_live_dir: Optional[str] = None,
     vu1_live_dir: Optional[str] = None,
     tex_pack_dir: Optional[str] = None,
+    include_dxc: bool = True,
     game_id: Optional[str] = None,
     store: bool = False,
     threads: Optional[int] = None,
@@ -748,7 +792,7 @@ def build_single_file_bundle(
 
             # 3b. Embed DXC shader compiler DLLs for Windows bundles so Direct3D 12 uses DXC instead of slow FXC
             dxc_count = 0
-            if target_os == "windows":
+            if target_os == "windows" and include_dxc:
                 repo_dxc = os.path.join(
                     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                     "third_party",
@@ -757,7 +801,8 @@ def build_single_file_bundle(
                 for cand_dir in (os.path.dirname(os.path.abspath(binary_path)), repo_dxc):
                     c_dll = os.path.join(cand_dir, "dxcompiler.dll")
                     i_dll = os.path.join(cand_dir, "dxil.dll")
-                    if os.path.isfile(c_dll) and os.path.isfile(i_dll):
+                    if (os.path.isfile(c_dll) and os.path.isfile(i_dll)
+                            and not os.path.islink(c_dll) and not os.path.islink(i_dll)):
                         for dll_name, dll_path in (("dxcompiler.dll", c_dll), ("dxil.dll", i_dll)):
                             doff, dsz = _copy_file_into_bundle(dll_path, out, align=64)
                             toc_entries.append((KIND_ASSET, 0, doff, dsz, f"dxc/{dll_name}"))
@@ -767,21 +812,10 @@ def build_single_file_bundle(
             # 3c. Embed optional PCSX2 replacement textures (.png / .dds)
             tex_pack_count = 0
             if tex_pack_dir and os.path.isdir(tex_pack_dir):
-                for root_dir, dirnames, filenames in os.walk(tex_pack_dir):
-                    dirnames.sort()
-                    for fname in sorted(filenames):
-                        low = fname.lower()
-                        if not (low.endswith(".png") or low.endswith(".dds")):
-                            continue
-                        fpath = os.path.join(root_dir, fname)
-                        if not os.path.isfile(fpath):
-                            continue
-                        rel = os.path.relpath(fpath, tex_pack_dir).replace("\\", "/")
-                        if rel.startswith("..") or "/../" in rel:
-                            continue
-                        toff, tsz = _copy_file_into_bundle(fpath, out, align=64)
-                        toc_entries.append((KIND_ASSET, 0, toff, tsz, f"tex-pack/{rel}"))
-                        tex_pack_count += 1
+                for fpath, rel in _texture_pack_files(tex_pack_dir):
+                    toff, tsz = _copy_file_into_bundle(fpath, out, align=64)
+                    toc_entries.append((KIND_ASSET, 0, toff, tsz, f"tex-pack/{rel}"))
+                    tex_pack_count += 1
 
             # 4. Embed disc_meta.bin (aligned to 2048-byte sector boundary, with any modded file patches)
             meta_bundle_off, _ = _write_bytes_into_bundle(bytes(meta_buf), out, align=2048)

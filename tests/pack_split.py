@@ -165,6 +165,7 @@ def build(tmp, files, limit, label, **kw):
     saved = bundler.WINDOWS_PROGRAM_LIMIT
     bundler.WINDOWS_PROGRAM_LIMIT = limit
     try:
+        kw.setdefault("include_dxc", False)  # keep the size-threshold fixtures independent of host DLL availability
         info = bundler.build_single_file_bundle(runner, disc_dir, out, **kw)
     finally:
         bundler.WINDOWS_PROGRAM_LIMIT = saved
@@ -295,6 +296,38 @@ def old_split_case(files):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def texture_pack_filter_case():
+    tmp = tempfile.mkdtemp(prefix="ps2-pack-textures-")
+    try:
+        pack = os.path.join(tmp, "pack")
+        os.makedirs(os.path.join(pack, "sub"))
+        for rel in ("only.png", "only.dds", "same.dds", "sub/same.dds"):
+            with open(os.path.join(pack, rel), "wb") as f:
+                f.write(rel.encode())
+        outside = os.path.join(tmp, "outside.dds")
+        with open(outside, "wb") as f:
+            f.write(b"must not be bundled")
+        linked = os.path.join(pack, "linked.dds")
+        if hasattr(os, "symlink"):
+            try:
+                os.symlink(outside, linked)
+            except OSError:
+                linked = None
+        with open(os.path.join(pack, "huge.dds"), "wb") as f:
+            f.truncate(64 * MIB + 1)
+        selected = bundler._texture_pack_files(pack)
+        names = [rel for _path, rel in selected]
+        check("only.dds" in names and "only.png" not in names, "texture filter: DDS shadows PNG")
+        check("same.dds" in names and "sub/same.dds" not in names, "texture filter: lexicographic duplicate winner")
+        check("huge.dds" not in names, "texture filter: over-64-MiB file excluded")
+        if linked:
+            check("linked.dds" not in names, "texture filter: outside symlink excluded")
+        check(all(os.path.realpath(path).startswith(os.path.realpath(pack) + os.sep) for path, _rel in selected),
+              "texture filter: every selected file remains under pack root")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     global READER
     args = sys.argv[1:]
@@ -328,6 +361,7 @@ def main():
     check(info["final_size_bytes"] < 5 * MIB, "PS2PACK2 compressible game: under the limit only because it is compressed (%d bytes)" % info["final_size_bytes"])
     format_cases(noise, text)
     old_split_case(files)
+    texture_pack_filter_case()
     print("pack split: %d failed of %d checks" % (failed, checks))
     return 1 if failed else 0
 

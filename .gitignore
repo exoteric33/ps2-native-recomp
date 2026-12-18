@@ -73,5 +73,5 @@ __pycache__/
 # Files saved by hand when a download fails (docs/fetch-retry.md); the app's Update keeps them.
 /downloads/
 
-# Games packed into one file (scripts/extract_disc.py bundle).
+# Portable game bundles (scripts/extract_disc.py bundle).
 /dist/

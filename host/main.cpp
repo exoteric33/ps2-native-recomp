@@ -867,10 +867,6 @@ int main(int argc, char **argv) {
             ++i;
         }
     }
-    if (use_self_bundle && ps2::os::env("PS2_TEX_PACK").empty()) {
-        const std::string bundled_pack = ps2::disc::ensure_bundle_live_cache("tex-pack");
-        if (!bundled_pack.empty()) (void)ps2::os::set_env("PS2_TEX_PACK", bundled_pack);
-    }
     log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
     // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
     // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too
@@ -1011,6 +1007,10 @@ int main(int argc, char **argv) {
     game_dir = game_dir.lexically_normal();
     ps2::g_options.game_dir = ps2::os::utf8(game_dir);
     const std::filesystem::path data_dir = game_dir.empty() ? program_file.parent_path() : game_dir;
+    if (use_self_bundle && ps2::os::env("PS2_TEX_PACK").empty()) {
+        const std::string bundled_pack = ps2::disc::ensure_bundle_live_cache("tex-pack");
+        if (!bundled_pack.empty()) (void)ps2::os::set_env("PS2_TEX_PACK", bundled_pack);
+    }
 
 #ifdef PS2_WINDOW
     // Playing records the vector programs that are not compiled into this build into the vu1 and vu0 folders of the game that

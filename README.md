@@ -43,7 +43,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 - **Widescreen and other patches** from PCSX2's community, picked in the app.
 - **Smooth sound** when a game runs below full speed: it is stretched instead of chopped.
 - **Nothing left out:** game code the first build did not see is translated while you play and kept for the next start.
-- **One file to take along:** *Make one file* packs your built game and its disc into one file for another PC.
+- **Portable copy to take along:** *Make portable* packs your built game, its disc, and any selected HD texture pack into a portable copy (`.exe`, plus `.ps2pack` for games over 4 GB) for another PC.
 
 ## How far it is
 

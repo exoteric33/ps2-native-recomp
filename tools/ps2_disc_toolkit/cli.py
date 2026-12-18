@@ -5,7 +5,7 @@ Commands:
   inspect <image>
   extract <image> <out_dir>
   verify  <image> <out_dir>
-  bundle  --game <name> --os linux|windows|all --out <file>   (one file per game)
+  bundle  --game <name> --os linux|windows|all --out <file>   (portable game bundle)
 """
 
 import argparse

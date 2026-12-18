@@ -1755,7 +1755,7 @@ $U.doneChipsLabel = Add-Label $U.doneCard 'doneExtrasLabel' 'Extras:' 76 98 60 2
 $U.doneHint = Add-Label $U.doneCard 'doneHint' '' 76 130 628 42 (New-Font 10) $C.Muted
 $U.play = Add-Button $w 'Play' 'Play' 220 236 360 66 'primary' 22
 $U.shortcut = Add-Button $w 'MakeShortcut' 'Make desktop shortcut' 130 308 260 46 'secondary' 13
-$U.onefile = Add-Button $w 'MakeOneFile' 'Make one file...' 410 308 260 46 'secondary' 13
+$U.onefile = Add-Button $w 'MakeOneFile' 'Make portable...' 410 308 260 46 'secondary' 13
 $U.doneResult = Add-Label $w 'doneResult' '' 40 358 720 22 (New-Font 11) $C.Muted 'TopCenter'
 # Make it faster: shown only when vector programs were recorded since the last build (see Get-RecordedCount).
 $U.fasterBox = New-Glass $w 'FasterBox' 40 384 720 80
@@ -1790,9 +1790,9 @@ $U.updRetry = Add-Button $w 'UpdateTryAgain' 'Try again' 400 502 180 58 'primary
 $U.updBack = Add-Button $w 'UpdateBack' 'Back' 600 508 160 52 'secondary' 13
 $U.updDone = Add-Button $w 'UpdateDone' 'Done' 440 502 320 60 'primary' 17
 
-# --- pack: the one file is made (Make one file)
+# --- pack: the portable game is made (Make portable)
 $w = $P['pack']
-$U.packTitle = Add-Label $w 'packTitle' 'Your one file is ready' 38 16 720 54 (New-Font 26 $false $TitleFont) $C.Ink
+$U.packTitle = Add-Label $w 'packTitle' 'Your portable game is ready' 38 16 720 54 (New-Font 26 $false $TitleFont) $C.Ink
 $U.packCard = New-Glass $w 'PackCard' 40 84 720 330
 $U.packStatus = Add-Label $U.packCard 'packStatus' '' 18 14 684 60 (New-Font 14 $true) $C.Ink
 $U.packStatus.AutoEllipsis = $true
@@ -2108,8 +2108,8 @@ function Update-Welcome {
         $e.AccessibleName = "Change the extras of $gameName"
         $Tip.SetToolTip($e, 'Change the extras (widescreen, 60 fps ...) of this game. The game is built again with them.')
         $e.Add_Click({ Open-ExtrasFor $gameName }.GetNewClosure())
-        $o = Add-Button $row "OneFile-$gameName" 'One file' 362 9 88 48 'secondary' 9.5
-        $o.AccessibleName = "Make one file of $gameName"
+        $o = Add-Button $row "OneFile-$gameName" 'Portable' 362 9 88 48 'secondary' 9.5
+        $o.AccessibleName = "Make portable copy of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
         # Next to the title, only while vector programs were recorded since the build: same action as on the Done screen.
@@ -3025,8 +3025,8 @@ function Start-Stage([int]$index) {
             $b.Child = Start-Child $bash ('"{0}" --native-only' -f (ConvertTo-PosixPath (Join-Path $Root 'scripts\setup.sh'))) $true
         }
         'packrunner' {
-            Add-LogLine $b '--- Making the program for the one file ---'
-            Set-Status 'Preparing the one-file program' 'The game program is made once more so that it needs no other file. This is done once for each game.'
+            Add-LogLine $b '--- Making the portable program ---'
+            Set-Status 'Preparing the portable program' 'The game program is made once more so that it needs no other file. This is done once for each game.'
             $b.Child = Start-Child $bash ('"{0}" {1}' -f (ConvertTo-PosixPath (Join-Path $Root 'scripts\pack_runner.sh')), $b.Name) $true
         }
         'packextract' {
@@ -3036,8 +3036,8 @@ function Start-Stage([int]$index) {
             $b.Child = Start-Child (Join-Path $ToolsDir 'python\python.exe') ('-X utf8 -I "{0}" extract "{1}" "{2}"' -f (Join-Path $Root 'scripts\extract_disc.py'), $b.Pack.Disc, (Get-GameFile $b.Name 'disc_files')) $true
         }
         'packbundle' {
-            Add-LogLine $b '--- Putting everything into one file ---'
-            Set-Status 'Putting everything into one file' ('The game and its disc go into ' + [IO.Path]::GetFileName($b.Pack.Out) + '.')
+            Add-LogLine $b '--- Packing the portable game ---'
+            Set-Status 'Packing the portable game' ('The game and its disc go into ' + [IO.Path]::GetFileName($b.Pack.Out) + '.')
             $b.Pack.Writing = $true
             $bundleArgs = '-X utf8 -I "{0}" bundle --game {1} --os windows --binary "{2}" --out "{3}"' -f (Join-Path $Root 'scripts\extract_disc.py'), $b.Name, $b.Pack.Runner, $b.Pack.Out
             if ($b.Pack.TexPack) { $bundleArgs += ' --tex-pack ' + (ConvertTo-Arg $b.Pack.TexPack) }
@@ -3103,9 +3103,9 @@ function Read-BuildLine($b, [string]$raw) {
             # extract_disc.py bundle packs the disc's files smaller and says how far it is about every 2 %
             if ($line -match '^\[ps2-bundler\] packing the disc data: (\d+) %') {
                 $b.F = [Math]::Max($b.F, 0.97 * [int]$Matches[1] / 100.0)
-                Set-Status 'Putting everything into one file' ('The game''s disc is packed smaller as it goes in: {0} % done. A big game takes a few minutes.' -f $Matches[1])
+                Set-Status 'Packing the portable game' ('The game''s disc is packed smaller as it goes in: {0} % done. A big game takes a few minutes.' -f $Matches[1])
             }
-            elseif ($line -match '^\[ps2-bundler\] the pack is 4 GiB or more') { Set-Status 'Putting everything into one file' 'The game is still bigger than 4 GB packed, so it becomes two files.' }
+            elseif ($line -match '^\[ps2-bundler\] the pack is 4 GiB or more') { Set-Status 'Packing the portable game' 'The game is bigger than 4 GB packed, so it becomes two files (.exe and .ps2pack).' }
         }
         'port' {
             if ($line -match '^== \[(\d)/6\]') {
@@ -3191,7 +3191,7 @@ function Update-Progress($b) {
             }
             if ($b.Ninja -and $b.Ninja.M -gt 0) {
                 $f = [Math]::Max($f, [double]$b.Ninja.N / $b.Ninja.M)
-                Set-Status 'Compiling the one-file program' ('Compiling file {0} of {1}. This is done once for each game.' -f $b.Ninja.N, $b.Ninja.M)
+                Set-Status 'Compiling the portable program' ('Compiling file {0} of {1}. This is done once for each game.' -f $b.Ninja.N, $b.Ninja.M)
             }
         }
         'packextract' {
@@ -3307,9 +3307,9 @@ function Get-FailureMessage($b) {
     $tail = ($b.Tail -join "`n")
     if ($b.Pack) {
         switch ($b.Stage.Id) {
-            'packrunner' { return 'The one-file program could not be made. The log (Show details) has the details.' }
+            'packrunner' { return 'The portable program could not be made. The log (Show details) has the details.' }
             'packextract' { return 'The files could not be copied off the disc image. Is there enough free disk space, and is the image still where it was?' }
-            default { return 'The one file could not be written. Is there enough free space in the folder you chose?' }
+            default { return 'The portable game could not be written. Is there enough free space in the folder you chose?' }
         }
     }
     switch ($b.Stage.Id) {
@@ -3722,7 +3722,7 @@ function Start-Faster([string]$name) {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Make one file: a built game packed into one .exe that runs on another PC.
+# Make portable: a built game packed into a portable copy (.exe, plus .ps2pack for large games) that runs on another PC.
 # Three steps through the same build screen: (1) scripts\pack_runner.sh makes the game's program once more, linked so that it needs
 # no other file (build\pack-<name>, a folder of its own: the normal build and Play are not touched); (2) extract_disc.py extract
 # copies the files off the disc image into games\<name>\disc_files, (3) extract_disc.py bundle packs them smaller (compressed blocks)
@@ -3730,7 +3730,7 @@ function Start-Faster([string]$name) {
 # copied disc files are deleted again afterwards (they are as big as the disc, only the pack needs them, and step 2 makes them
 # again in under a minute). The player's own disc image, built game and saves are never changed.
 
-$PackHint = 'Puts the game into one file you can copy to another PC. It is about as big as the disc. Only for your own copy.'
+$PackHint = 'Packs the game into a portable copy you can run on another PC (.exe, plus a .ps2pack file for large games). Only for your own copy.'
 
 # Windows does not start a program file of 4 GB or more ("This app can't run on your PC", issue #200). A game still that big
 # after packing comes as two files: <name>.exe and its data, <name>.ps2pack, which has to stay beside it (extract_disc.py bundle
@@ -3783,7 +3783,7 @@ function Clear-PackLeftovers($b) {
     }
 }
 
-# The button "Make one file": say what it does, ask where to put it, then run.
+# The button "Make portable": say what it does, ask where to put it, then run.
 function Start-PackAsk([string]$name) {
     if ($State.Build -and $State.Build.Child) {
         [void][Windows.Forms.MessageBox]::Show('A build is still running. Wait until it is done.', $AppTitle, 'OK', 'Information')
@@ -3792,7 +3792,7 @@ function Start-PackAsk([string]$name) {
     $plan = Get-PackPlan $name
     if ($plan.ContainsKey('Error')) { [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information'); return }
     $size = Format-Size ($plan.Size + 70MB)
-    $text = "Make one file of '$name'?`n`nThis puts the game into one file you can copy to another PC. The disc is packed smaller on the way, so the file is a little smaller than the disc (at most about $size). Only for your own copy."
+    $text = "Make a portable copy of '$name'?`n`nThis packs the game into a portable copy you can run on another PC. The disc is packed smaller on the way, so it is a little smaller than the disc (at most about $size). Only for your own copy."
     if ($plan.Size -ge $PackLimit) {
         # the disc alone is over 4 GB: packed it may still fit, so
         # the bundler decides from the packed size and Complete-Pack says which it was
@@ -3800,9 +3800,9 @@ function Start-PackAsk([string]$name) {
     } elseif ($plan.Size + 70MB -ge $PackLimit) {
         $text += "`n`nThis game is close to 4 GB, more than Windows can start as one program: if the file would still reach that packed, it becomes two files instead, $name.exe and $name.ps2pack. Then keep both together in the same folder."
     }
-    if ($plan.TexPack) { $text += "`n`nThe selected HD texture pack ($(Format-Size $plan.TexPackSize)) will be included in the one file and enabled automatically." }
-    if ($plan.Extras) { $text += "`n`nExtras you chose (widescreen, 60 fps ...) are not part of the one file: it plays like the plain disc." }
-    # the one-file program is made once per game (Start-PackRun); when it is there already, the first-time note would be wrong
+    if ($plan.TexPack) { $text += "`n`nThe selected HD texture pack ($(Format-Size $plan.TexPackSize)) will be included in the portable copy and enabled automatically." }
+    if ($plan.Extras) { $text += "`n`nExtras you chose (widescreen, 60 fps ...) are not part of the portable copy: it plays like the plain disc." }
+    # the portable program is made once per game (Start-PackRun); when it is there already, the first-time note would be wrong
     if (-not (Test-Path -LiteralPath (Join-Path $Root "build\pack-$name\ps2run.exe"))) { $text += "`n`nThe first time takes a few minutes more, because the game's program is made once more for it." }
     $text += "`n`nNext you choose the folder to save the file in."
     if ([Windows.Forms.MessageBox]::Show($text, $AppTitle, 'OKCancel', 'Question') -ne 'OK') { return }
@@ -3842,7 +3842,7 @@ function Start-PackRun([string]$name, [string]$folder) {
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
     $State.Build = $b
     $U.log.Clear()
-    $U.buildTitle.Text = "Making one file: $name"
+    $U.buildTitle.Text = "Making portable copy: $name"
     $U.cancel.Text = 'Cancel'
     $U.tip.Text = 'This takes a while for a big game. You can leave this window open and use your PC for other things.'
     $U.bar.Value = 0
@@ -3887,11 +3887,11 @@ function Complete-Pack($b) {
     $State.Game = $b.Name
     $State.PackOut = $out
     $U.packStatus.Text = "Done: $out"
-    $U.packTitle.Text = if ($two) { 'Your game files are ready' } else { 'Your one file is ready' }
+    $U.packTitle.Text = 'Your portable game is ready'
     $how = if ($two) {
-        "Size: {0}. This game is bigger than 4 GB, more than Windows can start as one program, so it is two files: {1} and {2}. Copy both together into the same folder on the other PC and double-click {1}.`n`n" -f (Format-Size $size), [IO.Path]::GetFileName($out), [IO.Path]::GetFileName($data)
+        "Size: {0}. This game is bigger than 4 GB, more than Windows can start as one program, so it is two files: {1} and {2}. Copy both together into the same folder on the other PC and double-click {1}: nothing else is needed.`n`n" -f (Format-Size $size), [IO.Path]::GetFileName($out), [IO.Path]::GetFileName($data)
     } else {
-        "Size: {0}. Copy this one file to another PC and double-click it: nothing else is needed.`n`n" -f (Format-Size $size)
+        "Size: {0}. Copy this file to another PC and double-click it: nothing else is needed.`n`n" -f (Format-Size $size)
     }
     $U.packDetail.Text = $how +
         "Its saves and settings are kept in a folder called 'saves' next to the file. The first start can take up to ten seconds.`n`n" +

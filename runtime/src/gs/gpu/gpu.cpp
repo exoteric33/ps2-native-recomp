@@ -80,6 +80,7 @@ constexpr std::uint32_t kDecodePrims = 64;
 
 // The pack bytes one frame may read: the files are the user's own, the budget keeps the GS thread free.
 constexpr std::uint64_t kPackReadBudgetPerFrame = 64u << 20;
+constexpr std::uint64_t kPackDecodeBudgetPerFrame = 4u << 20;   // 4 MiB of decoded pixels per frame (a single larger texture still decodes when the frame budget is unused)
 
 
 Mode g_mode = Mode::off;
@@ -3100,7 +3101,8 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     std::error_code ec;
     const auto fsz = std::filesystem::file_size(std::filesystem::path(*file), ec);
     if (!ec) file_bytes = fsz;
-    const std::uint64_t decode_budget = static_cast<std::uint64_t>(g_override_capacity) * 4u;  // the pixels one frame may decode
+    const std::uint64_t arena_bytes = static_cast<std::uint64_t>(g_override_capacity) * 4u;
+    const std::uint64_t decode_budget = std::min(kPackDecodeBudgetPerFrame, arena_bytes);
     if (file_bytes > kPackReadBudgetPerFrame) {
         // the file is bigger than a frame may read: it can never be decoded, so it is skipped for good
         std::fprintf(stderr, "[gpu] texture pack: %s is too big to read (%llu bytes, the budget is %llu)\n",
@@ -3113,8 +3115,10 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
         g_pack_wait_frame[*decode_key_ptr] = g_frame_no + 1;  // too much work this frame: the file waits for the next one
         return 0xFFFFFFFFu;
     }
-    const std::uint32_t max_words = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>((decode_budget - g_pack_decoded_bytes) / 4u, g_override_capacity));
+    // When nothing has been decoded yet this frame, allow up to the full arena so a single texture > 4 MiB can still decode.
+    const std::uint32_t max_words = g_pack_decoded_bytes == 0
+        ? g_override_capacity
+        : static_cast<std::uint32_t>(std::min<std::uint64_t>((decode_budget - g_pack_decoded_bytes) / 4u, g_override_capacity));
     const bool is_png = file->size() >= 4 &&
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 4])) == '.' &&
                         std::tolower(static_cast<unsigned char>((*file)[file->size() - 3])) == 'p' &&
@@ -5795,12 +5799,15 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     WGPULimits supported = WGPU_LIMITS_INIT;
     wgpuAdapterGetLimits(adapter, &supported);
     // The arena of the texture replacements takes the room the device's storage buffer limit leaves over the kept textures, up to
-    // 128 MiB: a 4x pack of a game holds 73 replacements (73 MiB), so a smaller arena pushed the rest out and left the native art.
+    // 512 MiB (and within gs.wgsl's 28-bit dec_base word offset): 4x packs with 1024x1024 replacements (4 MiB each) exceed 128 MiB
+    // in a single area and otherwise thrash with LRU evictions and GPU wait_idle stalls.
     {
-        const std::uint64_t limit_words = supported.maxStorageBufferBindingSize / 4;
+        const std::uint64_t limit_words = std::min<std::uint64_t>(
+            std::min(supported.maxStorageBufferBindingSize, supported.maxBufferSize) / 4,
+            0x0FFFFFFFu);
         const std::uint64_t base_words = kCachedWords + kDecodedWords;
         std::uint64_t cap = limit_words > base_words ? limit_words - base_words : 0;
-        if (cap > (32u << 20)) cap = 32u << 20;  // 128 MiB of replacements is more than a pack needs
+        if (cap > (128u << 20)) cap = 128u << 20;  // up to 512 MiB of replacements (clamped by device limits)
         g_override_capacity = static_cast<std::uint32_t>(cap);
         g_override_arena.configure(g_override_capacity);
     }

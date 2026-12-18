@@ -2247,6 +2247,7 @@ void init_tex_overrides() {
     g_dumped_tex_keys.clear();
     g_tex_pack = pcsx2tex::Pack();
     ps2::set_tex_pack_loaded(false);
+    ps2::set_tex_pack_on(true);
     g_pack_decoded.clear();
     g_pack_failed.clear();
     g_pack_lookups = 0;
@@ -2270,7 +2271,8 @@ void init_tex_overrides() {
         if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
             std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
         else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
-            ps2::set_tex_pack_loaded(true);
+            ps2::set_tex_pack_loaded(!hw::enabled());  // the card path never samples replacements: the F1 row says so
+            ps2::set_tex_pack_on(true);
             g_state_vram_1x.assign(kMemorySize, 0);
             g_dump_clut.assign(kClutSlots, {});
             if (skipped > 0)
@@ -3434,7 +3436,7 @@ void plan_decodes(std::uint32_t prims) {
                 }
                 if (!skip_sparse_page) {
                     if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
-                    if (ov == 0xFFFFFFFFu && g_tex_overrides_enabled && region_ok) {
+                    if (ov == 0xFFFFFFFFu && g_tex_overrides_enabled && region_ok && (g_tex_pack.empty() || ps2::tex_pack_on())) {
                         ov = resolve_tex_override(w, bw, bh);
                     }
                 }
@@ -7008,8 +7010,8 @@ void stats() {
                  static_cast<unsigned long long>(g_mip_setups), static_cast<unsigned long long>(g_mip_shapes), static_cast<unsigned long long>(g_filter_setups),
                  static_cast<unsigned long long>(g_filter_shapes));
     if (!g_tex_pack.empty()) {
-        std::fprintf(stderr, "[gpu] texture pack: %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB), %u evictions",
-                     g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
+        std::fprintf(stderr, "[gpu] texture pack (%s at exit): %u lookups, %u hits, %u misses, %zu decoded (%u / %u KiB), %u evictions",
+                     ps2::tex_pack_on() ? "on" : "off", g_pack_lookups, g_pack_hits, g_pack_misses, g_pack_decoded.size(),
                      static_cast<unsigned>(g_override_arena.used() >> 8), static_cast<unsigned>(g_override_capacity >> 8), g_pack_evictions);
         std::fprintf(stderr, "\n");
     }

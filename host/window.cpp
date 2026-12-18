@@ -925,6 +925,7 @@ void menu_paint(bool show_again = true) {
         v.sharp_locked = g_sharp_locked;
         v.tex_pack_loaded = ps2::tex_pack_loaded();
         v.tex_pack_on = ps2::tex_pack_on();
+        g_menu.set_tex_pack_usable(v.tex_pack_loaded);
         v.overscan = g_overscan;
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
@@ -1115,11 +1116,11 @@ void menu_command(quickmenu::Command c, int step) {
     case Command::tex_pack:
         // this run only: the pack stays loaded, so switching it back on needs no reload (the next start follows --tex-pack / PS2_TEX_PACK)
         if (!ps2::tex_pack_loaded()) {
-            set_notice("No texture pack was loaded when the game started");
+            set_notice("No texture pack in use (none loaded at start, or PS2_GPU_HW=1)");
             break;
         }
         ps2::set_tex_pack_on(!ps2::tex_pack_on());
-        set_notice(std::string("Texture pack ") + (ps2::tex_pack_on() ? "on" : "off"));
+        set_notice(std::string("Texture pack ") + (ps2::tex_pack_on() ? "on" : "off") + " for this run (PNG overrides follow it)");
         std::fprintf(stderr, "[menu] texture pack switched %s\n", ps2::tex_pack_on() ? "on" : "off");
         break;
     case Command::sharp_2d:
@@ -1848,12 +1849,18 @@ void write_audio_dumps() {
 
 // once per video frame (from pace): the dump files, and a line when the sound had to stop for lack of sound
 void note_audio() {
-    static std::uint64_t seen = 0, last_report = 0;
+    static std::uint64_t seen = 0, last_report = 0, last_call = 0, last_frame = 0, quiet_until = 0;
     write_audio_dumps();
     pushlog().add(1, 0, audio_seconds());
     const std::uint64_t dry = g_pipe->stats().dry;
     const std::uint64_t now = SDL_GetPerformanceCounter();
-    if (dry > seen && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
+    // The game held still (quick menu, save, load, a shader compile): the sound queue empties on purpose, so the first second after it
+    // is not reported as the game running slower than real time
+    const std::uint64_t frame = ps2::frames_run();
+    if (frame == last_frame || (last_call && now - last_call > SDL_GetPerformanceFrequency() / 4)) quiet_until = frame + 60;
+    last_frame = frame;
+    last_call = now;
+    if (dry > seen && frame >= quiet_until && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
         std::fprintf(stderr, "[audio] the sound ran dry at frame %llu (%llu times so far): the game runs slower than real time%s\n", static_cast<unsigned long long>(ps2::frames_run()),
                      static_cast<unsigned long long>(dry), g_pipe->config().stretch ? " than the sound can be stretched to" : "");
         last_report = now;

@@ -82,7 +82,7 @@ in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [Ho
 
 Not promises, just where this can go:
 
-- **More in the quick menu (F1):** resolution, picture look and 16:9.
+- **More in the quick menu (F1):** more picture options.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
 - **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
@@ -244,7 +244,9 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 ## Playing
 
 - **F1** opens the quick menu (or hold Select, then Start on a controller): keys, quick save and load, full screen. Keys can be
-  changed there or in `keys.ini`.
+  changed there or in `keys.ini`. Its **Texture pack** row (under Resolution) switches a loaded PCSX2 pack, and live
+  `PS2_TEX_OVERRIDES` PNGs with it, on and off for the current run only; the next start follows `--tex-pack` / `PS2_TEX_PACK`.
+  The row reads "none in use" when no pack loaded or `PS2_GPU_HW=1` is set.
 - Keyboard and mouse: **W A S D** is the left stick, the mouse buttons, **Space**, **E**, **Q**, **F** and **Shift** are the
   game's buttons (the F1 card shows which is which), **Esc** is Start.
 - A game controller works too (any controller SDL knows).

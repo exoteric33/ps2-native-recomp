@@ -152,8 +152,8 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
         return std::string("Resolution:  < ") + label + " >";
     }
     case Command::tex_pack:
-        if (!v.tex_pack_loaded) return "Texture pack: none loaded at start";
-        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >";
+        if (!v.tex_pack_loaded) return "Texture pack: none in use";
+        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run";
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
         const auto name = [](int n) { return kNames[n >= 0 && n <= 2 ? n : 1]; };
@@ -251,8 +251,8 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::scale || c == Command::tex_pack || c == Command::sharp_2d || c == Command::overscan || c == Command::widescreen ||
-                   c == Command::fullscreen
+    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::overscan || c == Command::widescreen ||
+                   c == Command::fullscreen || (c == Command::tex_pack && tex_pack_usable_)
                ? c
                : Command::none;
 }

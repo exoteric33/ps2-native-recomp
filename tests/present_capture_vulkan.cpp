@@ -9,6 +9,10 @@
 
 namespace capture {
 
+#ifndef _WIN32
+std::function<void(const Fetch&)> on_present; // Windows: present_capture.cpp
+#endif
+
 namespace {
 
 PFN_vkCreateSwapchainKHR g_create = nullptr;

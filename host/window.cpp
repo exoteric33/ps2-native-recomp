@@ -2212,6 +2212,7 @@ int run_window(const std::function<int()> &emulate) {
         // Windows marks the window "not responding" and ends the program when it is clicked (ee_live.cpp, while_pumping).
         ps2::g_options.keep_alive = [] { poll(); };
         const int result = emulate();
+        ps2::gs::close_backend();  // before its window and the libraries under it go, as in the branch with threads below
         finish_audio();
 #ifdef __APPLE__
         destroy_metal_view();

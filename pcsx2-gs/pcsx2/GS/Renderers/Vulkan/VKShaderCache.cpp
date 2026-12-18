@@ -132,6 +132,10 @@ namespace dyn_shaderc
 
 } // namespace dyn_shaderc
 
+#if defined(PCSX2_GS_LIBRARY) && !defined(_WIN32) && !defined(__APPLE__) // ps2-native-recomp
+const char* ps2_shaderc_library(); // runtime/src/gs/pcsx2/shim.cpp
+#endif
+
 bool dyn_shaderc::Open()
 {
 	if (s_library.IsOpen())
@@ -141,6 +145,9 @@ bool dyn_shaderc::Open()
 
 #ifdef _WIN32
 	const std::string libname = DynamicLibrary::GetVersionedFilename("shaderc_shared");
+#elif defined(PCSX2_GS_LIBRARY) && !defined(__APPLE__) // ps2-native-recomp: the system's library, which Debian and Ubuntu name differently
+	const char* const system_library = ps2_shaderc_library();
+	const std::string libname = system_library ? system_library : "libshaderc_shared.so.1";
 #else
 	// Use versioned, bundle post-processing adds it..
 	const std::string libname = DynamicLibrary::GetVersionedFilename("shaderc_shared", 1);

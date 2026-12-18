@@ -295,7 +295,7 @@ GSRendererType GSUtil::GetPreferredRenderer()
 #endif
 #else
 		// Linux: Prefer Vulkan if the driver isn't buggy.
-#if defined(ENABLE_VULKAN)
+#if defined(ENABLE_VULKAN) && !defined(PCSX2_GS_LIBRARY) // ps2-native-recomp: there is nothing else to choose, so no driver is asked
 		if (GSDeviceVK::IsSuitableDefaultRenderer())
 			preferred_renderer = GSRendererType::VK;
 #endif

@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -75,6 +76,24 @@ void set_game(std::string serial, std::uint32_t crc, std::string title)
 
 using namespace ps2::gs::pcsx2;
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <dlfcn.h>
+// The shader compiler of the Vulkan renderer is the system's package; its file has another name on Debian and Ubuntu. The first name that
+// loads (VKShaderCache.cpp opens it), null: none.
+const char* ps2_shaderc_library()
+{
+	for (const char* name : {"libshaderc_shared.so.1", "libshaderc.so.1", "libshaderc_shared.so"})
+	{
+		if (void* library = dlopen(name, RTLD_LAZY))
+		{
+			dlclose(library);
+			return name;
+		}
+	}
+	return nullptr;
+}
+#endif
+
 static const std::uint8_t* g_registers = nullptr;
 
 extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
@@ -104,6 +123,18 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 	const bool automatic = type == GSRendererType::Auto;
 	if (automatic)
 		type = GSUtil::GetPreferredRenderer();
+#if !defined(_WIN32) && !defined(__APPLE__)
+	if (type == GSRendererType::VK && !ps2_shaderc_library())
+	{
+		std::fprintf(stderr, "[gs] PCSX2's renderer needs the shaderc library, which is not on this system: install the package shaderc (Debian and Ubuntu: libshaderc1, "
+							 "Fedora: libshaderc)\n");
+		return false;
+	}
+	// PS2_GS_FETCH=0: shaders read the picture they draw on behind barriers, not with the driver's framebuffer fetch. NVIDIA's and AMD's drivers do
+	// not offer that; Mesa's software driver does, and draws God of War wrong with it
+	if (const char* fetch = std::getenv("PS2_GS_FETCH"); fetch && !std::strcmp(fetch, "0"))
+		EmuConfig.GS.DisableFramebufferFetch = true;
+#endif
 	EmuConfig.GS.Renderer = type;
 	if (GSopen(EmuConfig.GS, type, registers, GSVSyncMode::Disabled, false))
 	{

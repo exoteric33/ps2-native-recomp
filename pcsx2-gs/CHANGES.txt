@@ -6,7 +6,7 @@ each with its license file or header: fmt (MIT), fast_float (MIT / Apache-2.0 / 
 Vulkan headers (Apache-2.0 / MIT), Vulkan Memory Allocator (MIT, in its header), xxHash (BSD-2, in its header),
 IconsFontAwesome.h (zlib), shaderc headers (Apache-2.0).
 
-Files are copied by import.py and unchanged, except the ones below (changed 2026-12-14 to 2026-12-16 by the ps2-native-recomp project). Every change is
+Files are copied by import.py and unchanged, except the ones below (changed 2026-12-14 to 2026-12-17 by the ps2-native-recomp project). Every change is
 marked with "ps2-native-recomp" in the file; PCSX2_GS_LIBRARY is defined when we build it, so without it the files behave as in PCSX2.
 
 Left out, with PCSX2_GS_LIBRARY
@@ -41,6 +41,12 @@ For Windows 10 before version 1803
   common/Windows/WinHostSys.cpp, pcsx2/GS/GS.cpp
                                     VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2 are looked up at run time (placeholder_memory.h of
                                     runtime/src/gs/pcsx2/include): imported, they kept the program from starting there
+
+For Linux
+  pcsx2/GS/GSUtil.cpp               "automatic" takes Vulkan without looking at the graphics card: the OpenGL renderer is not here
+  pcsx2/GS/Renderers/Vulkan/VKShaderCache.cpp
+                                    the shaderc library is also found under the name Debian and Ubuntu give it (libshaderc.so.1; the names are in
+                                    runtime/src/gs/pcsx2/shim.cpp)
 
 For save states and for changing the renderer while a game runs
   pcsx2/GS/GSState.h, GSClut.h      one friend declaration each (PS2GSStateAccess, runtime/src/gs/pcsx2/wire.cpp): the loaded colour

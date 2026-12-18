@@ -12,7 +12,11 @@
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "hidden_window.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -127,7 +131,11 @@ void same(const std::string &what, const capture::Picture &a, const capture::Pic
 }  // namespace
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
     const std::string api = argc > 1 ? argv[1] : "d3d11";
+#else
+    const std::string api = argc > 1 ? argv[1] : "vulkan";
+#endif
     g_options.widescreen = argc > 2 && std::string(argv[2]) == "wide";
     os::set_env("PS2_GS", "pcsx2");
     os::set_env("PS2_GS_API", api);
@@ -139,14 +147,24 @@ int main(int argc, char **argv) {
         capture::Picture p;
         g_shown = fetch(p) ? p : capture::Picture{};
     };
-    if (api != "vulkan") check("the swap chain can be read", capture::install_dxgi());
     std::uint32_t w = 640, h = 480;
+#ifdef _WIN32
+    if (api != "vulkan") check("the swap chain can be read", capture::install_dxgi());
     const HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, static_cast<int>(w), static_cast<int>(h), nullptr, nullptr, nullptr, nullptr);
     check("the renderer takes the window", gs::attach_window(WindowTarget::Win32, nullptr, 0, window, nullptr, w, h));
+#else
+    HiddenWindow window;
+    if (!window.open(static_cast<int>(w), static_cast<int>(h))) return 2;
+    check("the renderer takes the window", gs::attach_window(window.wayland ? WindowTarget::Wayland : WindowTarget::X11, window.display, window.window, window.surface, nullptr, w, h));
+#endif
     if (api == "vulkan") check("the swap chain can be read", capture::install_vulkan());
     const auto resize = [&](std::uint32_t nw, std::uint32_t nh) {
         w = nw, h = nh;
+#ifdef _WIN32
         SetWindowPos(window, nullptr, 0, 0, static_cast<int>(w), static_cast<int>(h), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+#else
+        window.resize(static_cast<int>(w), static_cast<int>(h));
+#endif
         gs::resize_window(w, h);
     };
     resize(800, 600);

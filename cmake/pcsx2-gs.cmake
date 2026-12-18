@@ -3,8 +3,8 @@
 
 set(GSP "${CMAKE_SOURCE_DIR}/pcsx2-gs")
 set(GSP_SHIM "${CMAKE_SOURCE_DIR}/runtime/src/gs/pcsx2")
-# Vulkan compiles its shaders with the shaderc library, loaded when the renderer opens: libshaderc_shared.so.1 (a system package on Linux),
-# shaderc_shared.dll next to ps2run.exe on Windows.
+# Vulkan compiles its shaders with the shaderc library, loaded when the renderer opens: libshaderc_shared.so.1 or Debian's and Ubuntu's
+# libshaderc.so.1 (a system package on Linux; SteamOS has it), shaderc_shared.dll next to ps2run.exe on Windows.
 option(PS2_GS_PCSX2_VULKAN "PCSX2 graphics: build the Vulkan renderer" ON)
 
 find_package(Threads REQUIRED)
@@ -190,6 +190,13 @@ add_executable(ps2pcsx2gstest EXCLUDE_FROM_ALL tests/pcsx2_gs.cpp)
 target_link_libraries(ps2pcsx2gstest PRIVATE ps2pcsx2gs_flags)
 ps2_link_pcsx2_gs(ps2pcsx2gstest)
 target_compile_options(ps2pcsx2gstest PRIVATE ${GSP_TEST_FLAGS})
+if(UNIX AND NOT APPLE)
+    find_package(SDL2 QUIET)
+    if(TARGET SDL2::SDL2)  # --hidden-window
+        target_link_libraries(ps2pcsx2gstest PRIVATE SDL2::SDL2)
+        target_compile_definitions(ps2pcsx2gstest PRIVATE HIDDEN_WINDOW)
+    endif()
+endif()
 
 # PCSX2's fixes for single games, without a game and without a graphics card: tests/pcsx2_list.cpp (the generator: tests/pcsx2_list.py).
 add_executable(ps2pcsx2listtest EXCLUDE_FROM_ALL tests/pcsx2_list.cpp)

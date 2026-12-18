@@ -236,6 +236,33 @@ if [ "$(uname -s)" = Linux ] && ! check_sdl2_x11; then
   fi
 fi
 
+# The new graphics (PCSX2's renderer, scripts/runtime.sh) compile their drawing programs with the shaderc library while a game runs. Building
+# does not need it and without it the classic graphics draw, so it never stops setup. SteamOS has it.
+have_shaderc() {
+  python3 - 2> /dev/null <<'EOF'
+import ctypes, sys
+for name in ('libshaderc_shared.so.1', 'libshaderc.so.1', 'libshaderc_shared.so'):  # as in runtime/src/gs/pcsx2/shim.cpp
+    try:
+        ctypes.CDLL(name)
+        sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+EOF
+}
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && [ "${PS2_GS_PCSX2:-auto}" != 0 ] && [ -f "$ROOT/pcsx2-gs/VERSION.txt" ] && ! have_shaderc; then
+  if command -v apt-get > /dev/null; then shaderc=libshaderc1; install_cmd=(apt-get install -y)
+  elif command -v pacman > /dev/null; then shaderc=shaderc; install_cmd=(pacman -S --needed)
+  elif command -v dnf > /dev/null; then shaderc=libshaderc; install_cmd=(dnf install -y)
+  else shaderc=shaderc; install_cmd=(); fi
+  if [ "$install_deps" = 1 ] && [ ${#install_cmd[@]} -gt 0 ]; then
+    echo "== installing $shaderc for the new graphics"
+    [ "$(id -u)" -eq 0 ] || install_cmd=(sudo "${install_cmd[@]}")
+    "${install_cmd[@]}" "$shaderc" || true
+  fi
+  have_shaderc || echo "The new graphics need your system's package $shaderc when a game runs; without it the classic graphics draw."
+fi
+
 # emsdk looks for python3, which on Windows is the Microsoft Store stub; hand it a Python that runs.
 if [ -z "${EMSDK_PYTHON:-}" ]; then
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)

@@ -13,6 +13,10 @@
 #include <cstring>
 #include <vector>
 
+#ifdef HIDDEN_WINDOW
+#include "hidden_window.hpp"
+#endif
+
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
 #endif
@@ -110,7 +114,19 @@ int main(int argc, char** argv)
 	}
 #else
 	if (window)
-		std::printf("--hidden-window: only on Windows, going on without one\n");
+	{
+#ifdef HIDDEN_WINDOW
+		static HiddenWindow hidden;
+		if (!hidden.open(640, 448))
+			return 2;
+		if (hidden.wayland)
+			ps2::gs::pcsx2::set_window(ps2::gs::pcsx2::Window::wayland, hidden.display, hidden.surface, 640, 448);
+		else
+			ps2::gs::pcsx2::set_window(ps2::gs::pcsx2::Window::x11, hidden.display, reinterpret_cast<void*>(static_cast<std::uintptr_t>(hidden.window)), 640, 448);
+#else
+		std::printf("--hidden-window: built without SDL2, going on without one\n");
+#endif
+	}
 #endif
 
 	// A 640x448 NTSC picture at address 0.

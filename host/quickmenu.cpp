@@ -107,12 +107,12 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 12;
+constexpr int kEntries = 13;
 constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::scale,
-                                         Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
-                                         Command::change_keys, Command::quit};
+                                         Command::tex_pack, Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen,
+                                         Command::keys,     Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -151,6 +151,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
         const char *label = v.scale_next == 1 ? "1x (480p)" : v.scale_next == 2 ? "2x (720p)" : v.scale_next == 3 ? "3x (1080p)" : "4x (4K)";
         return std::string("Resolution:  < ") + label + " >";
     }
+    case Command::tex_pack:
+        if (!v.tex_pack_loaded) return "Texture pack: none loaded at start";
+        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >";
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
         const auto name = [](int n) { return kNames[n >= 0 && n <= 2 ? n : 1]; };
@@ -248,7 +251,7 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::overscan || c == Command::widescreen ||
+    return c == Command::look || c == Command::scale || c == Command::tex_pack || c == Command::sharp_2d || c == Command::overscan || c == Command::widescreen ||
                    c == Command::fullscreen
                ? c
                : Command::none;

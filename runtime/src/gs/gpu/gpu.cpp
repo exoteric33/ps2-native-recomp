@@ -2246,6 +2246,7 @@ void init_tex_overrides() {
     g_tex_dump_dir.clear();
     g_dumped_tex_keys.clear();
     g_tex_pack = pcsx2tex::Pack();
+    ps2::set_tex_pack_loaded(false);
     g_pack_decoded.clear();
     g_pack_failed.clear();
     g_pack_lookups = 0;
@@ -2269,6 +2270,7 @@ void init_tex_overrides() {
         if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
             std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
         else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
+            ps2::set_tex_pack_loaded(true);
             g_state_vram_1x.assign(kMemorySize, 0);
             g_dump_clut.assign(kClutSlots, {});
             if (skipped > 0)
@@ -3411,7 +3413,8 @@ void plan_decodes(std::uint32_t prims) {
             const bool region_ok = inside(mu, w[18], tw) && inside(mv, w[19], th);
             std::uint32_t *mip = b.any_mip && (i + 1) * kMipWords <= b.mips.size() ? b.mips.data() + i * kMipWords : nullptr;
             std::uint32_t ov = 0xFFFFFFFFu;
-            if (!g_tex_pack.empty() && region_ok) {
+            // F1 menu: with the pack switched off the draw samples the game's own texture; the pack stays loaded for switching back
+            if (!g_tex_pack.empty() && region_ok && ps2::tex_pack_on()) {
                 static unsigned probed = 0;
                 if (g_pack_debug && probed < 4) {
                     ++probed;

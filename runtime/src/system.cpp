@@ -590,6 +590,11 @@ void set_video_options(std::uint32_t options) { g_video_options.store(options, s
 std::uint32_t video_options() { return g_video_options.load(std::memory_order_relaxed); }
 void set_video_scale(std::uint32_t scale) { g_video_scale.store(scale, std::memory_order_relaxed); }
 std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxed); }
+static std::atomic<bool> g_tex_pack_loaded{false}, g_tex_pack_on{true};
+void set_tex_pack_loaded(bool loaded) { g_tex_pack_loaded.store(loaded, std::memory_order_relaxed); }
+bool tex_pack_loaded() { return g_tex_pack_loaded.load(std::memory_order_relaxed); }
+void set_tex_pack_on(bool on) { g_tex_pack_on.store(on, std::memory_order_relaxed); }
+bool tex_pack_on() { return g_tex_pack_on.load(std::memory_order_relaxed); }
 
 namespace {
 

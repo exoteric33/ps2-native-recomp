@@ -923,6 +923,8 @@ void menu_paint(bool show_again = true) {
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
+        v.tex_pack_loaded = ps2::tex_pack_loaded();
+        v.tex_pack_on = ps2::tex_pack_on();
         v.overscan = g_overscan;
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
@@ -1109,6 +1111,16 @@ void menu_command(quickmenu::Command c, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_scale(t, g_scale_next); }, "resolution");
         set_notice("Resolution " + std::to_string(g_scale_next) + "x" + (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
+        break;
+    case Command::tex_pack:
+        // this run only: the pack stays loaded, so switching it back on needs no reload (the next start follows --tex-pack / PS2_TEX_PACK)
+        if (!ps2::tex_pack_loaded()) {
+            set_notice("No texture pack was loaded when the game started");
+            break;
+        }
+        ps2::set_tex_pack_on(!ps2::tex_pack_on());
+        set_notice(std::string("Texture pack ") + (ps2::tex_pack_on() ? "on" : "off"));
+        std::fprintf(stderr, "[menu] texture pack switched %s\n", ps2::tex_pack_on() ? "on" : "off");
         break;
     case Command::sharp_2d:
         if (g_sharp_locked) {

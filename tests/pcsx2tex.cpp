@@ -358,14 +358,15 @@ int main()
             rgba[128 + i * 4] = 0x10;
             rgba[128 + i * 4 + 1] = 0x20;
             rgba[128 + i * 4 + 2] = 0x30;
-            rgba[128 + i * 4 + 3] = 0x80;  // native PS2 opaque alpha preserved verbatim
+            rgba[128 + i * 4 + 3] = (i == 0) ? 0xFF : 0x80;  // 0..255 pack alpha folds into GS 0..128 (0xFF -> 0x80, 0x80 -> 0x40)
         }
         std::uint32_t w = 0, h = 0;
         std::vector<std::uint32_t> words;
         const std::filesystem::path rgba_path = write("ps2pcstest_rgba.dds", rgba);
         check(pcsx2tex::decode_dds_rgba(rgba_path.string(), 1024u, w, h, words) && w == 4 && h == 4 && words.size() == 16,
               "decode an uncompressed DDS with trailing mipmap bytes");
-        check(words.size() == 16 && words[0] == 0x80102030u, "uncompressed DDS preserves PS2 alpha verbatim");
+        check(words.size() == 16 && words[0] == 0x80102030u && words[1] == 0x40102030u,
+              "uncompressed DDS folds 0..255 alpha into GS 0..128");
         std::filesystem::remove(rgba_path);
 
         // 24-bit RGB with DDSD_PITCH padding (pitch = 8 for 2x2 = 6 tight bytes)
@@ -401,13 +402,14 @@ int main()
         std::vector<std::uint8_t> bc2 = make_header(4, 4, 0x1007u, 0x04u);
         std::memcpy(bc2.data() + 84, "DXT3", 4);
         bc2.resize(128 + 16, 0);
-        bc2[128] = 0x80;                   // pixel 0 alpha nibble 0 -> 0x00, pixel 1 nibble 8 -> 0x44 (the GS 0..128 scale)
+        bc2[128] = 0x80;                   // pixel 0 alpha nibble 0 -> 0x00, pixel 1 nibble 8 -> 0x44
+        bc2[129] = 0x0F;                   // pixel 2 alpha nibble 15 -> 0x80 (exact GS opaque)
         bc2[136] = 0xE0; bc2[137] = 0x07;  // pure green
         bc2[138] = 0xE0; bc2[139] = 0x07;
         const std::filesystem::path bc2_path = write("ps2pcstest_bc2.dds", bc2);
         words.clear();
         check(pcsx2tex::decode_dds_rgba(bc2_path.string(), 1024u, w, h, words) && words.size() == 16 &&
-                  words[0] == 0x0000FF00u && words[1] == 0x4400FF00u,
+                  words[0] == 0x0000FF00u && words[1] == 0x4400FF00u && words[2] == 0x8000FF00u,
               "decode BC2 (DXT3) DDS");
         std::filesystem::remove(bc2_path);
 
@@ -415,7 +417,7 @@ int main()
         std::vector<std::uint8_t> bc3 = make_header(4, 4, 0x1007u, 0x04u);
         std::memcpy(bc3.data() + 84, "DXT5", 4);
         bc3.resize(128 + 16, 0);
-        bc3[128] = 0x80; bc3[129] = 0x80;  // PS2 opaque alpha 0x80
+        bc3[128] = 0xFF; bc3[129] = 0xFF;  // opaque 0xFF -> GS 0x80
         bc3[136] = 0x00; bc3[137] = 0xF8;
         bc3[138] = 0x00; bc3[139] = 0xF8;
         const std::filesystem::path bc3_path = write("ps2pcstest_bc3.dds", bc3);
@@ -431,14 +433,14 @@ int main()
         bc3_odd[92] = 0x35; bc3_odd[96] = 0x69; bc3_odd[100] = 0xC4; bc3_odd[104] = 0xD2;
         bc3_odd.resize(128 + 32, 0);
         for (int b = 0; b < 2; ++b) {
-            bc3_odd[128 + b * 16] = 0x80; bc3_odd[129 + b * 16] = 0x80;
+            bc3_odd[128 + b * 16] = 0x80; bc3_odd[129 + b * 16] = 0x80;  // 0x80 -> GS 0x40
             bc3_odd[136 + b * 16] = 0x1F;  // pure blue
             bc3_odd[138 + b * 16] = 0x1F;
         }
         const std::filesystem::path bc3_odd_path = write("ps2pcstest_bc3odd.dds", bc3_odd);
         words.clear();
         check(pcsx2tex::decode_dds_rgba(bc3_odd_path.string(), 1024u, w, h, words) && w == 5 && h == 3 &&
-                  words.size() == 15 && words[14] == 0x80FF0000u,
+                  words.size() == 15 && words[14] == 0x40FF0000u,
               "decode non-multiple-of-4 BC3 DDS with garbage masks");
         std::filesystem::remove(bc3_odd_path);
 
@@ -456,13 +458,13 @@ int main()
             return dds;
         };
         {
-            const std::filesystem::path p28 = write("ps2pcstest_dx10_28.dds", make_dx10(28u, 1, 1, {0x11, 0x22, 0x33, 0x80}));
+            const std::filesystem::path p28 = write("ps2pcstest_dx10_28.dds", make_dx10(28u, 1, 1, {0x11, 0x22, 0x33, 0xFF}));
             words.clear();
             check(pcsx2tex::decode_dds_rgba(p28.string(), 64u, w, h, words) && words.size() == 1 && words[0] == 0x80332211u,
                   "decode DX10 RGBA8 (28)");
             std::filesystem::remove(p28);
 
-            const std::filesystem::path p87 = write("ps2pcstest_dx10_87.dds", make_dx10(87u, 1, 1, {0x33, 0x22, 0x11, 0x40}));
+            const std::filesystem::path p87 = write("ps2pcstest_dx10_87.dds", make_dx10(87u, 1, 1, {0x33, 0x22, 0x11, 0x80}));
             words.clear();
             check(pcsx2tex::decode_dds_rgba(p87.string(), 64u, w, h, words) && words.size() == 1 && words[0] == 0x40332211u,
                   "decode DX10 BGRA8 (87)");
@@ -486,7 +488,7 @@ int main()
             const std::filesystem::path p74 = write("ps2pcstest_dx10_74.dds", make_dx10(74u, 4, 4, bc2_blk));
             words.clear();
             check(pcsx2tex::decode_dds_rgba(p74.string(), 64u, w, h, words) && words.size() == 16 &&
-                      words[0] == 0x0000FF00u && words[1] == 0x4400FF00u,
+                      words[0] == 0x0000FF00u && words[1] == 0x4400FF00u && words[2] == 0x8000FF00u,
                   "decode DX10 BC2 (74)");
             std::filesystem::remove(p74);
 
@@ -520,7 +522,7 @@ int main()
         const std::filesystem::path bc7_path = write("ps2pcstest_bc7.dds", dx10_bc7);
         words.clear();
         check(pcsx2tex::decode_dds_rgba(bc7_path.string(), 1024u, w, h, words) && words.size() == 16 &&
-                  words[0] == 0x80302010u && words[15] == 0x80302010u,
+                  words[0] == 0x40302010u && words[15] == 0x40302010u,
               "decode DX10 BC7 mode 6 DDS");
         std::filesystem::remove(bc7_path);
 
@@ -574,9 +576,9 @@ int main()
             const std::filesystem::path p = write("ps2pcstest_bc7_m4.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk, blk + 16)));
             words.clear();
             const bool dec_ok = pcsx2tex::decode_dds_rgba(p.string(), 64u, w, h, words) && words.size() == 16;
-            // Before rot=1: texel 1 at idx_mode=0 has color_idx=1 (R=84), alpha_idx=6 (A=219); swapped -> R=219, A=84.
-            // At idx_mode=1: texel 1 has color_idx=1 (R=36), alpha_idx=2 (A=171); swapped -> R=171, A=36.
-            const std::uint32_t expected1 = idx_mode ? ((36u << 24) | 0x428400u | 171u) : ((84u << 24) | 0x428400u | 219u);
+            // Before rot=1: texel 1 at idx_mode=0 has color_idx=1 (R=84), alpha_idx=6 (A=219); swapped -> R=219, A=84 -> folded A=42.
+            // At idx_mode=1: texel 1 has color_idx=1 (R=36), alpha_idx=2 (A=171); swapped -> R=171, A=36 -> folded A=18.
+            const std::uint32_t expected1 = idx_mode ? ((18u << 24) | 0x428400u | 171u) : ((42u << 24) | 0x428400u | 219u);
             check(dec_ok && words[1] == expected1,
                   idx_mode ? "decode DX10 BC7 mode 4 rot=1 idx_mode=1" : "decode DX10 BC7 mode 4 rot=1 idx_mode=0");
             std::filesystem::remove(p);
@@ -591,10 +593,10 @@ int main()
             push_bits(blk5, pos, 0x10u, 7u); push_bits(blk5, pos, 0x10u, 7u);  // R=0x20
             push_bits(blk5, pos, 0x40u, 7u); push_bits(blk5, pos, 0x40u, 7u);  // G=0x81
             push_bits(blk5, pos, 0x20u, 7u); push_bits(blk5, pos, 0x20u, 7u);  // B=0x40
-            push_bits(blk5, pos, 0x60u, 8u); push_bits(blk5, pos, 0x60u, 8u);  // A=0x60 -> swapped with G: R=0x20, G=0x60, B=0x40, A=0x81
+            push_bits(blk5, pos, 0x60u, 8u); push_bits(blk5, pos, 0x60u, 8u);  // A=0x60 -> swapped with G: R=0x20, G=0x60, B=0x40, A=0x81 -> folded A=0x41
             const std::filesystem::path p5 = write("ps2pcstest_bc7_m5.dds", make_dx10(98u, 4, 4, std::vector<std::uint8_t>(blk5, blk5 + 16)));
             words.clear();
-            check(pcsx2tex::decode_dds_rgba(p5.string(), 64u, w, h, words) && words[0] == 0x81406020u,
+            check(pcsx2tex::decode_dds_rgba(p5.string(), 64u, w, h, words) && words[0] == 0x41406020u,
                   "decode DX10 BC7 mode 5 rot=2");
             std::filesystem::remove(p5);
 
@@ -622,7 +624,7 @@ int main()
             words.clear(); check(pcsx2tex::decode_dds_rgba(p0.string(), 64u, w, h, words) && words[0] == 0x808C6B4Au, "decode DX10 BC7 mode 0");
             words.clear(); check(pcsx2tex::decode_dds_rgba(p1.string(), 64u, w, h, words) && words[0] == 0x80403020u, "decode DX10 BC7 mode 1");
             words.clear(); check(pcsx2tex::decode_dds_rgba(p3.string(), 64u, w, h, words) && words[0] == 0x80403020u, "decode DX10 BC7 mode 3");
-            words.clear(); check(pcsx2tex::decode_dds_rgba(p7.string(), 64u, w, h, words) && words[0] == 0x86342C24u, "decode DX10 BC7 mode 7");
+            words.clear(); check(pcsx2tex::decode_dds_rgba(p7.string(), 64u, w, h, words) && words[0] == 0x43342C24u, "decode DX10 BC7 mode 7");
             std::filesystem::remove(p0); std::filesystem::remove(p1); std::filesystem::remove(p3); std::filesystem::remove(p7);
         }
 
@@ -959,6 +961,12 @@ int main()
               "REGION_REPEAT shifts MIN/MAX before SourceRegion::Create check");
 
         std::filesystem::remove_all(pdir);
+    }
+
+    // pack_log_name strips control characters (CR, LF, ESC, DEL) so untrusted folder names cannot forge log lines.
+    {
+        check(pcsx2tex::pack_log_name("/tmp/SCUS-97142\r\n/repl\x1b[31macements\x7f") == "SCUS-97142/repl[31macements",
+              "pack_log_name strips control characters");
     }
 
     std::printf(failures ? "FAILURES %d\n" : "OK\n", failures);

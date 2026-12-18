@@ -236,6 +236,16 @@ try {
         Write-Game $noPackGame
         $noPackLaunch = Resolve-LaunchTexturePack $gName
         Check 'a game without a saved pack runs without the HD texture question when switches.txt is locked' ($noPackLaunch.Status -eq 'none' -and -not $noPackLaunch.Error)
+        # corrupt app.json with locked switches.txt: saved pack is unknown, launcher stops with an error
+        $appJsonPath = Get-GameFile $gName 'app.json'
+        $savedAppJson = Get-Content -LiteralPath $appJsonPath -Raw -Encoding UTF8
+        try {
+            [IO.File]::WriteAllText($appJsonPath, '{broken json', (New-Object Text.UTF8Encoding($false)))
+            $unknownLaunch = Resolve-LaunchTexturePack $gName
+            Check 'corrupt app.json with locked switches.txt reports unknown saved pack error' ($unknownLaunch.Status -eq 'error' -and $unknownLaunch.Error -match 'cannot be read either')
+        } finally {
+            [IO.File]::WriteAllText($appJsonPath, $savedAppJson, (New-Object Text.UTF8Encoding($false)))
+        }
     } finally {
         $lockFs.Dispose()
     }
@@ -285,6 +295,8 @@ try {
     Check 'Resolve-LaunchTexturePack rejects saved pack over cap' ($lpCap.Status -eq 'invalid' -and ($lpCap.Error -match 'replacement textures'))
     $lpPathCap = Resolve-LaunchTexturePack $gName -MaxPathBytes 1
     Check 'Resolve-LaunchTexturePack rejects saved pack over MaxPathBytes' ($lpPathCap.Status -eq 'invalid' -and ($lpPathCap.Error -match 'path storage'))
+    $lpSizeCap = Resolve-LaunchTexturePack $gName -MaxFileBytes 1
+    Check 'Resolve-LaunchTexturePack rejects saved pack with only oversized files' ($lpSizeCap.Status -eq 'invalid' -and ($lpSizeCap.Error -match '64 MiB'))
     Remove-Item -LiteralPath (Join-Path $launchDir 'a-00002500.dds'), (Join-Path $launchDir 'b-00002500.dds') -Force
     $lpEmpty = Resolve-LaunchTexturePack $gName
     Check 'Resolve-LaunchTexturePack rejects emptied saved pack' ($lpEmpty.Status -eq 'invalid' -and ($lpEmpty.Error -match 'no longer usable'))

@@ -289,7 +289,7 @@ void decode_bc2_block(const std::uint8_t *block, std::uint8_t *out)
     for (int i = 0; i < 8; ++i) alpha_bits |= std::uint64_t(block[i]) << (8 * i);
     for (std::size_t pixel = 0; pixel < 16; ++pixel) {
         const std::uint32_t a4 = static_cast<std::uint32_t>((alpha_bits >> (pixel * 4)) & 0xFu);
-        out[pixel * 4 + 3] = static_cast<std::uint8_t>(((a4 << 4) | a4) >> 1);  // the GS 0..128 alpha scale: the 4-bit value is a step of it
+        out[pixel * 4 + 3] = static_cast<std::uint8_t>(pack_alpha_to_gs((a4 << 4) | a4));  // the 4-bit value is a step of the full 0..255 scale
     }
 }
 
@@ -313,7 +313,7 @@ void decode_bc3_block(const std::uint8_t *block, std::uint8_t *out)
     decode_bc_color_block(block + 8, false, out);
     for (std::size_t pixel = 0; pixel < 16; ++pixel) {
         const std::uint32_t alpha_index = static_cast<std::uint32_t>((alpha_bits >> (pixel * 3)) & 7u);
-        out[pixel * 4 + 3] = alpha[alpha_index];
+        out[pixel * 4 + 3] = static_cast<std::uint8_t>(pack_alpha_to_gs(alpha[alpha_index]));
     }
 }
 
@@ -870,8 +870,8 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
         for (std::uint32_t x = 0; x < width; ++x) {
             const std::uint32_t pixel = (bpp == 4u) ? read_le32(row + x * 4u) : read_le24(row + x * 3u);
             const std::uint32_t r = channel(pixel, 0), g = channel(pixel, 1), b = channel(pixel, 2);
-            // PCSX2 pack DDS images already encode alpha in the GS 0..128 range; formats without alpha default to 0x80.
-            const std::uint32_t a = has_alpha ? channel(pixel, 3) : 0x80u;
+            // Pack alpha is 0..255 like every pack format; formats without alpha default to the GS opaque 0x80.
+            const std::uint32_t a = has_alpha ? pack_alpha_to_gs(channel(pixel, 3)) : 0x80u;
             dst_row[x] = r | (g << 8) | (b << 16) | (a << 24);
         }
     }

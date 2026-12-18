@@ -115,10 +115,11 @@ function Test-GameName([string]$name) { $name -match '^[A-Za-z0-9][A-Za-z0-9_-]{
 
 function Get-GameFile([string]$name, [string]$file) { Join-Path (Join-Path $GamesDir $name) $file }
 
-function Read-Game([string]$name) {
+function Read-Game([string]$name, [switch]$Strict) {
     $file = Get-GameFile $name 'app.json'
     if (-not (Test-Path -LiteralPath $file)) { return $null }
-    try { $json = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+    try { $json = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch { if ($Strict) { throw }; return $null }
     $game = New-GameRecord $name
     foreach ($key in @($game.Keys)) {
         if ($key -eq 'sections') { continue }
@@ -476,9 +477,9 @@ function Test-HasTextureFiles([string]$folder, [int]$MaxVisited = 262144) {
     $false
 }
 
-function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216) {
+function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216, [long]$MaxFileBytes = 67108864) {
     if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
-        return @{ Ok = $false; Path = $folder; AutoSub = $false; MultiGame = $false; Count = 0; Duplicates = 0; Skipped = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
+        return @{ Ok = $false; Path = $folder; AutoSub = $false; MultiGame = $false; Count = 0; Duplicates = 0; Skipped = 0; Oversized = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
     }
     $clean = $folder.TrimEnd('\', '/')
     if ($clean -match '^[A-Za-z]:$') { $clean += '\' }
@@ -497,6 +498,7 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
     [long]$pathBytes = 0
     $duplicates = 0
     $otherImg = 0
+    $oversized = 0
     $symlinks = 0
     $archives = 0
     $repDirs = 0
@@ -517,6 +519,7 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
                 if ($ext -eq '.dds' -or $ext -eq '.png') {
                     $key = Get-TexturePackFileKey $f.Name
                     if ($key) {
+                        if ($f.Length -gt $MaxFileBytes) { $oversized++; continue }
                         $fullPath = $f.FullName
                         $newBytes = [Text.Encoding]::UTF8.GetByteCount($fullPath)
                         if ($seenPaths.ContainsKey($key)) {
@@ -580,7 +583,9 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
     } elseif ($tooManyPathBytes) {
         $err = "Pack path storage exceeds $MaxPathBytes bytes. The runtime ignores packs above $MaxPathBytes path bytes; move the pack to a shorter path or choose a single game's replacements folder."
     } elseif ($valid -eq 0) {
-        if ($otherImg -gt 0) {
+        if ($oversized -gt 0) {
+            $err = "Found $oversized texture pack file(s), but each exceeds the runtime 64 MiB per-file limit."
+        } elseif ($otherImg -gt 0) {
             $err = "Found $otherImg image file(s), but none use PCSX2 texture pack names (<hash>-<bits>.dds or .png)."
         } elseif ($archives -gt 0) {
             $err = 'Found an archive file here, but no unpacked .dds or .png textures. Extract the pack first, then choose its replacements folder.'
@@ -588,16 +593,16 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
             $err = 'No .dds or .png texture pack files were found in this folder.'
         }
     }
-    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks); Archives = $archives; Truncated = $truncated; Error = $err }
+    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks + $oversized); Oversized = $oversized; Archives = $archives; Truncated = $truncated; Error = $err }
 }
 
-function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216) {
+function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216, [long]$MaxFileBytes = 67108864) {
     $swState = Read-TexturePackSwitchState $name
     if ($swState.State -eq 'error') {
         $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
         $savedPack = ''
         $packState = 'known'
-        try { $g = Read-Game $name; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } }
+        try { $g = Read-Game $name -Strict; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } }
         catch {
             $packState = 'unknown'
             if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" }
@@ -620,7 +625,7 @@ function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$
     if (-not (Test-Path -LiteralPath $packDir -PathType Container)) {
         return @{ Status = 'missing'; Path = $packDir; Error = "The HD texture pack folder for '$name' was moved or deleted:`n$packDir"; NeedSync = $false }
     }
-    $scan = Scan-TexturePack $packDir -MaxFiles $MaxFiles -MaxVisited $MaxVisited -MaxPathBytes $MaxPathBytes
+    $scan = Scan-TexturePack $packDir -MaxFiles $MaxFiles -MaxVisited $MaxVisited -MaxPathBytes $MaxPathBytes -MaxFileBytes $MaxFileBytes
     if (-not $scan.Ok) {
         return @{ Status = 'invalid'; Path = $packDir; Error = "The HD texture pack folder for '$name' is no longer usable:`n$packDir`n$($scan.Error)"; NeedSync = $false }
     }
@@ -3408,8 +3413,8 @@ function Complete-Build($b) {
         $packWarning = " The HD texture setting was not saved: switches.txt could not be read or written."
         if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt write failed for '$name': $(Get-TexturePackErrorText)" }
         # the record must not claim the pack either: keep the one that was saved before
-        $tpStored = ''
-        try { $prev = Read-Game $name; if ($prev -and $prev.tex_pack) { $tpStored = $prev.tex_pack } }
+        $tpStored = if ($old -and $old.tex_pack) { $old.tex_pack } else { '' }
+        try { $prev = Read-Game $name -Strict; if ($prev -and $prev.tex_pack) { $tpStored = $prev.tex_pack } }
         catch { if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" } }
     }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)

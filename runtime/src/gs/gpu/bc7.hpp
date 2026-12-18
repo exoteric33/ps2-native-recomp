@@ -217,7 +217,7 @@ inline void decode_block(const std::uint8_t block[16], std::uint8_t out[64])
         rgba[0] = detail::interpolate(uep[s * 2u][0], uep[s * 2u + 1u][0], ci, color_idx_bits);
         rgba[1] = detail::interpolate(uep[s * 2u][1], uep[s * 2u + 1u][1], ci, color_idx_bits);
         rgba[2] = detail::interpolate(uep[s * 2u][2], uep[s * 2u + 1u][2], ci, color_idx_bits);
-        rgba[3] = info.alpha_bits ? detail::interpolate(uep[s * 2u][3], uep[s * 2u + 1u][3], ai, alpha_idx_bits) : 128u;  // no alpha in the block: the GS opaque 0x80
+        rgba[3] = info.alpha_bits ? detail::interpolate(uep[s * 2u][3], uep[s * 2u + 1u][3], ai, alpha_idx_bits) : 255u;
 
         if (rotation == 1u) {
             const std::uint8_t t = rgba[0]; rgba[0] = rgba[3]; rgba[3] = t;
@@ -226,6 +226,8 @@ inline void decode_block(const std::uint8_t block[16], std::uint8_t out[64])
         } else if (rotation == 3u) {
             const std::uint8_t t = rgba[2]; rgba[2] = rgba[3]; rgba[3] = t;
         }
+        // Fold the final alpha channel (after rotation) from 0..255 into the GS 0..128 scale (0x80 = opaque).
+        rgba[3] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(rgba[3]) * 128u + 127u) / 255u);
 
         std::memcpy(out + i * 4u, rgba, 4);
     }

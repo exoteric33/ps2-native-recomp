@@ -37,8 +37,16 @@ inline std::string pack_log_name(const std::string &text) {
     };
     if (same(last)) last = "<user>";
     if (same(parent)) parent = "<user>";
+    // A pack folder name is untrusted text: no control character reaches the log line.
+    const auto control = [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == '\x7f'; };
+    last.erase(std::remove_if(last.begin(), last.end(), control), last.end());
+    parent.erase(std::remove_if(parent.begin(), parent.end(), control), parent.end());
     return parent.empty() ? last : parent + "/" + last;
 }
+
+// Pack alpha arrives as 0..255 (PNG, BC3, BC7, 32-bit DDS) and goes into the decoded buffer in the GS's 0..128
+// units, where 0x80 is opaque: one rule for every pack format, the one the PS2_TEX_OVERRIDES fold uses.
+inline constexpr std::uint32_t pack_alpha_to_gs(std::uint32_t a) { return (a * 128u + 127u) / 255u; }
 
 // Resource caps for Pack::load so a large or untrusted folder cannot exhaust memory or stall startup.
 inline constexpr std::size_t kMaxPackFiles = 65536;

@@ -162,4 +162,11 @@ const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std
 bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint32_t &out_w, std::uint32_t &out_h,
                      std::vector<std::uint32_t> &out_words, std::string *error = nullptr);
 
+// Decode an 8-bit non-interlaced PNG file into the words the GPU samples. Validates IHDR method bytes,
+// zlib header and Adler-32 checksum, and scanline filter types; refuses files larger than 64 MiB or
+// whose decoded pixel count exceeds max_words (setting *error to "exceeds decoded buffer budget").
+bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold_alpha,
+                     std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words,
+                     std::string *error = nullptr);
+
 }  // namespace ps2::gs::gpu::pcsx2tex

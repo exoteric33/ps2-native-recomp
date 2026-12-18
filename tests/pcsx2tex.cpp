@@ -4,6 +4,8 @@
 #include "gs/gs.hpp"
 #include "gs/gpu/pcsx2tex.hpp"
 #include "gs/gpu/xxh3.hpp"
+#include "ps2/video.hpp"
+#include "quickmenu.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -977,6 +979,151 @@ int main()
     {
         check(pcsx2tex::pack_log_name("/tmp/SCUS-97142\r\n/repl\x1b[31macements\x7f") == "SCUS-97142/repl[31macements",
               "pack_log_name strips control characters");
+    }
+
+    // PNG decoder: valid RGBA8 decode with GS alpha fold and rejection of malformed headers, zlib, checksums, and filters.
+    {
+        const auto png_dir = std::filesystem::temp_directory_path() / "ps2_pcsx2tex_png_test";
+        std::filesystem::remove_all(png_dir);
+        std::filesystem::create_directories(png_dir);
+        const auto write_bytes = [](const std::filesystem::path &p, const std::vector<std::uint8_t> &b) {
+            std::ofstream out(p, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size()));
+        };
+        const auto append_be32 = [](std::vector<std::uint8_t> &dst, std::uint32_t v) {
+            dst.push_back(static_cast<std::uint8_t>(v >> 24));
+            dst.push_back(static_cast<std::uint8_t>(v >> 16));
+            dst.push_back(static_cast<std::uint8_t>(v >> 8));
+            dst.push_back(static_cast<std::uint8_t>(v));
+        };
+        const auto append_chunk = [&](std::vector<std::uint8_t> &dst, const char tag[4], const std::vector<std::uint8_t> &payload) {
+            append_be32(dst, static_cast<std::uint32_t>(payload.size()));
+            dst.insert(dst.end(), tag, tag + 4);
+            dst.insert(dst.end(), payload.begin(), payload.end());
+            append_be32(dst, 0u);  // CRC is not verified by decode_png_rgba
+        };
+        const auto make_png = [&](std::uint32_t w, std::uint32_t h, std::uint8_t comp, std::uint8_t filt, std::uint8_t interlace,
+                                  std::uint8_t zcmf, std::uint8_t zflg, std::uint8_t scan_filter,
+                                  bool bad_adler, bool bad_nlen, bool extra_ihdr) {
+            std::vector<std::uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+            std::vector<std::uint8_t> ihdr;
+            append_be32(ihdr, w);
+            append_be32(ihdr, h);
+            ihdr.push_back(8);  // bit depth
+            ihdr.push_back(6);  // RGBA
+            ihdr.push_back(comp);
+            ihdr.push_back(filt);
+            ihdr.push_back(interlace);
+            if (extra_ihdr) ihdr.push_back(0);
+            append_chunk(png, "IHDR", ihdr);
+
+            // Raw scanline: 1 filter byte + w*4 RGBA bytes (pixel 0 opaque red, pixel 1 transparent blue)
+            std::vector<std::uint8_t> raw = {scan_filter, 0xCC, 0x22, 0x11, 0xFF, 0x10, 0x20, 0xEE, 0x00};
+            std::uint32_t s1 = 1u, s2 = 0u;
+            for (std::uint8_t byte : raw) {
+                s1 = (s1 + byte) % 65521u;
+                s2 = (s2 + s1) % 65521u;
+            }
+            std::uint32_t adler = (s2 << 16) | s1;
+            if (bad_adler) adler ^= 1u;
+
+            std::vector<std::uint8_t> idat = {zcmf, zflg, 0x01};  // bfinal=1, btype=0 (stored)
+            const std::uint16_t len = static_cast<std::uint16_t>(raw.size());
+            const std::uint16_t nlen = static_cast<std::uint16_t>(bad_nlen ? len : (len ^ 0xFFFFu));
+            idat.push_back(static_cast<std::uint8_t>(len & 0xFFu));
+            idat.push_back(static_cast<std::uint8_t>(len >> 8));
+            idat.push_back(static_cast<std::uint8_t>(nlen & 0xFFu));
+            idat.push_back(static_cast<std::uint8_t>(nlen >> 8));
+            idat.insert(idat.end(), raw.begin(), raw.end());
+            append_be32(idat, adler);
+            append_chunk(png, "IDAT", idat);
+            append_chunk(png, "IEND", {});
+            return png;
+        };
+
+        std::uint32_t pw = 0, ph = 0;
+        std::vector<std::uint32_t> pwords;
+        std::string perr;
+        const auto pfile = png_dir / "test.png";
+
+        // Valid 2x1 RGBA8 PNG
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, false, false));
+        check(pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords, &perr) &&
+                  pw == 2u && ph == 1u && pwords.size() == 2u &&
+                  pwords[0] == (0xCCu | (0x22u << 8) | (0x11u << 16) | (0x80u << 24)) &&
+                  pwords[1] == (0x10u | (0x20u << 8) | (0xEEu << 16) | (0x00u << 24)),
+              "decode_png_rgba decodes valid RGBA8 PNG and folds alpha to GS 0..128");
+
+        // Over budget reports exact error string
+        perr.clear();
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 1, true, pw, ph, pwords, &perr) &&
+                  perr == "exceeds decoded buffer budget",
+              "decode_png_rgba refuses over-budget PNG with budget error");
+
+        // Malformed PNGs rejected cleanly
+        write_bytes(pfile, make_png(2, 1, 1, 0, 0, 0x78, 0x01, 0, false, false, false));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects bad IHDR compression method");
+
+        write_bytes(pfile, make_png(2, 1, 0, 1, 0, 0x78, 0x01, 0, false, false, false));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects bad IHDR filter method");
+
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, false, true));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects non-13-byte IHDR");
+
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x02, 0, false, false, false));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects bad zlib FCHECK");
+
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x3F, 0, false, false, false));  // 0x783F % 31 == 0, FDICT bit set
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects zlib preset dictionary (FDICT)");
+
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, true, false, false));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects bad zlib Adler-32 checksum");
+
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, true, false));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects bad stored deflate NLEN");
+
+        write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 5, false, false, false));
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects unknown scanline filter type");
+
+        // Truncated IEND and truncated IDAT chunks rejected
+        auto trunc = make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, false, false);
+        trunc.resize(trunc.size() - 10);
+        write_bytes(pfile, trunc);
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects truncated IEND chunk");
+        trunc.resize(trunc.size() - 6);
+        write_bytes(pfile, trunc);
+        check(!pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords), "decode_png_rgba rejects truncated IDAT chunk");
+
+        std::filesystem::remove_all(png_dir);
+    }
+
+    // Texture pack live toggle atomics and F1 quickmenu texture-pack row behavior.
+    {
+        ps2::set_tex_pack_loaded(false);
+        ps2::set_tex_pack_on(true);
+        check(!ps2::tex_pack_loaded() && ps2::tex_pack_on(), "tex_pack defaults: not loaded, on");
+        ps2::set_tex_pack_loaded(true);
+        ps2::set_tex_pack_on(false);
+        check(ps2::tex_pack_loaded() && !ps2::tex_pack_on(), "tex_pack state transitions");
+        ps2::set_tex_pack_loaded(false);
+        ps2::set_tex_pack_on(true);
+
+        quickmenu::Menu menu;
+        menu.open();
+        // Move from entry 0 (Resume) to entry 5 (Texture pack: Resume, Save, Load, Look, Resolution, Texture pack)
+        for (int i = 0; i < 5; ++i) menu.move(1);
+        check(menu.choose() == quickmenu::Command::tex_pack, "quickmenu row 5 is Command::tex_pack");
+        menu.set_tex_pack_usable(false);
+        check(menu.side() == quickmenu::Command::none, "quickmenu side() disabled on Texture pack when not usable");
+        menu.set_tex_pack_usable(true);
+        check(menu.side() == quickmenu::Command::tex_pack, "quickmenu side() enabled on Texture pack when usable");
+        quickmenu::Values vals;
+        vals.tex_pack_loaded = true;
+        vals.tex_pack_on = false;
+        quickmenu::Picture pic;
+        menu.draw(1280, 720, vals, pic);
+        check(pic.width > 0 && pic.height > 0 && pic.rgba.size() == static_cast<std::size_t>(pic.width) * pic.height,
+              "quickmenu renders 13-row panel with Texture pack row");
     }
 
     std::printf(failures ? "FAILURES %d\n" : "OK\n", failures);

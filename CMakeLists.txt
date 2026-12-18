@@ -483,8 +483,8 @@ if(NOT EMSCRIPTEN)
     if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         # the names PCSX2 gives the textures of a game and the hash of their contents (runtime/src/gs/gpu/pcsx2tex.cpp),
         # no game needed: ninja ps2pcstest
-        add_executable(ps2pcstest EXCLUDE_FROM_ALL tests/pcsx2tex.cpp)
-        target_include_directories(ps2pcstest PRIVATE runtime/include runtime/src)
+        add_executable(ps2pcstest EXCLUDE_FROM_ALL tests/pcsx2tex.cpp host/quickmenu.cpp)
+        target_include_directories(ps2pcstest PRIVATE runtime/include runtime/src host)
         target_link_libraries(ps2pcstest PRIVATE ps2runtime)
     endif()
     # the tile lists kept per strip of two rows (PS2_GPU_STRIPS) against the lists per tile, filtered by the shapes' boxes: ninja ps2striplisttest

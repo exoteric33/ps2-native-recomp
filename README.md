@@ -82,7 +82,6 @@ in a runtime that draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [Ho
 
 Not promises, just where this can go:
 
-- **More in the quick menu (F1):** more picture options.
 - **60 fps** for games that run at 30, where the game allows it, and **mods** that change the game's code directly.
 - **Faster than PCSX2**, so more games reach full speed on built-in laptop graphics (today it is slower, see above).
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.

@@ -35,7 +35,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 
 - **Turns your disc into a PC game:** in the app, choose the disc image, press *Build*, then *Play*. You get a program of
   its own with a desktop shortcut. The app downloads its own build tools, so nothing has to be installed.
-- **Windows and Linux**, drawing through Direct3D 12 or Vulkan.
+- **Windows and Linux**, drawing through Direct3D 12, Vulkan or OpenGL.
 - **Keyboard and mouse or a game controller**, with a quick menu (F1) and keys you can change.
 - **Saving:** quick saves (F5 and F8) and the game's own memory card saves.
 - **A clearer picture:** sharper text and HUD, smoother edges, picture styles to switch between (F2), and twice the
@@ -235,7 +235,7 @@ building a game takes several minutes. *Make desktop shortcut* puts the game on 
 
 ## Get started on Linux
 
-You need git, clang, CMake, Ninja, Python 3, the SDL2 development files and a Vulkan driver. Then
+You need git, clang, CMake, Ninja, Python 3, the SDL2 development files and a graphics driver with Vulkan or OpenGL support. Then
 `bash scripts/setup.sh --native-only` and `bash scripts/port.sh mygame "My Game.iso" --native-only`, and run the line it
 prints. Checked on CachyOS with an NVIDIA graphics card.
 
@@ -250,6 +250,7 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 - A game controller works too (any controller SDL knows).
 - **F5** quick save, **F8** quick load, **F11** full screen, **F2** switches between picture styles.
 - Twice the resolution: set `PS2_SCALE=2` before starting the game (for a strong graphics card).
+- On Windows, older graphics cards can try OpenGL instead of the default backend order: set `PS2_GPU_BACKEND=gl` before launching. This still requires a driver with OpenGL 4.3 support; it cannot make an unsupported card compatible.
 - A game that also slows down on a real console (a heavy scene, or a 60 fps patch from *Choose extras*): `PS2_EE_SPEED=200`
   gives its main processor twice the console's time per frame (100 to 400; 100 is the console). It needs a faster PC and can
   upset games that count on the console's timing.
@@ -443,8 +444,9 @@ console prints. GitHub builds every change on Linux and macOS; Windows I build a
 
 ### What it stands on
 
-Drawing goes through [wgpu-native](https://github.com/gfx-rs/wgpu-native) (WebGPU), which uses Direct3D 12 or Vulkan, and Metal
-on a Mac. SDL2 gives the window, the input and the sound device. On Windows it is built with llvm-mingw (clang) instead of Visual
+Drawing goes through [wgpu-native](https://github.com/gfx-rs/wgpu-native) (WebGPU), which uses Direct3D 12, Vulkan or OpenGL on
+Windows and Linux, and Metal on a Mac. Windows tries OpenGL if Direct3D 12 and Vulkan are unavailable. SDL2 gives the window, the
+input and the sound device. On Windows it is built with llvm-mingw (clang) instead of Visual
 Studio, because the code uses clang's vector features and llvm-mingw is a plain zip that the app can download by itself. The app
 runs the same build steps as the command line.
 

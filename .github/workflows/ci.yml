@@ -31,7 +31,7 @@ jobs:
           - { name: linux-x86_64, os: ubuntu-24.04 }
           - { name: macos-arm64, os: macos-15 }   # macos-14 images are retired on 2026-11-02
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       PS2_AVX2: '0'   # shared runners: no -mavx2
     steps:
@@ -115,6 +115,24 @@ jobs:
           python3 tests/vurecomp_ovlytab.py --vurecomp build/tools/vurecomp
           python3 tests/chd_check.py --chdunpack build/ci/chdunpack
           python3 tests/card_files.py --cardtest build/ci/ps2cardfilestest
+
+      # Live translation: the runtime translates PS2 code to C++ while a made-up program runs and compiles it with the runner's own
+      # C++ compiler (on the Mac, Apple's clang). Its own step, so it cannot hide the results above. Every test runs even if one
+      # fails; exit code 77 means "no compiler found, skipped", which counts as a failure here, since the compile is what we test.
+      - name: Live translation tests (made-up programs, no disc)
+        timeout-minutes: 20
+        run: |
+          live="ps2eeliveupgradetest ps2eelivelisttest ps2eelivereusetest ps2eelivereuse2test ps2eeliveimagetest ps2eeliverelinktest ps2eeliveflattest"
+          ninja -C build/ci $live
+          failed=0
+          for t in $live; do
+            echo "== $t"
+            rc=0
+            build/ci/$t || rc=$?
+            echo "== $t exit code $rc"
+            [ "$rc" -eq 0 ] || failed=1
+          done
+          exit $failed
 
       - name: Free test programs (ps2autotests), one on macOS
         if: runner.os == 'macOS'

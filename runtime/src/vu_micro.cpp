@@ -63,9 +63,11 @@ struct Unit {
     std::uint32_t start = 0;
     // XGKICK starts reading VU1 memory after a 1-instruction delay (2 cycles on real PS2 hardware),
     // so a store in the immediately following instruction (e.g. SQI in the [E]-bit delay slot, as in
-    // PaRappa the Rapper 2) completes before the GIF reads the packet.
+    // PaRappa the Rapper 2) completes before the GIF reads the packet. Stores a few pairs later can belong to the packet
+    // too: xgkick_wait is the number of pairs until it is taken (kick_delay).
     bool xgkick_pending = false;
     std::uint32_t xgkick_addr = 0;
+    std::uint32_t xgkick_wait = 0, xgkick_delay = 0;
 };
 
 Vu0Regs g_vu1;
@@ -543,8 +545,7 @@ __attribute__((noinline)) void xgkick_wrapped(Unit &u, std::uint32_t first, std:
 
 // The packet is only measured here (one 8-byte read per GIF tag); the bytes are handed over where they lie in the data memory,
 // which gif::transfer copies before it returns, so nothing is copied twice and no 16 KiB buffer is set up for each kick.
-void xgkick(Unit &u, std::uint32_t address) {
-    if (g_reference_dry) return;
+void xgkick_packet(Unit &u, std::uint32_t address) {
     const std::uint32_t qwords = u.data_qwords, first = address & (qwords - 1);
     std::uint32_t q = first, count = 0;
     bool done = false, cut = false;
@@ -580,6 +581,48 @@ void xgkick(Unit &u, std::uint32_t address) {
     if (cut || !done) [[unlikely]] {
         note_runaway(first);
         gif::end_runaway_kick(first);
+    }
+}
+
+// The start of a packet that is taken later than one pair after its kick, as it was then (kick_delay and kick_head in ps2/vu_ops.hpp).
+// Only the thread that runs VU1 kicks.
+struct KickHead {
+    std::uint32_t count = 0;
+    std::uint8_t data[(kKickWindow + 1u) / 2u * 16u];
+};
+KickHead g_kick_head;
+
+void keep_kick_head(Unit &u, std::uint32_t address, std::uint32_t count) {
+    g_kick_head.count = std::min<std::uint32_t>(count, sizeof g_kick_head.data / 16u);
+    for (std::uint32_t i = 0; i < g_kick_head.count; ++i) std::memcpy(g_kick_head.data + i * 16u, qword(u, address + i), 16);
+}
+
+void xgkick(Unit &u, std::uint32_t address) {
+    const std::uint32_t head = std::exchange(g_kick_head.count, 0u);
+    if (g_reference_dry) return;
+    // The quadwords the GIF had read before they were written again go out as they were: put back for the copy, then the new ones again.
+    std::uint8_t now[sizeof g_kick_head.data];
+    std::uint32_t changed = 0;
+    for (std::uint32_t i = 0; i < head; ++i) {
+        std::uint8_t *q = qword(u, address + i);
+        if (std::memcmp(q, g_kick_head.data + i * 16u, 16) == 0) continue;
+        std::memcpy(now + i * 16u, q, 16);
+        std::memcpy(q, g_kick_head.data + i * 16u, 16);
+        changed |= 1u << i;
+    }
+    xgkick_packet(u, address);
+    for (std::uint32_t i = 0; changed >> i; ++i)
+        if ((changed >> i) & 1u) std::memcpy(qword(u, address + i), now + i * 16u, 16);
+}
+
+// The interpreter loops call this after each pair while a kick waits: `here` is the pair's address, `next` that of the pair that runs after it (an
+// XGKICK in the delay slot of a taken branch has no pairs behind it in a row).
+void kick_step(Unit &u, std::uint32_t here, std::uint32_t next) {
+    if (u.xgkick_wait == 0) {  // this pair was the XGKICK
+        u.xgkick_delay = next == ((here + 8u) & u.code_mask) ? kick_delay(u.code, u.code_mask, here) : 1u;
+        u.xgkick_wait = u.xgkick_delay;
+    } else if (u.xgkick_wait-- == u.xgkick_delay) {  // the pair after it, and the packet is taken later
+        keep_kick_head(u, u.xgkick_addr, kick_head(u.xgkick_delay));
     }
 }
 
@@ -742,6 +785,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             }
             u.xgkick_pending = true;
             u.xgkick_addr = r.vi[is];
+            u.xgkick_wait = 0;  // kick_step works the wait out
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
             vuops::efu(r, index, fs, fsf);
@@ -1094,6 +1138,11 @@ void install_live() {
 }
 
 void kick(int unit, std::uint32_t address) {
+    if (const int head = unit >> kKickHeadShift) {  // the pair after a kick whose packet is taken later (kick_delay)
+        Unit u = unit_of(unit & 1);
+        keep_kick_head(u, address, static_cast<std::uint32_t>(head));
+        return;
+    }
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
     Unit u = unit_of(unit);
     xgkick(u, address);
@@ -1556,7 +1605,7 @@ void run_fast(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
-        const bool kick_now = u.xgkick_pending;
+        const bool kick_now = u.xgkick_pending && u.xgkick_wait == 1u;
         const std::uint32_t kick_addr = u.xgkick_addr;
         if (kick_now) u.xgkick_pending = false;
         if (hi & 0x80000000u) {
@@ -1572,6 +1621,7 @@ void run_fast(int n, std::uint32_t address) {
             if (g_check_kicks) g_check_kicks->push_back(kick_addr);
             xgkick(u, kick_addr);
         }
+        if (u.xgkick_pending) kick_step(u, current, pc);
         u.branch_vi = nullptr;
         view.commit(was, lo, hi);
         if (out.target > 0) {
@@ -1708,7 +1758,7 @@ void run_reference(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
-        const bool kick_now = u.xgkick_pending;
+        const bool kick_now = u.xgkick_pending && u.xgkick_wait == 1u;
         const std::uint32_t kick_addr = u.xgkick_addr;
         if (kick_now) u.xgkick_pending = false;
         if (hi & 0x80000000u) {
@@ -1743,6 +1793,7 @@ void run_reference(int n, std::uint32_t address) {
             if (g_check_kicks) g_check_kicks->push_back(kick_addr);
             xgkick(u, kick_addr);
         }
+        if (u.xgkick_pending) kick_step(u, current, pc);
         u.branch_vi = nullptr;
         view.commit(was, lo, hi);
         commit(r, out);
@@ -1802,7 +1853,7 @@ __attribute__((weak)) void register_generated_vu() { ps2::vu::register_programs(
 
 namespace ps2::vu {
 
-// PS2_DUMP_VU1AT (see the GS draw trace): the vector registers and the 16 KiB of data memory of unit 1, as text, at one primitive.
+// PS2_DUMP_VU1AT (see the GS draw trace): the vector registers, the 16 KiB of data memory and the micro memory of unit 1, as text, at one primitive.
 void trace_dump(const char *path) {
     std::FILE *f = std::fopen(path, "w");
     if (!f) return;
@@ -1819,6 +1870,11 @@ void trace_dump(const char *path) {
         std::memcpy(v, g_vu1_mem + qw * 16, 16);
         std::memcpy(w, g_vu1_mem + qw * 16, 16);
         std::fprintf(f, "m%03X %08X %08X %08X %08X | %g %g %g %g\n", qw, w[0], w[1], w[2], w[3], v[0], v[1], v[2], v[3]);
+    }
+    for (std::uint32_t pc = 0; pc < 16384; pc += 8) {  // the micro memory: lower word, upper word
+        std::uint32_t w[2];
+        std::memcpy(w, g_vu1_code + pc, 8);
+        std::fprintf(f, "c%04X %08X %08X\n", pc, w[0], w[1]);
     }
     std::fclose(f);
 }

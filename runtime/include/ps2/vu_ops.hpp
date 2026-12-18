@@ -149,6 +149,45 @@ inline bool branch_in_delay_slot(const std::uint8_t *code, std::uint32_t mask, s
     std::memcpy(&next_hi, code + ((pc + 12u) & mask), 4);
     return !(hi & 0x80000000u) && is_branch(lo) && !(next_hi & 0x80000000u) && is_branch(next_lo);
 }
+inline bool is_xgkick(std::uint32_t lo) { return lower_major(lo) == 0x40 && (lo & 0x7FFu) == 0x6FCu; }
+inline bool is_vu_store(std::uint32_t lo) {  // SQ, ISW, SQI, SQD, ISWR
+    if (lower_major(lo) != 0x40) return lower_major(lo) == 0x01 || lower_major(lo) == 0x05;
+    const std::uint32_t special = lo & 0x7FFu;
+    return special == 0x37Du || special == 0x37Fu || special == 0x3FFu;
+}
+
+// After how many pairs the packet of the XGKICK at `pc` is taken from VU1's data memory. The console's GIF starts to read when the kick
+// runs and takes one quadword every two cycles (128 bits at the bus clock, half the VU's) while the program goes on, so what the program
+// stores into the packet behind the point the GIF has reached is still drawn. Programs whose loops overlap their turns count on it:
+// they kick with the last vertices not yet stored (WRC 4, public issue 127: the last one 2 pairs after the kick, or three 2, 3 and 5 pairs
+// after it; before, those vertices were whatever lay there and the triangles reached across the picture). Here a packet is copied
+// in one go, so that is done after the last store that follows the kick in a row: within kKickWindow pairs, up to the next XGKICK, the
+// end of the program or the delay slot of a branch. With no such store it is 1, the pair after the kick. A store can
+// also come too late for the GIF, which the first quadwords of the packet decide (kick_head).
+inline constexpr std::uint32_t kKickWindow = 8;
+inline std::uint32_t kick_delay(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
+    const auto pair = [&](std::uint32_t at, std::uint32_t &lo, std::uint32_t &hi) {
+        std::memcpy(&lo, code + (at & mask), 4);
+        std::memcpy(&hi, code + ((at + 4u) & mask), 4);
+    };
+    std::uint32_t lo, hi, delay = 1, last = kKickWindow;
+    pair(pc, lo, hi);
+    if (hi & 0x40000000u) return 1;
+    for (std::uint32_t n = 1; n <= last; ++n) {
+        pair(pc + n * 8u, lo, hi);
+        const bool lower = !(hi & 0x80000000u);
+        if (lower && (is_xgkick(lo) || branch_in_delay_slot(code, mask, pc + n * 8u))) break;
+        if (last > n + 1u && ((hi & 0x40000000u) || (lower && is_branch(lo)))) last = n + 1u;  // the pair after it is the last one in a row
+        if (lower && is_vu_store(lo)) delay = n;
+    }
+    return delay;
+}
+// The quadwords at the start of the packet the GIF has read before the store `delay` pairs after the kick (quadword n is read 2 n cycles
+// after it): they go out as they were one pair after the kick, so a tag changed for the next packet does not change this one.
+inline std::uint32_t kick_head(std::uint32_t delay) { return delay > 1u ? (delay + 1u) / 2u : 0u; }
+// In the unit argument of vu::kick: not the kick itself, but "keep that many quadwords of the packet now" (kick_head).
+inline constexpr int kKickHeadShift = 8;
+
 inline bool is_jump_register(std::uint32_t lo) { return lower_major(lo) == 0x24 || lower_major(lo) == 0x25; }
 inline bool is_unconditional(std::uint32_t lo) { return lower_major(lo) == 0x20 || lower_major(lo) == 0x21; }
 inline bool links(std::uint32_t lo) { return lower_major(lo) == 0x21 || lower_major(lo) == 0x25; }

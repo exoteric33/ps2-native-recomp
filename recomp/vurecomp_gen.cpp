@@ -1130,12 +1130,23 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         return text;
     };
     bool any_kick = false;
+    // Where a waiting kick is carried out: after the pair that runs next, or, when stores to the packet may follow, after the last of them
+    // (kick_delay, the interpreter's rule too). kick_heads: the pair after such a kick, where the start of the packet is kept (kick_head).
     std::set<std::uint32_t> kick_next;
+    std::map<std::uint32_t, std::uint32_t> kick_heads;
     for (std::uint32_t pc : pcs) {
         if (!hops_interp(pc) && lowers[pc].kick) {
             any_kick = true;
+            const std::uint32_t slot = (pc + 8u) & kMask;
+            std::uint32_t wait = ps2::vu::kick_delay(p.code.data(), kMask, pc);
+            for (std::uint32_t n = 1; n <= wait; ++n)
+                if (const std::uint32_t at = (pc + n * 8u) & kMask; !in.count(at) || hops_interp(at)) wait = 1;  // a pair for the interpreter in between: it goes on with no kick waiting
             for (std::int64_t s : successors(pc))
-                if (s >= 0 && in.count(static_cast<std::uint32_t>(s))) kick_next.insert(static_cast<std::uint32_t>(s));
+                if (s >= 0 && in.count(static_cast<std::uint32_t>(s)) && (wait == 1 || static_cast<std::uint32_t>(s) != slot)) kick_next.insert(static_cast<std::uint32_t>(s));
+            if (wait > 1) {
+                kick_next.insert((pc + wait * 8u) & kMask);
+                kick_heads[slot] = ps2::vu::kick_head(wait);
+            }
         }
     }
     // What has to be flushed where a pair leaves for the interpreter or ends the program, and on the way from one pair to another.
@@ -1326,6 +1337,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (set_bi.count(pc)) body += std::format("bi = {}u; ", std::max(def[pc], 0));
             body += u.post;
             if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
+            if (const auto kh = kick_heads.find(pc); kh != kick_heads.end())
+                body += std::format("if (pendk) vu::kick({}, kaddr); ", 1u | (kh->second << ps2::vu::kKickHeadShift));
             if (kick_next.count(pc)) {
                 const char *kc = (lazy && any_arith && !daz_in[pc]) ? "vkick_last(daz, 1, " : "vu::kick(1, ";
                 if (!(hi & 0x80000000u) && l.supported && l.kick) body += std::format("if (k_now) {{ {}k_a); }} ", kc);
@@ -1518,7 +1531,8 @@ namespace ps2::vurecomp {
 // 25: DIV inside a body that rounds toward zero is the processor's single-precision divide in line (vdivz), exact as vu::div.
 // 26: Live VU0 compilation via LiveHost.
 // 27: walk directly-targeted stopping delay slots, split E-bit/jump slots, and propagate handoff/wrap-around guards (#263).
-const char *const kGeneratorVersion = "vurecomp 27";
+// 28: the packet of an XGKICK is taken after the stores that follow it in a row (kick_delay, #127).
+const char *const kGeneratorVersion = "vurecomp 28";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

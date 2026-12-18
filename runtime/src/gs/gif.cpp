@@ -137,8 +137,9 @@ struct Odd {
 Odd g_missing[4], g_runaway[4];
 std::uint64_t g_last_tag[4][2];
 
-// The GS registers by address (GS manual, register list; 0x7F is the address ps2sdk writes as a NOP).
-constexpr std::uint64_t kRegsLow = 0xA8F000041FF037FFull, kRegsHigh = 0x80000007001FFFFFull;
+// The GS registers by address (GS manual, register list; 0x7F is the address ps2sdk writes as a NOP, and 0x0F, a NOP as a PACKED
+// descriptor, is what WRC 4 fills its register lists up with: a write there does nothing, like one to any address without a register).
+constexpr std::uint64_t kRegsLow = 0xA8F000041FF0B7FFull, kRegsHigh = 0x80000007001FFFFFull;
 bool exists(std::uint32_t reg) { return reg < 64 ? ((kRegsLow >> reg) & 1u) : reg < 128 && ((kRegsHigh >> (reg - 64)) & 1u); }
 
 // The first of each is also printed at once: a run that freezes later never reaches stats().

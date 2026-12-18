@@ -7,6 +7,19 @@
 
 namespace ps2::gs::gpu {
 
+// Conservative texture extent along one axis accounting for wrap_coord() in gs.wgsl:
+// mode 0/1 (REPEAT/CLAMP) stay within [0, max(sz, mx + 1)), mode 2 (REGION_CLAMP)
+// reaches max(mn, mx), and mode 3 (REGION_REPEAT, (v & mn) | mx) can reach mn | mx.
+inline int tex_axis_extent(std::uint32_t mode, std::uint32_t log2_size, std::uint32_t clamp, std::uint32_t shift = 0u) {
+    const std::uint32_t sz = log2_size > shift ? (1u << (log2_size - shift)) : 1u;
+    const std::uint32_t mn = (clamp & 0x3FFu) >> shift;
+    const std::uint32_t mx = (clamp >> 16) >> shift;
+    std::uint32_t hi = mx;
+    if (mode == 2u) hi = std::max(mn, mx);
+    else if (mode == 3u) hi = mn | mx;
+    return static_cast<int>(std::max(sz, hi + 1u));
+}
+
 // Bounds the rectangle of texels (u0..u1, v0..v1, inclusive) that a triangle (kind 0) can read in gs.wgsl.
 // Used by snapshot_batch (via read_rect) to shrink or skip batch snapshots when a triangle reads only part of a
 // texture that shares memory with the frame or depth buffer.
@@ -17,13 +30,15 @@ namespace ps2::gs::gpu {
 //   zero, subnormal magnitude, or extreme dynamic range, we fall back to the full texture.
 //
 // Margin:
-//   2 texels on each side — 1 texel for the bilinear filter's spare tap (floor(u - 0.5) .. +1) plus 1 texel for
+//   2 texels on each side - 1 texel for the bilinear filter's spare tap (floor(u - 0.5) .. +1) plus 1 texel for
 //   floating-point rounding between barycentric interpolation (with or without FMA) and corner evaluation.
 inline bool triangle_read_rect(const std::uint32_t *rec, const std::uint32_t *setup, int &u0, int &v0, int &u1, int &v1) {
+    const std::uint32_t mu = (setup[7] >> 24) & 3u;
+    const std::uint32_t mv = (setup[7] >> 26) & 3u;
     const int tw = 1 << (setup[15] & 0xFFu);
     const int th = 1 << (setup[15] >> 8);
-    const int full_w = std::max(tw, static_cast<int>(setup[18] >> 16) + 1);
-    const int full_h = std::max(th, static_cast<int>(setup[19] >> 16) + 1);
+    const int full_w = tex_axis_extent(mu, setup[15] & 0xFFu, setup[18]);
+    const int full_h = tex_axis_extent(mv, setup[15] >> 8, setup[19]);
     u0 = 0;
     v0 = 0;
     u1 = full_w - 1;
@@ -32,8 +47,6 @@ inline bool triangle_read_rect(const std::uint32_t *rec, const std::uint32_t *se
     // Only triangles (kind 0) carry three vertex texture triples in rec[15..23].
     if ((rec[1] & 3u) != 0u) return false;
 
-    const std::uint32_t mu = (setup[7] >> 24) & 3u;
-    const std::uint32_t mv = (setup[7] >> 26) & 3u;
     // Region repeat (mode 3) computes (v & MIN) | MAX, which is non-monotonic and can jump outside the corner span.
     if (mu == 3u || mv == 3u) return false;
 

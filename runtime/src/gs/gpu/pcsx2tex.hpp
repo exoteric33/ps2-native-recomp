@@ -154,9 +154,9 @@ const std::string *lookup_mip_pack(const Pack &pack, const Memory *memories, std
                                    Name &out_name, std::uint32_t &out_matched_level);
 
 // Decode a DDS file into the words the GPU samples. Uncompressed 24/32-bit RGB(A), BC1 (DXT1), BC2 (DXT2/3),
-// BC3 (DXT4/5) and DX10 (RGBA8, BGRA8, BGRX8, BC1, BC2, BC3, BC7) are supported, preserving PCSX2's native
-// 0..128 alpha scale verbatim. The decoder refuses any file whose picture would need more than max_words before
-// reading the file body.
+// BC3 (DXT4/5) and DX10 (RGBA8, BGRA8, BGRX8, BC1, BC2, BC3, BC7) are supported, folding 0..255 alpha into
+// the GS 0..128 scale (0x80 = opaque; alpha-less formats default to 0x80). The decoder refuses any file whose
+// picture would need more than max_words before reading the file body.
 bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint32_t &out_w, std::uint32_t &out_h,
                      std::vector<std::uint32_t> &out_words, std::string *error = nullptr);
 

@@ -495,6 +495,7 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
     $stack.Push(@{ Path = $clean; InRep = ((Split-Path -Leaf $clean) -ieq 'replacements') })
     $visited = 0
     $seenPaths = New-Object 'Collections.Generic.Dictionary[string, string]' ([StringComparer]::Ordinal)
+    $seenSizes = New-Object 'Collections.Generic.Dictionary[string, long]' ([StringComparer]::Ordinal)
     [long]$pathBytes = 0
     $duplicates = 0
     $otherImg = 0
@@ -519,7 +520,6 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
                 if ($ext -eq '.dds' -or $ext -eq '.png') {
                     $key = Get-TexturePackFileKey $f.Name
                     if ($key) {
-                        if ($f.Length -gt $MaxFileBytes) { $oversized++; continue }
                         $fullPath = $f.FullName
                         $newBytes = [Text.Encoding]::UTF8.GetByteCount($fullPath)
                         if ($seenPaths.ContainsKey($key)) {
@@ -532,12 +532,14 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
                                 $nextBytes = $pathBytes - [Text.Encoding]::UTF8.GetByteCount($prevPath) + $newBytes
                                 if ($nextBytes -gt $MaxPathBytes) { $tooManyPathBytes = $true; break }
                                 $seenPaths[$key] = $fullPath
+                                $seenSizes[$key] = $f.Length
                                 $pathBytes = $nextBytes
                             }
                         } else {
                             if ($seenPaths.Count -ge $MaxFiles) { $tooManyFiles = $true; break }
                             if (($pathBytes + $newBytes) -gt $MaxPathBytes) { $tooManyPathBytes = $true; break }
                             $seenPaths[$key] = $fullPath
+                            $seenSizes[$key] = $f.Length
                             $pathBytes += $newBytes
                         }
                     } else {
@@ -568,7 +570,11 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
             break
         }
     }
-    $valid = $seenPaths.Count
+    # Apply the per-file size cap to each duplicate winner, matching runtime (pcsx2tex.cpp resolves duplicates at load; gpu.cpp skips winners over 64 MiB at decode).
+    foreach ($sz in $seenSizes.Values) {
+        if ($sz -gt $MaxFileBytes) { $oversized++ }
+    }
+    $valid = $seenPaths.Count - $oversized
     $multiGame = ($repDirs -gt 1)
     $truncated = $tooManyEntries -or $tooManyFiles -or $tooManyPathBytes
     $err = ''
@@ -602,7 +608,11 @@ function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$
         $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
         $savedPack = ''
         $packState = 'known'
-        try { $g = Read-Game $name -Strict; if ($g -and $g.tex_pack) { $savedPack = $g.tex_pack } }
+        try {
+            $g = Read-Game $name -Strict
+            if ($null -eq $g) { $packState = 'unknown' }
+            elseif ($g.tex_pack) { $savedPack = $g.tex_pack }
+        }
         catch {
             $packState = 'unknown'
             if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" }
@@ -2254,7 +2264,9 @@ function Update-TexPackScreenCore {
             $U.texStatus.ForeColor = $C.Good
             $notes = @()
             if ($scan.Duplicates -gt 0) { $notes += "$($scan.Duplicates) shadowed duplicate(s)" }
-            if ($scan.Skipped -gt 0) { $notes += "$($scan.Skipped) other file(s) skipped" }
+            if ($scan.Oversized -gt 0) { $notes += "$($scan.Oversized) over 64 MiB limit" }
+            $otherSkipped = $scan.Skipped - $scan.Oversized
+            if ($otherSkipped -gt 0) { $notes += "$otherSkipped other file(s) skipped" }
             $extra = if ($notes.Count -gt 0) { ' (' + ($notes -join ', ') + ')' } else { '' }
             $U.texStatus.Text = "$($scan.Count) replacement texture(s) ready$extra."
             $prefix = if ($scan.AutoSub) { 'Using replacements subfolder: ' } else { 'Folder: ' }

@@ -243,6 +243,9 @@ try {
             [IO.File]::WriteAllText($appJsonPath, '{broken json', (New-Object Text.UTF8Encoding($false)))
             $unknownLaunch = Resolve-LaunchTexturePack $gName
             Check 'corrupt app.json with locked switches.txt reports unknown saved pack error' ($unknownLaunch.Status -eq 'error' -and $unknownLaunch.Error -match 'cannot be read either')
+            Remove-Item -LiteralPath $appJsonPath -Force
+            $missingRecordLaunch = Resolve-LaunchTexturePack $gName
+            Check 'missing app.json with locked switches.txt reports unknown saved pack error' ($missingRecordLaunch.Status -eq 'error' -and $missingRecordLaunch.Error -match 'cannot be read either')
         } finally {
             [IO.File]::WriteAllText($appJsonPath, $savedAppJson, (New-Object Text.UTF8Encoding($false)))
         }
@@ -297,6 +300,13 @@ try {
     Check 'Resolve-LaunchTexturePack rejects saved pack over MaxPathBytes' ($lpPathCap.Status -eq 'invalid' -and ($lpPathCap.Error -match 'path storage'))
     $lpSizeCap = Resolve-LaunchTexturePack $gName -MaxFileBytes 1
     Check 'Resolve-LaunchTexturePack rejects saved pack with only oversized files' ($lpSizeCap.Status -eq 'invalid' -and ($lpSizeCap.Error -match '64 MiB'))
+    # Oversized .dds shadows a small .png of the same key (runtime resolves duplicates before decode size check)
+    $shadowDir = Join-Path $Root 'packs\shadow_oversize'
+    New-Item -ItemType Directory -Force -Path $shadowDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $shadowDir 'c-00002500.dds'), @(0, 1, 2, 3))
+    [IO.File]::WriteAllBytes((Join-Path $shadowDir 'c-00002500.png'), @(0))
+    $shadowScan = Scan-TexturePack $shadowDir -MaxFileBytes 2
+    Check 'oversized .dds winner shadows small .png and is not counted as ready' (-not $shadowScan.Ok -and $shadowScan.Count -eq 0 -and $shadowScan.Oversized -eq 1 -and $shadowScan.Duplicates -eq 1)
     Remove-Item -LiteralPath (Join-Path $launchDir 'a-00002500.dds'), (Join-Path $launchDir 'b-00002500.dds') -Force
     $lpEmpty = Resolve-LaunchTexturePack $gName
     Check 'Resolve-LaunchTexturePack rejects emptied saved pack' ($lpEmpty.Status -eq 'invalid' -and ($lpEmpty.Error -match 'no longer usable'))

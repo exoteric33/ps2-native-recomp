@@ -1814,7 +1814,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
         const std::uint32_t clen = be32(data.data() + pos);
         const char *ctype = reinterpret_cast<const char *>(data.data() + pos + 4);
         const std::uint8_t *cdata = data.data() + pos + 8;
-        if (clen > data.size() - pos - 12) break;
+        if (clen > data.size() - pos - 12) return false;
         if (std::memcmp(ctype, "IHDR", 4) == 0 && clen >= 13) {
             w = be32(cdata);
             h = be32(cdata + 4);
@@ -3288,6 +3288,10 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
             }
         } else {
             // The arena was full: keep showing the old pixels (if any) and wait before decoding again.
+            if (!e.fail_frame) {
+                std::fprintf(stderr, "[gpu] live override: arena full, deferring %s (keeping previous pixels)\n",
+                             e.active_path.c_str());
+            }
             e.fail_frame = g_frame_no + 30;
             if (e.alloc) e.alloc->last_frame = g_frame_no;
             return e.cached_dec;

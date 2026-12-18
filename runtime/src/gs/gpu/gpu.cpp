@@ -2004,29 +2004,32 @@ void init_tex_overrides() {
     g_pack_debug = !dbg_opt.empty() && dbg_opt != "0";
     const std::string pack_opt = os::env("PS2_TEX_PACK");
     if (!pack_opt.empty() && pack_opt != "0") {
-        std::error_code pack_ec;
-        bool reported_error = false;
-        std::size_t skipped = 0;
-        if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
-            std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
-        else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
-            ps2::set_tex_pack_loaded(!hw::enabled());  // the card path never samples replacements: the F1 row says so
-            ps2::set_tex_pack_on(true);
-            g_state_vram_1x.assign(kMemorySize, 0);
-            g_dump_clut.assign(kClutSlots, {});
-            if (skipped > 0)
-                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped%s) from %s\n", g_tex_pack.size(), skipped,
-                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pcsx2tex::pack_log_name(pack_opt).c_str());
-            else
-                std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pcsx2tex::pack_log_name(pack_opt).c_str());
-            if (hw::enabled())
-                std::fprintf(stderr, "[gpu] texture pack: inactive on the PS2_GPU_HW=1 card path (unset PS2_GPU_HW to use pack replacements)\n");
-        } else if (!reported_error) {
-            if (skipped > 0)
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pcsx2tex::pack_log_name(pack_opt).c_str(), skipped,
-                             g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details");
-            else
-                std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
+        if (hw::enabled()) {
+            // the card path never samples replacements: skip scanning/loading the pack
+            std::fprintf(stderr, "[gpu] texture pack: inactive on the PS2_GPU_HW=1 card path (unset PS2_GPU_HW to use pack replacements)\n");
+        } else {
+            std::error_code pack_ec;
+            bool reported_error = false;
+            std::size_t skipped = 0;
+            if (!std::filesystem::is_directory(os::path(pack_opt), pack_ec))
+                std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
+            else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
+                ps2::set_tex_pack_loaded(true);
+                ps2::set_tex_pack_on(true);
+                g_state_vram_1x.assign(kMemorySize, 0);
+                g_dump_clut.assign(kClutSlots, {});
+                if (skipped > 0)
+                    std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements (%zu skipped%s) from %s\n", g_tex_pack.size(), skipped,
+                                 g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details", pcsx2tex::pack_log_name(pack_opt).c_str());
+                else
+                    std::fprintf(stderr, "[gpu] texture pack loaded: %zu replacements from %s\n", g_tex_pack.size(), pcsx2tex::pack_log_name(pack_opt).c_str());
+            } else if (!reported_error) {
+                if (skipped > 0)
+                    std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s (%zu skipped%s)\n", pcsx2tex::pack_log_name(pack_opt).c_str(), skipped,
+                                 g_pack_debug ? "" : "; set PS2_PACK_DEBUG=1 for details");
+                else
+                    std::fprintf(stderr, "[gpu] texture pack has no usable replacements: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
+            }
         }
     }
 

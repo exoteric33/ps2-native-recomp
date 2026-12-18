@@ -524,7 +524,7 @@ Set `PS2_TEX_OVERRIDES=<folder>` (or `PS2_TEX_OVERRIDE_DIR=<folder>`) to load mo
 
 1. Extract your pack archive so the folder (or its `replacements` subfolder) contains `<hash>-<bits>.dds` or `.png` files, such as `SCUS-97142/replacements/`.
 2. Enable it without rebuilding:
-   - **Windows `Start.cmd`:** choose the folder from **Add a game**, **Textures...**, or **Texture pack...** (`switches.txt` stores `PS2_TEX_PACK`; use `PS2_TEX_PACK=0` to disable an existing override cleanly). `Start.cmd` always passes the selected pack explicitly (or `--tex-pack 0` when none is selected), overriding any inherited `PS2_TEX_PACK` environment variable.
+   - **Windows app (`Start.cmd` / `app/app.ps1`):** choose the folder from **Add a game**, **Textures...**, or **Texture pack...** (`switches.txt` stores `PS2_TEX_PACK`; use `PS2_TEX_PACK=0` to disable an existing override cleanly). The Windows app always passes the selected pack explicitly (or `--tex-pack 0` when none is selected), overriding any inherited `PS2_TEX_PACK` environment variable.
    - **CLI / environment:** pass `--tex-pack <folder>` to `ps2run` (overrides `switches.txt`) or set `PS2_TEX_PACK=<folder>` in `games\<name>\switches.txt` (read by window/SDL2 builds; headless no-SDL2 builds ignore `switches.txt`) or the environment:
 
 ```sh

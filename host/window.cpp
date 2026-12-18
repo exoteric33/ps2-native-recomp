@@ -1873,7 +1873,7 @@ void note_audio() {
     const std::uint64_t frame = ps2::frames_run();
     const std::uint64_t paused_until = g_audio_quiet_until.load(std::memory_order_relaxed);
     if (paused_until > quiet_until) quiet_until = paused_until;
-    if (frame == last_frame) quiet_until = std::max(quiet_until, frame + 60);
+    if (frame <= last_frame || frame > last_frame + 10) quiet_until = std::max(quiet_until, frame + 60);
     last_frame = frame;
     if (dry > seen && frame >= quiet_until && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
         std::fprintf(stderr, "[audio] the sound ran dry at frame %llu (%llu times so far): the game runs slower than real time%s\n", static_cast<unsigned long long>(ps2::frames_run()),

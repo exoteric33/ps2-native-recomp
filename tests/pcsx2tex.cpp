@@ -1046,13 +1046,73 @@ int main()
         std::string perr;
         const auto pfile = png_dir / "test.png";
 
-        // Valid 2x1 RGBA8 PNG
+        // Valid 2x1 RGBA8 PNG (stored block, btype=0)
         write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, false, false));
         check(pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords, &perr) &&
                   pw == 2u && ph == 1u && pwords.size() == 2u &&
                   pwords[0] == (0xCCu | (0x22u << 8) | (0x11u << 16) | (0x80u << 24)) &&
                   pwords[1] == (0x10u | (0x20u << 8) | (0xEEu << 16) | (0x00u << 24)),
               "decode_png_rgba decodes valid RGBA8 PNG and folds alpha to GS 0..128");
+
+        // Valid 2x1 RGBA8 PNG compressed with fixed Huffman (btype=1)
+        {
+            std::vector<std::uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+            std::vector<std::uint8_t> ihdr;
+            append_be32(ihdr, 2u);
+            append_be32(ihdr, 1u);
+            ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+            append_chunk(png, "IHDR", ihdr);
+            const std::vector<std::uint8_t> fixed_idat = {
+                0x78, 0x9C, 0x63, 0x38, 0xA3, 0x24, 0xF8, 0x5F, 0x40, 0xE1, 0x1D, 0x03, 0x00, 0x0F, 0x34, 0x03, 0x1D
+            };
+            append_chunk(png, "IDAT", fixed_idat);
+            append_chunk(png, "IEND", {});
+            write_bytes(pfile, png);
+            check(pcsx2tex::decode_png_rgba(pfile.string(), 16, true, pw, ph, pwords, &perr) &&
+                      pw == 2u && ph == 1u && pwords.size() == 2u &&
+                      pwords[0] == (0xCCu | (0x22u << 8) | (0x11u << 16) | (0x80u << 24)) &&
+                      pwords[1] == (0x10u | (0x20u << 8) | (0xEEu << 16) | (0x00u << 24)),
+                  "decode_png_rgba decodes fixed Huffman (btype=1) zlib stream");
+        }
+
+        // Valid 64x1 RGBA8 PNG compressed with dynamic Huffman (btype=2)
+        {
+            std::vector<std::uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+            std::vector<std::uint8_t> ihdr;
+            append_be32(ihdr, 64u);
+            append_be32(ihdr, 1u);
+            ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
+            append_chunk(png, "IHDR", ihdr);
+            const std::vector<std::uint8_t> dyn_idat = {
+                0x78, 0x9C, 0x0D, 0xC8, 0x41, 0x64, 0x02, 0x00, 0x00, 0x00, 0xC0, 0x88, 0x89, 0xC8, 0xE8, 0x13,
+                0xFB, 0xC4, 0xC4, 0x98, 0xE8, 0x13, 0x7D, 0x62, 0x46, 0xCC, 0xE8, 0x13, 0xFB, 0x8C, 0x7D, 0x22,
+                0x11, 0x89, 0x3E, 0xD1, 0x27, 0x12, 0x63, 0x46, 0x9F, 0xD8, 0x67, 0xCC, 0x18, 0x19, 0xFB, 0x8C,
+                0x3E, 0xD1, 0x27, 0x32, 0x22, 0xD1, 0x67, 0xF4, 0x19, 0x89, 0x31, 0xD1, 0x67, 0xEC, 0x13, 0xD9,
+                0xDD, 0xF3, 0x02, 0x81, 0xC4, 0x65, 0xED, 0xF9, 0x63, 0x73, 0x78, 0x5E, 0xBE, 0x7F, 0x5F, 0x87,
+                0x92, 0x85, 0xCE, 0xEB, 0xFC, 0x57, 0xF5, 0x54, 0x5A, 0x7D, 0xAA, 0x86, 0x8A, 0xA9, 0xA1, 0xBA,
+                0x56, 0x3B, 0xF5, 0xA8, 0xB2, 0xEA, 0x4B, 0xB5, 0x54, 0x5C, 0x8D, 0x55, 0x51, 0x05, 0xD5, 0x8B,
+                0xCA, 0xA9, 0x6F, 0x75, 0xAB, 0x4E, 0xD4, 0x54, 0x55, 0x54, 0x58, 0xBD, 0xA9, 0xBC, 0xDA, 0xAA,
+                0xAE, 0x4A, 0xA9, 0x85, 0xAA, 0xAB, 0xA8, 0x1A, 0xA8, 0x2B, 0xF5, 0xA7, 0x1E, 0x54, 0x46, 0x2D,
+                0x55, 0x53, 0x1D, 0xA9, 0x91, 0xBA, 0x51, 0x7B, 0xF5, 0xA4, 0xCE, 0xD4, 0x4A, 0xB5, 0xD5, 0xB1,
+                0x9A, 0xA8, 0x92, 0x3A, 0x50, 0x7D, 0x75, 0xA1, 0x7E, 0xD4, 0x9D, 0x3A, 0x55, 0x33, 0x55, 0x55,
+                0x91, 0x7F, 0x61, 0xF2, 0x80, 0x01
+            };
+            append_chunk(png, "IDAT", dyn_idat);
+            append_chunk(png, "IEND", {});
+            write_bytes(pfile, png);
+            bool dyn_ok = pcsx2tex::decode_png_rgba(pfile.string(), 64, false, pw, ph, pwords, &perr) &&
+                          pw == 64u && ph == 1u && pwords.size() == 64u;
+            for (std::uint32_t px = 0; dyn_ok && px < 64u; ++px) {
+                const auto ch = [&](std::uint32_t c) -> std::uint32_t {
+                    const std::uint32_t i = px * 4u + c;
+                    return (i * 37u + (i / 4u) * 13u) & 0xFFu;
+                };
+                const std::uint32_t expected = ch(0) | (ch(1) << 8) | (ch(2) << 16) | (ch(3) << 24);
+                if (pwords[px] != expected) dyn_ok = false;
+            }
+            check(dyn_ok, "decode_png_rgba decodes dynamic Huffman (btype=2) zlib stream");
+            write_bytes(pfile, make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, false, false));
+        }
 
         // Over budget reports exact error string
         perr.clear();

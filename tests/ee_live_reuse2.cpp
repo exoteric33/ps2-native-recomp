@@ -216,6 +216,13 @@ int main() {
     check(ps2::has_code(kB) && run(kB) == 0x44, "B is not served after the word behind its always-taken branch changed");
     check(!ps2::has_code(kD), "D is served although its word changed");
 
+    // The target may already be in v0 when an interrupt changes TAB. A view of the new table
+    // can serve a fresh call to SW, but cannot vouch for a jump using the old value.
+    const auto sources = ps2::modules_covering(kSW);
+    check(sources.size() == 1 && sources[0].module->count &&
+          !ps2::view_in_place(kSW + 28, sources[0].module->units[0].function),
+          "a view bounded by a jump table accepted a target loaded before an interrupt");
+
     // 3. Version 2: part of the menu is new. The miss at N translates only N.
     load_menu(2);
     poke(kD, 0x24840003u);

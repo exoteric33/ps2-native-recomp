@@ -275,6 +275,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eeliveflattest PRIVATE synchronization)
     endif()
+    # Speculative discoveries stay in soft checks with local checks at function boundaries: ninja ps2eeliveweaktest
+    add_executable(ps2eeliveweaktest EXCLUDE_FROM_ALL tests/ee_live_weak.cpp)
+    target_include_directories(ps2eeliveweaktest PRIVATE runtime/src)
+    target_link_libraries(ps2eeliveweaktest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eeliveweaktest PRIVATE synchronization)
+    endif()
 endif()
 # the IOP thread manager tested through a synthetic module, no game needed: ninja ps2thbasetest
 if(NOT EMSCRIPTEN)

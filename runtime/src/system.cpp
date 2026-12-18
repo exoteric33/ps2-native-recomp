@@ -1,4 +1,5 @@
 #include "dmac.hpp"
+#include "dispatch_cache.hpp"
 #include "gs/gif.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
@@ -702,6 +703,7 @@ void machine_state(state::Stream &s) {
     iop::state(s);
     sif::state(s);
     s.tag("end");
+    if (s.loading()) invalidate_window_instances();
 }
 
 }
@@ -1045,6 +1047,7 @@ bool inside_boot_code(std::uint32_t pc) {
 // only memory knows it, and the build's module name for it).
 void switch_program(bool boot_itself, std::span<const std::uint8_t> elf, const std::string &module) {
     set_program_units(boot_itself);
+    invalidate_window_instances();
     g_other_program = !boot_itself;
     if (boot_itself) ee::live::boot_program_runs();
     else ee::live::program_changed(elf, module);

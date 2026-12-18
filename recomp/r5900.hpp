@@ -79,7 +79,16 @@ struct Insn {
     std::uint32_t imm15() const { return (word >> 6) & 0x7FFFu; }
 };
 
+inline bool always_branch(const Insn &i) {
+    return ((i.op == Op::Beq || i.op == Op::Beql) && i.rs() == i.rt()) ||
+           ((i.op == Op::Bgez || i.op == Op::Bgezl || i.op == Op::Blez || i.op == Op::Blezl) && i.rs() == 0);
+}
+
 enum class Flow { None, Branch, BranchLikely, Jump, Call, JumpRegister, CallRegister, Stop };
+
+inline bool has_direct_target(Flow f) {
+    return f == Flow::Branch || f == Flow::BranchLikely || f == Flow::Jump || f == Flow::Call;
+}
 
 Insn decode(std::uint32_t word, std::uint32_t pc);
 const char *name(Op op);

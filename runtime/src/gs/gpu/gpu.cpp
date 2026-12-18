@@ -487,6 +487,10 @@ struct Shapes {
         words.capacity = next;
     }
 
+    [[gnu::always_inline]] std::uint32_t *reserve_back(std::size_t count) {
+        if (words.used + count > words.capacity) [[unlikely]] grow(count);
+        return words.words.get() + words.used;
+    }
     [[gnu::always_inline]] void append(const std::uint32_t *from, std::size_t count) {
         if (words.used + count > words.capacity) [[unlikely]] grow(count);
         std::memcpy(words.words.get() + words.used, from, count * 4);
@@ -5933,6 +5937,124 @@ void draw(const State &st, const Vertex *v, int count) {
         g_why = kWhySize;
         emit_all();
     }
+}
+
+// Batched triangle-strip submission: hoists strip-invariant state, setup-cache, hazard, and capacity checks
+// out of the per-triangle loop and writes triangle records directly into g_batch.prims. Falls back to
+// per-triangle draw() whenever mipmaps, upscaled bilinear source checks, fb/z texture overlap, or live/trace
+// modes are active so output is bit-for-bit identical.
+void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_mask) {
+    if (verts < 3 || !draw_mask) return;
+    const auto fallback = [&](int start) {
+        for (int i = start; i <= verts - 3; ++i)
+            if ((draw_mask >> i) & 1ull) draw(st, v + i, 3);
+    };
+    if (g_live || stat::g_on || (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame) ||
+        g_exact.pending_valid || g_exact.state == 1) [[unlikely]] {
+        fallback(0);
+        return;
+    }
+    if (g_image.active && !g_image.pending.empty()) [[unlikely]] flush_image();
+    std::uint64_t attr = st.prim;
+    if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
+    const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
+    if (prim != 4u) [[unlikely]] {
+        fallback(0);
+        return;
+    }
+    SetupCache &cache = g_setup_cache;
+    Batch &b = g_batch;
+    int i = 0;
+    // If the cache is stale or this strip starts/switches a batch or setup, let draw() handle the first
+    // drawn triangle(s) until the batch is open with matching key and setup_serial.
+    while (i <= verts - 3 && (cache.generation != g_setup_generation || cache.attr != attr || cache.clut != g_clut_slot ||
+                              b.prims.empty() || b.key != cache.key || b.setup_serial != cache.serial)) {
+        if ((draw_mask >> i) & 1ull) draw(st, v + i, 3);
+        ++i;
+    }
+    if (i > verts - 3) return;
+    const std::uint32_t *setup = cache.setup;
+    const std::uint32_t flags = cache.flags;
+    if (cache.mip_top || (g_scale > 1 && (flags & 2u) && (flags & 16384u))) {
+        fallback(i);
+        return;
+    }
+    const int scax0 = static_cast<int>(setup[10] & 0xFFFFu), scax1 = static_cast<int>(setup[10] >> 16);
+    const int scay0 = static_cast<int>(setup[11] & 0xFFFFu), scay1 = static_cast<int>(setup[11] >> 16);
+    if (flags & 2u) {
+        // Verify once that cache.tex cannot overlap either the batch's existing fb/z ranges or any
+        // pixel within the strip's scissor box; otherwise fall back to per-triangle hazard checks.
+        batch_ranges();
+        const std::uint32_t tpsm = setup[14];
+        const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
+        const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
+        const bool fb_untouched = upper_byte && !b.fb_writes_upper;
+        const Range &tex = cache.tex;
+        const int sx0 = std::max(scax0, 0), sy0 = std::max(scay0, 0);
+        const int sx1 = std::min(scax1, 2047), sy1 = std::min(scay1, 2047);
+        if (sx0 <= sx1 && sy0 <= sy1) {
+            if (!fb_untouched) {
+                const Range fb_max = region(b.fbp, b.fbw, b.fpsm, sx0, sy0, sx1, sy1);
+                if (tex.overlaps(b.fb_range.lo, b.fb_range.hi) || tex.overlaps(fb_max.lo, fb_max.hi)) {
+                    fallback(i);
+                    return;
+                }
+            }
+            if (b.zwrite && !z_untouched) {
+                const Range z_max = region(b.zbp, b.fbw, b.zpsm, sx0, sy0, sx1, sy1);
+                if (tex.overlaps(b.z_range.lo, b.z_range.hi) || tex.overlaps(z_max.lo, z_max.hi)) {
+                    fallback(i);
+                    return;
+                }
+            }
+        }
+    }
+    const std::uint32_t rem = static_cast<std::uint32_t>((verts - 2) - i);
+    if (b.shape_count + rem >= 65536u) [[unlikely]] {
+        fallback(i);
+        return;
+    }
+    const Context &c = st.ctx[(attr >> 9) & 1u];
+    const bool fst = (flags & 16u) != 0, iip = (flags & 1u) != 0;
+    const int ofx = static_cast<int>(c.xyoffset & 0xFFFFu), ofy = static_cast<int>((c.xyoffset >> 32) & 0xFFFFu);
+    const float samples = static_cast<float>(g_scale);
+    const std::uint32_t setup10 = setup[10], setup11 = setup[11];
+    const std::uint32_t setup_index = static_cast<std::uint32_t>(b.setups.size() / kSetupWords - 1);
+    std::uint32_t *dst = b.prims.reserve_back(static_cast<std::size_t>(rem) * kPrimWords);
+    std::uint32_t *const base = b.prims.words.words.get();
+    const std::uint32_t shapes_start = b.shape_count;
+    std::uint32_t shapes = shapes_start;
+    int minx_b = b.minx, miny_b = b.miny, maxx_b = b.maxx, maxy_b = b.maxy;
+    const bool stream_active = g_stream != nullptr || tiles_to_helper();
+    for (; i <= verts - 3; ++i) {
+        if (!((draw_mask >> i) & 1ull)) continue;
+        int box[4];
+        if (!prim_setup::triangle(dst, box, v + i, ofx, ofy, samples, setup10, setup11, fst, iip)) continue;
+        const int minx = box[0], miny = box[1], maxx = box[2], maxy = box[3];
+        if (minx > maxx || miny > maxy) continue;
+        dst[0] = setup_index;
+        dst[2] = static_cast<std::uint32_t>(minx) | (static_cast<std::uint32_t>(miny) << 16);
+        dst[3] = static_cast<std::uint32_t>(maxx) | (static_cast<std::uint32_t>(maxy) << 16);
+        dst += kPrimWords;
+        ++shapes;
+        if (minx < minx_b) minx_b = minx;
+        if (miny < miny_b) miny_b = miny;
+        if (maxx > maxx_b) maxx_b = maxx;
+        if (maxy > maxy_b) maxy_b = maxy;
+        if (stream_active && (shapes & (tiles::kStreamStep - 1)) == 0) [[unlikely]] {
+            b.prims.words.used = static_cast<std::size_t>(dst - base);
+            b.shape_count = shapes;
+            if (g_stream) tiles::feed(g_stream, b.prims.data(), shapes);
+            else if (tiles::backlog() < tiles::kMaxBacklog) g_stream = tiles::open(b.prims.data(), shapes);
+        }
+    }
+    b.prims.words.used = static_cast<std::size_t>(dst - base);
+    b.shape_count = shapes;
+    b.minx = minx_b;
+    b.miny = miny_b;
+    b.maxx = maxx_b;
+    b.maxy = maxy_b;
+    if (cache.mip[0]) g_filter_shapes += (shapes - shapes_start);
 }
 
 void image_begin(const State &s) {

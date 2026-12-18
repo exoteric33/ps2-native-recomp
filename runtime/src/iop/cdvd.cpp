@@ -86,15 +86,18 @@ int trace_thread() { return current() ? current()->id : 0; }
 
 std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
 
-void finish_read() {
-    if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s read of lsn %u (%u sectors, thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_sectors, g_cd.read_thread);
+void finish_read(std::uint32_t reason = 1) {
+    if (trace_cd()) {
+        if (reason == 4) std::fprintf(stderr, "[cd] %.3f s seek to lsn %u (thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_thread);
+        else std::fprintf(stderr, "[cd] %.3f s read of lsn %u (%u sectors, thread %d) done\n", trace_seconds(), g_cd.read_lsn, g_cd.read_sectors, g_cd.read_thread);
+    }
     g_cd.busy = false;
     g_cd.read_sectors = 0;
     for (int id : g_cd.sync_waiters)
         if (Thread *t = thread(id)) wake(*t, 0);
     if (!g_cd.sync_waiters.empty()) reschedule();
     g_cd.sync_waiters.clear();
-    if (g_cd.callback) call_guest(g_cd.callback, 1);
+    if (g_cd.callback) call_guest(g_cd.callback, reason);
 }
 
 std::uint64_t read_cycles(std::uint32_t sectors) {
@@ -175,6 +178,10 @@ void install_cdvd() {
     g_cd = CdState{};
     g_st = StreamState{};
     register_job(kJobCdRead, [](const Job &j) {
+        if (j.b == 0) {
+            finish_read(4);  // SCECdFuncSeek
+            return;
+        }
         if (!disc::ready(j.a, j.b)) {
             schedule(now() + usec_to_cycles(1000), j);
             return;
@@ -182,7 +189,7 @@ void install_cdvd() {
         std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
         disc::read(j.a, j.b, data.data());
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
-        finish_read();
+        finish_read(1);  // SCECdFuncRead
     });
     register_hle_library("cdvdman", 0x0101);
     def("cdvdman", 4, "sceCdInit", [](Cpu &c) { c.r[2] = 1; });
@@ -201,7 +208,34 @@ void install_cdvd() {
                          arg(c, 1), arg(c, 2), m ? read8(m) : 0u, m ? read8(m + 1) : 0u, m ? read8(m + 2) : 0u, trace_thread(), c.r[31], why);
         }
     });
-    def("cdvdman", 7, "sceCdSeek", [](Cpu &c) { c.r[2] = 1; });
+    // sceCdSeek is an asynchronous N-command: mark the drive busy, wake sceCdSync waiters, and fire
+    // sceCdCallback(SCECdFuncSeek = 4) on completion (Crash Bandicoot: The Wrath of Cortex's NUSOUND.IRX
+    // chains sceCdSeek -> callback -> sceCdRead and hangs on the loading screen if the callback never fires).
+    def("cdvdman", 7, "sceCdSeek", [](Cpu &c) {
+        const std::uint32_t lsn = arg(c, 0);
+        const bool was_busy = g_cd.busy;
+        const std::uint32_t running_lsn = g_cd.read_lsn;
+        const int running_thread = g_cd.read_thread;
+        if (g_cd.busy) {
+            c.r[2] = 0;
+        } else {
+            g_cd.busy = true;
+            g_cd.error = 0;
+            g_cd.read_start = now();
+            g_cd.read_sectors = 0;
+            g_cd.read_lsn = lsn;
+            g_cd.read_thread = trace_thread();
+            g_cd.read_next = lsn;
+            disc::ready(lsn, 1);
+            schedule(now() + std::max<std::uint64_t>(usec_to_cycles(400), seek_cycles(lsn)), Job{kJobCdRead, lsn, 0, 0});
+            c.r[2] = 1;
+        }
+        if (trace_cd()) {
+            char why[96] = "started";
+            if (was_busy) std::snprintf(why, sizeof why, "refused (0): lsn %u by thread %d still runs", running_lsn, running_thread);
+            std::fprintf(stderr, "[cd] %.3f s Seek lsn %u by thread %d (ra 0x%08X): %s\n", trace_seconds(), lsn, trace_thread(), c.r[31], why);
+        }
+    });
     def("cdvdman", 8, "sceCdGetError", [](Cpu &c) {
         c.r[2] = g_cd.error;
         if (trace_cd()) std::fprintf(stderr, "[cd] %.3f s GetError -> %u (thread %d, ra 0x%08X)\n", trace_seconds(), g_cd.error, trace_thread(), c.r[31]);

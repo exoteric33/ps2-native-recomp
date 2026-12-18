@@ -67,10 +67,7 @@ the PS2's main processor into C++ and compiles it into a normal program. That gi
 
 ### Two ways to draw
 
-Since v0.1.0 you can choose between my own renderer and PCSX2's graphics code, which is now built in. The game's main code is
-still recompiled. On my Intel laptop the new one is about as fast as PCSX2 in God of War I and II and about 17% faster in Silent
-Hill 2 (PS2 resolution, speed limit off). It's new and off by default, so please tell me what looks wrong. PCSX2 still runs far
-more games.
+**New in v0.1.0: a much faster renderer.** PCSX2's graphics code is now built in, and the game's main code is still recompiled. The God of War fights I tested run more than twice as fast as before on my Intel laptop, and more than four times as fast at 4x resolution on an RTX 3070 Ti. It's new and off by default, so tell me if something looks wrong.
 
 Under the hood, the rest of the console (graphics chip, vector units, sound, disc, controller, memory card) is rebuilt
 in a runtime. My own renderer draws with WebGPU (wgpu-native, on Vulkan or Direct3D 12). [How that works](#the-graphics-chip).
@@ -185,6 +182,9 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Harry Potter and the Chamber of Secrets (USA) | runs, not played through yet: first it froze after the intro and ran in slow motion; with the fixes a tester runs around in the game at full speed (the game itself shows 30 pictures a second), and at twice the resolution a bit below it (Windows 11, a laptop with Intel Arc graphics, keyboard and mouse; [#247](https://github.com/exoteric33/ps2-native-recomp/issues/247)) | Kindrede-Lab |
 | Harry Potter and the Prisoner of Azkaban (USA) | runs, not played through yet: first a crash at the opening film; since a fix the game plays, early parts only so far; some textures look too rough and the speed dips now and then (Windows 10, an RTX 4070 Ti Super; [#146](https://github.com/exoteric33/ps2-native-recomp/issues/146)) | 2r1zt-byte |
 | XGIII: Extreme G Racing (Europe) | runs, not played through yet: first it froze at the main menu; now the menus and a lap of a race, with some slowdown (Windows, a Ryzen 9 5900X and an RTX 3080 Ti) | Treman Buss |
+| Primal (USA) | plays well, not played through yet: the first mission area and a fight, smooth at 50+ fps (Windows 11, an Intel Arc Pro B70, keyboard and mouse; [#282](https://github.com/exoteric33/ps2-native-recomp/issues/282)) | Deathnetworks |
+| NHL Hitz 20-03 (Europe) | plays, not played through yet: menus, team and arena select, two periods with goals and replays, sound fine; the loading screen before a game hangs if X is pressed in the first seconds on the stadium select screen, so wait about 10 seconds there (Windows 11, a Radeon RX 7900 XTX; [#283](https://github.com/exoteric33/ps2-native-recomp/issues/283)) | Tatarflava |
+| ESPN NHL 2K5 (Europe) | plays well, not played through yet: menus, profile and memory card, a quick game of about 8 minutes with goals, penalties, replays and the pause menu at full speed (Windows 11, a Radeon RX 7900 XTX; [#285](https://github.com/exoteric33/ps2-native-recomp/issues/285)) | Tatarflava |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

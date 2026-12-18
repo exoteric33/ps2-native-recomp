@@ -429,13 +429,13 @@ function Get-PlayCommand([string]$name) {
     @{ Exe = $exe; Elf = $elf; Iso = $iso; Card = (Get-GameFile $name "$name.ps2"); Dir = (Join-Path $GamesDir $name); Arguments = $arguments }
 }
 
-# --- Who draws the picture: the classic graphics or PCSX2's renderer. The choice is the 'renderer' line of the game's keys.ini, the same one that
-# 'Renderer' in the game's own F1 menu writes, so both always show the same. Programs built before the new graphics existed, or on a PC where
-# they could not be built, have only the classic ones; port.sh leaves the word 'pcsx2-renderer' in the build folder otherwise.
+# --- Who draws the picture: the classic renderer or the new one (PCSX2's). The choice is the 'renderer' line of the game's keys.ini, the same one
+# that 'Renderer' in the game's own F1 menu writes, so both always show the same. Programs built before the new renderer existed, or on a PC
+# where it could not be built, have only the classic one; port.sh leaves the word 'pcsx2-renderer' in the build folder otherwise.
 $KeysMark = '# written by the app before the first start'   # host\keymap.hpp knows these words: the game then writes the full file around the choice
 $Latin1 = [Text.Encoding]::GetEncoding(28591)   # every byte of the player's file comes back as it was
-$GraphicsText = 'New graphics (faster, new)'
-$GraphicsHint = 'The new graphics are faster and stay fast at higher resolutions, but they are new: if something looks wrong, switch them off. It counts from the next start. In the game: F1, Renderer.'
+$RendererNew = 'New renderer'
+$RendererHint = 'The new renderer is much faster and stays fast at higher resolutions, but it is fresh: if something looks wrong, switch it off. The choice counts from the next start. In the game: F1, Renderer.'
 
 function Test-NewGraphics([string]$name) {
     try { (Get-Content -LiteralPath (Join-Path $Root "build\native-$name\.port-config") -Raw -ErrorAction Stop) -match ' pcsx2-renderer' } catch { $false }
@@ -466,6 +466,50 @@ function Set-NewGraphics([string]$name, [bool]$on) {
         else { $text = ($lines -join "`n"); if ($text -and -not $text.EndsWith("`n")) { $text += "`n" }; $text += "$line`n" }
     } else { $text = "$KeysMark`n$line`n" }
     [IO.File]::WriteAllText($file, $text, $Latin1)
+}
+
+# The renderer for all games: what the player picked last, kept next to the app's other notes (an update leaves that folder alone). A game
+# built later starts with it. Nothing picked yet: classic.
+function Get-RendererChoice {
+    try { $t = (Get-Content -LiteralPath (Join-Path $UpdateDir 'renderer.txt') -Raw -ErrorAction Stop).Trim(); if ($t -eq 'new' -or $t -eq 'classic') { return $t } } catch { }
+    ''
+}
+
+function Set-RendererChoice([string]$choice) {
+    if ((Get-RendererChoice) -eq $choice) { return }
+    New-Item -ItemType Directory -Force -Path $UpdateDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $UpdateDir 'renderer.txt') -Value $choice -Encoding ASCII
+}
+
+# What these games use: 'new', 'classic', 'mixed', or '' when none of them has the new renderer. Games without it do not count.
+function Get-RendererState($names) {
+    $used = @(foreach ($n in @($names)) { if (Test-NewGraphics $n) { if (Get-NewGraphics $n) { 'new' } else { 'classic' } } })
+    if ($used.Count -eq 0) { return '' }
+    if (@($used | Select-Object -Unique).Count -gt 1) { return 'mixed' }
+    $used[0]
+}
+
+# One choice for every game that has both renderers, and for the games built later. A file that cannot be written does not stop the others.
+function Set-RendererForAll($names, [bool]$on) {
+    Set-RendererChoice $(if ($on) { 'new' } else { 'classic' })
+    $problem = $null
+    foreach ($n in @($names)) { if (Test-NewGraphics $n) { try { Set-NewGraphics $n $on } catch { $problem = $_.Exception.Message } } }
+    if ($problem) { throw $problem }
+}
+
+# One choice for one game. $names: every built game; when they all agree now, that is the choice for the games built later, too.
+function Set-RendererForGame([string]$name, [bool]$on, $names) {
+    Set-NewGraphics $name $on
+    $state = Get-RendererState $names
+    if ($state -eq 'new' -or $state -eq 'classic') { Set-RendererChoice $state }
+}
+
+# After a build: a game for which nobody chose yet (no 'renderer' line in its keys.ini) gets the player's last choice; any other keeps its own.
+function Use-RendererChoice([string]$name) {
+    if ((Get-RendererChoice) -ne 'new' -or -not (Test-NewGraphics $name)) { return }
+    $file = Get-GameFile $name 'keys.ini'
+    if ((Test-Path -LiteralPath $file) -and (Find-RendererLine ([IO.File]::ReadAllText($file, $Latin1) -split "`n")) -ge 0) { return }
+    Set-NewGraphics $name $true
 }
 
 # How many vector programs (VU1 microprograms) were recorded since the last build. ps2run writes every vector program it has to
@@ -1084,7 +1128,7 @@ $U = @{}   # the controls the code talks to
 # --- welcome: what the app does in three cards, and the games built before (like saves on a memory card)
 $w = $P['welcome']
 [void](Add-Label $w 'title' $AppTitle 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink)
-[void](Add-Label $w 'subtitle' 'Turn your own PlayStation 2 game into a program for this PC.' 41 70 720 26 (New-Font 12) $C.Muted)
+$U.subtitle = Add-Label $w 'subtitle' '' 41 70 720 26 (New-Font 12) $C.Muted
 $steps = @(
     @('1', 'Choose your disc', 'An .iso file ripped from a PS2 disc you own (or a .bin with its .cue file, a .chd file, or a .zip or .7z with one inside).'),
     @('2', 'Press Build', "Free build tools are downloaded once (about $ToolsDownloadMb MB). Then the game becomes a PC program: 5 to 30 minutes."),
@@ -1103,40 +1147,91 @@ foreach ($s in $steps) {
     [void](Add-Label $card "step$($s[0])-text" $s[2] 16 54 204 84 (New-Font 10) $C.Muted)
     $x += 244
 }
-$U.gamesHeader = Add-Label $w 'gamesHeader' 'YOUR GAMES' 40 258 110 20 (New-Font 9.5 $true) $C.Accent
+# With a game that has both renderers, the steps give way to this card: two big tiles, one choice for all games (see Update-Renderers).
+$U.rendererCard = New-Glass $w 'RendererCard' 40 100 720 180
+$U.rendererCard.Visible = $false
+function Add-Tile([string]$name, [string]$title, [string]$big, [string]$small, [string]$chip, [int]$x, [int]$art) {
+    $tile = New-Object Ps2Ui.Tile
+    $tile.Name = $name
+    $tile.Text = $title
+    $tile.Big = $big
+    $tile.Small = $small
+    $tile.ChipText = $chip
+    $tile.Art = $art
+    $tile.TitleFont = New-Font 14 $true
+    $tile.BigFont = New-Font 12.5 $true
+    $tile.ChipFont = New-Font 8.5 $true
+    $tile.Font = New-Font 10
+    $tile.Location = New-Point $x 8
+    $tile.Size = New-Size 348 98
+    $tile.Cursor = [Windows.Forms.Cursors]::Hand
+    $U.rendererCard.Controls.Add($tile)
+    $tile
+}
+$U.tileNew = Add-Tile 'TileNew' $RendererNew 'Much faster, sharp up to 8x' "PCSX2's graphics code, built in" 'NEW in v0.1.0' 8 1
+$U.tileClassic = Add-Tile 'TileClassic' 'Classic renderer' 'My own renderer' 'Texture packs and picture looks (F2)' '' 364 2
+$U.tileNew.Add_Click({ Select-Renderer $true })
+$U.tileClassic.Add_Click({ Select-Renderer $false })
+[void](Add-Label $U.rendererCard 'rendererNote' 'The new renderer is fresh: tested on Intel and NVIDIA graphics so far. If something looks wrong, switch back here or in the game with F1.' 14 110 692 38 (New-Font 10) $C.Ink)
+[void](Add-Label $U.rendererCard 'rendererTruth' "Either way, the game's main code is recompiled into a real PC program." 14 152 692 20 (New-Font 10) $C.Muted)
+$U.rendererMixed = New-Object Ps2Ui.Chip
+$U.rendererMixed.Name = 'RendererMixed'
+$U.rendererMixed.Text = 'Different per game'
+$U.rendererMixed.Tone = 2
+$U.rendererMixed.Font = New-Font 10 $true
+$U.rendererMixed.Visible = $false
+$w.Controls.Add($U.rendererMixed)
+$U.rendererMixed.Fit()
+$U.rendererMixed.Location = New-Object Drawing.Point(((S 758) - $U.rendererMixed.Width), (S 70))
+$U.rendererMixed.BringToFront()
+# Without such a game: one line under the steps (or under a notice) says that there is a new renderer.
+$U.newsChip = New-Object Ps2Ui.Chip
+$U.newsChip.Name = 'NewsChip'
+$U.newsChip.Text = 'NEW in v0.1.0'
+$U.newsChip.Tone = 2
+$U.newsChip.Font = New-Font 9 $true
+$w.Controls.Add($U.newsChip)
+$U.newsChip.Fit()
+$U.newsChip.Location = New-Point 40 255
+$U.news = Add-Label $w 'news' '' 40 255 600 24 (New-Font 10.5) $C.Ink 'MiddleLeft'
+$U.news.Left = $U.newsChip.Right + (S 8)
+$U.news.Width = (S 762) - $U.news.Left
+$U.news.Height = $U.newsChip.Height
+$U.gamesHeader = Add-Label $w 'gamesHeader' 'YOUR GAMES' 40 288 110 20 (New-Font 9.5 $true) $C.Accent
 $U.gamesRule = New-Object Ps2Ui.Rule
-$U.gamesRule.Location = New-Point 142 267
+$U.gamesRule.Location = New-Point 142 297
 $U.gamesRule.Size = New-Size 618 4
 $w.Controls.Add($U.gamesRule)
-$U.gamesEmpty = Add-Label $w 'gamesEmpty' 'Nothing built yet. A game you build shows up here like a save on a memory card, with a Play button.' 40 288 720 48 (New-Font 11.5) $C.Muted
+$U.gamesEmpty = Add-Label $w 'gamesEmpty' 'Nothing built yet. A game you build shows up here like a save on a memory card, with a Play button.' 40 318 720 48 (New-Font 11.5) $C.Muted
 $U.installProblem = Add-Label $w 'installProblem' '' 40 288 720 150 (New-Font 11.5 $true) $C.Danger
-$U.start = Add-Button $w 'Start' 'Add a game' 240 502 320 58 'primary' 17
-$U.sendReport = Add-Button $w 'SendReport' 'Send a report' 40 510 180 46 'secondary' 11
+$U.start = Add-Button $w 'Start' 'Add a game' 240 507 320 54 'primary' 17
+$U.sendReport = Add-Button $w 'SendReport' 'Send a report' 40 512 180 44 'secondary' 11
 $U.privacy = Add-Label $w 'privacy' "Your games are never uploaded: everything stays in this app's folder (about 2 GB of disk space is needed).`nFree software, GPL-3.0-or-later, no warranty. Source: github.com/exoteric33/ps2-native-recomp" 40 562 720 36 (New-Font 9) $C.Muted 'TopCenter'
 # The games built before: one row each (Play, Extras, and Make it faster while vector programs wait to be compiled). Every built
 # game gets a row. Three rows fit; with more, the rows (gamesContent) move behind the clipping panel (again) when the mouse wheel
 # turns over the list or the scroll bar at its right edge is used, and a row that gets keyboard focus scrolls into view.
 $U.again = New-Object Ps2Ui.ScrollView
 $U.again.Name = 'again'
-$U.again.Location = New-Point 40 284
-$U.again.Size = New-Size 720 212
+$U.again.Location = New-Point 40 312
+$U.again.Size = New-Size 720 192
 $w.Controls.Add($U.again)
 $U.gamesContent = New-Object Ps2Ui.Clear
 $U.gamesContent.Name = 'gamesContent'
 $U.gamesContent.Location = New-Point 0 0
-$U.gamesContent.Size = New-Size 720 212
+$U.gamesContent.Size = New-Size 720 192
 $U.again.Controls.Add($U.gamesContent)
 $U.gamesBar = New-Object Ps2Ui.DarkScroll
 $U.gamesBar.Name = 'gamesBar'
 $U.gamesBar.AccessibleName = 'Your games, scroll bar'
-$U.gamesBar.Location = New-Point 764 284
-$U.gamesBar.Size = New-Size 16 212
+$U.gamesBar.Location = New-Point 764 312
+$U.gamesBar.Size = New-Size 16 192
 $U.gamesBar.Visible = $false
 $w.Controls.Add($U.gamesBar)
 $U.gamesScroll = New-Object Ps2Ui.ListScroller($U.again, $U.gamesContent, $U.gamesBar)
 $U.gamesScroll.Step = S 36
 $U.fasterButtons = @{}
 $U.graphicsToggles = @{}
+$U.gameTitles = @{}
 $U.patchMode = ''
 # The notice in the place of the three cards: a newer version is out (Update), or the app was updated and the games should be built
 # again (Build my games again). See Update-Banner.
@@ -1264,25 +1359,30 @@ $U.buildReport = Add-Button $w 'BuildReport' 'Send a report' 252 508 136 52 'sec
 # --- done: the game like a save on a memory card, then Play
 $w = $P['done']
 [void](Add-Label $w 'title' 'Your game is ready' 40 14 720 28 (New-Font 13 $true) $C.Accent)
-$U.doneCard = New-Glass $w 'GameCard' 40 48 720 206 1
+$U.doneCard = New-Glass $w 'GameCard' 40 44 720 218 1
 $U.doneName = Add-Label $U.doneCard 'doneName' '' 76 10 628 40 (New-Font 22 $true) $C.Ink
 $U.doneText = Add-Label $U.doneCard 'doneText' '' 76 52 628 40 (New-Font 11) $C.Muted
 $U.doneChipsLabel = Add-Label $U.doneCard 'doneExtrasLabel' 'Extras:' 76 98 60 26 (New-Font 10.5 $true) $C.Muted 'MiddleLeft'
-$U.doneHint = Add-Label $U.doneCard 'doneHint' '' 76 130 628 42 (New-Font 10) $C.Muted
-# New graphics: only for a program that has them (see Test-NewGraphics).
+$U.doneHint = Add-Label $U.doneCard 'doneHint' '' 76 127 628 38 (New-Font 10) $C.Muted
+# The new renderer: only for a program that has it (see Test-NewGraphics).
+$U.graphicsRule = New-Object Ps2Ui.Rule
+$U.graphicsRule.Location = New-Point 76 168
+$U.graphicsRule.Size = New-Size 628 4
+$U.doneCard.Controls.Add($U.graphicsRule)
 $U.graphics = New-Object Ps2Ui.Toggle
-$U.graphics.Name = 'NewGraphics'
-$U.graphics.Text = $GraphicsText
-$U.graphics.AccessibleName = $GraphicsText
-$U.graphics.Font = New-Font 12 $true
-$U.graphics.Location = New-Point 72 170
-$U.graphics.Size = New-Size 320 30
+$U.graphics.Name = 'NewRenderer'
+$U.graphics.Text = $RendererNew
+$U.graphics.AccessibleName = $RendererNew
+$U.graphics.Font = New-Font 13 $true
+$U.graphics.Cursor = [Windows.Forms.Cursors]::Hand
+$U.graphics.Location = New-Point 72 174
+$U.graphics.Size = New-Size 200 38
 $U.graphics.Add_CheckedChanged({ param($sender, $e) Switch-Graphics $State.Game $sender })
 $U.doneCard.Controls.Add($U.graphics)
-$U.graphicsNote = Add-Label $U.doneCard 'GraphicsNote' 'Looks wrong? Switch them off, here or with F1.' 396 176 312 22 (New-Font 9) $C.Muted
-$U.play = Add-Button $w 'Play' 'Play' 220 260 360 54 'primary' 22
-$U.shortcut = Add-Button $w 'MakeShortcut' 'Make desktop shortcut' 130 320 260 38 'secondary' 13
-$U.onefile = Add-Button $w 'MakeOneFile' 'Make one file...' 410 320 260 38 'secondary' 13
+$U.graphicsNote = Add-Label $U.doneCard 'RendererNote' 'Much faster, but fresh: tested on Intel and NVIDIA graphics so far. If something looks wrong, switch back here or in the game with F1.' 276 174 432 38 (New-Font 10) $C.Muted 'MiddleLeft'
+$U.play = Add-Button $w 'Play' 'Play' 220 266 360 52 'primary' 22
+$U.shortcut = Add-Button $w 'MakeShortcut' 'Make desktop shortcut' 130 322 260 38 'secondary' 13
+$U.onefile = Add-Button $w 'MakeOneFile' 'Make one file...' 410 322 260 38 'secondary' 13
 $U.doneResult = Add-Label $w 'doneResult' '' 40 361 720 22 (New-Font 11) $C.Muted 'TopCenter'
 # Make it faster: shown only when vector programs were recorded since the last build (see Get-RecordedCount).
 $U.fasterBox = New-Glass $w 'FasterBox' 40 384 720 80
@@ -1480,6 +1580,7 @@ function Format-Built([string]$built) {
 
 $InstallProblem = Get-InstallProblem
 $Tip = New-Object Windows.Forms.ToolTip
+$Tip.SetToolTip($U.graphics, $RendererHint)
 
 function Start-Game([string]$name) {
     $play = Get-PlayCommand $name
@@ -1580,6 +1681,7 @@ $playTimer.Add_Tick({
 
 function Update-Welcome {
     Update-Banner
+    Update-Renderers
     $U.installProblem.Text = if ($InstallProblem) { $InstallProblem } else { '' }
     $U.installProblem.Visible = [bool]$InstallProblem
     $U.privacy.Visible = -not $InstallProblem
@@ -1588,6 +1690,7 @@ function Update-Welcome {
     foreach ($old in @($U.gamesContent.Controls)) { $U.gamesContent.Controls.Remove($old); $old.Dispose() }
     $U.fasterButtons = @{}
     $U.graphicsToggles = @{}
+    $U.gameTitles = @{}
     $games = @(Get-BuiltGames)
     $keepScroll = $U.gamesScroll.Value
     $show = ($games.Count -gt 0 -and -not $InstallProblem)
@@ -1599,48 +1702,54 @@ function Update-Welcome {
     $y = 0
     foreach ($g in $games) {
         $gameName = $g.name
-        $row = New-Glass $U.gamesContent "Game-$gameName" 0 $y 720 66 1
+        $row = New-Glass $U.gamesContent "Game-$gameName" 0 $y 720 60 1
         $row.Strong = $false
-        $title = Add-Label $row "GameTitle-$gameName" $gameName 64 6 180 26 (New-Font 13 $true) $C.Ink
+        $title = Add-Label $row "GameTitle-$gameName" $gameName 64 5 262 26 (New-Font 13 $true) $C.Ink
         $title.AutoEllipsis = $true
+        $U.gameTitles[$gameName] = $title
         $built = Format-Built $g.built
-        $caption = if ($built) { "Built $built" } else { 'Built' }
-        $line = Add-Label $row "GameBuilt-$gameName" $caption 64 36 150 20 (New-Font 9.5) $C.Muted
+        $caption = if ($built) { 'Built ' + ($built -replace ', [^,]*$', '') } else { 'Built' }   # the day; the tooltip has the time
+        $line = Add-Label $row "GameBuilt-$gameName" $caption 64 33 120 20 (New-Font 9.5) $C.Muted
+        if ($built) { $Tip.SetToolTip($line, "Built $built") }
         $labels = @(Get-ExtraLabels $g)
-        if ($labels.Count -gt 0) { Add-ExtraChips $row $labels (S 216) 36 388 "GameExtra-$gameName" }
-        else { [void](Add-Label $row "GameNoExtras-$gameName" 'no extras' 216 36 100 20 (New-Font 9.5) $C.Muted) }
-        $b = Add-Button $row "Play-$gameName" 'Play' 626 9 86 48 'primary' 13
-        $b.AccessibleName = "Play $gameName"
-        $b.Add_Click({ if (Start-Game $gameName) { } }.GetNewClosure())
-        $e = Add-Button $row "Extras-$gameName" 'Extras...' 532 9 88 48 'secondary' 10.5
-        $e.AccessibleName = "Change the extras of $gameName"
-        $Tip.SetToolTip($e, 'Change the extras (widescreen, 60 fps ...) of this game. The game is built again with them.')
-        $e.Add_Click({ Open-ExtrasFor $gameName }.GetNewClosure())
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 406 9 120 48 'secondary' 10
-        $o.AccessibleName = "Make one file of $gameName"
-        $Tip.SetToolTip($o, $PackHint)
-        $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
-        $focusables = @($b, $e, $o)
+        if ($labels.Count -gt 0) { Add-ExtraChips $row $labels (S 184) 31 326 "GameExtra-$gameName" }
+        else { [void](Add-Label $row "GameNoExtras-$gameName" 'no extras' 186 33 100 20 (New-Font 9.5) $C.Muted) }
+        # In the order Tab goes: the switch, Make one file, Extras, Play.
+        $focusables = @()
         if (Test-NewGraphics $gameName) {
-            # the two buttons move up, the switch sits under them
-            $o.Location = New-Point 406 6; $o.Size = New-Size 120 27
-            $e.Location = New-Point 532 6; $e.Size = New-Size 88 27
             $n = New-Object Ps2Ui.Toggle
-            $n.Name = "NewGraphics-$gameName"
-            $n.Text = $GraphicsText
-            $n.AccessibleName = "New graphics for $gameName"
+            $n.Name = "NewRenderer-$gameName"
+            $n.Text = $RendererNew
+            $n.AccessibleName = "New renderer for $gameName"
+            $n.Stacked = $true
             $n.Font = New-Font 9.5
-            $n.Location = New-Point 393 35
-            $n.Size = New-Size 230 28
+            $n.Location = New-Point 328 4
+            $n.Size = New-Size 94 52
+            $n.Cursor = [Windows.Forms.Cursors]::Hand
             $n.Checked = Get-NewGraphics $gameName
-            $Tip.SetToolTip($n, $GraphicsHint)
+            $Tip.SetToolTip($n, $RendererHint)
             $n.Add_CheckedChanged({ param($sender, $args3) Switch-Graphics $gameName $sender }.GetNewClosure())
             $row.Controls.Add($n)
             $U.graphicsToggles[$gameName] = $n
             $focusables += $n
+        } else {
+            $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 328 4 94 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
+            $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Extras...) to get it.')
         }
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 424 8 114 44 'secondary' 10
+        $o.AccessibleName = "Make one file of $gameName"
+        $Tip.SetToolTip($o, $PackHint)
+        $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
+        $e = Add-Button $row "Extras-$gameName" 'Extras...' 538 8 84 44 'secondary' 10
+        $e.AccessibleName = "Change the extras of $gameName"
+        $Tip.SetToolTip($e, 'Change the extras (widescreen, 60 fps ...) of this game. The game is built again with them.')
+        $e.Add_Click({ Open-ExtrasFor $gameName }.GetNewClosure())
+        $b = Add-Button $row "Play-$gameName" 'Play' 624 6 88 48 'primary' 13
+        $b.AccessibleName = "Play $gameName"
+        $b.Add_Click({ if (Start-Game $gameName) { } }.GetNewClosure())
+        $focusables += @($o, $e, $b)
         # Next to the title, only while vector programs were recorded since the build: same action as on the Done screen.
-        $f = Add-Button $row "Faster-$gameName" 'Make it faster' 248 5 154 30 'secondary' 9.5
+        $f = Add-Button $row "Faster-$gameName" 'Make it faster' 176 3 152 30 'secondary' 9.5
         $f.Visible = $false
         $f.Add_Click({ Start-Faster $gameName }.GetNewClosure())
         $U.fasterButtons[$gameName] = $f
@@ -1648,31 +1757,62 @@ function Update-Welcome {
         foreach ($focusable in ($focusables + $f)) {
             $focusable.Add_Enter({ param($sender, $args2) if ([Windows.Forms.Control]::MouseButtons -eq 'None') { $U.gamesScroll.ScrollIntoView($sender.Parent) } })
         }
-        $y += 72
+        $y += 66
     }
     $U.gamesScroll.Reset((S ($y - 6)), $keepScroll)
     Update-FasterOffers
 }
 
-# A switch was turned (or set to what the file says, which changes nothing).
+# A switch was turned (or set to what the file says, which changes nothing there). When all games agree now, that is the choice for games built later.
 function Switch-Graphics([string]$name, $toggle) {
     if (-not $name) { return }
-    try { Set-NewGraphics $name $toggle.Checked }
-    catch {
-        Write-AppLog $_.Exception.ToString()
-        [void][Windows.Forms.MessageBox]::Show("The choice could not be saved: $($_.Exception.Message)", $AppTitle, 'OK', 'Information')
-    }
+    try { Set-RendererForGame $name $toggle.Checked (Get-AllBuiltNames) } catch { Show-RendererProblem $_.Exception }
+    Update-Renderers
 }
 
-# The switches show what the games' files say: the player may have changed it in the game's menu meanwhile.
+function Show-RendererProblem($problem) {
+    Write-AppLog $problem.ToString()
+    [void][Windows.Forms.MessageBox]::Show("The choice could not be saved: $($problem.Message)", $AppTitle, 'OK', 'Information')
+}
+
+# A click on one of the two tiles: every game that has both renderers.
+function Select-Renderer([bool]$new) {
+    try { Set-RendererForAll (Get-AllBuiltNames) $new } catch { Show-RendererProblem $_.Exception }
+    Update-Graphics
+}
+
+# The top of the welcome screen: a notice goes first, then the renderer tiles when a game has both renderers, else the three steps.
+function Update-Renderers {
+    $names = @(Get-AllBuiltNames)
+    $state = Get-RendererState $names
+    $note = [bool]$U.noteMode
+    $tiles = $state -and -not $note -and -not $InstallProblem
+    $U.rendererCard.Visible = $tiles
+    foreach ($card in $U.stepCards) { $card.Visible = -not $tiles -and -not $note }
+    $U.tileNew.Chosen = $state -eq 'new'
+    $U.tileClassic.Chosen = $state -eq 'classic'
+    foreach ($tile in $U.tileNew, $U.tileClassic) { $tile.AccessibleName = "$($tile.Text) for all games$(if ($tile.Chosen) { ', selected' }). $($tile.Big). $($tile.Small)." }
+    $U.rendererMixed.Visible = $tiles -and $state -eq 'mixed'
+    $U.subtitle.Text = if ($tiles -and $state -eq 'mixed') { 'Pick one renderer for all, or switch each game below.' } elseif ($tiles) { 'Pick the renderer for all your games.' } else { 'Turn your own PlayStation 2 game into a program for this PC.' }
+    $U.newsChip.Visible = -not $tiles -and -not $InstallProblem
+    $U.news.Visible = $U.newsChip.Visible
+    $how = if ($state) { 'Switch it on per game.' } elseif ($names.Count -gt 0) { 'Build again to get it.' } else { 'Build a game to pick it.' }
+    $U.news.Text = "New renderer (PCSX2's graphics code): much faster, sharp up to 8x. $how"
+}
+
+# The switches and tiles show what the games' files say: the player may have changed it in the game's menu meanwhile.
 function Update-Graphics {
     if ($P['done'].Visible -and $State.Game) {
         $has = Test-NewGraphics $State.Game
         $U.graphics.Visible = $has
         $U.graphicsNote.Visible = $has
+        $U.graphicsRule.Visible = $has
         if ($has) { $U.graphics.Checked = Get-NewGraphics $State.Game }
     }
-    if ($P['welcome'].Visible) { foreach ($gameName in @($U.graphicsToggles.Keys)) { $U.graphicsToggles[$gameName].Checked = Get-NewGraphics $gameName } }
+    if ($P['welcome'].Visible) {
+        foreach ($gameName in @($U.graphicsToggles.Keys)) { $U.graphicsToggles[$gameName].Checked = Get-NewGraphics $gameName }
+        Update-Renderers
+    }
 }
 
 # The Make it faster offers that are on screen: the box of the Done screen and the buttons in the rows of the welcome screen.
@@ -1689,6 +1829,7 @@ function Update-FasterOffers {
             $button = $U.fasterButtons[$gameName]
             $count = Get-RecordedCount $gameName
             $button.Visible = $count -gt 0
+            $U.gameTitles[$gameName].Width = S $(if ($count -gt 0) { 112 } else { 262 })   # the button stands next to the name
             if ($count -gt 0) {
                 $button.Text = "Make it faster ($count)"
                 $button.AccessibleName = $button.Text
@@ -2614,7 +2755,7 @@ function Update-Progress($b) {
                     if ($b.Ninja -and $b.Ninja.N -gt 0 -and $b.Ninja.M -gt 0) {
                         if ($b.Step -eq 4) { $g = [Math]::Max($g, 0.45 * $b.Ninja.N / $b.Ninja.M) }
                         if ($b.Ninja.Kind -eq 'runtime') { Set-Status 'Building the PS2 runtime' ('Compiling file {0} of {1}. This is done once and reused by every game.' -f $b.Ninja.N, $b.Ninja.M) }
-                        elseif ($b.Ninja.Kind -eq 'renderer') { Set-Status 'Building the new graphics' ('Compiling file {0} of {1}. This is done once and reused by every game.' -f $b.Ninja.N, $b.Ninja.M) }
+                        elseif ($b.Ninja.Kind -eq 'renderer') { Set-Status 'Building the new renderer' ('Compiling file {0} of {1}. This is done once and reused by every game.' -f $b.Ninja.N, $b.Ninja.M) }
                         else { Set-Status 'Compiling the translated game' ('Compiling file {0} of {1}.' -f $b.Ninja.N, $b.Ninja.M) }
                     } elseif ($b.Step -eq 4 -and $b.Testing -gt 0) {
                         # which round runs, and whether the build is alive: a slow round is not a hang
@@ -2787,6 +2928,7 @@ function Complete-Build($b) {
     if ($b.Faster) { $old = Read-Game $name; if ($old -and $old.source) { $source = $old.source }; if ($old) { $took = $old.took } }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
                   pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }) }
+    try { Use-RendererChoice $name } catch { Write-AppLog $_.Exception.ToString() }
     if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
     $State.Game = $name
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }
@@ -3261,7 +3403,6 @@ function Update-Banner {
     }
     if ($mode -eq '' -and (Test-Path -LiteralPath (Join-Path $UpdateDir 'rebuild.txt')) -and -not $State.Batch) { Set-PendingRebuild @() }
     $U.noteCard.Visible = [bool]$mode
-    foreach ($card in $U.stepCards) { $card.Visible = -not $mode }
     if ($mode -ne $U.noteMode) {
         $U.noteMode = $mode
         switch ($mode) {
@@ -3615,7 +3756,8 @@ $form.Add_KeyDown({
     elseif ($P['report'].Visible) { $e.Handled = $true; $U.reportBack.PerformClick() }
     elseif ($P['done'].Visible) { $e.Handled = $true; $U.myGames.PerformClick() }
 })
-$form.Add_Shown({ $form.Activate() })
+# Add a game has the focus at first: a stray Space or Enter must not change a renderer.
+$form.Add_Shown({ $form.Activate(); if ($P['welcome'].Visible -and $U.start.Visible) { [void]$U.start.Focus() } })
 # The game window was in front while it recorded vector programs: look again when this window comes back.
 $form.Add_Activated({ try { Update-FasterOffers; Update-Graphics } catch { Write-AppLog $_.Exception.ToString() } })
 

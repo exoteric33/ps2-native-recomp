@@ -107,6 +107,20 @@ namespace Ps2Ui
             using (Pen pen2 = new Pen(Color.FromArgb(160, Accent), 1f)) g.DrawEllipse(pen2, hole);
         }
 
+        // One line of text the way Windows' own labels draw it: the spaces keep their width at small sizes (Graphics.DrawString
+        // squeezes them). x and w in pixels; align: 0 left, 1 middle, 2 right.
+        public static void Line(Graphics g, string text, Font font, Color color, float x, float y, float w, float h, int align)
+        {
+            TextFormatFlags f = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+            if (align == 1) f |= TextFormatFlags.HorizontalCenter;
+            else if (align == 2) f |= TextFormatFlags.Right;
+            TextRenderer.DrawText(g, text, font, Rectangle.Round(new RectangleF(x, y, w, h)), color, f);
+        }
+        public static int Wide(string text, Font font)
+        {
+            return TextRenderer.MeasureText(text, font, new Size(4000, 200), TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+        }
+
         public static StringFormat Format(StringAlignment horizontal)
         {
             StringFormat sf = new StringFormat(StringFormat.GenericTypographic);
@@ -266,15 +280,15 @@ namespace Ps2Ui
             using (Pen hi = new Pen(Color.FromArgb(Kind == 1 ? 70 : 40, 255, 255, 255), 1f)) g.DrawLine(hi, r.X + rad, r.Y + 1.5f, r.Right - rad, r.Y + 1.5f);
             RectangleF tr = new RectangleF(r.X + Pal.U(10), r.Y, r.Width - Pal.U(20), r.Height);
             if (down) tr.Offset(0, 1);
-            using (StringFormat sf = Pal.Format(LeftAlign ? StringAlignment.Near : StringAlignment.Center))
-            using (SolidBrush tb = new SolidBrush(text))
-                g.DrawString(Text, Font, tb, tr, sf);
+            Pal.Line(g, Text, Font, text, tr.X, tr.Y, tr.Width, tr.Height, LeftAlign ? 0 : 1);
         }
     }
 
     // An on/off switch with its title at the right. It is a real CheckBox (Checked, space bar, screen readers).
+    // Stacked: the title stands above the switch, both in the middle (the column in a game's row).
     public class Toggle : CheckBox
     {
+        public bool Stacked = false;
         bool hover;
         public Toggle()
         {
@@ -294,8 +308,9 @@ namespace Ps2Ui
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            float pw = Pal.U(44), ph = Pal.U(24);
+            float pw = Pal.U(44), ph = Pal.U(Stacked ? 22 : 24);
             RectangleF pill = new RectangleF(Pal.U(3), (Height - ph) / 2f, pw, ph);
+            if (Stacked) pill = new RectangleF((Width - pw) / 2f, Height - ph - Pal.U(4), pw, ph);
             bool lit = hover || (Focused && ShowFocusCues);
             if (lit)
             {
@@ -322,10 +337,125 @@ namespace Ps2Ui
             float k = ph - Pal.U(6);
             float kx = Checked ? pill.Right - k - Pal.U(3) : pill.X + Pal.U(3);
             using (SolidBrush kb = new SolidBrush(Checked ? Color.White : Color.FromArgb(200, 215, 240))) g.FillEllipse(kb, kx, pill.Y + Pal.U(3), k, k);
-            RectangleF tr = new RectangleF(pill.Right + Pal.U(14), 0, Width - pill.Right - Pal.U(14), Height);
-            using (StringFormat sf = Pal.Format(StringAlignment.Near))
-            using (SolidBrush tb = new SolidBrush(Pal.Ink))
-                g.DrawString(Text, Font, tb, tr, sf);
+            if (Stacked) Pal.Line(g, Text, Font, Checked ? Pal.Accent : Pal.Ink, 0, Pal.U(2), Width, pill.Y - Pal.U(4), 1);
+            else Pal.Line(g, Text, Font, Pal.Ink, pill.Right + Pal.U(12), 0, Width - pill.Right - Pal.U(12), Height, 0);
+        }
+    }
+
+    // One of the two big tiles that choose the renderer. A button (Tab, arrow keys, space bar, a click anywhere on it) that looks like a
+    // card: a title with a small chip, one big line, one small line, and a mark at the right that says whether it is the chosen one.
+    // It never changes Chosen itself; the app does, from the games' files, and puts the state into AccessibleName for screen readers.
+    public class Tile : Button
+    {
+        public Font TitleFont, BigFont, ChipFont;
+        public string Big = "", Small = "", ChipText = "";
+        public int Art = 0;            // 1 = a lightning bolt, 2 = the squares of a picture
+        bool hover, down, chosen;
+        public Tile()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+            FlatStyle = FlatStyle.Flat;
+            BackColor = Color.Transparent;
+            FlatAppearance.BorderSize = 0;
+            SetStyle(ControlStyles.Opaque, false);
+            AccessibleRole = AccessibleRole.RadioButton;
+        }
+        public bool Chosen
+        {
+            get { return chosen; }
+            set { if (value == chosen) return; chosen = value; Invalidate(); }
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width < 40 || Height < 40) return;
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool focus = Focused && ShowFocusCues;
+            float pad = Pal.U(4), rad = Pal.U(10);
+            RectangleF r = new RectangleF(pad, pad, Width - 2 * pad - 1, Height - 2 * pad - 1);
+            if (chosen || hover || focus)
+            {
+                Color glow = focus ? Color.White : Pal.Accent;
+                for (int i = 3; i >= 1; i--)
+                {
+                    float grow = Pal.U(i * 1.1);
+                    using (GraphicsPath gp = Pal.Round(RectangleF.Inflate(r, grow, grow), rad + grow))
+                    using (Pen pen = new Pen(Color.FromArgb((i == 1 ? 110 : (i == 2 ? 56 : 24)) / (chosen || focus ? 1 : 2), glow), Pal.U(1.5))) g.DrawPath(pen, gp);
+                }
+            }
+            Color top = chosen ? Color.FromArgb(150, 46, 124, 236) : Color.FromArgb(hover ? 56 : 30, 150, 190, 255);
+            Color bottom = chosen ? Color.FromArgb(96, 18, 64, 168) : Color.FromArgb(hover ? 30 : 12, 100, 140, 230);
+            if (down) top = bottom;
+            using (GraphicsPath p = Pal.Round(r, rad))
+            {
+                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(r.X, r.Y, r.Width, r.Height + 1), top, bottom, 90f)) g.FillPath(b, p);
+                using (Pen pen = new Pen(chosen || hover ? Pal.Accent : Color.FromArgb(120, 160, 200, 255), chosen ? Pal.U(2) : 1f)) g.DrawPath(pen, p);
+            }
+            float x = r.X + Pal.U(14), right = r.Right - Pal.U(11), rowY = r.Y + Pal.U(9), rowH = Pal.U(24);
+            float bigY = rowY + rowH + Pal.U(2), bigH = Pal.U(25), smallY = bigY + bigH, smallH = Pal.U(19);
+
+            // the mark, bottom right: a filled pill with a tick for the chosen one, else an empty one that invites
+            string mark = chosen ? "Selected" : "Select";
+            float tick = chosen ? Pal.U(14) : 0;
+            float mw = Pal.Wide(mark, ChipFont) + tick + Pal.U(17), mh = Pal.U(22);
+            RectangleF m = new RectangleF(right - mw, smallY + smallH - mh + Pal.U(1), mw, mh);
+            using (GraphicsPath p = Pal.Round(m, mh / 2f))
+            {
+                if (chosen) { using (SolidBrush b = new SolidBrush(Pal.Accent)) g.FillPath(b, p); }
+                else using (Pen pen = new Pen(Color.FromArgb(150, 160, 200, 255), 1f)) g.DrawPath(pen, p);
+            }
+            Color dark = Color.FromArgb(6, 18, 48);
+            if (chosen)
+            {
+                float tx = m.X + Pal.U(8), ty = m.Y + mh / 2f;
+                using (Pen pen = new Pen(dark, Pal.U(2)))
+                    g.DrawLines(pen, new PointF[] { new PointF(tx, ty), new PointF(tx + Pal.U(3.5), ty + Pal.U(3.5)), new PointF(tx + Pal.U(10), ty - Pal.U(4)) });
+            }
+            Pal.Line(g, mark, ChipFont, chosen ? dark : Pal.Ink, m.X + Pal.U(8.5) + tick, m.Y, mw, mh - 1, 0);
+
+            float tw = Pal.Wide(Text, TitleFont);
+            Pal.Line(g, Text, TitleFont, Color.White, x, rowY, tw + Pal.U(4), rowH, 0);
+            if (ChipText != "")
+            {
+                float cw = Pal.Wide(ChipText, ChipFont) + Pal.U(14), ch = Pal.U(20);
+                RectangleF c = new RectangleF(x + tw + Pal.U(8), rowY + (rowH - ch) / 2f + 1, cw, ch);
+                using (GraphicsPath p = Pal.Round(c, ch / 2f))
+                using (SolidBrush b = new SolidBrush(Pal.Warn)) g.FillPath(b, p);
+                Pal.Line(g, ChipText, ChipFont, Color.FromArgb(48, 28, 0), c.X, c.Y, cw, ch - 1, 1);
+            }
+            float textW = m.X - x - Pal.U(6);
+            Pal.Line(g, Big, BigFont, chosen ? Color.White : Pal.Ink, x, bigY, r.Width - Pal.U(64), bigH, 0);
+            Pal.Line(g, Small, Font, chosen ? Color.FromArgb(214, 230, 255) : Pal.Muted, x, smallY, textW, smallH, 0);
+
+            RectangleF a = new RectangleF(right - Pal.U(36), rowY + Pal.U(1), Pal.U(34), Pal.U(38));
+            if (Art == 1) DrawBolt(g, a);
+            else if (Art == 2) DrawSquares(g, a);
+        }
+        void DrawBolt(Graphics g, RectangleF a)
+        {
+            float[] px = { 0.62f, 0.10f, 0.46f, 0.34f, 0.92f, 0.54f }, py = { 0f, 0.58f, 0.58f, 1f, 0.40f, 0.40f };
+            PointF[] pts = new PointF[6];
+            for (int i = 0; i < 6; i++) pts[i] = new PointF(a.X + a.Width * px[i], a.Y + a.Height * py[i]);
+            using (GraphicsPath p = new GraphicsPath())
+            {
+                p.AddPolygon(pts);
+                using (LinearGradientBrush b = new LinearGradientBrush(RectangleF.Inflate(a, 1, 1), Color.FromArgb(chosen ? 255 : 190, 150, 230, 255), Color.FromArgb(chosen ? 255 : 170, 60, 150, 250), 90f)) g.FillPath(b, p);
+                using (Pen pen = new Pen(Color.FromArgb(chosen ? 255 : 170, 205, 240, 255), 1f)) { pen.LineJoin = LineJoin.Round; g.DrawPath(pen, p); }
+            }
+        }
+        void DrawSquares(Graphics g, RectangleF a)
+        {
+            int[] shade = { 70, 130, 200, 120, 190, 110, 210, 100, 60 };
+            float gap = Pal.U(2), q = (a.Width - 2 * gap) / 3f, top = a.Y + (a.Height - a.Width) / 2f;
+            for (int i = 0; i < 9; i++)
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(chosen ? Math.Min(255, shade[i] + 45) : shade[i], Pal.Accent)))
+                    g.FillRectangle(b, a.X + (i % 3) * (q + gap), top + (i / 3) * (q + gap), q, q);
         }
     }
 
@@ -424,9 +554,7 @@ namespace Ps2Ui
                 using (SolidBrush b = new SolidBrush(Color.FromArgb(Tone == 0 ? 34 : 40, c))) g.FillPath(b, p);
                 using (Pen pen = new Pen(Color.FromArgb(Tone == 0 ? 110 : 170, c), 1f)) g.DrawPath(pen, p);
             }
-            using (StringFormat sf = Pal.Format(StringAlignment.Center))
-            using (SolidBrush tb = new SolidBrush(Tone == 0 ? Pal.Ink : c))
-                g.DrawString(Text, Font, tb, new RectangleF(0, 0, Width, Height), sf);
+            Pal.Line(g, Text, Font, Tone == 0 ? Pal.Ink : c, 0, 0, Width - 1, Height - 1, 1);
         }
     }
 

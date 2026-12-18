@@ -867,6 +867,10 @@ int main(int argc, char **argv) {
             ++i;
         }
     }
+    if (use_self_bundle && ps2::os::env("PS2_TEX_PACK").empty()) {
+        const std::string bundled_pack = ps2::disc::ensure_bundle_live_cache("tex-pack");
+        if (!bundled_pack.empty()) (void)ps2::os::set_env("PS2_TEX_PACK", bundled_pack);
+    }
     log_start_lines(argc, argv);  // the first lines of the log: the arguments and the PS2_* switches
     // the switches the runtime tests as plain flags, now that switches.txt is in the environment (a global filled when the program loads
     // would miss the file's switches); after the log's first lines, so the [interp] line lands in the log copy too

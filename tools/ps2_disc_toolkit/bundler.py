@@ -566,6 +566,7 @@ def build_single_file_bundle(
     translations_dir: Optional[str] = None,
     ee_live_dir: Optional[str] = None,
     vu1_live_dir: Optional[str] = None,
+    tex_pack_dir: Optional[str] = None,
     game_id: Optional[str] = None,
     store: bool = False,
     threads: Optional[int] = None,
@@ -745,6 +746,43 @@ def build_single_file_bundle(
                     toc_entries.append((KIND_ASSET, 0, voff, vsz, f"vu1-live/{fname}"))
                     vu1_live_count += 1
 
+            # 3b. Embed DXC shader compiler DLLs for Windows bundles so Direct3D 12 uses DXC instead of slow FXC
+            dxc_count = 0
+            if target_os == "windows":
+                repo_dxc = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                    "third_party",
+                    "dxc",
+                )
+                for cand_dir in (os.path.dirname(os.path.abspath(binary_path)), repo_dxc):
+                    c_dll = os.path.join(cand_dir, "dxcompiler.dll")
+                    i_dll = os.path.join(cand_dir, "dxil.dll")
+                    if os.path.isfile(c_dll) and os.path.isfile(i_dll):
+                        for dll_name, dll_path in (("dxcompiler.dll", c_dll), ("dxil.dll", i_dll)):
+                            doff, dsz = _copy_file_into_bundle(dll_path, out, align=64)
+                            toc_entries.append((KIND_ASSET, 0, doff, dsz, f"dxc/{dll_name}"))
+                            dxc_count += 1
+                        break
+
+            # 3c. Embed optional PCSX2 replacement textures (.png / .dds)
+            tex_pack_count = 0
+            if tex_pack_dir and os.path.isdir(tex_pack_dir):
+                for root_dir, dirnames, filenames in os.walk(tex_pack_dir):
+                    dirnames.sort()
+                    for fname in sorted(filenames):
+                        low = fname.lower()
+                        if not (low.endswith(".png") or low.endswith(".dds")):
+                            continue
+                        fpath = os.path.join(root_dir, fname)
+                        if not os.path.isfile(fpath):
+                            continue
+                        rel = os.path.relpath(fpath, tex_pack_dir).replace("\\", "/")
+                        if rel.startswith("..") or "/../" in rel:
+                            continue
+                        toff, tsz = _copy_file_into_bundle(fpath, out, align=64)
+                        toc_entries.append((KIND_ASSET, 0, toff, tsz, f"tex-pack/{rel}"))
+                        tex_pack_count += 1
+
             # 4. Embed disc_meta.bin (aligned to 2048-byte sector boundary, with any modded file patches)
             meta_bundle_off, _ = _write_bytes_into_bundle(bytes(meta_buf), out, align=2048)
             for sec, cnt, m_off in meta_spans:
@@ -895,6 +933,8 @@ def build_single_file_bundle(
         "translation_files": trans_count,
         "ee_live_files": ee_live_count,
         "vu1_live_files": vu1_live_count,
+        "dxc_files": dxc_count,
+        "tex_pack_files": tex_pack_count,
         "elapsed_sec": elapsed,
     }
     mod_note = f" ({modified_files_count} modded size/LBA patched)" if modified_files_count else ""
@@ -918,7 +958,9 @@ def build_single_file_bundle(
         f"{split_note}"
         f"  - Game ID     : {detected_game_id} ({boot_raw}, {total_sectors} sectors)\n"
         f"  - Embedded    : {disc_file_count} disc files{mod_note}, {trans_count} translation JSONs, "
-        f"{ee_live_count} ee-live files, {vu1_live_count} vu1-live files\n"
+        f"{ee_live_count} ee-live files, {vu1_live_count} vu1-live files"
+        f"{f', {dxc_count} DXC DLLs' if dxc_count else ''}"
+        f"{f', {tex_pack_count} replacement textures' if tex_pack_count else ''}\n"
         f"  - Completed in {elapsed:.1f}s",
         flush=True,
     )
@@ -936,6 +978,7 @@ def bundle_game_targets(
     translations_dir: Optional[str] = None,
     ee_live_dir: Optional[str] = None,
     vu1_live_dir: Optional[str] = None,
+    tex_pack_dir: Optional[str] = None,
     game_id: Optional[str] = None,
     store: bool = False,
 ) -> List[Dict[str, object]]:
@@ -960,6 +1003,7 @@ def bundle_game_targets(
                 translations_dir=translations_dir,
                 ee_live_dir=ee_live_dir,
                 vu1_live_dir=vu1_live_dir,
+                tex_pack_dir=tex_pack_dir,
                 game_id=game_id or game_name,
                 store=store,
             )
@@ -1026,6 +1070,7 @@ def bundle_game_targets(
                 translations_dir=resolved_trans,
                 ee_live_dir=ee_dir,
                 vu1_live_dir=vu1_dir,
+                tex_pack_dir=tex_pack_dir,
                 game_id=game_id or game_name,
                 store=store,
             )

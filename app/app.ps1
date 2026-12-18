@@ -3039,7 +3039,9 @@ function Start-Stage([int]$index) {
             Add-LogLine $b '--- Putting everything into one file ---'
             Set-Status 'Putting everything into one file' ('The game and its disc go into ' + [IO.Path]::GetFileName($b.Pack.Out) + '.')
             $b.Pack.Writing = $true
-            $b.Child = Start-Child (Join-Path $ToolsDir 'python\python.exe') ('-X utf8 -I "{0}" bundle --game {1} --os windows --binary "{2}" --out "{3}"' -f (Join-Path $Root 'scripts\extract_disc.py'), $b.Name, $b.Pack.Runner, $b.Pack.Out) $true
+            $bundleArgs = '-X utf8 -I "{0}" bundle --game {1} --os windows --binary "{2}" --out "{3}"' -f (Join-Path $Root 'scripts\extract_disc.py'), $b.Name, $b.Pack.Runner, $b.Pack.Out
+            if ($b.Pack.TexPack) { $bundleArgs += ' --tex-pack ' + (ConvertTo-Arg $b.Pack.TexPack) }
+            $b.Child = Start-Child (Join-Path $ToolsDir 'python\python.exe') $bundleArgs $true
         }
         'port' {
             Add-LogLine $b $(if ($b.Faster) { '--- Making the game faster ---' } else { '--- Building the game ---' })
@@ -3751,7 +3753,19 @@ function Get-PackPlan([string]$name) {
     if (-not $iso -or -not (Test-Path -LiteralPath $iso)) {
         return @{ Error = "The disc image of '$name' is not at its old place any more:`n$iso`nPut it back, or build the game again." }
     }
-    @{ Iso = $iso; Size = [int64](Get-Item -LiteralPath $iso).Length; Extras = (@(Get-ExtraLabels $game).Count -gt 0) }
+    $texPack = Get-GameTexturePack $name
+    $texPackSize = [int64]0
+    if ($texPack -and (Test-Path -LiteralPath $texPack -PathType Container)) {
+        try {
+            foreach ($f in [IO.Directory]::EnumerateFiles($texPack, '*', [IO.SearchOption]::AllDirectories)) {
+                $ext = [IO.Path]::GetExtension($f)
+                if ($ext -ieq '.png' -or $ext -ieq '.dds') { $texPackSize += (New-Object IO.FileInfo($f)).Length }
+            }
+        } catch { }
+    } else {
+        $texPack = ''
+    }
+    @{ Iso = $iso; Size = ([int64](Get-Item -LiteralPath $iso).Length + $texPackSize); Extras = (@(Get-ExtraLabels $game).Count -gt 0); TexPack = $texPack; TexPackSize = $texPackSize }
 }
 
 # The copied disc files of a pack (deleted after every pack, made or not).
@@ -3786,7 +3800,8 @@ function Start-PackAsk([string]$name) {
     } elseif ($plan.Size + 70MB -ge $PackLimit) {
         $text += "`n`nThis game is close to 4 GB, more than Windows can start as one program: if the file would still reach that packed, it becomes two files instead, $name.exe and $name.ps2pack. Then keep both together in the same folder."
     }
-    if ($plan.Extras) { $text += "`n`nExtras you chose (widescreen, 60 fps ...) are not part of the one file: it plays like the plain disc. Any HD texture pack stays separate too (set PS2_TEX_PACK in switches.txt inside its saves folder)." }
+    if ($plan.TexPack) { $text += "`n`nThe selected HD texture pack ($(Format-Size $plan.TexPackSize)) will be included in the one file and enabled automatically." }
+    if ($plan.Extras) { $text += "`n`nExtras you chose (widescreen, 60 fps ...) are not part of the one file: it plays like the plain disc." }
     # the one-file program is made once per game (Start-PackRun); when it is there already, the first-time note would be wrong
     if (-not (Test-Path -LiteralPath (Join-Path $Root "build\pack-$name\ps2run.exe"))) { $text += "`n`nThe first time takes a few minutes more, because the game's program is made once more for it." }
     $text += "`n`nNext you choose the folder to save the file in."
@@ -3822,7 +3837,7 @@ function Start-PackRun([string]$name, [string]$folder) {
     $b = @{ Name = $name; Image = ''; Plan = @(); Index = -1; Pending = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew()
             LogFile = (Get-GameFile $name 'pack.log'); Child = $null; Bar = 0.0; Tail = New-Object 'Collections.Generic.List[string]'; Error = ''; Failed = $false; Step = 0
             Patch = @{ File = ''; Sections = @(); Chosen = @() }; Wide = $false; Faster = $false; Batch = $null
-            Pack = @{ Name = $name; Folder = $folder; Out = $out; Runner = $runner; Disc = $plan.Iso; Expect = ($plan.Size + 70MB); Writing = $false; Done = $false } }
+            Pack = @{ Name = $name; Folder = $folder; Out = $out; Runner = $runner; Disc = $plan.Iso; TexPack = $plan.TexPack; Expect = ($plan.Size + 70MB); Writing = $false; Done = $false } }
     New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
     $State.Build = $b

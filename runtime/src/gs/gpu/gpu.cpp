@@ -5,6 +5,7 @@
 #include "pcsx2tex.hpp"
 #include "setup.hpp"
 #include "tiles.hpp"
+#include "ps2/disc_bundle.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
@@ -5468,6 +5469,11 @@ static std::string find_dxc() {
     const std::filesystem::path dir = std::filesystem::path(std::wstring(buf, n)).parent_path();
     std::error_code ec;
     if (std::filesystem::exists(dir / "dxcompiler.dll", ec) && std::filesystem::exists(dir / "dxil.dll", ec)) return os::utf8(dir / "dxcompiler.dll");
+    const std::string bundled = ps2::disc::ensure_bundle_live_cache("dxc");
+    if (!bundled.empty()) {
+        const std::filesystem::path bdir = os::path(bundled);
+        if (std::filesystem::exists(bdir / "dxcompiler.dll", ec) && std::filesystem::exists(bdir / "dxil.dll", ec)) return os::utf8(bdir / "dxcompiler.dll");
+    }
     if (want == "dxc") std::fprintf(stderr, "[gpu] PS2_DX12_COMPILER=dxc: dxcompiler.dll and dxil.dll are not next to the program (scripts/fetch_dxc.sh): DXC unavailable\n");
 #endif
     return {};

@@ -1,5 +1,7 @@
 #include "raster.hpp"
 
+#include "lod.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,8 +31,7 @@ struct Setup {
     // Mipmapping (TEX1, MIPTBP1/2; docs/mipmap.md). `mip` is false when the level and the filter cannot depend on the pixel (one level
     // and the same filter for magnification and reduction): then the texture is sampled as before, level 0 with `bilinear`.
     bool mip;
-    int lcm, mxl, mmag, mmin, lodl;
-    float lodk;
+    int lcm, mxl, mmag, mmin, lodl, lodk16;
     std::uint32_t lbp[7], lbw[7];
     std::uint32_t minu, maxu, minv, maxv;
     std::uint32_t ta0, ta1;
@@ -104,32 +105,28 @@ Setup level_setup(const Setup &s, int n) {
     return l;
 }
 
-// The level of detail and what it picks (GS User's Manual, TEX1): LOD = K with LCM = 1, else (log2(1/|Q|) << L) + K, K a signed 7.4 number.
-// LOD <= 0 magnifies (filter MMAG, level 0); LOD > 0 reduces (filter MMIN): see docs/mipmap.md for why 0 counts as magnifying. The *_MIPMAP_NEAREST modes take the level nearest to LOD,
-// the *_MIPMAP_LINEAR modes blend the two levels around it by its fraction, never past MXL. NEAREST_* and LINEAR_* name the filter inside a level.
+// MMIN 2 and 4 round to the nearer level. MMIN 3 and 5 use the low four bits as the weight of the next level.
 struct Pick {
     int level;
-    float frac;  // weight of level + 1 (0: one level)
+    int frac;  // weight of level + 1 in sixteenths
     bool linear;
 };
 
 Pick pick_level(const Setup &s, float q) {
-    const float lod = s.lcm ? s.lodk : std::log2(1.0f / std::fabs(q)) * static_cast<float>(1 << s.lodl) + s.lodk;
-    if (!(lod > 0.0f)) return {0, 0.0f, s.mmag != 0};
-    if (s.mmin < 2) return {0, 0.0f, (s.mmin & 1) != 0};
+    const int lod = s.lcm ? s.lodk16 : lod16(lod_bin(q), s.lodl, s.lodk16);
+    if (lod <= 0) return {0, 0, s.mmag != 0};
+    if (s.mmin < 2) return {0, 0, (s.mmin & 1) != 0};
     const bool linear = s.mmin >= 4;
-    if (s.mxl == 0) return {0, 0.0f, linear};
-    if (!(s.mmin & 1)) return {static_cast<int>(std::min(std::floor(lod + 0.5f), static_cast<float>(s.mxl))), 0.0f, linear};
-    const float whole = std::floor(lod);
-    if (whole >= static_cast<float>(s.mxl)) return {s.mxl, 0.0f, linear};
-    return {static_cast<int>(whole), lod - whole, linear};
+    const int capped = std::min(lod, 16 * s.mxl);
+    if (!(s.mmin & 1)) return {(capped + 8) >> 4, 0, linear};
+    return {capped >> 4, capped & 15, linear};
 }
 
-std::uint32_t blend_levels(std::uint32_t a, std::uint32_t b, float f) {
+std::uint32_t blend_levels(std::uint32_t a, std::uint32_t b, int f) {
     std::uint32_t out = 0;
     for (int ch = 0; ch < 32; ch += 8) {
-        const float x = static_cast<float>((a >> ch) & 0xFFu), y = static_cast<float>((b >> ch) & 0xFFu);
-        out |= static_cast<std::uint32_t>(std::clamp(x + (y - x) * f + 0.5f, 0.0f, 255.0f)) << ch;
+        const auto x = (a >> ch) & 0xFFu, y = (b >> ch) & 0xFFu;
+        out |= ((x * (16 - f) + y * f) >> 4) << ch;
     }
     return out;
 }
@@ -144,7 +141,7 @@ std::uint32_t sample_mip(const Setup &s, float u, float v, float nu, float nv, f
         return sample_with(l, nu * static_cast<float>(1 << l.tw), nv * static_cast<float>(1 << l.th), p.linear);
     };
     const std::uint32_t c = at(p.level);
-    return p.frac > 0.0f ? blend_levels(c, at(p.level + 1), p.frac) : c;
+    return p.frac != 0 ? blend_levels(c, at(p.level + 1), p.frac) : c;
 }
 
 std::uint32_t sample_with(const Setup &s, float u, float v, bool bilinear) {
@@ -424,7 +421,7 @@ Setup make_setup(const State &st) {
     s.mmag = static_cast<int>(c.tex1 >> 5) & 1;
     s.mmin = static_cast<int>(c.tex1 >> 6) & 7;
     s.lodl = static_cast<int>(c.tex1 >> 19) & 3;
-    s.lodk = static_cast<float>(static_cast<std::int32_t>(static_cast<std::uint32_t>(c.tex1 >> 32) << 20) >> 20) / 16.0f;
+    s.lodk16 = static_cast<std::int32_t>(static_cast<std::uint32_t>(c.tex1 >> 32) << 20) >> 20;
     const bool min_linear = s.mmin == 1 || s.mmin >= 4;
     static const bool off = std::getenv("PS2_MIPMAP") && std::getenv("PS2_MIPMAP")[0] == '0';  // as in gpu.cpp make_mip
     s.mip = !off && (s.mmag != static_cast<int>(min_linear) || (s.mxl > 0 && s.mmin >= 2));

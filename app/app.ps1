@@ -134,7 +134,7 @@ function Read-Game([string]$name) {
 # game was built with: the patch file and the ticked sections (the choice is offered again at the next build), the list of
 # data patches that ps2run writes into memory while the game runs, and whether the game is played in 16:9.
 function New-GameRecord([string]$name) {
-    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = '' }
+    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = '' }
 }
 
 function Write-Game($game) {
@@ -182,6 +182,485 @@ function Resolve-AppPath([string]$path) {
 function Get-RootRelative([string]$file) {
     if ($file.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase)) { return $file.Substring($Root.Length + 1) }
     $file
+}
+
+function Get-RegionTokenSize([string]$token) {
+    try {
+        if (-not $token -or $token.Length -lt 2 -or $token[0] -cne 'r') { return '' }
+        $body = $token.Substring(1)
+        $sep = $body.IndexOf('x', [StringComparison]::Ordinal)
+        if ($sep -ge 0) {
+            $wStr = $body.Substring(0, $sep)
+            $hStr = $body.Substring($sep + 1)
+            if ($wStr -notmatch '^[0-9]{1,5}$' -or $hStr -notmatch '^[0-9]{1,5}$') { return '' }
+            $rw = [int]::Parse($wStr, [Globalization.CultureInfo]::InvariantCulture)
+            $rh = [int]::Parse($hStr, [Globalization.CultureInfo]::InvariantCulture)
+            if (($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192) { return "$rw,$rh" }
+            return ''
+        }
+        if ($body -notmatch '^[0-9a-fA-F]{1,16}$') { return '' }
+        $hex16 = $body.PadLeft(16, '0')
+        $maxy = [int][Convert]::ToUInt16($hex16.Substring(0, 4), 16); if ($maxy -ge 32768) { $maxy -= 65536 }
+        $miny = [int][Convert]::ToUInt16($hex16.Substring(4, 4), 16); if ($miny -ge 32768) { $miny -= 65536 }
+        $maxx = [int][Convert]::ToUInt16($hex16.Substring(8, 4), 16); if ($maxx -ge 32768) { $maxx -= 65536 }
+        $minx = [int][Convert]::ToUInt16($hex16.Substring(12, 4), 16); if ($minx -ge 32768) { $minx -= 65536 }
+        if ($maxx -lt $minx -or $maxy -lt $miny) { return '' }
+        $rw = $maxx - $minx
+        $rh = $maxy - $miny
+        if (($rw -gt 0 -or $rh -gt 0) -and $rw -le 8192 -and $rh -le 8192) { return "$rw,$rh" }
+        ''
+    } catch {
+        ''
+    }
+}
+
+function Test-RegionToken([string]$token) {
+    [bool](Get-RegionTokenSize $token)
+}
+
+function Get-TexturePackFileKey([string]$file) {
+    try {
+        if (-not $file) { return '' }
+        $dot = $file.LastIndexOf('.')
+        if ($dot -le 0) { return '' }
+        $ext = $file.Substring($dot).ToLowerInvariant()
+        if ($ext -ne '.dds' -and $ext -ne '.png') { return '' }
+        $parts = $file.Substring(0, $dot).Split('-')
+        if ($parts.Length -lt 2 -or $parts.Length -gt 4) { return '' }
+        foreach ($p in $parts) { if (-not $p) { return '' } }
+        if ($parts[0] -notmatch '^[0-9a-fA-F]{1,16}$') { return '' }
+        if ($parts[$parts.Length - 1] -notmatch '^[0-9a-fA-F]{8}$') { return '' }
+        $texKey = [Convert]::ToUInt64($parts[0], 16).ToString('x')
+        $bitsVal = [Convert]::ToUInt32($parts[$parts.Length - 1], 16)
+        if (($bitsVal -band [uint32]0x4000) -ne 0) { $bitsVal -= [uint32]0x4000 }
+        $bitsKey = '{0:x8}' -f $bitsVal
+        $clutKey = '0'
+        $regKey = '0,0'
+        if ($parts.Length -eq 3) {
+            if ($parts[1][0] -ceq 'r') {
+                $regKey = Get-RegionTokenSize $parts[1]
+                if (-not $regKey) { return '' }
+            } else {
+                if ($parts[1] -notmatch '^[0-9a-fA-F]{1,16}$') { return '' }
+                $clutKey = [Convert]::ToUInt64($parts[1], 16).ToString('x')
+            }
+        } elseif ($parts.Length -eq 4) {
+            if ($parts[1] -notmatch '^[0-9a-fA-F]{1,16}$') { return '' }
+            $clutKey = [Convert]::ToUInt64($parts[1], 16).ToString('x')
+            $regKey = Get-RegionTokenSize $parts[2]
+            if (-not $regKey) { return '' }
+        }
+        "$texKey|$clutKey|$bitsKey|$regKey"
+    } catch {
+        ''
+    }
+}
+
+function Test-TexturePackFileName([string]$file) {
+    [bool](Get-TexturePackFileKey $file)
+}
+
+function Get-SwitchFilePath([string]$name) {
+    $plain = Get-GameFile $name 'switches.txt'
+    if (Test-Path -LiteralPath $plain -PathType Leaf) { return $plain }
+    $doubled = Get-GameFile $name 'switches.txt.txt'
+    if (Test-Path -LiteralPath $doubled -PathType Leaf) { return $doubled }
+    $plain
+}
+
+function Resolve-SwitchLine([string]$raw) {
+    $line = $raw.Trim()
+    if (-not $line -or $line.StartsWith('#')) { return '' }
+    if ($line -imatch '^set\s+(.*)$') { $line = $Matches[1].Trim() }
+    if ($line.Length -ge 2 -and $line.StartsWith('"') -and $line.EndsWith('"')) { $line = $line.Substring(1, $line.Length - 2).Trim() }
+    $line
+}
+
+# Why the last read or write of a game's switches.txt failed: the dialogs show it, the log keeps it too.
+$script:LastTexturePackError = ''
+
+function Get-TexturePackErrorText {
+    $why = Get-Variable -Name LastTexturePackError -ValueOnly -ErrorAction SilentlyContinue
+    if ($why) { return $why }
+    'no further detail'
+}
+
+function Read-TexturePackSwitchState([string]$name) {
+    $file = Get-SwitchFilePath $name
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ State = 'absent'; Value = '' } }
+    $state = 'absent'
+    $found = ''
+    $maxBytes = 65536
+    try {
+        $fs = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $buf = New-Object byte[] $maxBytes
+            $total = 0
+            while ($total -lt $maxBytes) {
+                $n = $fs.Read($buf, $total, $maxBytes - $total)
+                if ($n -le 0) { break }
+                $total += $n
+            }
+            $ms = New-Object IO.MemoryStream($buf, 0, $total)
+            try {
+                $sr = New-Object IO.StreamReader($ms, [Text.Encoding]::UTF8, $true)
+                try {
+                    while ($null -ne ($raw = $sr.ReadLine())) {
+                        $inner = Resolve-SwitchLine $raw
+                        if (-not $inner) { continue }
+                        $eq = $inner.IndexOf('=')
+                        if ($eq -lt 0) { continue }
+                        $key = $inner.Substring(0, $eq).Trim()
+                        if ($key -cne 'PS2_TEX_PACK') { continue }
+                        $val = $inner.Substring($eq + 1).Trim()
+                        if ($val.Length -ge 2 -and $val.StartsWith('"') -and $val.EndsWith('"')) { $val = $val.Substring(1, $val.Length - 2).Trim() }
+                        if (-not $val) { continue }
+                        if ($val -eq '0') { $state = 'disabled'; $found = '' } else { $state = 'path'; $found = $val }
+                    }
+                } finally {
+                    $sr.Dispose()
+                }
+            } finally {
+                $ms.Dispose()
+            }
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        $script:LastTexturePackError = $_.Exception.Message
+        if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt read failed for '$name': $($_.Exception.Message)" }
+        return @{ State = 'error'; Value = ''; Error = $_.Exception.Message }
+    }
+    @{ State = $state; Value = $found }
+}
+
+function Read-TexturePackSwitch([string]$name) {
+    $st = Read-TexturePackSwitchState $name
+    if ($st.State -eq 'path') { return $st.Value }
+    ''
+}
+
+function Get-GameRelativePackPath([string]$name, [string]$folder) {
+    if (-not $folder) { return '' }
+    $full = (Resolve-AppPath $folder).TrimEnd('\', '/')
+    if ($full -match '^[A-Za-z]:$') { $full += '\' }
+    $gamePrefix = (Join-Path $GamesDir $name).TrimEnd('\', '/') + '\'
+    if ($full.StartsWith($gamePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        return $full.Substring($gamePrefix.Length)
+    }
+    $rootPrefix = $Root.TrimEnd('\', '/') + '\'
+    if ($full.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        return '..\..\' + $full.Substring($rootPrefix.Length)
+    }
+    $full
+}
+
+# Updates only PS2_TEX_PACK in switches.txt. Reads with BOM detection (any UTF-16LE file is rewritten as UTF-8
+# without BOM with all comments and other switches preserved, which host/switch_file.cpp reads identically).
+function Sync-TexturePackSwitch([string]$name, [string]$folder) {
+    $script:LastTexturePackError = ''
+    $file = Get-SwitchFilePath $name
+    $kept = New-Object 'Collections.Generic.List[string]'
+    $existed = Test-Path -LiteralPath $file -PathType Leaf
+    if ($existed) {
+        try {
+            $fs = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            try {
+                $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)
+                try {
+                    while ($null -ne ($raw = $sr.ReadLine())) {
+                        $inner = Resolve-SwitchLine $raw
+                        if ($inner -and $inner -cmatch '^PS2_TEX_PACK\s*=') { continue }
+                        $kept.Add($raw)
+                    }
+                } finally {
+                    $sr.Dispose()
+                }
+            } finally {
+                $fs.Dispose()
+            }
+        } catch {
+            $script:LastTexturePackError = $_.Exception.Message
+            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt read failed for '$name': $($_.Exception.Message)" }
+            return $false
+        }
+    }
+    if ($folder) {
+        $stored = Get-GameRelativePackPath $name $folder
+        $formatted = if ($stored -match '^\s|\s$') { '"' + $stored + '"' } else { $stored }
+        $kept.Add("PS2_TEX_PACK=$formatted")
+    }
+    $hasContent = @($kept | Where-Object { $_.Trim() -ne '' }).Count -gt 0
+    if ($hasContent) {
+        $tmp = "$file.tmp.$([Guid]::NewGuid().ToString('N'))"
+        try {
+            New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
+    if ($b.Trophies -and $b.Trophies.Ra -and (Test-Path -LiteralPath $b.Trophies.Ra)) {
+        $raSrcDir = Split-Path -Parent $b.Trophies.Ra
+        $raDstDir = Join-Path (Join-Path $GamesDir $name) 'trophy-assets'
+        if ([IO.Path]::GetFullPath($raSrcDir).TrimEnd('\') -ine [IO.Path]::GetFullPath($raDstDir).TrimEnd('\')) {
+            New-Item -ItemType Directory -Force -Path $raDstDir | Out-Null
+            Get-ChildItem -LiteralPath $raSrcDir | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $raDstDir -Recurse -Force }
+            $b.Trophies.Ra = Join-Path $raDstDir 'ra_set.json'
+        }
+    }
+            $text = ($kept -join "`r`n") + "`r`n"
+            [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
+            if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, $null) }
+            else { [IO.File]::Move($tmp, $file) }
+            return $true
+        } catch {
+            if (Test-Path -LiteralPath $tmp -PathType Leaf) { try { [IO.File]::Delete($tmp) } catch { } }
+            $script:LastTexturePackError = $_.Exception.Message
+            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt write failed for '$name': $($_.Exception.Message)" }
+            return $false
+        }
+    } elseif ($existed -and -not $folder) {
+        try {
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            return $true
+        } catch {
+            $script:LastTexturePackError = $_.Exception.Message
+            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt remove failed for '$name': $($_.Exception.Message)" }
+            return $false
+        }
+    }
+    $true
+}
+
+function Resolve-GameTexturePackPath([string]$name, [string]$raw) {
+    if (-not $raw) { return '' }
+    if ([IO.Path]::IsPathRooted($raw)) { return $raw }
+    $joined = Join-Path (Join-Path $GamesDir $name) $raw
+    try { return [IO.Path]::GetFullPath($joined) } catch { return $joined }
+}
+
+function Get-GameTexturePack([string]$name) {
+    $st = Read-TexturePackSwitchState $name
+    # switches.txt is what the game reads; when it cannot be read the last saved pack (app.json) stays on screen and the launch asks
+    # before it starts without it (Resolve-LaunchTexturePack)
+    if ($st.State -eq 'disabled') { return '' }
+    if ($st.State -eq 'path') { return Resolve-GameTexturePackPath $name $st.Value }
+    $game = Read-Game $name
+    if ($game -and $game.tex_pack) { return Resolve-AppPath $game.tex_pack }
+    ''
+}
+
+function Set-GameTexturePack([string]$name, [string]$folder) {
+    $game = Read-Game $name
+    $prev = if ($game) { $game.tex_pack } else { '' }
+    if ($game) {
+        $game.tex_pack = if ($folder) { Get-RootRelative $folder } else { '' }
+        Write-Game $game
+    }
+    if (-not (Sync-TexturePackSwitch $name $folder)) {
+        # both stores stay on the old pack: app.json is restored, and the caller shows the failure
+        if ($game) { $game.tex_pack = $prev; Write-Game $game }
+        return $false
+    }
+    $true
+}
+
+function Test-HasTextureFiles([string]$folder, [int]$MaxVisited = 262144) {
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) { return $false }
+    $stack = New-Object 'Collections.Generic.Stack[string]'
+    $stack.Push($folder)
+    $visited = 0
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $di = New-Object IO.DirectoryInfo($cur)
+        if (($di.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        try {
+            foreach ($f in $di.EnumerateFiles()) {
+                if (++$visited -gt $MaxVisited) { return $false }
+                if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if (Test-TexturePackFileName $f.Name) { return $true }
+            }
+            foreach ($sub in $di.EnumerateDirectories()) {
+                if (++$visited -gt $MaxVisited) { return $false }
+                if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { $stack.Push($sub.FullName) }
+            }
+        } catch { }
+    }
+    $false
+}
+
+function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216, [long]$MaxFileBytes = 67108864) {
+    if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
+        return @{ Ok = $false; Path = $folder; AutoSub = $false; MultiGame = $false; Count = 0; Duplicates = 0; Skipped = 0; Oversized = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
+    }
+    $clean = $folder.TrimEnd('\', '/')
+    if ($clean -match '^[A-Za-z]:$') { $clean += '\' }
+    $autoSub = $false
+    if ((Split-Path -Leaf $clean) -ine 'replacements') {
+        $subRep = Join-Path $clean 'replacements'
+        if (Test-HasTextureFiles $subRep $MaxVisited) {
+            $clean = $subRep
+            $autoSub = $true
+        }
+    }
+    $stack = New-Object 'Collections.Generic.Stack[object]'
+    $stack.Push(@{ Path = $clean; InRep = ((Split-Path -Leaf $clean) -ieq 'replacements') })
+    $visited = 0
+    $seenPaths = New-Object 'Collections.Generic.Dictionary[string, string]' ([StringComparer]::Ordinal)
+    $seenSizes = New-Object 'Collections.Generic.Dictionary[string, long]' ([StringComparer]::Ordinal)
+    [long]$pathBytes = 0
+    $duplicates = 0
+    $otherImg = 0
+    $oversized = 0
+    $symlinks = 0
+    $archives = 0
+    $repDirs = 0
+    $tooManyFiles = $false
+    $tooManyEntries = $false
+    $tooManyPathBytes = $false
+    $scanError = ''
+    while ($stack.Count -gt 0) {
+        $item = $stack.Pop()
+        $cur = $item.Path
+        $curInRep = $item.InRep
+        $di = New-Object IO.DirectoryInfo($cur)
+        try {
+            foreach ($f in $di.EnumerateFiles()) {
+                if (++$visited -gt $MaxVisited) { $tooManyEntries = $true; break }
+                if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $symlinks++; continue }
+                $ext = $f.Extension.ToLowerInvariant()
+                if ($ext -eq '.dds' -or $ext -eq '.png') {
+                    $key = Get-TexturePackFileKey $f.Name
+                    if ($key) {
+                        $fullPath = $f.FullName
+                        $newBytes = [Text.Encoding]::UTF8.GetByteCount($fullPath)
+                        if ($seenPaths.ContainsKey($key)) {
+                            $duplicates++
+                            $prevPath = $seenPaths[$key]
+                            $prevExt = [IO.Path]::GetExtension($prevPath).ToLowerInvariant()
+                            $replace = ($prevExt -eq '.png' -and $ext -eq '.dds') -or
+                                       ($prevExt -eq $ext -and [string]::CompareOrdinal($fullPath, $prevPath) -lt 0)
+                            if ($replace) {
+                                $nextBytes = $pathBytes - [Text.Encoding]::UTF8.GetByteCount($prevPath) + $newBytes
+                                if ($nextBytes -gt $MaxPathBytes) { $tooManyPathBytes = $true; break }
+                                $seenPaths[$key] = $fullPath
+                                $seenSizes[$key] = $f.Length
+                                $pathBytes = $nextBytes
+                            }
+                        } else {
+                            if ($seenPaths.Count -ge $MaxFiles) { $tooManyFiles = $true; break }
+                            if (($pathBytes + $newBytes) -gt $MaxPathBytes) { $tooManyPathBytes = $true; break }
+                            $seenPaths[$key] = $fullPath
+                            $seenSizes[$key] = $f.Length
+                            $pathBytes += $newBytes
+                        }
+                    } else {
+                        $otherImg++
+                    }
+                } elseif ($ext -eq '.zip' -or $ext -eq '.7z' -or $ext -eq '.rar') {
+                    $archives++
+                }
+            }
+            if ($tooManyEntries -or $tooManyFiles -or $tooManyPathBytes) { break }
+            foreach ($sub in $di.EnumerateDirectories()) {
+                if (++$visited -gt $MaxVisited) { $tooManyEntries = $true; break }
+                if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $symlinks++; continue }
+                $childInRep = $curInRep
+                if (-not $curInRep -and $sub.Name -ieq 'replacements' -and (Test-HasTextureFiles $sub.FullName $MaxVisited)) {
+                    $repDirs++
+                    $childInRep = $true
+                    if ($repDirs -gt 1) { break }
+                }
+                $stack.Push(@{ Path = $sub.FullName; InRep = $childInRep })
+            }
+            if ($tooManyEntries -or $tooManyFiles -or $tooManyPathBytes -or $repDirs -gt 1 -or $scanError) { break }
+        } catch [UnauthorizedAccessException] {
+            if ($cur -ieq $clean) { $scanError = $_.Exception.Message; break }
+            $symlinks++
+        } catch {
+            $scanError = $_.Exception.Message
+            break
+        }
+    }
+    # Apply the per-file size cap to each duplicate winner, matching runtime (pcsx2tex.cpp resolves duplicates at load; gpu.cpp skips winners over 64 MiB at decode).
+    foreach ($sz in $seenSizes.Values) {
+        if ($sz -gt $MaxFileBytes) { $oversized++ }
+    }
+    [long]$usableBytes = 0
+    foreach ($sz in $seenSizes.Values) {
+        if ($sz -le $MaxFileBytes) { $usableBytes += $sz }
+    }
+    $valid = $seenPaths.Count - $oversized
+    $multiGame = ($repDirs -gt 1)
+    $truncated = $tooManyEntries -or $tooManyFiles -or $tooManyPathBytes
+    $err = ''
+    if ($scanError) {
+        $err = "Could not finish reading this folder ($scanError). Check that the folder is readable and try again."
+    } elseif ($multiGame) {
+        $err = "Found multiple replacements subfolders here. Choose one game's replacements folder (for example SCUS-97142\replacements)."
+    } elseif ($tooManyEntries) {
+        $err = "This folder has more than $MaxVisited entries. The runtime ignores packs above $MaxVisited entries; choose a single game's replacements folder."
+    } elseif ($tooManyFiles) {
+        $err = "Found more than $MaxFiles replacement textures. The runtime ignores packs above $MaxFiles replacements; choose a single game's replacements folder."
+    } elseif ($tooManyPathBytes) {
+        $err = "Pack path storage exceeds $MaxPathBytes bytes. The runtime ignores packs above $MaxPathBytes path bytes; move the pack to a shorter path or choose a single game's replacements folder."
+    } elseif ($valid -eq 0) {
+        if ($oversized -gt 0) {
+            $limitText = Format-Size $MaxFileBytes
+            $err = "Found $oversized texture pack file(s), but each exceeds the runtime $limitText per-file limit."
+        } elseif ($otherImg -gt 0) {
+            $err = "Found $otherImg image file(s), but none use PCSX2 texture pack names (<hash>-<bits>.dds or .png)."
+        } elseif ($archives -gt 0) {
+            $err = 'Found an archive file here, but no unpacked .dds or .png textures. Extract the pack first, then choose its replacements folder.'
+        } else {
+            $err = 'No .dds or .png texture pack files were found in this folder.'
+        }
+    }
+    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks + $oversized); Oversized = $oversized; Archives = $archives; Truncated = $truncated; Bytes = $usableBytes; Error = $err }
+}
+
+function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216, [long]$MaxFileBytes = 67108864) {
+    $swState = Read-TexturePackSwitchState $name
+    if ($swState.State -eq 'error') {
+        $why = if ($swState.Error) { $swState.Error } else { Get-TexturePackErrorText }
+        $savedPack = ''
+        $packState = 'known'
+        try {
+            $g = Read-Game $name -Strict
+            if ($null -eq $g) { $packState = 'unknown' }
+            elseif ($g.tex_pack) { $savedPack = $g.tex_pack }
+        }
+        catch {
+            $packState = 'unknown'
+            if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" }
+        }
+        if ($packState -eq 'unknown') {
+            # the saved pack is unknown: the launcher cannot say there is none, so it stops here
+            return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why`n`nThe saved HD texture pack cannot be read either, so the launcher does not know whether one is set."; NeedSync = $false }
+        }
+        if (-not $savedPack) {
+            # no pack was ever saved: there is none to lose, the game runs as it is
+            return @{ Status = 'none'; Path = ''; Error = ''; NeedSync = $false }
+        }
+        return @{ Status = 'error'; Path = ''; Error = "Cannot read switches.txt for '$name':`n$why`n`nThe saved HD texture pack ($savedPack) cannot be used for this launch."; NeedSync = $false }
+    }
+    $game = Read-Game $name
+    $packDir = Get-GameTexturePack $name
+    if (-not $packDir) {
+        return @{ Status = 'none'; Path = ''; Error = ''; NeedSync = $false }
+    }
+    if (-not (Test-Path -LiteralPath $packDir -PathType Container)) {
+        return @{ Status = 'missing'; Path = $packDir; Error = "The HD texture pack folder for '$name' was moved or deleted:`n$packDir"; NeedSync = $false }
+    }
+    $scan = Scan-TexturePack $packDir -MaxFiles $MaxFiles -MaxVisited $MaxVisited -MaxPathBytes $MaxPathBytes -MaxFileBytes $MaxFileBytes
+    if (-not $scan.Ok) {
+        return @{ Status = 'invalid'; Path = $packDir; Error = "The HD texture pack folder for '$name' is no longer usable:`n$packDir`n$($scan.Error)"; NeedSync = $false }
+    }
+    $needSync = ($swState.State -eq 'absent' -and $null -ne $game -and [bool]$game.tex_pack)
+    @{ Status = 'ok'; Path = $scan.Path; Error = ''; NeedSync = $needSync }
+}
+
+function Get-TexPackSummary([string]$folder) {
+    if (-not $folder) { return 'No pack chosen. You can also add or change one after building (no rebuild needed).' }
+    $leaf = Split-Path -Leaf ($folder.TrimEnd('\', '/'))
+    if (-not $leaf) { $leaf = $folder }
+    "Chosen folder: $leaf (saved into switches.txt when built)."
 }
 
 function Format-Size([double]$bytes) {
@@ -403,6 +882,19 @@ function Test-AppPython {
     $python = $tools | Where-Object { $_.Name -eq 'python' } | Select-Object -First 1
     [bool](Is-Installed $python)
 }
+
+function Get-PinnedWgpuVersion {
+    $fetch = Join-Path $Root 'scripts\fetch_wgpu.sh'
+    if (Test-Path -LiteralPath $fetch -PathType Leaf) {
+        try {
+            foreach ($raw in [IO.File]::ReadAllLines($fetch, [Text.Encoding]::UTF8)) {
+                if ($raw.Trim() -match '^pinned=([^\s#]+)') { return $Matches[1] }
+            }
+        } catch { }
+    }
+    ''
+}
+
 
 function Test-SetupNeeded {
     foreach ($file in 'build\tools\eerecomp.exe', 'build\tools\vurecomp.exe', 'third_party\wgpu-native\lib\libwgpu_native.a', 'third_party\sdl2\lib\libSDL2.dll.a') {
@@ -1537,6 +2029,8 @@ function Get-ExtraLabels($game) {
     if ($game) {
         foreach ($section in @($game.sections)) { $labels += (Get-ExtraKind $section '' $false).Short }
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
+        $hasPack = if ($game.name) { [bool](Get-GameTexturePack $game.name) } else { [bool]$game.tex_pack }
+        if ($hasPack) { $labels += 'HD textures' }
     }
     @($labels | Select-Object -Unique)
 }

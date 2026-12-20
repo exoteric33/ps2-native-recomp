@@ -973,9 +973,9 @@ void menu_paint(bool show_again = true) {
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
         v.menu_theme = g_keys.menu_theme;
         v.menu_theme_name = keymap::menu_theme_name(g_keys.menu_theme);
-        if (g_menu.on_keys_page()) {
+        if (g_menu.on_keys_page() || g_menu.on_show_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
-            v.key_note = g_key_note;
+            if (g_menu.on_keys_page()) v.key_note = g_key_note;
         }
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
@@ -1147,11 +1147,9 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
-    case Command::renderer:  // two of them: left, right and Enter all mean the other one
-        close_menu("Renderer");
-        g_note_wanted = true;
+    case Command::renderer:  // keep the quick menu open while switching renderers
         ps2::quick_request(ps2::QuickKey::renderer);
-        return;
+        break;
     case Command::look: cycle_look(step); break;
     case Command::scale:
         g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + max_scale()) % max_scale() + 1;
@@ -1215,8 +1213,7 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     }
     case Command::keys:
-        // the menu stays open behind the card (the game keeps holding); the card's own buttons close it when they save or load
-        show_key_card("Keys in the quick menu");
+        g_menu.show_keys_page();
         break;
     case Command::quit:
         std::fprintf(stderr, "[menu] Quit the game: the memory card is written, the game ends\n");
@@ -1344,8 +1341,18 @@ bool menu_event(const SDL_Event &e) {
         if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) menu_paint();  // only a pointer that moved (not one that the window moved under)
         return true;
     case SDL_MOUSEBUTTONDOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && menu_pointer_select()) menu_command(g_menu.choose(), 1);
-        else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            int x = 0, y = 0, ww = 0, wh = 0, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            const int px = x * pw / std::max(ww, 1);
+            const int py = y * ph / std::max(wh, 1);
+            const int pill = g_menu.footer_pill_hit(px, py);
+            if (pill == 1) menu_command(g_menu.choose(), 1);
+            else if (pill == 2) back("the footer Back pill");
+            else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
+        } else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;
     case SDL_MOUSEBUTTONUP: return true;
     case SDL_MOUSEWHEEL:

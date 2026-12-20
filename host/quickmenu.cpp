@@ -412,7 +412,7 @@ void draw_keycap(Picture &pic, int x, int y, const std::string &label, int size_
 void draw_footer_pill(Picture &pic, int center_x, int y,
                       const std::string &k1, const std::string &l1,
                       const std::string &k2, const std::string &l2,
-                      const ThemePalette &th) {
+                      const ThemePalette &th, int *r1 = nullptr, int *r2 = nullptr) {
     int w = 24;
     if (!k1.empty()) w += text_width_px(k1, 11) + 12 + 6 + text_width_px(l1, 12);
     if (!k2.empty()) w += 18 + text_width_px(k2, 11) + 12 + 6 + text_width_px(l2, 12);
@@ -422,15 +422,21 @@ void draw_footer_pill(Picture &pic, int center_x, int y,
     stroke_rounded_rect(pic, x, y, w, h, h * 0.5f, th.border, th.border, 1.0f);
     int cx = x + 12;
     if (!k1.empty()) {
+        const int seg_x = cx - 6;
         draw_keycap(pic, cx, y + 5, k1, 11, th);
         cx += text_width_px(k1, 11) + 18;
         draw_text_px(pic, cx, y + 6, l1, 12, th.dim);
-        cx += text_width_px(l1, 12) + 18;
+        cx += text_width_px(l1, 12);
+        if (r1) { r1[0] = seg_x; r1[1] = y; r1[2] = cx - seg_x + 6; r1[3] = h; }
+        cx += 18;
     }
     if (!k2.empty()) {
+        const int seg_x = cx - 6;
         draw_keycap(pic, cx, y + 5, k2, 11, th);
         cx += text_width_px(k2, 11) + 18;
         draw_text_px(pic, cx, y + 6, l2, 12, th.dim);
+        cx += text_width_px(l2, 12);
+        if (r2) { r2[0] = seg_x; r2[1] = y; r2[2] = cx - seg_x + 6; r2[3] = h; }
     }
 }
 
@@ -615,6 +621,21 @@ bool Menu::select_at(int x, int y) {
     return true;
 }
 
+int Menu::click_delta(int x, int y) const {
+    if (page_ != Page::main || entry_h_ <= 0) return 1;
+    if (y < entry_y_ || y >= entry_y_ + kEntries * entry_h_) return 1;
+    const int row = (y - entry_y_) / entry_h_;
+    if (row < 0 || row >= kEntries || main_val_w_[row] <= 0) return 1;
+    if (x >= main_val_x_[row] - 6 && x < main_val_x_[row] + main_val_w_[row] / 2) return -1;
+    return 1;
+}
+
+int Menu::footer_pill_hit(int x, int y) const {
+    if (pill1_w_ > 0 && x >= pill1_x_ && x < pill1_x_ + pill1_w_ && y >= pill1_y_ && y < pill1_y_ + pill1_h_) return 1;
+    if (pill2_w_ > 0 && x >= pill2_x_ && x < pill2_x_ + pill2_w_ && y >= pill2_y_ && y < pill2_y_ + pill2_h_) return 2;
+    return 0;
+}
+
 void Menu::draw_keys(int window_width, int window_height, const Values &values, Picture &out) {
     const ThemePalette &th = palette(values.menu_theme);
     key_rows_ = static_cast<int>(values.key_rows.size());
@@ -690,7 +711,10 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
         draw_text_px(out, pad_x, y, "Reserved: F1 F2 F5 F8 F9 F11", 12, th.dim);
     }
 
-    draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Change", "Esc", "Back", th);
+    int r1[4] = {}, r2[4] = {};
+    draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Change", "Esc", "Back", th, r1, r2);
+    pill1_x_ = out.x + r1[0]; pill1_y_ = out.y + r1[1]; pill1_w_ = r1[2]; pill1_h_ = r1[3];
+    pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
 }
 
 void Menu::draw_show_keys(int window_width, int window_height, const Values &values, Picture &out) {
@@ -796,7 +820,10 @@ void Menu::draw_show_keys(int window_width, int window_height, const Values &val
     draw_bind_row(c3x, y3, "F8", "Quick Load"); y3 += 27;
     draw_bind_row(c3x, y3, "F11", "Full Screen");
 
-    draw_footer_pill(out, panel_w / 2, panel_h + 10, "Esc", "Back to Menu", "", "", th);
+    int r2[4] = {};
+    draw_footer_pill(out, panel_w / 2, panel_h + 10, "Esc", "Back to Menu", "", "", th, r2, nullptr);
+    pill1_x_ = pill1_y_ = pill1_w_ = pill1_h_ = 0;
+    pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
 }
 
 void Menu::draw(int window_width, int window_height, const Values &values, Picture &out) {
@@ -853,7 +880,11 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
         if (!val.empty()) {
             const std::string clipped = clip_text(val, panel_w / 2, 12, false);
             const int vw = text_width_px(clipped, 12);
+            main_val_x_[i] = out.x + right_edge - vw;
+            main_val_w_[i] = vw;
             draw_text_px(out, right_edge - vw, y + 7, clipped, 12, lit ? th.pill_dim : th.dim);
+        } else {
+            main_val_x_[i] = main_val_w_[i] = 0;
         }
         y += row_h;
     }
@@ -864,7 +895,10 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     const std::string lic = "GPL-3.0-or-later  -  github.com/exoteric33/ps2-native-recomp";
     draw_text_px(out, (panel_w - text_width_px(lic, 11)) / 2, y, lic, 11, th.dim);
 
-    draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Select", "Esc", "Resume", th);
+    int r1[4] = {}, r2[4] = {};
+    draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Select", "Esc", "Resume", th, r1, r2);
+    pill1_x_ = out.x + r1[0]; pill1_y_ = out.y + r1[1]; pill1_w_ = r1[2]; pill1_h_ = r1[3];
+    pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
 }
 
 void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out, int theme) {

@@ -111,6 +111,8 @@ public:
     Command side() const;                      // left and right: the entries that go through values (look, resolution, theme, ...), else none
     bool quit_armed() const { return quit_armed_; }
     bool select_at(int x, int y);              // the mouse: highlight the entry under the pointer (window pixels); false when none is
+    int click_delta(int x, int y) const;       // -1 when clicking the left half ('<') of an option row's value, else +1
+    int footer_pill_hit(int x, int y) const;   // 1 = Select/Change, 2 = Back/Resume, 0 = miss
     // --- the keys page (Change keys): the same panel, one line per button ---
     bool on_keys_page() const { return page_ == Page::keys; }
     bool on_show_keys_page() const { return page_ == Page::show_keys; }
@@ -146,6 +148,9 @@ private:
     int rows_y_ = 0, footer_y_ = 0;
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
+    int main_val_x_[14] = {}, main_val_w_[14] = {};
+    int pill1_x_ = 0, pill1_y_ = 0, pill1_w_ = 0, pill1_h_ = 0;
+    int pill2_x_ = 0, pill2_y_ = 0, pill2_w_ = 0, pill2_h_ = 0;
 };
 
 }  // namespace quickmenu

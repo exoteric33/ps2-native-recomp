@@ -5270,6 +5270,7 @@ static std::string find_dxc() {
 }
 
 static const char *g_dx12_compiler = nullptr;  // "DXC" or "FXC" once Direct3D 12 is open
+static bool g_gl = false;                      // OpenGL is the open API
 
 // One try at starting a graphics API: an instance, an adapter and a device. On failure everything made is released again and false comes
 // back, so the next API can be tried. A software adapter (Direct3D's WARP) is only taken when software_ok: a real graphics chip on
@@ -5329,8 +5330,14 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
         selected_dx12 = info.backendType == WGPUBackendType_D3D12;
+        g_gl = info.backendType == WGPUBackendType_OpenGL || info.backendType == WGPUBackendType_OpenGLES;
         g_vendor_id = info.vendorID;
-        const char *api = info.backendType == WGPUBackendType_Vulkan ? "Vulkan" : info.backendType == WGPUBackendType_D3D12 ? "Direct3D 12" : info.backendType == WGPUBackendType_Metal ? "Metal" : "other";
+        const char *api = info.backendType == WGPUBackendType_Vulkan        ? "Vulkan"
+                          : info.backendType == WGPUBackendType_D3D12       ? "Direct3D 12"
+                          : info.backendType == WGPUBackendType_OpenGL      ? "OpenGL"
+                          : info.backendType == WGPUBackendType_OpenGLES    ? "OpenGL ES"
+                          : info.backendType == WGPUBackendType_Metal       ? "Metal"
+                                                                             : "other";
         const bool software = info.adapterType == WGPUAdapterType_CPU;
         if (software && !software_ok)
             std::fprintf(stderr, "[gpu] %s has only a software adapter (%.*s): looking for a real graphics chip on another API first\n", name, static_cast<int>(info.device.length), info.device.data);
@@ -5420,14 +5427,16 @@ bool init(Mode m, std::uint32_t wanted_scale) {
 #ifdef __EMSCRIPTEN__
     order.push_back({0, "WebGPU"});
 #else
-    // PS2_GPU_BACKEND=vulkan, dx12 or d3d12 (any letter case) picks the graphics API and nothing else is tried. Another value is said so
-    // and ignored. Unset: Windows tries Direct3D 12 first and Vulkan if that cannot start (docs/speed.md: on the Intel laptop Direct3D 12
-    // draws the same pictures 18 to 52 % faster than Vulkan); elsewhere wgpu picks. The log line "[gpu] ... on <API>" names the API used.
+    // PS2_GPU_BACKEND=vulkan, dx12/d3d12 or gl/opengl (any letter case) picks the graphics API and nothing else is tried. Another value
+    // is said so and ignored. Unset: Windows tries Direct3D 12 and then Vulkan; elsewhere wgpu picks. OpenGL is never tried by itself: only
+    // PS2_GPU_BACKEND=gl starts it (a chip that has only OpenGL is better served by the other renderer on Direct3D 11, and the draw program
+    // links slowly there). The log line "[gpu] ... on <API>" names the API used.
     if (std::string backend = os::env("PS2_GPU_BACKEND"); !backend.empty()) {
         for (char &c : backend) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (backend == "vulkan") order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"}), forced = true;
         else if (backend == "dx12" || backend == "d3d12") order.push_back({WGPUInstanceBackend_DX12, "Direct3D 12"}), forced = true;
-        else std::fprintf(stderr, "[gpu] PS2_GPU_BACKEND=%s is not vulkan, dx12 or d3d12: ignored\n", os::env("PS2_GPU_BACKEND").c_str());
+        else if (backend == "gl" || backend == "opengl") order.push_back({WGPUInstanceBackend_GL, "OpenGL"}), forced = true;
+        else std::fprintf(stderr, "[gpu] PS2_GPU_BACKEND=%s is not vulkan, dx12, d3d12 or gl: ignored\n", os::env("PS2_GPU_BACKEND").c_str());
     }
     if (order.empty()) {
 #ifdef _WIN32
@@ -5470,7 +5479,7 @@ bool init(Mode m, std::uint32_t wanted_scale) {
     }
     if (!chosen) return false;
     if (forced) std::fprintf(stderr, "[gpu] graphics API: %s (asked for by PS2_GPU_BACKEND)\n", chosen->name);
-    else if (chosen == &order[0] && order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (the default on Windows%s; PS2_GPU_BACKEND=vulkan or dx12 picks)\n", chosen->name,
+    else if (chosen == &order[0] && order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (the default on Windows%s; PS2_GPU_BACKEND=vulkan, dx12 or gl picks)\n", chosen->name,
                  hw::enabled() ? " with PS2_GPU_HW=1" :
                  "");
     else if (order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (%s could not be used, see above)\n", chosen->name, order[0].name);
@@ -5608,7 +5617,7 @@ static bool compile_pipelines() {
 #endif
     const char *trusted_why = "";
     // (PS2_GS_SHADER_TRUSTED=1 lets a shader loaded from a file go without them too, so a shader experiment is timed as the built-in one runs)
-    const bool trusted = (shader_text.empty() || os::env("PS2_GS_SHADER_TRUSTED") == "1") &&
+    const bool trusted = !g_gl && (shader_text.empty() || os::env("PS2_GS_SHADER_TRUSTED") == "1") &&
                          trusted_shader(g_vendor_id, is_windows, os::env("PS2_GPU_TRUSTED"), &trusted_why,
                                         g_dx12_compiler != nullptr);
     if (trusted) std::fprintf(stderr, "[gpu] draw program without wgpu's run-time checks (%s)\n", trusted_why);
@@ -5703,7 +5712,9 @@ static bool compile_pipelines() {
         release_module();
     };
 #ifndef __EMSCRIPTEN__
-    if (has_mip) {
+    // OpenGL has one context that wgpu locks for every call, and gives up with a panic when a second thread waits for it longer than a
+    // second (a draw program takes longer to link): there the mipmap program is built after the plain ones, on this thread, like the browser build.
+    if (has_mip && !g_gl) {
         g_raster_mip_ready.store(false, std::memory_order_release);
         g_raster_mip_said.store(false);
         g_raster_mip_thread = new std::thread(build_mip);
@@ -5718,6 +5729,12 @@ static bool compile_pipelines() {
     std::fprintf(stderr, "[gpu] %d shaders compiled in %.0f ms\n", kPipelines, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start).count());
 #ifdef __EMSCRIPTEN__
     if (has_mip) {  // the browser build has no threads
+        g_raster_mip_said.store(false);
+        build_mip();
+        say_mip_line();
+    }
+#else
+    if (has_mip && g_gl) {  // OpenGL: no second thread (see above)
         g_raster_mip_said.store(false);
         build_mip();
         say_mip_line();

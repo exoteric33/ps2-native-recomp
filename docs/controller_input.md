@@ -18,7 +18,6 @@ Open the Quick Menu at any time with **`F1`** and select **Change Keys**.
 - **Controller selector row** (shown in `Controller` mode): Displays the active Port 1 device (`< Name (1/N) >`, or `None detected` if no controller is connected). Switching Port 1 updates `controller_port1_guid` and `controller_port1_name` without disturbing controllers assigned to Ports 2–4. Hotplugging (`SDL_CONTROLLERDEVICEADDED` / `SDL_CONTROLLERDEVICEREMOVED`) automatically reconnects the saved GUID when available.
 - **2-Column Table** (`Action | Keyboard/Mouse | Controller`): Shown in both `Keyboard + Mouse` and `Controller` modes so you can inspect and rebind either column side by side. In `K+M Passthrough` mode, the table is replaced with a passthrough info card explaining that raw K+M events are sent to PS2 USB HID and `F1` always releases the cursor to open the Quick Menu.
 
-![Quick Menu unified 2-column Controls screen](images/input/01-controls-2col.png)
 
 ### Live 3-Second Countdown Capture
 
@@ -30,7 +29,6 @@ Click any cell in the **Keyboard / Mouse** or **Controller** column to start a 3
 - **Reserved keys**: Program hotkeys (`F1`, `F2`, `F5`, `F8`, `F9`, `F11`) cannot be bound to game actions.
 - **Cancel**: Wait for the 3-second countdown to expire, press `Esc`, or click outside the active cell.
 
-![Live 3-second countdown capture in Quick Menu](images/input/02-countdown-capture.png)
 
 ### Restore Defaults Confirmation Popup
 
@@ -41,7 +39,6 @@ Clicking **Restore Defaults** opens a centered modal confirmation dialog:
 
 Confirming resets only the bindings for the active mode (`Keyboard + Mouse` or `Controller`) back to their defaults and writes the updated `keys.ini`.
 
-![Restore Defaults centered confirmation popup](images/input/03-defaults-confirm.png)
 
 ---
 
@@ -97,3 +94,13 @@ When `input_mode = km_passthrough` is active and the Quick Menu is closed:
 - The IOP `USBD.IRX` bridge (`runtime/include/ps2/usb_hid.hpp`, `runtime/src/iop/usbd.cpp`) exposes standard USB HID Boot Protocol devices:
   - **Keyboard (Port 1, Protocol `0x01`)**: 8-byte boot-protocol report (`[modifiers, 0x00, key0..key5]`) mapping SDL scancodes to USB HID Usage Page `0x07` (`0x04..0x65`, modifiers `0xE0..0xE7`).
   - **Mouse (Port 2, Protocol `0x02`)**: 4-byte boot-protocol report (`[buttons, dx, dy, wheel]`) with relative motion and wheel deltas accumulated thread-safely and clamped to `int8_t` (`-127..127`) on each poll.
+
+---
+
+## Testing
+
+The branch adds three unit test targets in `CMakeLists.txt`:
+
+- `ps2usbhidtest` (`tests/usb_hid_test.cpp`) — Standalone USB HID K+M passthrough state, scancode mapping, and boot-protocol report tests (no game or window required).
+- `ps2keymaptest` (`tests/keymap_input_mode.cpp`) — `keys.ini` `input_mode`, `controller_port1_*`, and `pad_*` binding tests (requires `PS2_GENERATED` and SDL2).
+- `ps2quickmenuinputtest` (`tests/quickmenu_input_test.cpp`) — Quick Menu controls page, 3-second countdown capture, Restore Defaults popup, and K+M vs controller isolation tests (requires `PS2_GENERATED` and SDL2).

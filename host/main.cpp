@@ -850,7 +850,7 @@ int main(int argc, char **argv) {
             ps2::g_options.recent_log = [](std::size_t lines) { return g_log.tail(lines); };
             ps2::g_options.first_log = [](std::size_t lines) { return g_log.head(lines); };
             ps2::g_options.on_exit = [] { g_log.stop(); };
-            std::atexit([] { g_log.stop(); });  // the window run that returns from main
+            ps2::os::at_exit([] { g_log.stop(); });  // the window run that returns from main
         }
     }
 #else
@@ -865,9 +865,9 @@ int main(int argc, char **argv) {
     SetConsoleCtrlHandler(on_console_event, TRUE);
 #endif
 #ifdef _WIN32
-    std::atexit([] { timeEndPeriod(1); ps2::flush_memory_card(); });
+    ps2::os::at_exit([] { timeEndPeriod(1); ps2::flush_memory_card(); });
 #else
-    std::atexit([] { ps2::flush_memory_card(); });
+    ps2::os::at_exit([] { ps2::flush_memory_card(); });
 #endif
     std::vector<std::string> args{from_disc ? std::string() : std::string(argv[1])};
     [[maybe_unused]] bool window = false, fullscreen = false;
@@ -1131,7 +1131,7 @@ int main(int argc, char **argv) {
 #ifdef PS2_WINDOW
     if (window) {
         log_machine();
-        return run_window(emulate);
+        return ps2::os::end_of_run(run_window(emulate));
     }
 #endif
     // PS2_THREADS=1: a headless run with the three threads of a window run (emulation, vector units, drawing) so that replays and
@@ -1142,9 +1142,9 @@ int main(int argc, char **argv) {
     }
 #ifdef PS2_GS_PCSX2
     const int result = emulate();
-    ps2::gs::close_backend();
-    return result;
+    ps2::gs::close_backend();  // PCSX2's renderer lets go of its device before the live translations are stopped
+    return ps2::os::end_of_run(result);
 #else
-    return emulate();
+    return ps2::os::end_of_run(emulate());  // the live translations' threads stop before the program's globals go
 #endif
 }

@@ -141,6 +141,14 @@ WGPUComputePipeline g_raster_mip = nullptr;
 WGPUComputePipeline g_raster_strips = nullptr, g_raster_strips_mip = nullptr;
 std::thread *g_raster_mip_thread = nullptr;  // never destroyed: a running thread's destructor at exit would end the program
 std::atomic<bool> g_raster_mip_ready{false};
+// The thread only keeps how long it took and whether it worked; the line is said by the thread that has joined it (say_mip_line), so it never lands
+// in the middle of the text of a test or of the game that the main thread prints.
+std::atomic<double> g_raster_mip_ms{-1.0};
+std::atomic<bool> g_raster_mip_said{true}, g_raster_mip_built{false};
+void say_mip_line() {
+    if (g_raster_mip_ms.load() < 0 || g_raster_mip_said.exchange(true)) return;
+    std::fprintf(stderr, "[gpu] mipmap draw program %s in %.0f ms\n", g_raster_mip_built.load() ? "compiled" : "FAILED (levels are ignored)", g_raster_mip_ms.load());
+}
 std::mutex g_raster_mip_lock;
 
 struct Command {
@@ -161,6 +169,7 @@ WGPUComputePipeline pipeline_of(const Command &c) {
             const auto start = std::chrono::steady_clock::now();
             if (g_raster_mip_thread && g_raster_mip_thread->joinable()) g_raster_mip_thread->join();
             g_raster_mip_ready.store(true, std::memory_order_release);
+            say_mip_line();
             std::fprintf(stderr, "[gpu] waited %.0f ms for the mipmap draw program\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         }
     }
@@ -3789,7 +3798,7 @@ Job &slot() {
     if (!g_state) {
         g_state = new State;
         std::thread(loop).detach();
-        std::atexit([] { drain(); });  // the last picture is submitted before the library is torn down
+        ps2::os::at_exit([] { drain(); });  // the last picture is submitted before the library is torn down
     }
     drain();
     return g_state->job;
@@ -5529,6 +5538,9 @@ bool init(Mode m, std::uint32_t wanted_scale) {
         hw::Context hc{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, {}, kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, nullptr, bytes_of_vram(), kGsShader};
         g_live = hw::live_init(hc);
     }
+    // the driver's libraries are loaded now: on Linux the process ends before their teardown, which raced the driver's own background
+    // shader compiles (a crash or a hang after "[ee] stopped")
+    os::end_before_driver_teardown();
     g_mode = m;
     g_current_mode = m;
     return true;
@@ -5643,6 +5655,7 @@ static bool compile_pipelines() {
         delete g_raster_mip_thread;
         g_raster_mip_thread = nullptr;
     }
+    say_mip_line();
     if (g_raster_mip) wgpuComputePipelineRelease(g_raster_mip);
     if (g_raster_strips) wgpuComputePipelineRelease(g_raster_strips);
     if (g_raster_strips_mip) wgpuComputePipelineRelease(g_raster_strips_mip);
@@ -5663,13 +5676,16 @@ static bool compile_pipelines() {
         const auto start = std::chrono::steady_clock::now();
         g_raster_mip = make_pipeline(kRaster, true);
         if (strips) g_raster_strips_mip = make_pipeline(kRaster, true, true);
-        std::fprintf(stderr, "[gpu] mipmap draw program %s in %.0f ms\n", g_raster_mip ? "compiled" : "FAILED (levels are ignored)", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        g_raster_mip_built.store(g_raster_mip != nullptr);
+        g_raster_mip_ms.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         release_module();
     };
 #ifndef __EMSCRIPTEN__
     if (has_mip) {
         g_raster_mip_ready.store(false, std::memory_order_release);
+        g_raster_mip_said.store(false);
         g_raster_mip_thread = new std::thread(build_mip);
+        ps2::os::at_exit(say_mip_line);  // the thread's line is said at the end of the run if no batch had to wait for it
     }
 #endif
     for (int i = 0; i < kPipelines; ++i) {
@@ -5679,7 +5695,11 @@ static bool compile_pipelines() {
     if (strips && !(g_raster_strips = make_pipeline(kRaster, false, true))) return false;
     std::fprintf(stderr, "[gpu] %d shaders compiled in %.0f ms\n", kPipelines, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start).count());
 #ifdef __EMSCRIPTEN__
-    if (has_mip) build_mip();  // the browser build has no threads
+    if (has_mip) {  // the browser build has no threads
+        g_raster_mip_said.store(false);
+        build_mip();
+        say_mip_line();
+    }
 #endif
     release_module();
     return true;

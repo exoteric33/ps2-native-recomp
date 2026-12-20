@@ -1049,6 +1049,10 @@ void reset() {
     if (!chip.empty() && g_chip_wav.open(chip)) std::fprintf(stderr, "[spu2] writing the sound chip's output to %s\n", chip.c_str());
     // the sink is set before the machine resets (host/window.cpp opens the sound device first)
     if (!out.empty() && out != chip && !g_sink && g_out_wav.open(out)) std::fprintf(stderr, "[spu2] writing the sound to %s (no sound device)\n", out.c_str());
+    if (g_chip_wav || g_out_wav) {  // not left to the objects' destructors: they do not run where os::end_before_driver_teardown() ends the process
+        static const bool registered = (os::at_exit([] { g_chip_wav.close(); g_out_wav.close(); }), true);
+        static_cast<void>(registered);
+    }
 }
 
 void restart_ticks() { g_tick_pending = false; }
@@ -1178,7 +1182,7 @@ void dump_voices() {
 }
 
 // Called when the run ends (with PS2_DUMP_AUDIO set): closes the files the sound went into while it ran, the one path names
-// included. A file left open is closed when the program exits normally, or keeps its last header update.
+// included. A file left open is closed by the exit work registered when it was opened, or keeps its last header update.
 void dump_audio(const char *) {
     g_chip_wav.close();
     g_out_wav.close();

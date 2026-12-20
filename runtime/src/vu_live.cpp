@@ -24,6 +24,7 @@ std::vector<Program> take_vu0() { return {}; }
 #include "vurecomp_gen.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -84,8 +85,10 @@ struct State {
     bool first_taken = false;
     bool with_targets = false;
     bool stopping = false;
+    bool end_asked = false;  // stop_at_run_end was called (the thread that ends the run)
     bool worker = false;
     bool busy = false;
+    std::atomic<bool> working{false};  // the worker makes a library (set under mutex)
     fs::path cache;
     fs::path compiler;
     std::uint64_t stamp = 0;
@@ -260,6 +263,7 @@ void worker() {
             batch.assign(std::make_move_iterator(g->pending.begin()), std::make_move_iterator(g->pending.begin() + static_cast<std::ptrdiff_t>(take)));
             g->pending.erase(g->pending.begin(), g->pending.begin() + static_cast<std::ptrdiff_t>(take));
             for (const Pending &p : batch) g->calls.erase(unit_key(p.unit, p.key));
+            g->working = true;
         }
         const auto began = Clock::now();
         {
@@ -272,7 +276,10 @@ void worker() {
         const bool ok = build(batch, id, timing, programs);
         {
             std::lock_guard lock(g->mutex);
-            if (g->stopping) return;
+            if (g->stopping) {
+                g->working = false;
+                return;
+            }
         }
         if (ok) {
             g->failures = 0;
@@ -282,8 +289,10 @@ void worker() {
             std::lock_guard lock(g->mutex);
             g->worker = false;
             g->pending.clear();
+            g->working = false;
             return;
         }
+        g->working = false;
     }
 }
 
@@ -293,6 +302,13 @@ void stop() {
     std::lock_guard lock(g->mutex);
     g->stopping = true;
     g->wake.notify_all();
+}
+
+// os::at_run_end: true once the worker makes no library any more. One that only waits for programs uses nothing that goes with the process.
+bool stop_at_run_end() {
+    if (!g->end_asked) stop();
+    g->end_asked = true;
+    return !g->working.load();
 }
 
 }  // namespace
@@ -350,7 +366,8 @@ void start(const std::string &cache) {
     }
     g->worker = true;
     say("compiling vector programs the build does not know with %s, into %s", ps2::os::utf8(g->compiler).c_str(), cache.c_str());
-    std::atexit(stop);  // (lb::stop_all() is registered by the toolchain itself; this also wakes the worker)
+    ps2::os::at_exit(stop);  // (lb::stop_all() is registered by the toolchain itself; this also wakes the worker)
+    ps2::os::at_run_end(stop_at_run_end);
     std::thread([] {
         if (!lb::write_headers(g->cache / "include", {{"cpu.hpp", kLiveHdrCpu}, {"fpu.hpp", kLiveHdrFpu}, {"vu.hpp", kLiveHdrVu}, {"vu_ops.hpp", kLiveHdrVuOps}})) {
             say("cannot write into %s: no vector programs are built", ps2::os::utf8(g->cache).c_str());

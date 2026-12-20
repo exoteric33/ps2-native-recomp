@@ -213,6 +213,8 @@ struct State {
     std::mutex generate_mutex;            // the translator is used by one thread at a time
     std::thread prepare;                  // reads the program ahead of the first window translation (prepare_in_background)
     bool prepare_started = false;         // emulation thread only
+    std::atomic<bool> prepare_done{false};
+    bool end_asked = false;               // stop_at_run_end was called (the thread that ends the run)
     // Reuse: views of translated modules for code that memory holds again under another image name. Emulation thread only.
     // PS2_EE_LIVE_REUSE=0 turns it off; 1 is the first reuse only (a jr can go to any entry of its unit, a whole window is translated at
     // a miss unless a view serves nearly all of an earlier translation); 2, the default, adds jr switches bounded by their jump tables and
@@ -642,6 +644,7 @@ Built build_library(recomp::LiveRequest request, const std::string &what, bool b
     auto t = Clock::now();
     {
         std::lock_guard lock(g->generate_mutex);
+        if (background && g->quitting.load()) return b;   // the run ended while this build waited for the translator
         b.generated = recomp::generate_live(request, src);
     }
     b.timing.generate = lb::seconds_since(t);
@@ -1398,9 +1401,24 @@ void worker_main(bool priority_only) {
     }
 }
 
+// os::at_run_end: the builds in progress are broken off; true once no thread of this file works any more. A translation cannot be broken
+// off (recomp::generate_live), its compile after it is.
+bool stop_at_run_end() {
+    if (!g->end_asked) {
+        g->end_asked = true;
+        g->quitting = true;
+        for (const std::shared_ptr<BgJob> &j : g->active) j->cancel = true;
+        if (g->worker_started) lb::stop_all();
+        std::lock_guard lock(g->mutex);
+        g->wake.notify_all();
+    }
+    return (!g->prepare_started || g->prepare_done.load()) && g->worker_busy.load() == 0;
+}
+
 void quit_worker() {
     if (g->looks) std::fprintf(stderr, "[ee-live] background watch: %llu looks at %zu windows, %.0f us each on average, %.0f us at most; %zu windows translated in the background\n", static_cast<unsigned long long>(g->looks), g->windows.size(),
                                static_cast<double>(g->look_us) / static_cast<double>(g->looks), static_cast<double>(g->look_max_us), g->started.size());
+    if (g->end_asked) return;   // main has waited for the threads already (or given up on one: not a second time)
     if (g->prepare.joinable()) g->prepare.join();
     if (!g->worker_started) return;
     g->quitting = true;
@@ -1828,6 +1846,7 @@ void prepare_in_background() {
         crash::enter_thread(crash::Thread::LiveEe);
         crash::test_poll(crash::Thread::LiveEe);
         ensure_analysis();
+        g->prepare_done = true;
     });
 }
 
@@ -2141,7 +2160,8 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     g->background = bg != "0" && bg != "off";
     g->verbose = !ps2::os::env("PS2_EE_LIVE_VERBOSE").empty();
     g->watch.assign(g->windows.size(), Watch{});
-    if (g->background) std::atexit([] { quit_worker(); });   // a build in progress ends with the program; the line of numbers is said
+    if (g->background) ps2::os::at_exit([] { quit_worker(); });   // a build in progress ends with the program; the line of numbers is said
+    ps2::os::at_run_end(stop_at_run_end);
     g->ready = true;
     say("translating code the build does not have while the game runs%s, with %s, into %s", g->background ? " (windows that settle are translated in the background)" : "", ps2::os::utf8(g->compiler).c_str(), cache.c_str());
 }

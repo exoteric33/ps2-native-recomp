@@ -489,12 +489,11 @@ const Labels *labels_for(std::uint32_t pc) {
 std::uint64_t g_charged = 0;   // cycles the interpreter charged: the instructions it ran
 std::uint64_t g_entries = 0;   // times dispatch() started it
 
-struct Report {
-    ~Report() {
-        if (g_entries && !os::env("PS2_INTERP_STATS").empty())
-            std::fprintf(stderr, "[interp] %llu instructions interpreted in %llu entries\n", static_cast<unsigned long long>(g_charged), static_cast<unsigned long long>(g_entries));
-    }
-} g_report;
+void report() {
+    if (g_entries && !os::env("PS2_INTERP_STATS").empty())
+        std::fprintf(stderr, "[interp] %llu instructions interpreted in %llu entries\n", static_cast<unsigned long long>(g_charged), static_cast<unsigned long long>(g_entries));
+}
+[[maybe_unused]] const bool g_report_registered = (os::at_exit(report), true);
 
 }  // namespace
 

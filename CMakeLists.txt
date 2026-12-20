@@ -312,6 +312,10 @@ if(NOT EMSCRIPTEN)
     add_executable(ps2bigstacktest_small EXCLUDE_FROM_ALL tests/big_stack.cpp)
     target_compile_definitions(ps2bigstacktest_small PRIVATE PS2_SMALL_STACK)
     target_link_libraries(ps2bigstacktest_small PRIVATE pthread)
+    # a thread that still works in the background when the run ends, no game and no runtime needed: ninja ps2exitbackgroundtest
+    add_executable(ps2exitbackgroundtest EXCLUDE_FROM_ALL tests/exit_background.cpp)
+    target_include_directories(ps2exitbackgroundtest PRIVATE runtime/include)
+    target_link_libraries(ps2exitbackgroundtest PRIVATE pthread)
     # the memory card file and save state writes, no game needed: ninja ps2savetest
     add_executable(ps2savetest EXCLUDE_FROM_ALL tests/save_files.cpp)
     target_include_directories(ps2savetest PRIVATE runtime/src)

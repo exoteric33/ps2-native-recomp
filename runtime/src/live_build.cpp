@@ -285,7 +285,7 @@ void stop_at_exit() { stop_all(); }
 Toolchain &toolchain() {
     static Toolchain *tc = [] {
         auto *t = new Toolchain;  // never freed: a compiler process may still be running while the process ends
-        std::atexit(stop_at_exit);
+        ps2::os::at_exit(stop_at_exit);
         return t;
     }();
     return *tc;

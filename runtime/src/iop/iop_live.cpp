@@ -27,6 +27,7 @@ std::uint64_t block_hash(std::uint32_t p, const std::uint32_t *words, std::uint1
 #include "ps2/os.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -76,6 +77,8 @@ struct State {
     int delay_ms = 150;
     std::size_t chunk = 128;
     bool stopping = false;
+    bool end_asked = false;             // stop_at_run_end was called (the thread that ends the run)
+    std::atomic<bool> working{false};   // the worker makes a library (set under mutex)
     std::atomic<bool> cancel{false};
     bool worker = false;
     bool active = false;
@@ -712,6 +715,7 @@ void worker_loop() {
             const std::size_t n = std::min(g->pending.size(), g->chunk);
             batch.assign(std::make_move_iterator(g->pending.begin()), std::make_move_iterator(g->pending.begin() + static_cast<std::ptrdiff_t>(n)));
             g->pending.erase(g->pending.begin(), g->pending.begin() + static_cast<std::ptrdiff_t>(n));
+            g->working = true;
         }
 
         std::vector<CompiledBlock> built;
@@ -732,9 +736,11 @@ void worker_loop() {
                 say("stopping IOP live compilation after %d failures", g->failures);
                 std::lock_guard lock(g->mutex);
                 g->worker = false;
+                g->working = false;
                 return;
             }
         }
+        g->working = false;
     }
 }
 
@@ -745,6 +751,13 @@ void stop_worker() {
     std::lock_guard lock(g->mutex);
     g->stopping = true;
     g->wake.notify_all();
+}
+
+// os::at_run_end: true once the worker makes no library any more. One that only waits for blocks uses nothing that goes with the process.
+bool stop_at_run_end() {
+    if (!g->end_asked) stop_worker();
+    g->end_asked = true;
+    return !g->working.load();
 }
 
 }  // namespace
@@ -815,7 +828,8 @@ void start(const std::string &cache) {
     g->worker = true;
     g->active = true;
     say("compiling hot IOP blocks with %s, into %s", ps2::os::utf8(g->compiler).c_str(), cache.c_str());
-    std::atexit(stop_worker);
+    ps2::os::at_exit(stop_worker);
+    ps2::os::at_run_end(stop_at_run_end);
     std::thread([] { worker_loop(); }).detach();
 }
 

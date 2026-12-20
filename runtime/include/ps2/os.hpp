@@ -7,9 +7,11 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <io.h>
@@ -49,6 +51,99 @@ inline std::string env(const char *name) {
 #else
     const char *value = std::getenv(name);
     return value ? value : std::string();
+#endif
+}
+
+// Work for the end of the process. The runtime and the host register theirs here instead of with std::atexit; it runs
+// when the process ends, the last registered first, as std::atexit's does (it is registered there too).
+// end_before_driver_teardown() is called once the graphics driver is loaded and has made its programs. From then on (Linux) the
+// process ends right after the exit work registered before and after it, and the graphics driver's own teardown (the static destructors
+// of the libraries it loaded and its exit handler) does not run: the system frees what the driver holds. NVIDIA's Linux driver
+// recompiles shaders on threads of its own while the game runs; when the process ended during such a compile, the teardown took the
+// compiler down under that thread: a crash in libnvidia-gpucomp, or a hang with that thread at 100 %.
+namespace exit_detail {
+struct Work {
+    std::mutex lock;
+    std::vector<void (*)()> early;  // registered before end_before_driver_teardown: run by its handler, the last first
+    std::vector<void (*)()> late;   // registered after it: only end_of_run needs them by name
+    std::vector<bool (*)()> background;
+    bool ending = false;
+};
+inline Work &work() {
+    static Work *w = new Work;  // never destroyed: exit handlers use it until the process is gone
+    return *w;
+}
+// Runs the functions of one list, the last registered first; one that registers another is fine.
+inline void run_all(std::vector<void (*)()> &list) {
+    for (;;) {
+        void (*fn)() = nullptr;
+        {
+            std::lock_guard<std::mutex> hold(work().lock);
+            if (list.empty()) return;
+            fn = list.back();
+            list.pop_back();
+        }
+        fn();
+    }
+}
+}
+
+inline void at_exit(void (*fn)()) {
+    std::atexit(fn);
+    exit_detail::Work &w = exit_detail::work();
+    std::lock_guard<std::mutex> hold(w.lock);
+    (w.ending ? w.late : w.early).push_back(fn);  // a late one is run by std::atexit, before the handler below
+}
+
+// Threads that work in the background with objects that exit() destroys: the live translations. at_run_end registers a function that
+// tells such a thread to stop and returns true once it is idle (it is called again and again until then, so it must not wait itself).
+// main returns through end_of_run(status), before any exit handler or destructor runs: it asks all of them to stop and waits until they
+// are idle, `limit_ms` at most. A thread that is still busy then (a long translation cannot be broken off) would go on while exit()
+// destroys what it uses, which crashed the program; so the process ends here instead: the exit work runs, the
+// destructors do not.
+inline void at_run_end(bool (*stop)()) {
+    exit_detail::Work &w = exit_detail::work();
+    std::lock_guard<std::mutex> hold(w.lock);
+    w.background.push_back(stop);
+}
+
+inline int end_of_run(int status, int limit_ms = 3000) {
+    exit_detail::Work &w = exit_detail::work();
+    std::vector<bool (*)()> background;
+    {
+        std::lock_guard<std::mutex> hold(w.lock);
+        background = w.background;
+    }
+    const auto began = std::chrono::steady_clock::now();
+    for (;;) {
+        bool idle = true;
+        for (bool (*stop)() : background) idle = stop() && idle;  // every one is asked in every round
+        if (idle) return status;
+        if (std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(limit_ms)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    exit_detail::run_all(w.late);
+    exit_detail::run_all(w.early);
+    std::fflush(nullptr);
+    std::_Exit(status);
+}
+
+inline void end_before_driver_teardown() {
+#if defined(__linux__) && defined(__GLIBC__)
+    exit_detail::Work &w = exit_detail::work();
+    {
+        std::lock_guard<std::mutex> hold(w.lock);
+        // a second renderer loads another driver: its teardown is skipped too, and this call's handler runs all work registered so far
+        w.early.insert(w.early.end(), w.late.begin(), w.late.end());
+        w.late.clear();
+        w.ending = true;
+    }
+    // on_exit (glibc) hands the handler the status given to exit(); std::atexit's run every handler registered after this one first
+    on_exit([](int status, void *) {
+        exit_detail::run_all(exit_detail::work().early);
+        std::fflush(nullptr);
+        _exit(status);
+    }, nullptr);
 #endif
 }
 

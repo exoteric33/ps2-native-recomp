@@ -1348,7 +1348,7 @@ void time_report() {
 }
 
 void time_note(std::uint64_t key, std::uint64_t ticks) {
-    static const bool registered = (std::atexit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
+    static const bool registered = (ps2::os::at_exit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
     (void)registered;
     TimeRow &row = time_rows()[key];
     ++row.calls;
@@ -1691,7 +1691,7 @@ void run(int n, std::uint32_t address) {
     if (n == 0) {
         if (vu0_polling()) return;
         static const bool report = [] {
-            if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) std::atexit([] {
+            if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) ps2::os::at_exit([] {
                 std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",
                     static_cast<unsigned long long>(g_vu0_compiled), static_cast<unsigned long long>(g_vu0_interpreted),
                     static_cast<unsigned long long>(g_vu0_checked), static_cast<unsigned long long>(g_vu0_mismatches));

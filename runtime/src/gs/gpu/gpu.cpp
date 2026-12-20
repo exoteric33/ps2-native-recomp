@@ -44,6 +44,7 @@
 #include "hwcache.hpp"
 #include "hwstat.hpp"
 #include "mip_span.hpp"
+#include "../lod.hpp"
 
 extern const char kGsShader[];
 extern const char kBlitShader[];
@@ -77,6 +78,7 @@ constexpr std::uint32_t kDecodePrims = 64;
 
 Mode g_mode = Mode::off;
 bool g_live = false;  // PS2_GPU_HW=1 (experimental, off by default; see the top of hwdraw.cpp): the plain shapes go through the card path
+bool g_shader_lod_steps = true;
 std::uint64_t g_dispatches[kPipelines] = {}, g_submits = 0;
 std::uint64_t g_mip_setups = 0, g_mip_shapes = 0, g_filter_setups = 0, g_filter_shapes = 0;  // the mipmaps line of stats(): setups and shapes that read levels above 0 / only pick the filter per pixel
 
@@ -3030,6 +3032,13 @@ void plan_decodes(std::uint32_t prims) {
     }
 }
 
+// An older PS2_GS_SHADER can read the other side of a level transition. Keep every level for those experiments.
+void shader_mip_span(const std::uint32_t *mip, const std::uint32_t *rec, std::uint32_t top, std::uint32_t &lo, std::uint32_t &hi) {
+    if (g_shader_lod_steps) return mip_span(mip, rec, g_scale, lo, hi);
+    lo = 0;
+    hi = top;
+}
+
 // Copies the words of graphics memory that the batch's textures read and its pixels write, so that the textures read them as they were before the batch.
 // When every such texture lies over the frame in the same page layout (same base, width and page size, the way a draw that reads the picture it is
 // drawing over does), only the rectangle of pages those textures cover is copied, row by row (`run` words of every `stride`); else the one range
@@ -3065,7 +3074,7 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
         std::uint32_t mip_lo = 0, mip_hi = 0;
-        if (top) mip_span(mip, rec, g_scale, mip_lo, mip_hi);
+        if (top) shader_mip_span(mip, rec, top, mip_lo, mip_hi);
         const bool wider = mip && mip[0] && !(setup[0] & 16384u);
         if (!(setup[0] & 2u) || (!top && !wider && reads_own_word(rec, setup))) continue;
         const std::uint32_t tpsm = setup[14];
@@ -5372,8 +5381,10 @@ static void make_memory() {
     g_copy_words = (1u << 20) * g_scale * g_scale;
     g_field_words = (1u << 19) * g_scale * g_scale;
     g_vram = make_buffer(static_cast<std::uint64_t>(kMemorySize) * g_scale * g_scale, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
-    g_tables = make_buffer(g_swizzle.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    wgpuQueueWriteBuffer(g_queue, g_tables, 0, g_swizzle.data(), g_swizzle.size() * 4);
+    std::vector<std::uint32_t> tables = g_swizzle;
+    tables.insert(tables.end(), std::begin(kLodSteps), std::end(kLodSteps));  // after the PSMT4 page (T_LOD in gs.wgsl)
+    g_tables = make_buffer(tables.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    wgpuQueueWriteBuffer(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
     g_clut = make_buffer(static_cast<std::uint64_t>(kClutSlots) * kClutEntries * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst);
     g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
     g_cache = make_buffer(static_cast<std::uint64_t>(kCacheWords) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
@@ -5601,6 +5612,7 @@ static bool compile_pipelines() {
     const bool has_edges = shader_text.empty() || shader_text.find("override EDGE_CLAMP") != std::string::npos;
     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
+    g_shader_lod_steps = shader_text.empty() || shader_text.find("const T_LOD") != std::string::npos;
     if (g_split && !has_split) {  // a shader from a file without SPLIT: whole tiles
         std::fprintf(stderr, "[gpu] the shader has no SPLIT, so every tile is drawn by one workgroup\n");
         g_split = false;
@@ -5939,7 +5951,7 @@ void draw(const State &st, const Vertex *v, int count) {
     const Range &tex = cache.tex;
     std::uint32_t mip_lo = 0, mip_hi = 0;
     if ((flags & 2u) && cache.mip_top) {
-        mip_span(cache.mip, rec, g_scale, mip_lo, mip_hi);
+        shader_mip_span(cache.mip, rec, cache.mip_top, mip_lo, mip_hi);
         if (g_live) mip_lo = 0;  // the card path reads the base level whatever the level of detail
     }
     if ((flags & 2u) && !self_tex) {

@@ -16,7 +16,8 @@ enum class Command {
     none, resume, save, load, look, scale, tex_pack, sharp_2d, overscan, widescreen, fullscreen, keys, quit,
     change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
     key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
-    key_defaults   // keys page: put back the default keys (asked once, like Quit)
+    key_defaults,  // keys page: put back the default keys (asked once, like Quit)
+    trophies       // the main menu's entry that opens the read-only trophies page
 };
 
 // What the entries show; the window fills it in before each drawing.
@@ -39,6 +40,15 @@ struct Values {
     };
     std::vector<KeyRow> key_rows;
     std::string key_note;
+    // the trophies page: read-only list of achievements overlaid with trophy_meta.json
+    bool trophies_available = false;
+    int trophies_unlocked = 0;
+    int trophies_total = 0;
+    struct TrophyRow {
+        std::string badge, title, desc;
+        bool unlocked = false;
+    };
+    std::vector<TrophyRow> trophy_rows;
 };
 
 // The panel: straight (not premultiplied) RGBA, one std::uint32_t per pixel with red in the low byte, placed at x, y in window pixels.
@@ -60,7 +70,9 @@ public:
     void set_tex_pack_usable(bool usable) { tex_pack_usable_ = usable; }  // left/right on the texture pack row switch it only when a pack is in use
     // --- the keys page (Change keys): the same panel, one line per button ---
     bool on_keys_page() const { return page_ == Page::keys; }
+    bool on_trophies_page() const { return page_ == Page::trophies; }
     void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)
+    void set_trophy_rows(int count) { trophy_rows_ = count; }
     bool capturing() const { return capturing_; }        // a line waits for the next key or mouse button
     int key_row() const { return selected_; }            // the highlighted line (a button of the controller, in the order of keys.ini)
     void stop_capture() { capturing_ = false; }
@@ -74,15 +86,16 @@ private:
     bool tex_pack_usable_ = false;
     int selected_ = 0;
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back
-    enum class Page { main, keys } page_ = Page::main;
-    int main_selected_ = 0;    // the main page's highlight while the keys page is shown
-    int key_rows_ = 0, top_ = 0;  // keys page: number of lines, first line shown
+    enum class Page { main, keys, trophies } page_ = Page::main;
+    int main_selected_ = 0;    // the main page's highlight while a sub-page is shown
+    int key_rows_ = 0, trophy_rows_ = 0, top_ = 0;  // sub-page: number of lines, first line shown
     int keys_shown_ = 0;       // lines the last drawing showed
     bool capturing_ = false;
     bool defaults_armed_ = false;  // "Put back the default keys" was chosen once
-    void fit();                // scrolls the keys page so that the highlighted line is shown
+    void fit();                // scrolls the sub-page so that the highlighted line is shown
     int count() const;         // lines that can be highlighted on the current page
     void draw_keys(int window_width, int window_height, const Values &values, Picture &out);
+    void draw_trophies(int window_width, int window_height, const Values &values, Picture &out);
     int rows_y_ = 0, footer_y_ = 0;
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;

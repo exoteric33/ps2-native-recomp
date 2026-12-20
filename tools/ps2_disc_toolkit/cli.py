@@ -359,6 +359,10 @@ def main(argv=None):
     p_bnd.add_argument('--ee-live', default=None, help='Optional ee-live folder containing pre-compiled overlay libraries')
     p_bnd.add_argument('--vu1-live', default=None, help='Optional vu1-live folder containing pre-compiled VU1 libraries')
     p_bnd.add_argument('--tex-pack', default=None, help='Optional PCSX2 texture replacement pack folder to bundle')
+    p_bnd.add_argument('--patches', default=None, help='Optional patches.txt file to bundle')
+    p_bnd.add_argument('--patched-elf', default=None, help='Optional pre-patched boot ELF to bundle as patched_boot.elf (skips boot.elf)')
+    p_bnd.add_argument('--widescreen', action='store_true', help='Bundle widescreen.txt (1) to enable widescreen by default')
+    p_bnd.add_argument('--trophy-assets', default=None, help='Optional trophy assets folder (.png/.json) to bundle')
     p_bnd.add_argument('--game-id', default=None, help='Optional short game identifier (default: --game or disc_id from disc_info.json)')
     p_bnd.add_argument('--store', action='store_true', help='Keep the disc data uncompressed (the PS2PACK1 format of before; bigger, for comparisons)')
 
@@ -389,6 +393,10 @@ def main(argv=None):
             ee_live_dir=args.ee_live,
             vu1_live_dir=args.vu1_live,
             tex_pack_dir=args.tex_pack,
+            patches_path=args.patches,
+            patched_elf_path=args.patched_elf,
+            widescreen=args.widescreen,
+            trophy_assets_dir=args.trophy_assets,
             game_id=args.game_id,
             store=args.store,
         )

@@ -51,6 +51,9 @@ options:
   --widescreen       tell the game the TV is 16:9 and show the picture that
                      shape; the exploring runs and the line to play with get it
                      too, and a patch section made for a 16:9 screen turns it on
+  --trophy-lua FILE  PS2-on-PS4 *_trophies.lua script to compile into the game
+  --trophy-trp FILE  PS4 trophy00.trp container to unpack icons from
+  --trophy-meta FILE optional trophy_meta.json sidecar with grades and text
 EOF
 }
 
@@ -60,7 +63,15 @@ name="$1"; source_path="$2"; shift 2
 if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == .* ]]; then
   echo "game name '$name': use letters, digits, . _ and - only, not starting with a dot" >&2; exit 2
 fi
+windows=0
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
+norm_path() {
+  local d
+  if [ "$windows" = 0 ]; then d=$(cd "$(dirname "$1")" && pwd); else d=$(cd "$(dirname "$1")" && pwd -W); fi
+  printf '%s/%s\n' "$d" "$(basename "$1")"
+}
 frames=3600; rounds=8; explore=1; web=1; presses=(); pnach=(); wide=()
+trophy_lua=; trophy_trp=; trophy_meta=
 while [ $# -gt 0 ]; do
   case "$1" in
     --frames) frames="$2"; shift ;;
@@ -68,9 +79,12 @@ while [ $# -gt 0 ]; do
     --rounds) rounds="$2"; shift ;;
     --no-explore) explore=0 ;;
     --native-only) web=0 ;;
-    --pnach) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; pnach+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift ;;
+    --pnach) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; pnach+=("$(norm_path "$2")"); shift ;;
     --pnach-section) pnach=(--section "$2" "${pnach[@]}"); shift ;;
     --widescreen) wide=(--widescreen) ;;
+    --trophy-lua) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_lua="$(norm_path "$2")"; shift ;;
+    --trophy-trp) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_trp="$(norm_path "$2")"; shift ;;
+    --trophy-meta) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_meta="$(norm_path "$2")"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -89,8 +103,6 @@ done
 pyname="${py[*]}"
 py+=(-X utf8)  # print paths with non-ASCII letters (the scripts run with -I, which ignores PYTHONUTF8)
 
-windows=0
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 exe=
 [ "$windows" = 0 ] || exe=.exe
 game="$ROOT/games/$name"
@@ -260,6 +272,20 @@ if [ ${#pnach[@]} -gt 0 ]; then
   patches=(--patches "$game/patches.txt")
 fi
 echo "${elf#$ROOT/}"
+rm -f "$generated/trophy_hooks.txt" "$generated/trophies_generated.cpp"
+rm -f "$game/trophy-assets/icons"/*.png "$game/trophy-assets/default.png" "$game/trophy-assets/trophy_meta.json"
+if [ -n "$trophy_lua" ]; then
+  trophy_gen_args=(generate "$trophy_lua" "$elf" --out-dir "$generated")
+  [ ! -f "$game/patches.txt" ] || trophy_gen_args+=(--patches "$game/patches.txt")
+  "${py[@]}" -I "$here/trophy_lua.py" "${trophy_gen_args[@]}"
+fi
+if [ -n "$trophy_trp" ] || [ -n "$trophy_meta" ]; then
+  trophy_unpack_args=(unpack-trp --out-dir "$game/trophy-assets")
+  [ -z "$trophy_trp" ] || trophy_unpack_args+=(--trp "$trophy_trp")
+  [ -z "$trophy_meta" ] || trophy_unpack_args+=(--meta "$trophy_meta")
+  [ -z "$trophy_lua" ] || trophy_unpack_args+=(--lua "$trophy_lua")
+  "${py[@]}" -I "$here/trophy_lua.py" "${trophy_unpack_args[@]}"
+fi
 toggles=()
 [ ! -f "$game/toggles.txt" ] || toggles=(--toggles "$game/toggles.txt")  # instructions a patch switches at run time (pnach.py)
 modules=()
@@ -280,9 +306,10 @@ fi
 # the runner keeps a copy of the ones a person's play started. Each is translated as a module of its own.
 count_programs() { if [ -d "$game/programs" ]; then find "$game/programs" -type f | wc -l; else echo 0; fi; }
 translate() {
-  local programs=()
+  local programs=() hooks=()
   [ ! -d "$game/programs" ] || programs=(--programs "$game/programs")
-  "$tools/eerecomp$exe" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
+  [ ! -f "$generated/trophy_hooks.txt" ] || hooks=(--hooks "$generated/trophy_hooks.txt")
+  "$tools/eerecomp$exe" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" "${hooks[@]}" --out "$generated" | tail -1
 }
 
 echo "== [3/6] machine code to C++"

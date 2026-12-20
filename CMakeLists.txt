@@ -152,7 +152,11 @@ else()
         runtime/src/iop/sif.cpp
         runtime/src/iop/romdir.cpp
         runtime/src/iop/mcfs.cpp
-        runtime/src/iop/cdvdfsv.cpp)
+        runtime/src/iop/cdvdfsv.cpp
+        runtime/src/achievements.cpp
+        runtime/src/achievements_json.cpp
+        runtime/src/achievements_default.cpp
+        runtime/src/png_decode.cpp)
     target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
     # the interpreter (runtime/src/interp.cpp) decodes with the recompiler's tables
     target_include_directories(ps2runtime PRIVATE recomp)
@@ -305,6 +309,13 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2savetest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2savetest PRIVATE synchronization)
+    endif()
+    # achievements runtime tests (dispatch, peek, anchor, save/load, toast queue), no game needed: ninja ps2achievementstest
+    add_executable(ps2achievementstest EXCLUDE_FROM_ALL tests/achievements.cpp)
+    target_include_directories(ps2achievementstest PRIVATE runtime/src)
+    target_link_libraries(ps2achievementstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2achievementstest PRIVATE synchronization)
     endif()
     # which graphics chips get the draw program without wgpu's run-time checks by default (no game, no graphics): ninja ps2trustedtest
     add_executable(ps2trustedtest EXCLUDE_FROM_ALL tests/trusted_shader.cpp)
@@ -946,7 +957,7 @@ if(PS2_GENERATED)
         find_package(SDL2 QUIET)
     endif()
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
-        target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp host/trophy_toast.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
             target_link_libraries(ps2run PRIVATE SDL2::SDL2-static)
@@ -977,7 +988,7 @@ if(PS2_GENERATED)
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
         endif()
         # the game controller path tested with SDL's virtual controllers, no game needed: ninja -C build/native-<game> ps2padtest
-        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp host/trophy_toast.cpp)
         target_include_directories(ps2padtest PRIVATE runtime/src)
         target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2)
         # the keys.ini widescreen line, no game and no window needed: ninja -C build/native-<game> ps2keymapwidescreentest

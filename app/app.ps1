@@ -135,7 +135,7 @@ function Read-Game([string]$name, [switch]$Strict) {
 # game was built with: the patch file and the ticked sections (the choice is offered again at the next build), the list of
 # data patches that ps2run writes into memory while the game runs, and whether the game is played in 16:9.
 function New-GameRecord([string]$name) {
-    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = '' }
+    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = ''; trophy_lua = ''; trophy_trp = ''; trophy_meta = '' }
 }
 
 function Write-Game($game) {
@@ -1316,6 +1316,10 @@ function New-PatchState {
     @{ Status = 'idle'; Message = ''; Detail = ''; File = ''; Title = ''; Warning = ''; Local = $false; Items = @(); Always = $null; Chosen = (New-Object 'Collections.Generic.List[string]'); Run = $null; Remembered = $false }
 }
 $State.Patch = New-PatchState
+function New-TrophiesState {
+    @{ Lua = ''; Trp = ''; Meta = ''; Status = 'idle'; Summary = ''; Detail = ''; Error = ''; Run = $null }
+}
+$State.Trophies = New-TrophiesState
 
 # Starts a program with its output captured. When $buildEnvironment is set the child sees only the portable tools
 # (tools\portable\env.ps1 does that to this process for the moment of the start; the app's own environment is put back).
@@ -1530,7 +1534,7 @@ $form.Font = New-Font 11
 try { $form.Icon = New-AppIcon } catch { Write-AppLog $_.Exception.ToString() }
 
 $P = @{}   # the screens
-foreach ($screen in 'welcome', 'choose', 'patches', 'texpack', 'build', 'done', 'update', 'pack', 'report') {
+foreach ($screen in 'welcome', 'choose', 'patches', 'texpack', 'trophies', 'build', 'done', 'update', 'pack', 'report') {
     $panel = New-Object Ps2Ui.Page
     $panel.Name = "screen-$screen"
     $panel.Dock = 'Fill'
@@ -1640,19 +1644,25 @@ $U.name.Add_Enter({ $U.nameField.Hot = $true; $U.nameField.Invalidate() })
 $U.name.Add_Leave({ $U.nameField.Hot = $false; $U.nameField.Invalidate() })
 $U.nameHint = Add-Label $card 'nameHint' "Letters, numbers, - and _ only. It names the game's folder and its memory card." 336 152 368 38 (New-Font 10) $C.Muted
 $U.nameError = Add-Label $card 'nameError' '' 16 196 688 20 (New-Font 10 $true) $C.Danger
-$card = New-Glass $w 'ExtrasCard' 40 318 720 76
+$card = New-Glass $w 'ExtrasCard' 40 310 720 56
 [void](Add-Badge $card 'badge2' '2' 16 10)
-[void](Add-Label $card 'cardTitle2' 'Extras (optional)' 56 12 420 24 (New-Font 12.5 $true) $C.Ink)
-$U.patchSummary = Add-Label $card 'PatchSummary' '' 56 38 438 34 (New-Font 9.5) $C.Muted
+[void](Add-Label $card 'cardTitle2' 'Extras (optional)' 56 8 420 22 (New-Font 11.5 $true) $C.Ink)
+$U.patchSummary = Add-Label $card 'PatchSummary' '' 56 29 438 22 (New-Font 9.5) $C.Muted
 $U.patchSummary.AutoEllipsis = $true
-$U.patchButton = Add-Button $card 'Patches' 'Choose extras...' 506 14 198 48 'secondary' 12
-$card = New-Glass $w 'TexPackCard' 40 402 720 76
+$U.patchButton = Add-Button $card 'Patches' 'Choose extras...' 506 8 198 40 'secondary' 11
+$card = New-Glass $w 'TexPackCard' 40 372 720 56
 [void](Add-Badge $card 'badge3' '3' 16 10)
-[void](Add-Label $card 'cardTitle3' 'HD texture pack (optional)' 56 12 420 24 (New-Font 12.5 $true) $C.Ink)
-$U.chooseTexSummary = Add-Label $card 'TexPackSummary' '' 56 38 438 34 (New-Font 9.5) $C.Muted
+[void](Add-Label $card 'cardTitle3' 'HD texture pack (optional)' 56 8 420 22 (New-Font 11.5 $true) $C.Ink)
+$U.chooseTexSummary = Add-Label $card 'TexPackSummary' '' 56 29 438 22 (New-Font 9.5) $C.Muted
 $U.chooseTexSummary.AutoEllipsis = $true
-$U.chooseTexButton = Add-Button $card 'ChooseTexPack' 'Choose pack...' 506 14 198 48 'secondary' 12
-$U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 486 460 18 (New-Font 10) $C.Muted 'TopRight'
+$U.chooseTexButton = Add-Button $card 'ChooseTexPack' 'Choose pack...' 506 8 198 40 'secondary' 11
+$card = New-Glass $w 'TrophiesCard' 40 434 720 56
+[void](Add-Badge $card 'badge4' '4' 16 10)
+[void](Add-Label $card 'cardTitle4' 'Trophies (optional)' 56 8 420 22 (New-Font 11.5 $true) $C.Ink)
+$U.chooseTrophiesSummary = Add-Label $card 'TrophiesSummary' 'None' 56 29 438 22 (New-Font 9.5) $C.Muted
+$U.chooseTrophiesSummary.AutoEllipsis = $true
+$U.chooseTrophiesButton = Add-Button $card 'ChooseTrophies' 'Choose trophies...' 506 8 198 40 'secondary' 11
+$U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 492 460 18 (New-Font 10) $C.Muted 'TopRight'
 $U.chooseBack = Add-Button $w 'Back' 'Back' 40 512 150 52 'secondary' 13
 $U.build = Add-Button $w 'Build' 'Build' 440 508 320 60 'primary' 17
 
@@ -1707,6 +1717,30 @@ $texHelpText = "Extract .zip or .7z packs first, then pick the extracted folder 
 [void](Add-Label $help 'texHelpBody' $texHelpText 16 40 688 128 (New-Font 10) $C.Muted)
 $U.texNote = Add-Label $w 'texNote' '' 40 504 380 56 (New-Font 10.5) $C.Muted
 $U.texDone = Add-Button $w 'TexDone' 'Done' 440 504 320 60 'primary' 16
+
+# --- trophies (optional): select PS2-on-PS4 *_trophies.lua, trophy00.trp, and trophy_meta.json
+$w = $P['trophies']
+[void](Add-Label $w 'title' 'Trophies (optional)' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink)
+$U.trophiesGame = Add-Label $w 'trophiesGame' '' 41 70 720 26 (New-Font 12) $C.Muted
+$card = New-Glass $w 'TrophiesLuaCard' 40 106 720 176
+[void](Add-Label $card 'trophiesLuaLabel' 'PS4 Trophy Lua script (*_trophies.lua)' 16 12 688 24 (New-Font 12 $true) $C.Ink)
+$U.trophiesLuaChoose = Add-Button $card 'TrophiesLuaChoose' 'Choose trophies.lua...' 16 44 250 44 'primary' 12
+$U.trophiesLuaClear = Add-Button $card 'TrophiesLuaClear' 'Clear' 278 44 120 44 'secondary' 12
+$U.trophiesStatus = Add-Label $card 'trophiesStatus' 'No trophy script chosen.' 16 98 688 26 (New-Font 11.5 $true) $C.Ink
+$U.trophiesDetail = Add-Label $card 'trophiesDetail' '' 16 126 688 42 (New-Font 9.5) $C.Muted
+$U.trophiesDetail.AutoEllipsis = $true
+$card = New-Glass $w 'TrophiesAssetsCard' 40 294 720 192
+[void](Add-Label $card 'trophiesAssetsLabel' 'Optional icons and metadata (auto-discovered when next to the Lua file)' 16 12 688 24 (New-Font 11.5 $true) $C.Ink)
+$U.trophiesTrpChoose = Add-Button $card 'TrophiesTrpChoose' 'Choose trophy00.trp...' 16 46 250 44 'secondary' 12
+$U.trophiesTrpClear = Add-Button $card 'TrophiesTrpClear' 'Clear' 278 46 100 44 'secondary' 12
+$U.trophiesTrpPath = Add-Label $card 'trophiesTrpPath' 'None' 392 50 312 36 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.trophiesTrpPath.AutoEllipsis = $true
+$U.trophiesMetaChoose = Add-Button $card 'TrophiesMetaChoose' 'Choose trophy_meta.json...' 16 106 250 44 'secondary' 12
+$U.trophiesMetaClear = Add-Button $card 'TrophiesMetaClear' 'Clear' 278 106 100 44 'secondary' 12
+$U.trophiesMetaPath = Add-Label $card 'trophiesMetaPath' 'None' 392 110 312 36 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.trophiesMetaPath.AutoEllipsis = $true
+$U.trophiesNote = Add-Label $w 'trophiesNote' '' 40 504 380 56 (New-Font 10.5) $C.Muted
+$U.trophiesDone = Add-Button $w 'TrophiesDone' 'Done' 440 504 320 60 'primary' 16
 
 # --- build
 $w = $P['build']
@@ -1878,6 +1912,7 @@ function Show-Screen([string]$name) {
         'choose' { $form.AcceptButton = $U.build; Update-ChooseState }
         'patches' { $form.AcceptButton = $U.patchesDone; Update-PatchScreen }
         'texpack' { $form.AcceptButton = $U.texDone; Update-TexPackScreen }
+        'trophies' { $form.AcceptButton = $U.trophiesDone; Update-TrophiesScreen }
         'done' { $form.AcceptButton = $U.play; Update-FasterOffers }
         'update' { $form.AcceptButton = $null }
         'pack' { $form.AcceptButton = $U.packOpen }
@@ -1919,6 +1954,7 @@ function Get-ExtraLabels($game) {
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
         $hasPack = if ($game.name) { [bool](Get-GameTexturePack $game.name) } else { [bool]$game.tex_pack }
         if ($hasPack) { $labels += 'HD textures' }
+        if ($game.trophy_lua) { $labels += 'Trophies' }
     }
     @($labels | Select-Object -Unique)
 }
@@ -2220,6 +2256,160 @@ $U.name.Add_TextChanged({ Update-ChooseState })
 $U.patchButton.Add_Click({ Show-Screen 'patches' })
 $U.chooseTexButton.Add_Click({ Open-TexPackScreen 'choose' ($U.name.Text.Trim()) })
 
+function Update-ChooseTrophiesSummary {
+    if (-not $U.chooseTrophiesSummary) { return }
+    if (-not $State.Image) {
+        $U.chooseTrophiesSummary.Text = 'Choose a disc image first.'
+        $U.chooseTrophiesSummary.ForeColor = $C.Muted
+    } elseif ($State.Trophies.Lua) {
+        $fileName = [IO.Path]::GetFileName($State.Trophies.Lua)
+        $U.chooseTrophiesSummary.Text = if ($State.Trophies.Summary) { "$fileName - $($State.Trophies.Summary)" } else { $fileName }
+        $U.chooseTrophiesSummary.ForeColor = $C.Ink
+    } else {
+        $U.chooseTrophiesSummary.Text = 'None'
+        $U.chooseTrophiesSummary.ForeColor = $C.Muted
+    }
+}
+
+function Update-TrophiesScreen {
+    $t = $State.Trophies
+    $name = $U.name.Text.Trim()
+    $U.trophiesGame.Text = if ($name) { $name } else { 'this game' }
+    if ($t.Lua) {
+        $U.trophiesStatus.Text = [IO.Path]::GetFileName($t.Lua)
+        if ($t.Error) {
+            $U.trophiesDetail.Text = $t.Error
+            $U.trophiesDetail.ForeColor = $C.Danger
+        } elseif ($t.Summary) {
+            $U.trophiesDetail.Text = $t.Summary
+            $U.trophiesDetail.ForeColor = $C.Muted
+        } else {
+            $U.trophiesDetail.Text = $t.Lua
+            $U.trophiesDetail.ForeColor = $C.Muted
+        }
+    } else {
+        $U.trophiesStatus.Text = 'No trophy script chosen.'
+        $U.trophiesDetail.Text = ''
+        $U.trophiesDetail.ForeColor = $C.Muted
+    }
+    $U.trophiesTrpPath.Text = if ($t.Trp) { [IO.Path]::GetFileName($t.Trp) } else { 'None' }
+    $U.trophiesMetaPath.Text = if ($t.Meta) { [IO.Path]::GetFileName($t.Meta) } else { 'None' }
+    $canDone = (-not $t.Lua) -or ($t.Status -ne 'error')
+    Set-ButtonEnabled $U.trophiesDone $canDone
+    Update-ChooseTrophiesSummary
+}
+
+function Start-TrophiesInspect {
+    $t = $State.Trophies
+    if (-not $t.Lua -or -not $State.Image) { return }
+    $t.Status = 'working'
+    $t.Summary = 'Checking trophy script...'
+    $t.Error = ''
+    Update-TrophiesScreen
+    if (-not (Test-AppPython)) {
+        $t.Status = 'pending'
+        $t.Summary = 'Pending verification during build'
+        Update-TrophiesScreen
+        return
+    }
+    $py = Join-Path $ToolsDir 'python\python.exe'
+    $script = Join-Path $Root 'scripts\trophy_lua.py'
+    $argsStr = '-I -X utf8 "{0}" inspect --json "{1}" "{2}"' -f $script, $t.Lua, $State.Image
+    $run = Start-Child $py $argsStr $true
+    if (-not $run) {
+        $t.Status = 'pending'
+        $t.Summary = 'Pending verification during build'
+        Update-TrophiesScreen
+        return
+    }
+    try { $run.WaitForExit(15000) | Out-Null } catch { }
+    $out = ''
+    try { $out = $run.StandardOutput.ReadToEnd() } catch { }
+    try { $run.Dispose() } catch { }
+    if ($out) {
+        try {
+            $json = $out | ConvertFrom-Json
+            if ($json.ok) {
+                $tCount = @($json.trophies).Count
+                $hCount = @($json.hooks).Count
+                $mCount = @($json.hooks | Where-Object { $_.match }).Count
+                $t.Status = 'ok'
+                $t.Summary = "$tCount trophies, $mCount/$hCount anchor words match (pre-patch)"
+                $t.Error = ''
+            } else {
+                $errText = (@($json.errors) -join '; ')
+                if ($errText -match 'compressed|pnach\.Problem|not an ISO|cannot read') {
+                    $t.Status = 'pending'
+                    $t.Summary = 'Pending verification during build'
+                    $t.Error = ''
+                } else {
+                    $t.Status = 'error'
+                    $t.Summary = ''
+                    $t.Error = if ($errText) { $errText } else { 'Trophy script check failed.' }
+                }
+            }
+        } catch {
+            $t.Status = 'pending'
+            $t.Summary = 'Pending verification during build'
+        }
+    } else {
+        $t.Status = 'pending'
+        $t.Summary = 'Pending verification during build'
+    }
+    Update-TrophiesScreen
+}
+
+$U.chooseTrophiesButton.Add_Click({
+    if (-not $State.Image) { return }
+    Show-Screen 'trophies'
+})
+$U.trophiesLuaChoose.Add_Click({
+    $dlg = New-Object Windows.Forms.OpenFileDialog
+    $dlg.Filter = 'PS4 Trophy Lua (*_trophies.lua;*.lua)|*_trophies.lua;*.lua'
+    $dlg.Title = 'Choose PS4 Trophy Lua script'
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $State.Trophies.Lua = $dlg.FileName
+        $State.Trophies.Status = 'idle'
+        $State.Trophies.Summary = ''
+        $State.Trophies.Error = ''
+        $dir = Split-Path -Parent $dlg.FileName
+        if (-not $State.Trophies.Trp) {
+            $trpCand = Join-Path $dir '..\sce_sys\trophy\trophy00.trp'
+            if (Test-Path -LiteralPath $trpCand -PathType Leaf) { $State.Trophies.Trp = (Resolve-Path -LiteralPath $trpCand).Path }
+        }
+        if (-not $State.Trophies.Meta) {
+            $metaCand = Join-Path $dir 'trophy_meta.json'
+            if (Test-Path -LiteralPath $metaCand -PathType Leaf) { $State.Trophies.Meta = (Resolve-Path -LiteralPath $metaCand).Path }
+        }
+        Start-TrophiesInspect
+    }
+    $dlg.Dispose()
+})
+$U.trophiesLuaClear.Add_Click({
+    $State.Trophies = New-TrophiesState
+    Update-TrophiesScreen
+})
+$U.trophiesTrpChoose.Add_Click({
+    $dlg = New-Object Windows.Forms.OpenFileDialog
+    $dlg.Filter = 'PS4 Trophy Container (*.trp)|*.trp'
+    $dlg.Title = 'Choose trophy00.trp'
+    if ($dlg.ShowDialog($form) -eq 'OK') { $State.Trophies.Trp = $dlg.FileName; Update-TrophiesScreen }
+    $dlg.Dispose()
+})
+$U.trophiesTrpClear.Add_Click({ $State.Trophies.Trp = ''; Update-TrophiesScreen })
+$U.trophiesMetaChoose.Add_Click({
+    $dlg = New-Object Windows.Forms.OpenFileDialog
+    $dlg.Filter = 'Trophy Metadata (*.json)|*.json'
+    $dlg.Title = 'Choose trophy_meta.json'
+    if ($dlg.ShowDialog($form) -eq 'OK') { $State.Trophies.Meta = $dlg.FileName; Update-TrophiesScreen }
+    $dlg.Dispose()
+})
+$U.trophiesMetaClear.Add_Click({ $State.Trophies.Meta = ''; Update-TrophiesScreen })
+$U.trophiesDone.Add_Click({
+    Update-ChooseTrophiesSummary
+    Show-Screen 'choose'
+})
+
 function Open-TexPackScreen([string]$from, [string]$gameName) {
     $State.TexPackFrom = $from
     $State.TexPackGame = $gameName
@@ -2439,6 +2629,10 @@ function Get-PatchSummary {
 function Reset-Patches {
     if ($State.Patch -and $State.Patch.Run) { Stop-PatchRun }
     $State.Patch = New-PatchState
+function New-TrophiesState {
+    @{ Lua = ''; Trp = ''; Meta = ''; Status = 'idle'; Summary = ''; Detail = ''; Error = ''; Run = $null }
+}
+$State.Trophies = New-TrophiesState
     Clear-PatchList
 }
 
@@ -3015,17 +3209,19 @@ function Flush-Log($b) {
 
 # $patch is given only for Make it faster: the patch choice the game was built with (Start-Faster reads it from app.json).
 # $batch is given only for Build my games again after an update: @{ Index; Total; First } (First = also prepare the translator tools).
-function Start-Build([string]$name, [string]$image, [bool]$faster = $false, $patch = $null, $batch = $null, [string]$texPack = '') {
+function Start-Build([string]$name, [string]$image, [bool]$faster = $false, $patch = $null, $batch = $null, [string]$texPack = '', $trophies = $null) {
     if (-not $faster) {
         $patch = Get-BuildPatches
         if (-not $texPack) { $texPack = $State.TexPack }
+        if (-not $trophies) { $trophies = @{ Lua = $State.Trophies.Lua; Trp = $State.Trophies.Trp; Meta = $State.Trophies.Meta } }
     } elseif (-not $texPack) {
         $texPack = Get-GameTexturePack $name
     }
+    if (-not $trophies) { $trophies = @{ Lua = ''; Trp = ''; Meta = '' } }
     $tpTouched = (-not $faster) -and $State.TexPackTouched
     $b = @{ Name = $name; Image = $image; Plan = @(); Index = -1; Pending = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew()
             LogFile = (Get-GameFile $name 'build.log'); Child = $null; Bar = 0.0; Tail = New-Object 'Collections.Generic.List[string]'; Error = ''; Failed = $false; Step = 0
-            Patch = $patch; Wide = $false; Faster = $faster; Batch = $batch; Pack = $null; TexPack = $texPack; TexPackTouched = $tpTouched }
+            Patch = $patch; Wide = $false; Faster = $faster; Batch = $batch; Pack = $null; TexPack = $texPack; TexPackTouched = $tpTouched; Trophies = $trophies }
     New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
     $State.Build = $b
@@ -3079,7 +3275,10 @@ function Start-Build([string]$name, [string]$image, [bool]$faster = $false, $pat
 
     # Make it faster keeps app.json as it is until the new program is there, so a game stays playable if it fails.
     $tpRel = if ($b.TexPack) { Get-RootRelative $b.TexPack } else { '' }
-    if (-not $faster) { Write-Game @{ name = $name; source = $image; pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); tex_pack = $tpRel } }
+    $tlRel = if ($b.Trophies -and $b.Trophies.Lua) { Get-RootRelative $b.Trophies.Lua } else { '' }
+    $ttRel = if ($b.Trophies -and $b.Trophies.Trp) { Get-RootRelative $b.Trophies.Trp } else { '' }
+    $tmRel = if ($b.Trophies -and $b.Trophies.Meta) { Get-RootRelative $b.Trophies.Meta } else { '' }
+    if (-not $faster) { Write-Game @{ name = $name; source = $image; pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); tex_pack = $tpRel; trophy_lua = $tlRel; trophy_trp = $ttRel; trophy_meta = $tmRel } }
     Start-Stage 0
     $timer.Start()
 }
@@ -3122,6 +3321,10 @@ function Start-Stage([int]$index) {
             $b.Pack.Writing = $true
             $bundleArgs = '-X utf8 -I "{0}" bundle --game {1} --os windows --binary "{2}" --out "{3}"' -f (Join-Path $Root 'scripts\extract_disc.py'), $b.Name, $b.Pack.Runner, $b.Pack.Out
             if ($b.Pack.TexPack) { $bundleArgs += ' --tex-pack ' + (ConvertTo-Arg $b.Pack.TexPack) }
+            if ($b.Pack.Patches) { $bundleArgs += ' --patches ' + (ConvertTo-Arg $b.Pack.Patches) }
+            if ($b.Pack.PatchedElf) { $bundleArgs += ' --patched-elf ' + (ConvertTo-Arg $b.Pack.PatchedElf) }
+            if ($b.Pack.Widescreen) { $bundleArgs += ' --widescreen' }
+            if ($b.Pack.TrophyAssets) { $bundleArgs += ' --trophy-assets ' + (ConvertTo-Arg $b.Pack.TrophyAssets) }
             $b.Child = Start-Child (Join-Path $ToolsDir 'python\python.exe') $bundleArgs $true
         }
         'port' {
@@ -3133,6 +3336,11 @@ function Start-Stage([int]$index) {
             if ($b.Patch.File) {
                 $portArguments += ' --pnach ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Patch.File))
                 foreach ($section in $b.Patch.Sections) { $portArguments += ' --pnach-section ' + (ConvertTo-Arg $section) }
+            }
+            if ($b.Trophies -and $b.Trophies.Lua) {
+                $portArguments += ' --trophy-lua ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Lua))
+                if ($b.Trophies.Trp) { $portArguments += ' --trophy-trp ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Trp)) }
+                if ($b.Trophies.Meta) { $portArguments += ' --trophy-meta ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Meta)) }
             }
             # Make it faster: the same build without the testing rounds. Step 5 compiles every vector program that ps2run recorded in
             # games\<name>\vu1; the patch options above are the ones the game was built with, port.sh applies them again.
@@ -3513,8 +3721,14 @@ function Complete-Build($b) {
         try { $prev = Read-Game $name -Strict; if ($prev -and $prev.tex_pack) { $tpStored = $prev.tex_pack } }
         catch { if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "app.json for '$name' cannot be read: $($_.Exception.Message)" } }
     }
+    $tlVal = if ($b.Trophies -and $b.Trophies.Lua) { $b.Trophies.Lua } elseif ($b.Faster -and $old -and $old.trophy_lua) { $old.trophy_lua } else { '' }
+    $ttVal = if ($b.Trophies -and $b.Trophies.Trp) { $b.Trophies.Trp } elseif ($b.Faster -and $old -and $old.trophy_trp) { $old.trophy_trp } else { '' }
+    $tmVal = if ($b.Trophies -and $b.Trophies.Meta) { $b.Trophies.Meta } elseif ($b.Faster -and $old -and $old.trophy_meta) { $old.trophy_meta } else { '' }
+    $tlRel = if ($tlVal) { Get-RootRelative (Resolve-AppPath $tlVal) } else { '' }
+    $ttRel = if ($ttVal) { Get-RootRelative (Resolve-AppPath $ttVal) } else { '' }
+    $tmRel = if ($tmVal) { Get-RootRelative (Resolve-AppPath $tmVal) } else { '' }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
-                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpStored }
+                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpStored; trophy_lua = $tlRel; trophy_trp = $ttRel; trophy_meta = $tmRel }
     if ($b.Batch) { Complete-Rebuild $b 'done' $packWarning; return }
     $State.Game = $name
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }
@@ -3790,7 +4004,29 @@ function Get-FasterPlan([string]$name) {
         }
         $patch = @{ File = $file; Sections = @($game.sections | Where-Object { $_ -ne $WholeFile }); Chosen = @($game.sections) }
     }
-    @{ Image = $image; Patch = $patch }
+    $trophies = @{ Lua = ''; Trp = ''; Meta = '' }
+    if ($game.trophy_lua) {
+        $tl = Resolve-AppPath $game.trophy_lua
+        if (-not (Test-Path -LiteralPath $tl)) {
+            return @{ Error = "The trophy script the game was built with is not there any more:`n$tl`nBuild the game again so that it keeps its trophies." }
+        }
+        $trophies.Lua = $tl
+    }
+    if ($game.trophy_trp) {
+        $tt = Resolve-AppPath $game.trophy_trp
+        if (-not (Test-Path -LiteralPath $tt)) {
+            return @{ Error = "The trophy container the game was built with is not there any more:`n$tt`nBuild the game again so that it keeps its trophies." }
+        }
+        $trophies.Trp = $tt
+    }
+    if ($game.trophy_meta) {
+        $tm = Resolve-AppPath $game.trophy_meta
+        if (-not (Test-Path -LiteralPath $tm)) {
+            return @{ Error = "The trophy metadata file the game was built with is not there any more:`n$tm`nBuild the game again so that it keeps its trophies." }
+        }
+        $trophies.Meta = $tm
+    }
+    @{ Image = $image; Patch = $patch; Trophies = $trophies }
 }
 
 function Start-Faster([string]$name) {
@@ -3799,7 +4035,7 @@ function Start-Faster([string]$name) {
         [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information')
         return
     }
-    Start-Build $name $plan.Image $true $plan.Patch
+    Start-Build $name $plan.Image $true $plan.Patch $null '' $plan.Trophies
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -3846,7 +4082,25 @@ function Get-PackPlan([string]$name) {
     } else {
         $texPack = ''
     }
-    @{ Iso = $iso; Size = ([int64](Get-Item -LiteralPath $iso).Length + $texPackSize); Extras = (@(Get-ExtraLabels $game).Count -gt 0); TexPack = $texPack; TexPackSize = $texPackSize }
+    $patchesPath = if ($game.patches) { $p = Resolve-AppPath $game.patches; if (Test-Path -LiteralPath $p -PathType Leaf) { $p } else { '' } } else { '' }
+    $patchedElf = ''
+    if ($game.elf) {
+        $elfPath = Resolve-AppPath $game.elf
+        if ((Test-Path -LiteralPath $elfPath -PathType Leaf) -and ((Split-Path -Parent $elfPath) -match '[\\/]patched$')) { $patchedElf = $elfPath }
+    }
+    $widescreen = [bool]$game.widescreen
+    $trophyAssets = ''
+    $trophyAssetsSize = [int64]0
+    $taDir = Get-GameFile $name 'trophy-assets'
+    if (Test-Path -LiteralPath $taDir -PathType Container) {
+        $taFiles = @(Get-ChildItem -LiteralPath $taDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(png|json)$' })
+        if ($taFiles.Count -gt 0) {
+            $trophyAssets = $taDir
+            foreach ($f in $taFiles) { $trophyAssetsSize += [int64]$f.Length }
+        }
+    }
+    @{ Iso = $iso; Size = ([int64](Get-Item -LiteralPath $iso).Length + $texPackSize + $trophyAssetsSize); Extras = (@(Get-ExtraLabels $game).Count -gt 0); TexPack = $texPack; TexPackSize = $texPackSize
+       Patches = $patchesPath; PatchedElf = $patchedElf; Widescreen = $widescreen; TrophyAssets = $trophyAssets; TrophyAssetsSize = $trophyAssetsSize }
 }
 
 # The copied disc files of a pack (deleted after every pack, made or not).
@@ -3883,7 +4137,13 @@ function Start-PackAsk([string]$name) {
         $text += "`n`nThis game is close to 4 GB, more than Windows can start as one program: if the file would still reach that packed, it becomes two files instead, $name.exe and $name.ps2pack. Then keep both together in the same folder."
     }
     if ($plan.TexPack) { $text += "`n`nThe selected HD texture pack ($(Format-Size $plan.TexPackSize)) will be included in the portable copy and enabled automatically." }
-    if ($plan.Extras) { $text += "`n`nExtras you chose (widescreen, 60 fps ...) are not part of the portable copy: it plays like the plain disc." }
+    if ($plan.Patches -or $plan.Widescreen -or $plan.TrophyAssets) {
+        $inc = @()
+        if ($plan.Widescreen) { $inc += 'widescreen' }
+        if ($plan.Patches) { $inc += 'memory patches' }
+        if ($plan.TrophyAssets) { $inc += "trophy assets ($(Format-Size $plan.TrophyAssetsSize))" }
+        $text += "`n`nIncluded in the portable copy: " + ($inc -join ', ') + '.'
+    }
     # the portable program is made once per game (Start-PackRun); when it is there already, the first-time note would be wrong
     if (-not (Test-Path -LiteralPath (Join-Path $Root "build\pack-$name\ps2run.exe"))) { $text += "`n`nThe first time takes a few minutes more, because the game's program is made once more for it." }
     $text += "`n`nNext you choose the folder to save the file in."
@@ -3919,7 +4179,7 @@ function Start-PackRun([string]$name, [string]$folder) {
     $b = @{ Name = $name; Image = ''; Plan = @(); Index = -1; Pending = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew()
             LogFile = (Get-GameFile $name 'pack.log'); Child = $null; Bar = 0.0; Tail = New-Object 'Collections.Generic.List[string]'; Error = ''; Failed = $false; Step = 0
             Patch = @{ File = ''; Sections = @(); Chosen = @() }; Wide = $false; Faster = $false; Batch = $null
-            Pack = @{ Name = $name; Folder = $folder; Out = $out; Runner = $runner; Disc = $plan.Iso; TexPack = $plan.TexPack; Expect = ($plan.Size + 70MB); Writing = $false; Done = $false } }
+            Pack = @{ Name = $name; Folder = $folder; Out = $out; Runner = $runner; Disc = $plan.Iso; TexPack = $plan.TexPack; Patches = $plan.Patches; PatchedElf = $plan.PatchedElf; Widescreen = $plan.Widescreen; TrophyAssets = $plan.TrophyAssets; Expect = ($plan.Size + 70MB); Writing = $false; Done = $false } }
     New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
     $State.Build = $b
@@ -4268,7 +4528,7 @@ function Start-NextRebuild {
         }
         $info = @{ Index = $batch.Count; Total = $batch.Total; First = $batch.First }
         $batch.First = $false
-        Start-Build $name $plan.Image $true $plan.Patch $info
+        Start-Build $name $plan.Image $true $plan.Patch $info '' $plan.Trophies
         return
     }
     Show-RebuildResult

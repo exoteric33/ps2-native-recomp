@@ -12,6 +12,7 @@
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
 #include "ipu/ipu.hpp"
+#include "ps2/achievements.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -599,7 +600,7 @@ bool tex_pack_on() { return g_tex_pack_on.load(std::memory_order_relaxed); }
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 12;
+constexpr std::uint32_t kStateVersion = 13;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -705,6 +706,10 @@ void machine_state(state::Stream &s) {
     gif::state(s);
     iop::state(s);
     sif::state(s);
+    if (s.saving() || s.version() >= 13) {
+        s.tag("achv");
+        ps2::achievements::serialize_state(s);
+    }
     s.tag("end");
 }
 
@@ -1050,7 +1055,10 @@ bool inside_boot_code(std::uint32_t pc) {
 void switch_program(bool boot_itself, std::span<const std::uint8_t> elf, const std::string &module) {
     set_program_units(boot_itself);
     g_other_program = !boot_itself;
-    if (boot_itself) ee::live::boot_program_runs();
+    if (boot_itself) {
+        ee::live::boot_program_runs();
+        ps2::achievements::reset_transient();
+    }
     else ee::live::program_changed(elf, module);
 }
 
@@ -1511,6 +1519,25 @@ bool load_patches(const std::string &path) {
     while (std::fscanf(f, "%u %lx %u %llx", &place, &address, &bytes, &value) == 4)
         g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
     std::fclose(f);
+    return true;
+}
+
+bool load_patches_bytes(std::string_view text) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos) eol = text.size();
+        std::string_view line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) line.remove_prefix(1);
+        if (line.empty() || line.front() == '#') continue;
+        std::string copy(line);
+        unsigned place = 0, bytes = 0;
+        unsigned long address = 0;
+        unsigned long long value = 0;
+        if (std::sscanf(copy.c_str(), "%u %lx %u %llx", &place, &address, &bytes, &value) == 4)
+            g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+    }
     return true;
 }
 

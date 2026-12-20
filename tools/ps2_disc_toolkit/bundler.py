@@ -313,6 +313,33 @@ def _texture_pack_files(tex_pack_dir: str):
     return result
 
 
+def _trophy_asset_files(trophy_assets_dir: str):
+    """Return usable (path, relative-name) trophy assets (.png/.json), skipping symlinks and unsafe paths."""
+    root = os.path.realpath(trophy_assets_dir)
+    result = []
+    for root_dir, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(root_dir, d)))
+        for fname in sorted(filenames):
+            low = fname.lower()
+            if not (low.endswith(".png") or low.endswith(".json")):
+                continue
+            fpath = os.path.join(root_dir, fname)
+            if os.path.islink(fpath) or not os.path.isfile(fpath):
+                continue
+            real = os.path.realpath(fpath)
+            try:
+                if os.path.commonpath((root, real)) != root:
+                    continue
+            except ValueError:
+                continue
+            rel = os.path.relpath(fpath, root).replace("\\", "/")
+            if os.path.isabs(rel) or rel == ".." or rel.startswith("../") or "/../" in rel or rel.startswith("/"):
+                continue
+            result.append((fpath, rel))
+    result.sort(key=lambda item: item[1])
+    return result
+
+
 def _copy_file_into_bundle(src_path: str, dst_file, align: int = 64) -> Tuple[int, int]:
     offset = _align_up_file(dst_file, align)
     size = 0
@@ -610,6 +637,10 @@ def build_single_file_bundle(
     ee_live_dir: Optional[str] = None,
     vu1_live_dir: Optional[str] = None,
     tex_pack_dir: Optional[str] = None,
+    patches_path: Optional[str] = None,
+    patched_elf_path: Optional[str] = None,
+    widescreen: bool = False,
+    trophy_assets_dir: Optional[str] = None,
     include_dxc: bool = True,
     game_id: Optional[str] = None,
     store: bool = False,
@@ -741,14 +772,29 @@ def build_single_file_bundle(
             _align_up_file(out, 4096)
             assert out.tell() == bundle_start
 
-            # 1. Embed boot.elf & boot_name.txt
-            boot_off, boot_sz = _copy_file_into_bundle(elf_path, out, align=64)
-            toc_entries.append((KIND_ASSET, 0, boot_off, boot_sz, "boot.elf"))
+            # 1. Embed boot.elf (or patched_boot.elf if provided) & boot_name.txt
+            if patched_elf_path and os.path.isfile(patched_elf_path):
+                pboot_off, pboot_sz = _copy_file_into_bundle(patched_elf_path, out, align=64)
+                toc_entries.append((KIND_ASSET, 0, pboot_off, pboot_sz, "patched_boot.elf"))
+            else:
+                boot_off, boot_sz = _copy_file_into_bundle(elf_path, out, align=64)
+                toc_entries.append((KIND_ASSET, 0, boot_off, boot_sz, "boot.elf"))
 
             boot_arg_off, boot_arg_sz = _write_bytes_into_bundle(
                 boot_raw.encode("utf-8"), out, align=16
             )
             toc_entries.append((KIND_ASSET, 0, boot_arg_off, boot_arg_sz, "boot_name.txt"))
+
+            # 1b. Embed optional patches.txt and widescreen.txt
+            patches_bundled = False
+            if patches_path and os.path.isfile(patches_path):
+                poff, psz = _copy_file_into_bundle(patches_path, out, align=16)
+                toc_entries.append((KIND_ASSET, 0, poff, psz, "patches.txt"))
+                patches_bundled = True
+
+            if widescreen:
+                woff, wsz = _write_bytes_into_bundle(b"1", out, align=16)
+                toc_entries.append((KIND_ASSET, 0, woff, wsz, "widescreen.txt"))
 
             # 2. Embed translation JSON dictionaries if provided
             trans_count = 0
@@ -816,6 +862,14 @@ def build_single_file_bundle(
                     toff, tsz = _copy_file_into_bundle(fpath, out, align=64)
                     toc_entries.append((KIND_ASSET, 0, toff, tsz, f"tex-pack/{rel}"))
                     tex_pack_count += 1
+
+            # 3d. Embed optional trophy assets (.png / .json)
+            trophy_asset_count = 0
+            if trophy_assets_dir and os.path.isdir(trophy_assets_dir):
+                for fpath, rel in _trophy_asset_files(trophy_assets_dir):
+                    aoff, asz = _copy_file_into_bundle(fpath, out, align=64)
+                    toc_entries.append((KIND_ASSET, 0, aoff, asz, f"trophy-assets/{rel}"))
+                    trophy_asset_count += 1
 
             # 4. Embed disc_meta.bin (aligned to 2048-byte sector boundary, with any modded file patches)
             meta_bundle_off, _ = _write_bytes_into_bundle(bytes(meta_buf), out, align=2048)
@@ -969,6 +1023,9 @@ def build_single_file_bundle(
         "vu1_live_files": vu1_live_count,
         "dxc_files": dxc_count,
         "tex_pack_files": tex_pack_count,
+        "trophy_asset_files": trophy_asset_count,
+        "patches_bundled": patches_bundled,
+        "widescreen_bundled": bool(widescreen),
         "elapsed_sec": elapsed,
     }
     mod_note = f" ({modified_files_count} modded size/LBA patched)" if modified_files_count else ""
@@ -1013,6 +1070,10 @@ def bundle_game_targets(
     ee_live_dir: Optional[str] = None,
     vu1_live_dir: Optional[str] = None,
     tex_pack_dir: Optional[str] = None,
+    patches_path: Optional[str] = None,
+    patched_elf_path: Optional[str] = None,
+    widescreen: bool = False,
+    trophy_assets_dir: Optional[str] = None,
     game_id: Optional[str] = None,
     store: bool = False,
 ) -> List[Dict[str, object]]:
@@ -1038,6 +1099,10 @@ def bundle_game_targets(
                 ee_live_dir=ee_live_dir,
                 vu1_live_dir=vu1_live_dir,
                 tex_pack_dir=tex_pack_dir,
+                patches_path=patches_path,
+                patched_elf_path=patched_elf_path,
+                widescreen=widescreen,
+                trophy_assets_dir=trophy_assets_dir,
                 game_id=game_id or game_name,
                 store=store,
             )
@@ -1105,6 +1170,10 @@ def bundle_game_targets(
                 ee_live_dir=ee_dir,
                 vu1_live_dir=vu1_dir,
                 tex_pack_dir=tex_pack_dir,
+                patches_path=patches_path,
+                patched_elf_path=patched_elf_path,
+                widescreen=widescreen,
+                trophy_assets_dir=trophy_assets_dir,
                 game_id=game_id or game_name,
                 store=store,
             )

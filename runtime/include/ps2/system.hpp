@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <span>
 #include <vector>
 
@@ -188,6 +189,7 @@ bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uin
 bool parse_press(const std::string &spec, Press &press);
 bool parse_axis(const std::string &spec, AxisPress &press);
 bool load_patches(const std::string &path);
+bool load_patches_bytes(std::string_view text);
 bool load_widescreen_patches(const std::string &path);
 // Widescreen on or off, from any thread: the emulation thread makes the switch at its next frame boundary (Options::wide_patches).
 // widescreen_wanted() is the latest choice, which may not have reached the picture yet.

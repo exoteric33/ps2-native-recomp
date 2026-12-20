@@ -1,4 +1,5 @@
 #include "crash.hpp"
+#include "ps2/achievements.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
@@ -876,9 +877,9 @@ int main(int argc, char **argv) {
     SetConsoleCtrlHandler(on_console_event, TRUE);
 #endif
 #ifdef _WIN32
-    std::atexit([] { timeEndPeriod(1); ps2::flush_memory_card(); });
+    std::atexit([] { timeEndPeriod(1); ps2::flush_memory_card(); ps2::achievements::flush_profile(true); });
 #else
-    std::atexit([] { ps2::flush_memory_card(); });
+    std::atexit([] { ps2::flush_memory_card(); ps2::achievements::flush_profile(true); });
 #endif
     std::vector<std::string> args{from_disc ? std::string() : std::string(argv[1])};
     [[maybe_unused]] bool window = false, fullscreen = false;
@@ -953,6 +954,22 @@ int main(int argc, char **argv) {
         else if (a == "--quick-dir" && i + 1 < argc) ps2::g_options.quick_dir = argv[++i];
         else return usage();
     }
+    if (use_self_bundle) {
+        if (!patches_given) {
+            std::vector<std::uint8_t> bundled_patches;
+            if (ps2::disc::read_bundle_asset("patches.txt", bundled_patches) && !bundled_patches.empty()) {
+                if (ps2::load_patches_bytes(bundled_patches.data(), bundled_patches.size(), "bundle:patches.txt")) {
+                    patches_given = true;
+                }
+            }
+        }
+        if (!ps2::g_options.widescreen) {
+            std::vector<std::uint8_t> bundled_wide;
+            if (ps2::disc::read_bundle_asset("widescreen.txt", bundled_wide) && !bundled_wide.empty()) {
+                ps2::g_options.widescreen = (bundled_wide[0] == '1');
+            }
+        }
+    }
     // A 16:9 picture that comes with a patch list but with no words of its own to switch is built into the game (Options::widescreen_built).
     ps2::g_options.widescreen_built = ps2::g_options.widescreen && patches_given && ps2::g_options.wide_patches.empty();
     if (ps2::g_options.widescreen_built) std::fprintf(stderr, "[wide] the 16:9 picture comes with this game's patches: the widescreen switch is off\n");
@@ -972,11 +989,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::string why;
-        if (!ps2::disc::read_boot_elf(program, disc_elf, why)) {
-            std::fprintf(stderr, "[elf] %s\n", why.c_str());
-            return 1;
+        if (use_self_bundle && ps2::disc::read_bundle_asset("patched_boot.elf", disc_elf) && !disc_elf.empty()) {
+            args[0] = program;
+            std::fprintf(stderr, "[elf] read patched_boot.elf from bundle for %s (%zu bytes)\n", program.c_str(), disc_elf.size());
+        } else {
+            if (!ps2::disc::read_boot_elf(program, disc_elf, why)) {
+                std::fprintf(stderr, "[elf] %s\n", why.c_str());
+                return 1;
+            }
+            args[0] = program;
+            std::fprintf(stderr, "[elf] read %s from disc (%zu bytes)\n", program.c_str(), disc_elf.size());
         }
-        args[0] = program;
         // A location anchor for caches/reports; this path is never opened for disc boot.
         std::string name = program;
         std::replace(name.begin(), name.end(), '\\', '/');
@@ -984,7 +1007,6 @@ int main(int argc, char **argv) {
         name = name.substr(0, name.find(';'));
         program_location = use_self_bundle ? bundle_info.exe_path
                                            : ps2::os::utf8(ps2::os::path(ps2::g_options.disc_path).parent_path() / ps2::os::path(name));
-        std::fprintf(stderr, "[elf] read %s from disc (%zu bytes)\n", program.c_str(), disc_elf.size());
     }
     ps2::g_options.program_path = program_location;
 
@@ -1068,6 +1090,15 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
+    register_generated_trophies();
+    ps2::achievements::load_profile();
+    {
+        auto prev_on_mc_saved = std::move(ps2::g_options.on_memcard_saved);
+        ps2::g_options.on_memcard_saved = [prev = std::move(prev_on_mc_saved)]() {
+            if (prev) prev();
+            ps2::achievements::flush_profile();
+        };
+    }
     // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
     // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
     // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.

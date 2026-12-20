@@ -47,6 +47,8 @@
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
+#include "trophy_toast.hpp"
+#include "ps2/achievements.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
@@ -172,6 +174,7 @@ int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
 // A short note drawn over the picture for a moment after the menu is closed ("Saved", "Loaded"): the menu asked for a quick save or load
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
+bool g_reopen_menu_after_renderer = false;  // close -> swap -> reopen flow for Command::renderer
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
@@ -545,6 +548,8 @@ void load_keys() {
     }
     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
     g_keys = config;
+    ps2::achievements::set_save_mode(config.achievements_save_mode == 1 ? ps2::achievements::SaveMode::StrictSave
+                                                                        : ps2::achievements::SaveMode::Merge);
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
     apply_video_options();
@@ -949,7 +954,7 @@ void show_panel(const quickmenu::Picture *p) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || !g_note_text.empty() || trophy_toast::is_active();
     if (!g_overlay_on) {
         if (g_gpu_present) show_panel(nullptr);
         return;
@@ -971,13 +976,24 @@ void menu_paint(bool show_again = true) {
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
-        if (g_menu.on_keys_page()) {
+        v.menu_theme = g_keys.menu_theme;
+        v.menu_theme_name = keymap::menu_theme_name(g_keys.menu_theme);
+        if (g_menu.on_keys_page() || g_menu.on_show_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
-            v.key_note = g_key_note;
+            if (g_menu.on_keys_page()) v.key_note = g_key_note;
+        }
+        v.trophies_available = ps2::achievements::has_module();
+        if (v.trophies_available) {
+            const auto rows = trophy_toast::build_menu_rows(v.trophies_unlocked, v.trophies_total);
+            v.trophy_rows.reserve(rows.size());
+            for (const auto &r : rows) v.trophy_rows.push_back({r.id, r.badge, r.title, r.desc, r.unlocked, r.hidden});
+            g_menu.set_trophy_rows(static_cast<int>(v.trophy_rows.size()));
         }
         g_menu.draw(w, h, v, g_menu_picture);
+    } else if (!g_note_text.empty()) {
+        quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture, g_keys.menu_theme);
     } else {
-        quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+        trophy_toast::draw(w, h, g_menu_picture, g_keys.menu_theme);
     }
     const quickmenu::Picture &p = g_menu_picture;
     if (g_gpu_present) {
@@ -1145,9 +1161,9 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
-    case Command::renderer:  // two of them: left, right and Enter all mean the other one
+    case Command::renderer:  // close -> swap -> reopen flow for clean renderer swap
+        g_reopen_menu_after_renderer = true;
         close_menu("Renderer");
-        g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::renderer);
         return;
     case Command::look: cycle_look(step); break;
@@ -1194,7 +1210,16 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     }
     case Command::fullscreen: toggle_fullscreen(); break;
+    case Command::theme: {
+        const int next = (g_keys.menu_theme + step + keymap::kMenuThemeCount) % keymap::kMenuThemeCount;
+        g_keys.menu_theme = next;
+        rewrite_keys_file([next](const std::string &t) { return keymap::with_menu_theme(t, next); }, "menu theme");
+        set_notice(std::string("Menu theme: ") + keymap::menu_theme_name(next));
+        std::fprintf(stderr, "[menu] menu theme: %s\n", keymap::menu_theme_name(next));
+        break;
+    }
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
+    case Command::trophies: break;  // (the menu has switched to its trophies page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
     case Command::key_defaults: {
         std::vector<int> changed;
@@ -1205,8 +1230,7 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     }
     case Command::keys:
-        // the menu stays open behind the card (the game keeps holding); the card's own buttons close it when they save or load
-        show_key_card("Keys in the quick menu");
+        g_menu.show_keys_page();
         break;
     case Command::quit:
         std::fprintf(stderr, "[menu] Quit the game: the memory card is written, the game ends\n");
@@ -1331,15 +1355,44 @@ bool menu_event(const SDL_Event &e) {
         }
         return true;
     case SDL_MOUSEMOTION:
-        if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) menu_paint();  // only a pointer that moved (not one that the window moved under)
+        if (g_menu.scrollbar_dragging()) {
+            int x = 0, y = 0, ww = 0, wh = 0, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            if (g_menu.scrollbar_drag(y * ph / std::max(wh, 1))) menu_paint();
+        } else if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) {
+            menu_paint();  // only a pointer that moved (not one that the window moved under)
+        }
         return true;
     case SDL_MOUSEBUTTONDOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && menu_pointer_select()) menu_command(g_menu.choose(), 1);
-        else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            int x = 0, y = 0, ww = 0, wh = 0, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            const int px = x * pw / std::max(ww, 1);
+            const int py = y * ph / std::max(wh, 1);
+            if (g_menu.scrollbar_hit(px, py)) menu_paint();
+            else {
+                const int pill = g_menu.footer_pill_hit(px, py);
+                if (pill == 1) menu_command(g_menu.choose(), 1);
+                else if (pill == 2) back("the footer Back pill");
+                else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
+            }
+        } else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;
-    case SDL_MOUSEBUTTONUP: return true;
+    case SDL_MOUSEBUTTONUP:
+        g_menu.scrollbar_release();
+        return true;
     case SDL_MOUSEWHEEL:
-        if (e.wheel.y) move(e.wheel.y > 0 ? -1 : 1);
+        if (e.wheel.y) {
+            if (g_menu.on_keys_page() || g_menu.on_trophies_page()) {
+                if (g_menu.scroll_wheel(e.wheel.y > 0 ? -1 : 1)) menu_paint();
+            } else {
+                move(e.wheel.y > 0 ? -1 : 1);
+            }
+        }
         return true;
     default: return false;
     }
@@ -1354,6 +1407,10 @@ void show_notice() {
             rewrite_keys_file([renderer](const std::string &t) { return keymap::with_renderer(t, renderer); }, "renderer");
             if (g_renderer_locked) n.text += " (PS2_GS still sets the next start)";
             else if (!renderer && ps2::gs::backend_automatic()) n.text += " (this PC still starts with PCSX2's: no graphics chip for the classic one)";
+            if (g_reopen_menu_after_renderer) {
+                g_reopen_menu_after_renderer = false;
+                open_menu("Renderer");
+            }
         }
         g_notice_text = n.text;
         g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);
@@ -1411,6 +1468,7 @@ void poll() {
         window_stage("handling a window event");
         const EventTimer event_timer{e.type};
         if (e.type == SDL_QUIT) {
+            ps2::achievements::flush_profile(true);
             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
@@ -1459,6 +1517,17 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
+    {
+        const std::uint32_t now_ms = SDL_GetTicks();
+        trophy_toast::tick(now_ms, g_menu.is_open() || !g_note_text.empty());
+        if (g_beep_on && trophy_toast::consume_sound_trigger()) g_beep_request = 5;
+        static std::uint32_t s_last_achv_flush = 0;
+        if (now_ms - s_last_achv_flush >= 2000u) {
+            s_last_achv_flush = now_ms;
+            ps2::achievements::flush_profile();
+        }
+        if (trophy_toast::needs_redraw()) menu_paint(true);
+    }
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
         std::fprintf(stderr, "[hitch] reading the controllers and the notice took %.1f ms%s", ps2::hitch::ms_since(after_events), "\n");
@@ -1824,6 +1893,7 @@ constexpr Tone kBeepSaved[] = {{1047, 90}};
 constexpr Tone kBeepLoaded[] = {{784, 80}, {0, 40}, {1047, 80}};
 constexpr Tone kBeepReport[] = {{1047, 70}, {0, 40}, {784, 70}, {0, 40}, {523, 110}};
 constexpr Tone kBeepTrouble[] = {{196, 300}};
+constexpr Tone kBeepTrophy[] = {{880, 75}, {0, 25}, {1175, 75}, {0, 25}, {1568, 130}};
 bool g_beep_running = false;
 
 // Adds the tone that was asked for to the game's sound (48000 Hz stereo), in place. Runs on the sound device's thread.
@@ -1833,8 +1903,8 @@ void mix_beep(std::int16_t *samples, std::size_t frames) {
     static int left = 0, total = 0;
     static double phase = 0.0;
     if (const int kind = g_beep_request.exchange(0)) {
-        seq = kind == 1 ? kBeepSaved : kind == 2 ? kBeepLoaded : kind == 3 ? kBeepReport : kBeepTrouble;
-        count = kind == 1 ? std::size(kBeepSaved) : kind == 2 ? std::size(kBeepLoaded) : kind == 3 ? std::size(kBeepReport) : std::size(kBeepTrouble);
+        seq = kind == 1 ? kBeepSaved : kind == 2 ? kBeepLoaded : kind == 3 ? kBeepReport : kind == 5 ? kBeepTrophy : kBeepTrouble;
+        count = kind == 1 ? std::size(kBeepSaved) : kind == 2 ? std::size(kBeepLoaded) : kind == 3 ? std::size(kBeepReport) : kind == 5 ? std::size(kBeepTrophy) : std::size(kBeepTrouble);
         index = 0;
         total = left = seq[0].ms * 48;
         phase = 0.0;
@@ -1978,6 +2048,7 @@ bool open_window(bool fullscreen) {
         if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
     }
     load_keys();
+    trophy_toast::init();
     // Widescreen: the 'widescreen' line of keys.ini (the quick menu writes it) wins over --widescreen, so the player's last choice stays.
     if (g_keys.widescreen >= 0 && ps2::g_options.widescreen_built) {
         std::fprintf(stderr, "[video] widescreen = %s in %s is ignored: this game's 16:9 patch is built in\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());

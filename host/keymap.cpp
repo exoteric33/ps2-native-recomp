@@ -174,6 +174,26 @@ std::string with_sharp_2d(const std::string &file_text, int sharp) { return with
 
 std::string with_widescreen(const std::string &file_text, bool on) { return with_line(file_text, "widescreen", std::string("widescreen = ") + (on ? "on" : "off")); }
 
+const char *menu_theme_word(int theme) {
+    static constexpr const char *kWords[kMenuThemeCount] = {
+        "dark", "light", "blue", "green", "red", "purple",
+        "ps2", "ps3", "ps4", "xbox", "steam"
+    };
+    return kWords[std::clamp(theme, 0, kMenuThemeCount - 1)];
+}
+
+const char *menu_theme_name(int theme) {
+    static constexpr const char *kNames[kMenuThemeCount] = {
+        "Dark", "Light", "Blue", "Green", "Red", "Purple",
+        "PS2", "PS3", "PS4", "Xbox", "Steam"
+    };
+    return kNames[std::clamp(theme, 0, kMenuThemeCount - 1)];
+}
+
+std::string with_menu_theme(const std::string &file_text, int theme) {
+    return with_line(file_text, "menu_theme", std::string("menu_theme = ") + menu_theme_word(theme));
+}
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -309,6 +329,23 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             if (v == "on" || v == "1" || v == "169") config.widescreen = 1;
             else if (v == "off" || v == "0" || v == "43") config.widescreen = 0;
             else bad("widescreen is on or off, ignored");
+            continue;
+        }
+        if (name == "menutheme") {
+            const std::string w = squash(value);
+            int found = -1;
+            for (int t = 0; t < kMenuThemeCount; ++t) {
+                if (w == menu_theme_word(t)) { found = t; break; }
+            }
+            if (found >= 0) config.menu_theme = found;
+            else bad("menu_theme is dark, light, blue, green, red, purple, ps2, ps3, ps4, xbox or steam, ignored");
+            continue;
+        }
+        if (name == "achievementssavemode") {
+            const std::string v = squash(value);
+            if (v == "merge") config.achievements_save_mode = 0;
+            else if (v == "strictsave") config.achievements_save_mode = 1;
+            else bad("achievements_save_mode is merge or strict_save, ignored");
             continue;
         }
         if (name == "pace") {

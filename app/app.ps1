@@ -1385,7 +1385,7 @@ if (-not $created) {
 
 $State = @{ Build = $null; Image = ''; Name = ''; Game = $null; Playing = $null; PlayStarted = [datetime]::MinValue; Seq = 0; Patch = $null; Newest = ''; UpdateJob = $null; Batch = $null; Restarting = $false; AutoUpdate = $false; CheckStarted = [datetime]::MinValue; PackOut = ''
            Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}
-           TexPack = ''; TexPackTouched = $false; TexPackGame = ''; TexPackFrom = ''; TexPackScan = $null; TexPackCandidateScan = $null; TexPackCurrentValid = $true }
+           TexPack = ''; TexPackTouched = $false; TexPackGame = ''; TexPackFrom = ''; TexPackScan = $null; TexPackCandidateScan = $null; TexPackCurrentValid = $true; CustomizeGame = '' }
 
 # PCSX2 patches of the chosen game (optional). Status: idle (not asked yet), working, found, none (the collection has no file for
 # this game) or error. Chosen holds the ticked section names; Items the tick boxes (Key = section name, S = what pnach.py says).
@@ -1608,7 +1608,7 @@ $form.Font = New-Font 11
 try { $form.Icon = New-AppIcon } catch { Write-AppLog $_.Exception.ToString() }
 
 $P = @{}   # the screens
-foreach ($screen in 'welcome', 'choose', 'patches', 'build', 'done', 'update', 'pack', 'report') {
+foreach ($screen in 'welcome', 'choose', 'customize', 'patches', 'build', 'done', 'update', 'pack', 'report') {
     $panel = New-Object Ps2Ui.Page
     $panel.Name = "screen-$screen"
     $panel.Dock = 'Fill'
@@ -1809,6 +1809,64 @@ $U.chooseTexButton.Add_Click({
 $U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 488 460 18 (New-Font 10) $C.Muted 'TopRight'
 $U.chooseBack = Add-Button $w 'Back' 'Back' 40 512 150 52 'secondary' 13
 $U.build = Add-Button $w 'Build' 'Build' 440 508 320 60 'primary' 17
+
+# --- customize: per-game Extras and Texture Replacements (no Achievements on this branch)
+$w = $P['customize']
+$U.custTitle = Add-Label $w 'custTitle' 'Customize' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink
+$U.custSub = Add-Label $w 'custSub' 'Change extras or texture replacements for this game.' 41 72 720 26 (New-Font 12) $C.Muted
+
+$card = New-Glass $w 'CustExtrasCard' 40 120 720 86
+[void](Add-Badge $card 'custBadge1' '1' 16 14)
+[void](Add-Label $card 'custTitle1' 'Extras (widescreen, 60 fps, patches)' 56 14 420 24 (New-Font 12.5 $true) $C.Ink)
+$U.custExtrasSummary = Add-Label $card 'CustExtrasSummary' 'Choose which patches are built into this game.' 56 42 420 28 (New-Font 10) $C.Muted
+$U.custExtrasBtn = Add-Button $card 'CustExtrasBtn' 'Choose extras...' 496 21 204 44 'secondary' 11.5
+$U.custExtrasBtn.Add_Click({ if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } })
+
+$card = New-Glass $w 'CustTexCard' 40 222 720 86
+[void](Add-Badge $card 'custBadge2' '2' 16 14)
+[void](Add-Label $card 'custTitle2' 'Texture Replacements' 56 14 420 24 (New-Font 12.5 $true) $C.Ink)
+$U.custTexSummary = Add-Label $card 'CustTexSummary' '' 56 42 420 28 (New-Font 10) $C.Muted
+$U.custTexSummary.AutoEllipsis = $true
+$U.custTexBtn = Add-Button $card 'CustTexBtn' 'Choose pack...' 496 21 204 44 'secondary' 11.5
+$U.custTexBtn.Add_Click({
+    $gn = $State.CustomizeGame
+    if (-not $gn) { return }
+    $dlg = New-Object Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Choose a PCSX2 HD texture replacement pack folder'
+    $dlg.ShowNewFolderButton = $false
+    $cur = Get-GameTexturePack $gn
+    if ($cur -and (Test-Path -LiteralPath $cur)) { $dlg.SelectedPath = $cur }
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $scan = Scan-TexturePack $dlg.SelectedPath
+        if ($scan.Ok) {
+            if (Set-GameTexturePack $gn $scan.Path) {
+                $U.custTexSummary.Text = Get-TexPackSummary $scan.Path
+                $U.custTexSummary.ForeColor = $C.Ink
+            }
+        } else {
+            [void][Windows.Forms.MessageBox]::Show("Could not use that folder as a PCSX2 texture pack:`n`n$($scan.Error)", $AppTitle, 'OK', 'Warning')
+        }
+    }
+    $dlg.Dispose()
+})
+
+[void](Add-Label $w 'custNote' 'Texture replacements take effect immediately without rebuilding.' 42 326 700 22 (New-Font 10) $C.Muted)
+$U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
+$U.custBack.Add_Click({ Refresh-Home; Show-Screen 'welcome' })
+$U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 60 'primary' 17
+$U.custRebuild.Add_Click({ if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } })
+
+function Open-CustomizeFor([string]$gameName) {
+    $State.CustomizeGame = $gameName
+    $U.custTitle.Text = "Customize: $gameName"
+    $pack = Get-GameTexturePack $gameName
+    $U.custTexSummary.Text = Get-TexPackSummary $pack
+    $U.custTexSummary.ForeColor = if ($pack) { $C.Ink } else { $C.Muted }
+    $game = Read-Game $gameName
+    $extras = if ($game) { @(Get-ExtraLabels $game) | Where-Object { $_ -ne 'HD textures' } } else { @() }
+    $U.custExtrasSummary.Text = if ($extras.Count -gt 0) { 'Current: ' + ($extras -join ', ') } else { 'No extras enabled yet.' }
+    Show-Screen 'customize'
+}
 
 # --- extras (the patches): what they are, what was found for this game, what is switched on
 $w = $P['patches']
@@ -2266,10 +2324,10 @@ function Update-Welcome {
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
-        $e = Add-Button $row "Extras-$gameName" 'Extras...' 538 8 84 44 'secondary' 10
-        $e.AccessibleName = "Change the extras of $gameName"
-        $Tip.SetToolTip($e, 'Change the extras (widescreen, 60 fps ...) of this game. The game is built again with them.')
-        $e.Add_Click({ Open-ExtrasFor $gameName }.GetNewClosure())
+        $e = Add-Button $row "Customize-$gameName" 'Customize...' 530 8 92 44 'secondary' 10
+        $e.AccessibleName = "Customize $gameName"
+        $Tip.SetToolTip($e, 'Change extras or HD texture replacements for this game.')
+        $e.Add_Click({ Open-CustomizeFor $gameName }.GetNewClosure())
         $b = Add-Button $row "Play-$gameName" 'Play' 624 6 88 48 'primary' 13
         $b.AccessibleName = "Play $gameName"
         $b.Add_Click({ if (Start-Game $gameName) { } }.GetNewClosure())

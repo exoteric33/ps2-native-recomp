@@ -892,7 +892,7 @@ if (-not $created) {
 # Child processes
 
 $State = @{ Build = $null; Image = ''; Name = ''; Game = $null; Playing = $null; PlayStarted = [datetime]::MinValue; Seq = 0; Patch = $null; Newest = ''; UpdateJob = $null; Batch = $null; Restarting = $false; AutoUpdate = $false; CheckStarted = [datetime]::MinValue; PackOut = ''
-           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}; TrophyLua = ''; TrophyTrp = ''; TrophyRa = ''; CustomizeGame = '' }
+           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}; TrophyLua = ''; TrophyTrp = ''; TrophyRa = ''; CustomizeGame = ''; TrophiesFrom = 'choose' }
 
 # PCSX2 patches of the chosen game (optional). Status: idle (not asked yet), working, found, none (the collection has no file for
 # this game) or error. Chosen holds the ticked section names; Items the tick boxes (Key = section name, S = what pnach.py says).
@@ -1974,17 +1974,17 @@ function Open-CustomizeFor([string]$name) {
 $U.custExtrasBtn.Add_Click({
     if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } else { Show-Screen 'patches' }
 })
-$U.custAchvBtn.Add_Click({ Show-Screen 'trophies_source' })
+$U.custAchvBtn.Add_Click({ $State.TrophiesFrom = 'customize'; Show-Screen 'trophies_source' })
 $U.custBack.Add_Click({ Show-Screen 'welcome' })
 $U.custRebuild.Add_Click({
     if ($State.CustomizeGame) { $State.Name = $State.CustomizeGame; $U.name.Text = $State.CustomizeGame }
     Show-Screen 'choose'
 })
 
-$U.chooseTrophiesButton.Add_Click({ Show-Screen 'trophies_source' })
+$U.chooseTrophiesButton.Add_Click({ $State.TrophiesFrom = 'choose'; Show-Screen 'trophies_source' })
 $U.tsLuaBtn.Add_Click({ Show-Screen 'trophies' })
 $U.tsRaBtn.Add_Click({ Show-Screen 'ra_login' })
-$U.tsBack.Add_Click({ Show-Screen 'choose' })
+$U.tsBack.Add_Click({ Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' }) })
 $U.trophiesLuaChoose.Add_Click({
     $d = New-Object Windows.Forms.OpenFileDialog
     $d.Title = 'Choose PS2 Classic trophy Lua script'
@@ -2014,7 +2014,16 @@ $U.trophiesClear.Add_Click({
     $U.trophiesStatus.Text = 'Selection cleared.'
     Update-ChooseTrophiesSummary
 })
-$U.trophiesDone.Add_Click({ Update-ChooseTrophiesSummary; Show-Screen 'choose' })
+$U.trophiesDone.Add_Click({
+    Update-ChooseTrophiesSummary
+    Update-CustomizeScreen
+    $gname = if ($State.TrophiesFrom -eq 'customize' -and $State.CustomizeGame) { $State.CustomizeGame } else { '' }
+    if ($gname) {
+        $g = Read-Game $gname
+        if ($g) { $g.trophy_lua = $State.TrophyLua; $g.trophy_trp = $State.TrophyTrp; $g.trophy_ra = $State.TrophyRa; Write-Game $g }
+    }
+    Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
+})
 $U.raBack.Add_Click({ Show-Screen 'trophies_source' })
 $U.raDone.Add_Click({
     $user = $U.raUser.Text.Trim()
@@ -2024,7 +2033,13 @@ $U.raDone.Add_Click({
         $U.raStatus.Text = "Saved RetroAchievements user '$user' for local offline import."
     }
     Update-ChooseTrophiesSummary
-    Show-Screen 'choose'
+    Update-CustomizeScreen
+    $gname = if ($State.TrophiesFrom -eq 'customize' -and $State.CustomizeGame) { $State.CustomizeGame } else { '' }
+    if ($gname) {
+        $g = Read-Game $gname
+        if ($g) { $g.trophy_lua = $State.TrophyLua; $g.trophy_trp = $State.TrophyTrp; $g.trophy_ra = $State.TrophyRa; Write-Game $g }
+    }
+    Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
 })
 
 function Update-ChooseState {
@@ -2746,6 +2761,15 @@ function Start-Stage([int]$index) {
                 $portArguments += ' --pnach ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Patch.File))
                 foreach ($section in $b.Patch.Sections) { $portArguments += ' --pnach-section ' + (ConvertTo-Arg $section) }
             }
+            if ($State.TrophyLua -and (Test-Path -LiteralPath $State.TrophyLua)) {
+                $portArguments += ' --trophy-lua ' + (ConvertTo-Arg (ConvertTo-PosixPath $State.TrophyLua))
+            }
+            if ($State.TrophyTrp -and (Test-Path -LiteralPath $State.TrophyTrp)) {
+                $portArguments += ' --trophy-trp ' + (ConvertTo-Arg (ConvertTo-PosixPath $State.TrophyTrp))
+            }
+            if ($State.TrophyRa -and (Test-Path -LiteralPath $State.TrophyRa)) {
+                $portArguments += ' --trophy-ra ' + (ConvertTo-Arg (ConvertTo-PosixPath $State.TrophyRa))
+            }
             # Make it faster: the same build without the testing rounds. Step 5 compiles every vector program that ps2run recorded in
             # games\<name>\vu1; the patch options above are the ones the game was built with, port.sh applies them again.
             if ($b.Faster) { $portArguments += ' --no-explore' }
@@ -3111,7 +3135,8 @@ function Complete-Build($b) {
     $took = [string][int]$b.Clock.Elapsed.TotalSeconds
     if ($b.Faster) { $old = Read-Game $name; if ($old -and $old.source) { $source = $old.source }; if ($old) { $took = $old.took } }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
-                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }) }
+                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' })
+                  trophy_lua = $State.TrophyLua; trophy_trp = $State.TrophyTrp; trophy_ra = $State.TrophyRa }
     try { Use-RendererChoice $name } catch { Write-AppLog $_.Exception.ToString() }
     if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
     $State.Game = $name

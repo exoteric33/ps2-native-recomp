@@ -172,6 +172,7 @@ int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
 // A short note drawn over the picture for a moment after the menu is closed ("Saved", "Loaded"): the menu asked for a quick save or load
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
+bool g_reopen_menu_after_renderer = false;  // close -> swap -> reopen flow for Command::renderer
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
@@ -1147,9 +1148,11 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
-    case Command::renderer:  // keep the quick menu open while switching renderers
+    case Command::renderer:  // close -> swap -> reopen flow for clean renderer swap
+        g_reopen_menu_after_renderer = true;
+        close_menu("Renderer");
         ps2::quick_request(ps2::QuickKey::renderer);
-        break;
+        return;
     case Command::look: cycle_look(step); break;
     case Command::scale:
         g_scale_now = g_scale_next = (static_cast<int>(ps2::video_scale()) - 1 + step + max_scale()) % max_scale() + 1;
@@ -1371,6 +1374,10 @@ void show_notice() {
             rewrite_keys_file([renderer](const std::string &t) { return keymap::with_renderer(t, renderer); }, "renderer");
             if (g_renderer_locked) n.text += " (PS2_GS still sets the next start)";
             else if (!renderer && ps2::gs::backend_automatic()) n.text += " (this PC still starts with PCSX2's: no graphics chip for the classic one)";
+            if (g_reopen_menu_after_renderer) {
+                g_reopen_menu_after_renderer = false;
+                open_menu("Renderer");
+            }
         }
         g_notice_text = n.text;
         g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);

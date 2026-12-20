@@ -89,6 +89,9 @@ public:
                 soft_offsets_.emplace(t.fixed_base + t.soft[at], at);
     }
 
+    const std::set<std::uint32_t> &emitted_hooks() const { return emitted_hooks_; }
+    bool is_hooked(std::uint32_t a) const { return !relocatable_ && fixed_base_ == 0 && options_.hooks.count(a) != 0; }
+
     std::vector<UnitRow> run() {
         if (!options_.entries_prepared) add_required_entries();
         assign_ids();
@@ -365,6 +368,10 @@ private:
                 emit_inline_guard(a, pending_);
             }
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
+            if (is_hooked(a)) {
+                emitted_hooks_.insert(a);
+                line(std::format("trophy_hook(c, {});", pc(a)));
+            }
             const Insn i = at(a);
             const Flow fl = flow(i.op);
             if (fl == Flow::None) {
@@ -776,6 +783,10 @@ private:
         if (ds.op == Invalid) return std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(ds.pc));
         std::string text;
         capture_ = &text;
+        if (is_hooked(ds.pc)) {
+            emitted_hooks_.insert(ds.pc);
+            line(std::format("trophy_hook(c, {});", pc(ds.pc)));
+        }
         simple(ds, true);
         capture_ = nullptr;
         return text;
@@ -1175,7 +1186,7 @@ private:
         if (vu0_old_ || vu0_flag_effect(i) != Vu0Flags::Sets) return false;
         return vu0_flags_dead(i.pc, [&](std::uint32_t a, Insn &next) {
             // An inline guard can leave through the dispatcher before the instruction that sets the flags again.
-            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || p_.inline_guards.count(a) || options_.probes.count(a) || options_.toggles.count(a))
+            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || p_.inline_guards.count(a) || options_.probes.count(a) || options_.toggles.count(a) || is_hooked(a))
                 return false;
             next = at(a);
             return flow(next.op) == Flow::None;
@@ -1683,6 +1694,7 @@ private:
     std::vector<bool> has_code_;
     std::uint32_t base_{};
     std::set<std::uint32_t> labels_;
+    std::set<std::uint32_t> emitted_hooks_;
     std::map<std::uint32_t, std::uint32_t> inline_slots_;
     Slots unit_slots_;
     std::vector<std::uint32_t> unit_soft_vals_, soft_val_idx_, straight_end_;
@@ -1721,8 +1733,12 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
     std::vector<std::string> unit_names;
+    std::set<std::uint32_t> emitted_hooks;
     for (const Translation &t : translations) {
-        const std::vector<UnitRow> rows = Generator(t, options).run();
+        Generator gen(t, options);
+        const std::vector<UnitRow> rows = gen.run();
+        if (!t.relocatable && t.fixed_base == 0)
+            emitted_hooks.insert(gen.emitted_hooks().begin(), gen.emitted_hooks().end());
         written += rows.size();
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
@@ -1751,6 +1767,17 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
             soft_cases << std::format("    case {}u: *count = {}u; return gen::{}soft;\n", module_count, t.soft.size(), t.prefix);
         }
         ++module_count;
+    }
+    if (!options.hooks.empty()) {
+        std::string missing;
+        for (std::uint32_t addr : options.hooks) {
+            if (!emitted_hooks.count(addr)) {
+                if (!missing.empty()) missing += ", ";
+                missing += std::format("0x{:08X}", addr);
+            }
+        }
+        if (!missing.empty())
+            throw std::runtime_error("hook(s) validated but not emitted in boot translation: " + missing);
     }
     header << "}\n";
     if (module_count) table << "const ps2::ModuleInfo kModules[] = {\n" << modules.str() << "};\n\n";

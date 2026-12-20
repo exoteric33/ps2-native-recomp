@@ -14,6 +14,7 @@
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
 #include "ipu/ipu.hpp"
+#include "ps2/achievements.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -381,6 +382,7 @@ void path1_vblank_hand_on();
 
 void vblank() {
     ++g_frames;
+    ps2::achievements::on_vblank();
     crash::test_poll(crash::Thread::Game);
     // Offline EE cache preparation: capture only explicitly requested frames.
     // Disabled for normal runs; the filenames retain the frame and address so
@@ -596,7 +598,7 @@ std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxe
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 13;
+constexpr std::uint32_t kStateVersion = 14;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -703,6 +705,10 @@ void machine_state(state::Stream &s) {
     gif::state(s);
     iop::state(s);
     sif::state(s);
+    if (s.saving() || s.version() >= 14) {
+        s.tag("achv");
+        ps2::achievements::serialize_state(s);
+    }
     s.tag("end");
     if (s.loading()) invalidate_window_instances();
 }
@@ -1050,7 +1056,10 @@ void switch_program(bool boot_itself, std::span<const std::uint8_t> elf, const s
     set_program_units(boot_itself);
     invalidate_window_instances();
     g_other_program = !boot_itself;
-    if (boot_itself) ee::live::boot_program_runs();
+    if (boot_itself) {
+        ee::live::boot_program_runs();
+        ps2::achievements::reset_transient();
+    }
     else ee::live::program_changed(elf, module);
 }
 

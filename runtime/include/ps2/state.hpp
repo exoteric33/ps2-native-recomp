@@ -22,6 +22,9 @@ public:
     void set_version(std::uint32_t v) { version_ = v; }
     std::uint32_t version() const { return version_; }
     virtual void bytes(void *data, std::size_t size) = 0;
+    virtual std::size_t remaining() const { return 0; }
+    virtual void skip(std::size_t n) { (void)n; }
+    virtual bool seek_end_tag() { return false; }
 
     template <typename T>
     void pod(T &v) {
@@ -163,14 +166,26 @@ public:
 
 class Reader : public Stream {
 public:
-    Reader(const std::uint8_t *data, std::size_t size) : Stream(false), at_(data), end_(data + size) {}
+    Reader(const std::uint8_t *data, std::size_t size) : Stream(false), begin_(data), at_(data), end_(data + size) {}
     void bytes(void *data, std::size_t size) override {
         if (static_cast<std::size_t>(end_ - at_) < size) throw std::runtime_error("state file is truncated");
         std::memcpy(data, at_, size);
         at_ += size;
     }
+    std::size_t remaining() const override { return static_cast<std::size_t>(end_ - at_); }
+    void skip(std::size_t n) override {
+        const std::size_t rem = remaining();
+        const std::size_t max_skip = rem >= 8 ? rem - 8 : 0;
+        at_ += (n < max_skip) ? n : max_skip;
+    }
+    bool seek_end_tag() override {
+        if (static_cast<std::size_t>(end_ - begin_) < 8) return false;
+        at_ = end_ - 8;
+        return true;
+    }
 
 private:
+    const std::uint8_t *begin_;
     const std::uint8_t *at_;
     const std::uint8_t *end_;
 };

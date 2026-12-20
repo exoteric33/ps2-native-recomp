@@ -1,5 +1,6 @@
 #include "quickmenu.hpp"
 #include "overlay_font.hpp"
+#include "trophy_toast.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -995,62 +996,122 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
 }
 
+namespace {
+std::uint32_t trophy_badge_color(const std::string &badge) {
+    if (badge == "P" || badge == "platinum") return rgba(186, 224, 255, 255);
+    if (badge == "G" || badge == "gold") return rgba(248, 204, 88, 255);
+    if (badge == "S" || badge == "silver") return rgba(204, 214, 228, 255);
+    return rgba(206, 134, 78, 255);
+}
+
+std::string trophy_grade_label(const std::string &badge) {
+    if (badge == "P" || badge == "platinum") return "Platinum";
+    if (badge == "G" || badge == "gold") return "Gold";
+    if (badge == "S" || badge == "silver") return "Silver";
+    return "Bronze";
+}
+
+std::string clip_trophy_text(const std::string &s, int max_w, int px_size, bool bold = false) {
+    if (text_width_px(s, px_size, bold) <= max_w) return s;
+    std::string out = s;
+    while (!out.empty() && text_width_px(out + "...", px_size, bold) > max_w) out.pop_back();
+    return out + "...";
+}
+}  // namespace
+
 void Menu::draw_trophies(int window_width, int window_height, const Values &values, Picture &out) {
     const ThemePalette &th = palette(values.menu_theme);
-    const int rows_total = static_cast<int>(values.trophy_rows.size());
-    const int shown = std::min(rows_total, kVisibleRows);
-    const int lines = std::max(1, shown) + 1;
-    const int panel_w = std::clamp(window_width - 80, 440, 560);
-    const int pad_x = 22;
-    const int row_h = 30;
-    const int header_h = 54;
-    const int panel_h = header_h + lines * row_h + 18;
-    const int pill_h = 34;
+    const int panel_w = std::clamp(window_width - 60, 620, 740);
+    const int panel_h = 440;
+    const int total_h = panel_h + 44;
+    const int pad_x = 20;
 
     out.width = panel_w;
-    out.height = panel_h + 8 + pill_h;
-    out.x = std::max(0, (window_width - out.width) / 2);
-    out.y = std::max(0, (window_height - out.height) / 2);
+    out.height = total_h;
+    out.x = (window_width - panel_w) / 2;
+    out.y = std::max(8, (window_height - total_h) / 2);
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0u);
 
     draw_glass_panel(out, 0, 0, panel_w, panel_h, 14.0f, th);
+    const std::string title = "TROPHIES";
+    draw_text_px(out, (panel_w - text_width_px(title, 20, true)) / 2, 14, title, 20, th.title, true);
+    hline(out, pad_x, 48, panel_w - pad_x * 2, th.divider);
 
-    const std::string header = values.trophies_available
-        ? "Trophies (" + std::to_string(values.trophies_unlocked) + "/" + std::to_string(values.trophies_total) + ")"
-        : "Trophies";
-    draw_text_px(out, pad_x, 16, header, 18, th.title, true);
-    draw_text_px(out, pad_x, 38, values.trophies_available ? "Unlocked and locked achievements for this game" : "No trophies loaded for this game", 11, th.dim);
-
-    int y = header_h;
-    hline(out, pad_x, y - 6, panel_w - pad_x * 2, th.divider);
-
-    if (rows_total == 0) {
-        draw_text_px(out, pad_x, y + 6, "No trophies loaded for this game.", 13, th.dim);
-        y += row_h;
-    } else {
-        for (int i = 0; i < shown; ++i) {
-            const int idx = top_ + i;
-            if (idx >= rows_total) break;
-            const auto &r = values.trophy_rows[idx];
-            const bool hi = (idx == selected_);
-            if (hi) fill_rounded_rect(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.pill_bg_l);
-            std::string label = (r.unlocked ? "[X] " : "[ ] ") + r.title;
-            draw_text_px(out, pad_x, y + 5, label, 13, hi ? th.pill_text : (r.unlocked ? th.text : th.dim), hi);
-            if (!r.badge.empty()) {
-                const int bw = text_width_px(r.badge, 11);
-                draw_text_px(out, panel_w - pad_x - bw, y + 7, r.badge, 11, hi ? th.pill_text : th.dim);
-            }
-            y += row_h;
-        }
+    const std::string prog = std::to_string(values.trophies_unlocked) + " / " + std::to_string(values.trophies_total) + " Unlocked";
+    draw_text_px(out, pad_x, 58, prog, 13, th.text, true);
+    const int bar_w = panel_w - pad_x * 2;
+    fill_rounded_rect(out, pad_x, 80, bar_w, 6, 3.0f, th.prog_track);
+    if (values.trophies_total > 0 && values.trophies_unlocked > 0) {
+        const int fw = std::max(6, bar_w * values.trophies_unlocked / values.trophies_total);
+        fill_hgradient_rounded_rect(out, pad_x, 80, fw, 6, 3.0f, th.prog_fill_l, th.prog_fill_r);
     }
 
-    const bool back_hi = (selected_ >= rows_total);
-    if (back_hi) fill_rounded_rect(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.pill_bg_l);
-    draw_text_px(out, pad_x, y + 5, "Back", 13, back_hi ? th.pill_text : th.dim, back_hi);
+    const int left_w = (panel_w - pad_x * 2 - 18) * 52 / 100;
+    const int right_x = pad_x + left_w + 18;
+    const int right_w = panel_w - pad_x - right_x;
+    const int card_h = 52;
+    const int gap = 8;
+    const int list_y = 102;
+    const int shown = std::min(static_cast<int>(values.trophy_rows.size()), 5);
 
-    int r1[4] = {}, r2[4] = {};
-    draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Select", "Esc", "Back", th, r1, r2);
-    pill1_x_ = out.x + r1[0]; pill1_y_ = out.y + r1[1]; pill1_w_ = r1[2]; pill1_h_ = r1[3];
+    int cy = list_y;
+    for (int i = 0; i < shown; ++i) {
+        const int idx = top_ + i;
+        if (idx >= static_cast<int>(values.trophy_rows.size())) break;
+        const auto &tr = values.trophy_rows[idx];
+        const bool sel = (selected_ == idx);
+        fill_rounded_rect(out, pad_x, cy, left_w, card_h, 8.0f, sel ? th.pill_bg_l : th.card_bg);
+        stroke_rounded_rect(out, pad_x, cy, left_w, card_h, 8.0f, sel ? th.pill_border_l : th.card_border, sel ? th.pill_border_r : th.card_border, sel ? 1.5f : 1.0f);
+        draw_trophy_cup(out, pad_x + 12, cy + 12, 26, tr.unlocked ? trophy_badge_color(tr.badge) : th.dim);
+        draw_text_px(out, pad_x + 48, cy + 9, clip_trophy_text(tr.title, left_w - 62, 13, true), 13, sel ? th.pill_text : th.text, true);
+        draw_text_px(out, pad_x + 48, cy + 28, tr.unlocked ? "Unlocked" : "Locked", 12, sel ? th.pill_dim : th.dim);
+        cy += card_h + gap;
+    }
+
+    // Right column: live detail preview card
+    const int det_h = panel_h - list_y - 22;
+    fill_rounded_rect(out, right_x, list_y, right_w, det_h, 10.0f, th.card_bg);
+    stroke_rounded_rect(out, right_x, list_y, right_w, det_h, 10.0f, th.card_border, th.card_border, 1.0f);
+    const int sel_idx = (selected_ < static_cast<int>(values.trophy_rows.size())) ? selected_ : 0;
+    if (sel_idx >= 0 && sel_idx < static_cast<int>(values.trophy_rows.size())) {
+        const auto &tr = values.trophy_rows[sel_idx];
+        const int icon_sz = 92;
+        const int ix = right_x + (right_w - icon_sz) / 2;
+        const int iy = list_y + 26;
+        std::vector<std::uint32_t> icon;
+        if (trophy_toast::load_icon_rgba(tr.id, tr.unlocked, static_cast<unsigned>(icon_sz), icon) && icon.size() == static_cast<std::size_t>(icon_sz) * icon_sz) {
+            for (int py = 0; py < icon_sz; ++py)
+                for (int px = 0; px < icon_sz; ++px) blend_pixel(out, ix + px, iy + py, icon[static_cast<std::size_t>(py) * icon_sz + px]);
+        } else {
+            draw_trophy_cup(out, ix + 14, iy + 8, 64, tr.unlocked ? trophy_badge_color(tr.badge) : th.dim);
+        }
+        const int ty = iy + icon_sz + 14;
+        const std::string tstr = clip_trophy_text(tr.title, right_w - 28, 15, true);
+        draw_text_px(out, right_x + (right_w - text_width_px(tstr, 15, true)) / 2, ty, tstr, 15, th.title, true);
+        const std::string gstr = trophy_grade_label(tr.badge) + (tr.unlocked ? "  -  Unlocked" : "  -  Locked");
+        draw_text_px(out, right_x + (right_w - text_width_px(gstr, 12)) / 2, ty + 24, gstr, 12, tr.unlocked ? trophy_badge_color(tr.badge) : th.dim);
+        std::string rem = tr.desc;
+        int dy = ty + 52;
+        for (int line = 0; line < 4 && !rem.empty(); ++line) {
+            std::string cur = rem;
+            while (text_width_px(cur, 12) > right_w - 32 && cur.find(' ') != std::string::npos) {
+                cur = cur.substr(0, cur.rfind(' '));
+            }
+            if (cur.empty()) break;
+            draw_text_px(out, right_x + (right_w - text_width_px(cur, 12)) / 2, dy, cur, 12, th.text);
+            dy += 18;
+            if (cur.size() >= rem.size()) break;
+            rem = rem.substr(cur.size());
+            while (!rem.empty() && rem[0] == ' ') rem.erase(rem.begin());
+        }
+    } else {
+        const std::string empty = "No trophies loaded for this game.";
+        draw_text_px(out, right_x + (right_w - text_width_px(empty, 13)) / 2, list_y + det_h / 2 - 8, empty, 13, th.dim);
+    }
+
+    int r2[4] = {};
+    draw_footer_pill(out, panel_w / 2, panel_h + 10, "Up/Down", "Browse", "Esc", "Back", th, nullptr, r2);
+    pill1_x_ = pill1_y_ = pill1_w_ = pill1_h_ = 0;
     pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
 }
 

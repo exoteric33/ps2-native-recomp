@@ -37,8 +37,18 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
 fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let t = uv * size;
+    let bilin = (blit.options >> 12u) & 3u;
     var p: vec2<f32>;
-    if ((blit.options & 6u) != 0u) {
+    if (bilin == 1u) {
+        p = floor(t);
+    } else if (bilin == 2u) {
+        p = t - 0.5;
+    } else if (bilin == 3u) {
+        let scale = max(floor(vec2<f32>(f32(blit.out_width), f32(blit.out_height)) / size), vec2<f32>(1.0));
+        let d = fract(t) - 0.5;
+        let region = 0.5 - 0.5 / scale;
+        p = floor(t) + (d - clamp(d, -region, region)) * scale;
+    } else if ((blit.options & 6u) != 0u) {
         p = t - 0.5;
     } else {
         let scale = max(floor(vec2<f32>(f32(blit.out_width), f32(blit.out_height)) / size), vec2<f32>(1.0));
@@ -64,7 +74,14 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn scene(uv: vec2<f32>) -> vec3<f32> {
     var c = sample(blit.current, uv).rgb;
-    if (blit.blend != 0u) { c = (c + sample(blit.previous, uv).rgb) * 0.5; }
+    if (blit.blend == 1u) {
+        c = (c + sample(blit.previous, uv).rgb) * 0.5;
+    } else if (blit.blend == 2u) {
+        let dy = 1.0 / f32(blit.height);
+        let c_up = sample(blit.current, vec2<f32>(uv.x, max(uv.y - dy, 0.0))).rgb;
+        let c_dn = sample(blit.current, vec2<f32>(uv.x, min(uv.y + dy, 1.0))).rgb;
+        c = c_up * 0.25 + c * 0.5 + c_dn * 0.25;
+    }
     return c;
 }
 
@@ -135,7 +152,7 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     var t31 = unpack4x8unorm(pixels[cur + y3 + x1]).rgb;
     var t32 = unpack4x8unorm(pixels[cur + y3 + x2]).rgb;
     var t33 = unpack4x8unorm(pixels[cur + y3 + x3]).rgb;
-    if (blit.blend != 0u) {
+    if (blit.blend == 1u) {
         let prev = blit.previous;
         t00 = (t00 + unpack4x8unorm(pixels[prev + y0 + x0]).rgb) * 0.5;
         t01 = (t01 + unpack4x8unorm(pixels[prev + y0 + x1]).rgb) * 0.5;
@@ -153,6 +170,15 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
         t31 = (t31 + unpack4x8unorm(pixels[prev + y3 + x1]).rgb) * 0.5;
         t32 = (t32 + unpack4x8unorm(pixels[prev + y3 + x2]).rgb) * 0.5;
         t33 = (t33 + unpack4x8unorm(pixels[prev + y3 + x3]).rgb) * 0.5;
+    } else if (blit.blend == 2u) {
+        let u00 = t00; let u01 = t01; let u02 = t02; let u03 = t03;
+        let u10 = t10; let u11 = t11; let u12 = t12; let u13 = t13;
+        let u20 = t20; let u21 = t21; let u22 = t22; let u23 = t23;
+        let u30 = t30; let u31 = t31; let u32 = t32; let u33 = t33;
+        t00 = u00 * 0.75 + u10 * 0.25; t01 = u01 * 0.75 + u11 * 0.25; t02 = u02 * 0.75 + u12 * 0.25; t03 = u03 * 0.75 + u13 * 0.25;
+        t10 = u00 * 0.25 + u10 * 0.5 + u20 * 0.25; t11 = u01 * 0.25 + u11 * 0.5 + u21 * 0.25; t12 = u02 * 0.25 + u12 * 0.5 + u22 * 0.25; t13 = u03 * 0.25 + u13 * 0.5 + u23 * 0.25;
+        t20 = u10 * 0.25 + u20 * 0.5 + u30 * 0.25; t21 = u11 * 0.25 + u21 * 0.5 + u31 * 0.25; t22 = u12 * 0.25 + u22 * 0.5 + u32 * 0.25; t23 = u13 * 0.25 + u23 * 0.5 + u33 * 0.25;
+        t30 = u20 * 0.25 + u30 * 0.75; t31 = u21 * 0.25 + u31 * 0.75; t32 = u22 * 0.25 + u32 * 0.75; t33 = u23 * 0.25 + u33 * 0.75;
     }
     // one screen pixel in source pixels (at most one source pixel, so the neighbours stay inside the 4x4 block)
     let d = clamp(size / vec2<f32>(f32(blit.out_width), f32(blit.out_height)), vec2<f32>(0.0), vec2<f32>(0.99));

@@ -596,7 +596,7 @@ int Menu::count() const {
 
 void Menu::fit() {
     const int rows = page_ == Page::trophies ? trophy_rows_ : key_rows_;
-    const int shown = std::min(rows, kVisibleRows);
+    const int shown = std::min(rows, page_ == Page::trophies ? 5 : kVisibleRows);
     if (selected_ < rows) {
         if (selected_ < top_) top_ = selected_;
         if (selected_ >= top_ + shown) top_ = selected_ - shown + 1;
@@ -1136,12 +1136,18 @@ void Menu::draw_trophies(int window_width, int window_height, const Values &valu
     const int card_h = 52;
     const int gap = 8;
     const int list_y = 102;
-    const int shown = std::min(static_cast<int>(values.trophy_rows.size()), 5);
+    const int total_rows = static_cast<int>(values.trophy_rows.size());
+    const int shown = std::min(total_rows, 5);
+    keys_shown_ = shown;
+    entry_x_ = out.x + pad_x;
+    entry_w_ = left_w;
+    entry_h_ = card_h + gap;
+    rows_y_ = out.y + list_y;
 
     int cy = list_y;
     for (int i = 0; i < shown; ++i) {
         const int idx = top_ + i;
-        if (idx >= static_cast<int>(values.trophy_rows.size())) break;
+        if (idx >= total_rows) break;
         const auto &tr = values.trophy_rows[idx];
         const bool sel = (selected_ == idx);
         fill_rounded_rect(out, pad_x, cy, left_w, card_h, 8.0f, sel ? th.pill_bg_l : th.card_bg);
@@ -1150,6 +1156,18 @@ void Menu::draw_trophies(int window_width, int window_height, const Values &valu
         draw_text_px(out, pad_x + 48, cy + 9, clip_trophy_text(tr.title, left_w - 62, 13, true), 13, sel ? th.pill_text : th.text, true);
         draw_text_px(out, pad_x + 48, cy + 28, tr.unlocked ? "Unlocked" : "Locked", 12, sel ? th.pill_dim : th.dim);
         cy += card_h + gap;
+    }
+
+    // Thin vertical scrollbar along the right edge of the left trophy list
+    if (total_rows > shown && shown > 0) {
+        const int sb_x = pad_x + left_w + 6;
+        const int sb_w = 6;
+        const int sb_h = shown * (card_h + gap) - gap;
+        fill_rounded_rect(out, sb_x, list_y, sb_w, sb_h, 3.0f, th.prog_track);
+        const int thumb_h = std::max(24, sb_h * shown / total_rows);
+        const int max_top = std::max(1, total_rows - shown);
+        const int thumb_y = list_y + (sb_h - thumb_h) * std::clamp(top_, 0, max_top) / max_top;
+        fill_rounded_rect(out, sb_x, thumb_y, sb_w, thumb_h, 3.0f, th.pill_bg_l);
     }
 
     // Right column: live detail preview card

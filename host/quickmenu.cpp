@@ -1033,20 +1033,20 @@ void Menu::draw_trophies(int window_width, int window_height, const Values &valu
             if (idx >= rows_total) break;
             const auto &r = values.trophy_rows[idx];
             const bool hi = (idx == selected_);
-            if (hi) draw_rounded_fill(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.row_sel);
+            if (hi) draw_rounded_fill(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.pill_bg_l);
             std::string label = (r.unlocked ? "[X] " : "[ ] ") + r.title;
-            draw_text_px(out, pad_x, y + 5, label, 13, hi ? th.text : (r.unlocked ? th.text : th.dim), hi);
+            draw_text_px(out, pad_x, y + 5, label, 13, hi ? th.pill_text : (r.unlocked ? th.text : th.dim), hi);
             if (!r.badge.empty()) {
                 const int bw = text_width_px(r.badge, 11);
-                draw_text_px(out, panel_w - pad_x - bw, y + 7, r.badge, 11, hi ? th.accent : th.dim);
+                draw_text_px(out, panel_w - pad_x - bw, y + 7, r.badge, 11, hi ? th.pill_text : th.dim);
             }
             y += row_h;
         }
     }
 
     const bool back_hi = (selected_ >= rows_total);
-    if (back_hi) draw_rounded_fill(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.row_sel);
-    draw_text_px(out, pad_x, y + 5, "Back", 13, back_hi ? th.text : th.dim, back_hi);
+    if (back_hi) draw_rounded_fill(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.pill_bg_l);
+    draw_text_px(out, pad_x, y + 5, "Back", 13, back_hi ? th.pill_text : th.dim, back_hi);
 
     int r1[4] = {}, r2[4] = {};
     draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Select", "Esc", "Back", th, r1, r2);
@@ -1065,7 +1065,6 @@ void Menu::draw_note(int window_width, int window_height, const std::string &tex
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0u);
     draw_glass_panel(out, 0, 0, out.width, out.height, 10.0f, th);
     draw_text_px(out, 14, 6, text, 13, th.text, true);
-}
 }
 
 }  // namespace quickmenu

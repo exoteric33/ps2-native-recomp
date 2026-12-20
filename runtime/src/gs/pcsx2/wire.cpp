@@ -4,6 +4,7 @@
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
+#include "ps2/video.hpp"
 
 #include "Config.h"
 #include "GS/GS.h"
@@ -431,6 +432,13 @@ bool open(const BackendOptions& options)
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
 	EmuConfig.GS.FXAA = false;
+	if (const char* pack = std::getenv("PS2_TEX_PACK"); pack && *pack)
+	{
+		EmuFolders::Textures = pack;
+		EmuConfig.GS.LoadTextureReplacements = true;
+		ps2::set_tex_pack_loaded(true);
+		std::fprintf(stderr, "[gs] texture pack: %s\n", pack);
+	}
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");
 	g_fixes = {VMManager::GetDiscSerial(), !list || std::strcmp(list, "0") != 0, options.blending, options.fixes};

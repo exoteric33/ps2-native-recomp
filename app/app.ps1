@@ -1806,6 +1806,11 @@ $U.custTexSummary = Add-Label $card 'CustTexSummary' '' 56 42 420 28 (New-Font 1
 $U.custTexSummary.AutoEllipsis = $true
 $U.custTexBtn = Add-Button $card 'CustTexBtn' 'Choose pack...' 496 21 204 44 'secondary' 11.5
 $U.custTexBtn.Add_Click({ if ($State.CustomizeGame) { Open-TexPackScreen 'customize' $State.CustomizeGame } })
+[void](Add-Label $w 'custNote' 'Texture replacements take effect immediately without rebuilding.' 42 326 700 22 (New-Font 10) $C.Muted)
+$U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
+$U.custBack.Add_Click({ Update-Welcome; Show-Screen 'welcome' })
+$U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 60 'primary' 17
+$U.custRebuild.Add_Click({ if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } })
 
 # --- texpack (optional): choose a PCSX2 texture replacement pack folder (no rebuild required)
 $w = $P['texpack']
@@ -1914,12 +1919,6 @@ $U.texDone.Add_Click({
         Show-Screen 'choose'
     }
 })
-
-[void](Add-Label $w 'custNote' 'Texture replacements take effect immediately without rebuilding.' 42 326 700 22 (New-Font 10) $C.Muted)
-$U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
-$U.custBack.Add_Click({ Update-Welcome; Show-Screen 'welcome' })
-$U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 60 'primary' 17
-$U.custRebuild.Add_Click({ if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } })
 
 function Open-CustomizeFor([string]$gameName) {
     $State.CustomizeGame = $gameName

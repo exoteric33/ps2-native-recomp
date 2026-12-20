@@ -33,6 +33,8 @@
 // slots, the cycle count).
 namespace ps2 {
 
+bool g_turn_trace = false;
+
 namespace {
 
 using recomp::Flow;
@@ -55,7 +57,7 @@ void link(Cpu &c, std::uint32_t r, std::uint32_t ret) {
     if (r) c.r[r].sd[0] = static_cast<std::int32_t>(ret);
 }
 
-bool condition(Cpu &c, const Insn &i) {
+bool condition_value(Cpu &c, const Insn &i) {
     switch (i.op) {
     case Beq: case Beql: return d(c, i.rs()) == d(c, i.rt());
     case Bne: case Bnel: return d(c, i.rs()) != d(c, i.rt());
@@ -73,11 +75,55 @@ bool condition(Cpu &c, const Insn &i) {
     }
 }
 
+// PS2_WATCH_REGS=3 (memory.cpp, loop_hit): while g_turn_trace is set, a conditional branch, a load and a system call print what they work
+// on, so that the exit test of a watched loop shows in two turns. At most 800 lines.
+int g_turn_lines = 0;
+bool turn_line() {
+    if (++g_turn_lines <= 800) return true;
+    if (g_turn_lines == 801) std::fprintf(stderr, "[loop] the trace stops after 800 lines\n");
+    g_turn_trace = false;
+    return false;
+}
+
+bool condition(Cpu &c, const Insn &i) {
+    const bool taken = condition_value(c, i);
+    if (g_turn_trace && turn_line()) [[unlikely]] {
+        const bool two = i.op == Beq || i.op == Bne || i.op == Beql || i.op == Bnel;
+        const bool fpu = i.op == Bc1f || i.op == Bc1t || i.op == Bc1fl || i.op == Bc1tl;
+        std::fprintf(stderr, "[loop]     pc %08X %s", i.pc, recomp::name(i.op));
+        if (fpu) std::fprintf(stderr, " fcr31=%08X", c.fcr31);
+        else if (i.op >= Bc2f && i.op <= Bc2tl) std::fprintf(stderr, " vu0 busy=%d", vu0_busy(c) ? 1 : 0);
+        else std::fprintf(stderr, " rs=%llX", static_cast<unsigned long long>(d(c, i.rs())));
+        if (two) std::fprintf(stderr, " rt=%llX", static_cast<unsigned long long>(d(c, i.rt())));
+        std::fprintf(stderr, " -> %s\n", taken ? "taken" : "not taken");
+    }
+    return taken;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- plain instructions
 
 // Executes one instruction that does not change the flow of control, the way codegen.cpp's simple() writes it. False when the game was
 // stopped (an instruction the translator does not do either).
+bool simple_exec(Cpu &c, const Insn &i);
+
 bool simple(Cpu &c, const Insn &i) {
+    if (!g_turn_trace) [[likely]] return simple_exec(c, i);
+    const bool load = i.op == Lb || i.op == Lbu || i.op == Lh || i.op == Lhu || i.op == Lw || i.op == Lwu || i.op == Ld || i.op == Lq ||
+                      i.op == Lwc1 || i.op == Lqc2;
+    const std::uint32_t at = load ? addr(c, i) : 0u;
+    const bool ok = simple_exec(c, i);
+    if (i.op == Mfc0 && turn_line()) {  // Count (9) and the other coprocessor 0 registers a loop may measure time with
+        std::fprintf(stderr, "[loop]     pc %08X Mfc0 $%u -> %X\n", i.pc, i.rd(), w(c, i.rt()));
+        return ok;
+    }
+    if (load && turn_line()) {
+        const std::uint64_t value = i.op == Lwc1 ? c.f[i.ft()] : i.op == Lqc2 ? c.vu0.vf[i.ft()].d[0] : d(c, i.rt());
+        std::fprintf(stderr, "[loop]     pc %08X %s [%08X] -> %llX\n", i.pc, recomp::name(i.op), at, static_cast<unsigned long long>(value));
+    }
+    return ok;
+}
+
+bool simple_exec(Cpu &c, const Insn &i) {
     const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
     const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
     Reg128 scratch;
@@ -722,6 +768,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
             const Flow fl = decoded(i.word).flow;
             if (fl == Flow::None) [[likely]] {
                 if (i.op == Syscall) {
+                    if (g_turn_trace && turn_line()) std::fprintf(stderr, "[loop]     pc %08X syscall %u\n", pc, c.r[3].w[0]);
                     charge(c, pending);
                     pending = 0;
                     const std::uint32_t next = pc + 4u;

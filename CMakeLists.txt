@@ -676,6 +676,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2watchlooptest PRIVATE synchronization)
     endif()
+    # PS2_WATCH_REGS=3 with PS2_INTERP_RANGE=all prints the branches, loads and hardware reads of two turns of a loop (switch read once per process, so its own program); no game needed: ninja ps2watchloop3test
+    add_executable(ps2watchloop3test EXCLUDE_FROM_ALL tests/watch_loop3.cpp)
+    target_include_directories(ps2watchloop3test PRIVATE runtime/src)
+    target_link_libraries(ps2watchloop3test PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2watchloop3test PRIVATE synchronization)
+    endif()
     # the IPU's inverse transform (BDEC) gives the same pixels bit for bit as the one it replaced, on millions of random blocks (no game needed): ninja ps2idctexacttest
     add_executable(ps2idctexacttest EXCLUDE_FROM_ALL tests/idct_exact.cpp)
     target_include_directories(ps2idctexacttest PRIVATE runtime/src)

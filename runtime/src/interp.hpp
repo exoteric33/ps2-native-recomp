@@ -9,6 +9,10 @@
 
 namespace ps2 {
 
+// PS2_WATCH_REGS=3 (memory.cpp, loop_hit): true while the interpreter prints the branches, loads and system calls of a watched loop's first
+// turns (interp.cpp). It only shows what the interpreter runs: start with PS2_INTERP_RANGE=all.
+extern bool g_turn_trace;
+
 // An aligned start runs at that address leaving c.pc alone (call_quiet). A tagged start (pending << 2 | 1) resumes
 // at c.pc with pending plain instructions still to charge, so Count advances at the same point as in an uninterrupted block.
 void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth);

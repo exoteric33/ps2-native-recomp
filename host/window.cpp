@@ -971,13 +971,15 @@ void menu_paint(bool show_again = true) {
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+        v.menu_theme = g_keys.menu_theme;
+        v.menu_theme_name = keymap::menu_theme_name(g_keys.menu_theme);
         if (g_menu.on_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
         }
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
-        quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+        quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture, g_keys.menu_theme);
     }
     const quickmenu::Picture &p = g_menu_picture;
     if (g_gpu_present) {
@@ -1194,6 +1196,14 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     }
     case Command::fullscreen: toggle_fullscreen(); break;
+    case Command::theme: {
+        const int next = (g_keys.menu_theme + step + keymap::kMenuThemeCount) % keymap::kMenuThemeCount;
+        g_keys.menu_theme = next;
+        rewrite_keys_file([next](const std::string &t) { return keymap::with_menu_theme(t, next); }, "menu theme");
+        set_notice(std::string("Menu theme: ") + keymap::menu_theme_name(next));
+        std::fprintf(stderr, "[menu] menu theme: %s\n", keymap::menu_theme_name(next));
+        break;
+    }
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
     case Command::key_defaults: {

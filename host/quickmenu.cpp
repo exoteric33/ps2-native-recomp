@@ -22,14 +22,14 @@
 namespace quickmenu {
 namespace {
 
-constexpr int kEntries = 14;
+constexpr int kEntries = 15;
 constexpr Command kCommands[kEntries] = {
     Command::resume,   Command::save,       Command::load,        Command::look,
     Command::renderer, Command::scale,      Command::sharp_2d,    Command::overscan,
-    Command::widescreen, Command::fullscreen, Command::theme,     Command::keys,
-    Command::change_keys, Command::quit};
+    Command::widescreen, Command::fullscreen, Command::theme,     Command::trophies,
+    Command::keys,     Command::change_keys, Command::quit};
 // the program's key for the same thing, shown as a keycap badge at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", "", "", ""};
 constexpr int kVisibleRows = 10;
 
 constexpr std::uint32_t rgba(int r, int g, int b, int a) {
@@ -456,6 +456,7 @@ std::string entry_label(int i, bool quit_armed, bool usable) {
     case Command::widescreen: return "Widescreen";
     case Command::fullscreen: return "Full screen";
     case Command::theme: return "Menu theme";
+    case Command::trophies: return "Trophies";
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
     case Command::quit: return quit_armed ? "Really quit? Enter again" : "Quit the game";
@@ -491,6 +492,9 @@ std::string entry_value(int i, const Values &v, bool usable) {
         const std::string tname = v.menu_theme_name.empty() ? std::string("Dark") : v.menu_theme_name;
         return "< " + tname + " >";
     }
+    case Command::trophies:
+        if (!v.trophies_available) return "none";
+        return std::to_string(v.trophies_unlocked) + "/" + std::to_string(v.trophies_total);
     default: return "";
     }
 }
@@ -510,15 +514,20 @@ int measure_ui_text(int px_size, bool bold, const std::string &text) {
 
 bool Menu::usable(int entry) const { return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]); }
 
-int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
+int Menu::count() const {
+    if (page_ == Page::keys) return key_rows_ + 2;
+    if (page_ == Page::trophies) return trophy_rows_ + 1;
+    return kEntries;
+}
 
 void Menu::fit() {
-    const int shown = std::min(key_rows_, kVisibleRows);
-    if (selected_ < key_rows_) {
+    const int rows = page_ == Page::trophies ? trophy_rows_ : key_rows_;
+    const int shown = std::min(rows, kVisibleRows);
+    if (selected_ < rows) {
         if (selected_ < top_) top_ = selected_;
         if (selected_ >= top_ + shown) top_ = selected_ - shown + 1;
     }
-    top_ = std::clamp(top_, 0, std::max(0, key_rows_ - shown));
+    top_ = std::clamp(top_, 0, std::max(0, rows - shown));
 }
 
 void Menu::show_keys_page() {
@@ -532,6 +541,8 @@ bool Menu::back() {
     selected_ = main_selected_;
     capturing_ = false;
     defaults_armed_ = false;
+    trophy_popup_open_ = false;
+    trophy_popup_index_ = -1;
     return true;
 }
 
@@ -552,7 +563,7 @@ void Menu::move(int delta) {
     const int n = count();
     selected_ = (selected_ + delta % n + n) % n;
     while (page_ == Page::main && !usable(selected_)) selected_ = (selected_ + (delta < 0 ? n - 1 : 1)) % n;
-    if (page_ == Page::keys) fit();
+    if (page_ == Page::keys || page_ == Page::trophies) fit();
 }
 
 Command Menu::choose() {
@@ -576,6 +587,10 @@ Command Menu::choose() {
         back();
         return Command::none;
     }
+    if (page_ == Page::trophies) {
+        if (selected_ >= trophy_rows_) back();
+        return Command::none;
+    }
     const Command c = kCommands[selected_];
     if (c == Command::change_keys) {
         main_selected_ = selected_;
@@ -584,6 +599,15 @@ Command Menu::choose() {
         top_ = 0;
         capturing_ = false;
         defaults_armed_ = false;
+        return c;
+    }
+    if (c == Command::trophies) {
+        main_selected_ = selected_;
+        page_ = Page::trophies;
+        selected_ = 0;
+        top_ = 0;
+        trophy_popup_open_ = false;
+        trophy_popup_index_ = -1;
         return c;
     }
     if (c != Command::quit) return c;
@@ -835,6 +859,10 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
         draw_show_keys(window_width, window_height, values, out);
         return;
     }
+    if (page_ == Page::trophies) {
+        draw_trophies(window_width, window_height, values, out);
+        return;
+    }
     const ThemePalette &th = palette(values.menu_theme);
     const int panel_w = std::clamp(window_width - 80, 440, 560);
     const int pad_x = 22;
@@ -901,6 +929,65 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
 }
 
+void Menu::draw_trophies(int window_width, int window_height, const Values &values, Picture &out) {
+    const ThemePalette &th = palette(values.menu_theme);
+    const int rows_total = static_cast<int>(values.trophy_rows.size());
+    const int shown = std::min(rows_total, kVisibleRows);
+    const int lines = std::max(1, shown) + 1;
+    const int panel_w = std::clamp(window_width - 80, 440, 560);
+    const int pad_x = 22;
+    const int row_h = 30;
+    const int header_h = 54;
+    const int panel_h = header_h + lines * row_h + 18;
+    const int pill_h = 34;
+
+    out.width = panel_w;
+    out.height = panel_h + 8 + pill_h;
+    out.x = std::max(0, (window_width - out.width) / 2);
+    out.y = std::max(0, (window_height - out.height) / 2);
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0u);
+
+    draw_glass_panel(out, 0, 0, panel_w, panel_h, 14.0f, th);
+
+    const std::string header = values.trophies_available
+        ? "Trophies (" + std::to_string(values.trophies_unlocked) + "/" + std::to_string(values.trophies_total) + ")"
+        : "Trophies";
+    draw_text_px(out, pad_x, 16, header, 18, th.title, true);
+    draw_text_px(out, pad_x, 38, values.trophies_available ? "Unlocked and locked achievements for this game" : "No trophies loaded for this game", 11, th.dim);
+
+    int y = header_h;
+    hline(out, pad_x, y - 6, panel_w - pad_x * 2, th.divider);
+
+    if (rows_total == 0) {
+        draw_text_px(out, pad_x, y + 6, "No trophies loaded for this game.", 13, th.dim);
+        y += row_h;
+    } else {
+        for (int i = 0; i < shown; ++i) {
+            const int idx = top_ + i;
+            if (idx >= rows_total) break;
+            const auto &r = values.trophy_rows[idx];
+            const bool hi = (idx == selected_);
+            if (hi) draw_rounded_fill(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.row_sel);
+            std::string label = (r.unlocked ? "[X] " : "[ ] ") + r.title;
+            draw_text_px(out, pad_x, y + 5, label, 13, hi ? th.text : (r.unlocked ? th.text : th.dim), hi);
+            if (!r.badge.empty()) {
+                const int bw = text_width_px(r.badge, 11);
+                draw_text_px(out, panel_w - pad_x - bw, y + 7, r.badge, 11, hi ? th.accent : th.dim);
+            }
+            y += row_h;
+        }
+    }
+
+    const bool back_hi = (selected_ >= rows_total);
+    if (back_hi) draw_rounded_fill(out, pad_x - 8, y, panel_w - (pad_x - 8) * 2, row_h - 4, 8.0f, th.row_sel);
+    draw_text_px(out, pad_x, y + 5, "Back", 13, back_hi ? th.text : th.dim, back_hi);
+
+    int r1[4] = {}, r2[4] = {};
+    draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Select", "Esc", "Back", th, r1, r2);
+    pill1_x_ = out.x + r1[0]; pill1_y_ = out.y + r1[1]; pill1_w_ = r1[2]; pill1_h_ = r1[3];
+    pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
+}
+
 void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out, int theme) {
     (void)window_height;
     const ThemePalette &th = palette(theme);
@@ -912,6 +999,7 @@ void Menu::draw_note(int window_width, int window_height, const std::string &tex
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0u);
     draw_glass_panel(out, 0, 0, out.width, out.height, 10.0f, th);
     draw_text_px(out, 14, 6, text, 13, th.text, true);
+}
 }
 
 }  // namespace quickmenu

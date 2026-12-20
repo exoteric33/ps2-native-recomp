@@ -134,7 +134,7 @@ function Read-Game([string]$name) {
 # game was built with: the patch file and the ticked sections (the choice is offered again at the next build), the list of
 # data patches that ps2run writes into memory while the game runs, and whether the game is played in 16:9.
 function New-GameRecord([string]$name) {
-    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = '' }
+    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; trophy_lua = ''; trophy_trp = ''; trophy_meta = ''; trophy_ra = '' }
 }
 
 function Write-Game($game) {
@@ -892,7 +892,8 @@ if (-not $created) {
 # Child processes
 
 $State = @{ Build = $null; Image = ''; Name = ''; Game = $null; Playing = $null; PlayStarted = [datetime]::MinValue; Seq = 0; Patch = $null; Newest = ''; UpdateJob = $null; Batch = $null; Restarting = $false; AutoUpdate = $false; CheckStarted = [datetime]::MinValue; PackOut = ''
-           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{} }
+           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}; TrophyLua = ''; TrophyTrp = ''; TrophyRa = ''; CustomizeGame = ''; TrophiesFrom = 'choose'
+           RaToken = ''; RaMatchId = ''; RaMatchTitle = ''; RaMatchCount = 0; RaMatchPoints = 0; RaSetTitle = ''; RaSetCount = 0 }
 
 # PCSX2 patches of the chosen game (optional). Status: idle (not asked yet), working, found, none (the collection has no file for
 # this game) or error. Chosen holds the ticked section names; Items the tick boxes (Key = section name, S = what pnach.py says).
@@ -1115,7 +1116,7 @@ $form.Font = New-Font 11
 try { $form.Icon = New-AppIcon } catch { Write-AppLog $_.Exception.ToString() }
 
 $P = @{}   # the screens
-foreach ($screen in 'welcome', 'choose', 'patches', 'build', 'done', 'update', 'pack', 'report') {
+foreach ($screen in 'welcome', 'choose', 'customize', 'patches', 'trophies_source', 'trophies', 'ra_login', 'build', 'done', 'update', 'pack', 'report') {
     $panel = New-Object Ps2Ui.Page
     $panel.Name = "screen-$screen"
     $panel.Dock = 'Fill'
@@ -1277,14 +1278,90 @@ $U.name.Add_Enter({ $U.nameField.Hot = $true; $U.nameField.Invalidate() })
 $U.name.Add_Leave({ $U.nameField.Hot = $false; $U.nameField.Invalidate() })
 $U.nameHint = Add-Label $card 'nameHint' "Letters, numbers, - and _ only. It names the game's folder and its memory card." 336 176 368 38 (New-Font 10) $C.Muted
 $U.nameError = Add-Label $card 'nameError' '' 16 214 688 20 (New-Font 10.5 $true) $C.Danger
-$card = New-Glass $w 'ExtrasCard' 40 358 720 120
+$card = New-Glass $w 'ExtrasCard' 40 356 720 68
 [void](Add-Badge $card 'badge2' '2' 16 14)
-[void](Add-Label $card 'cardTitle2' 'Extras (optional)' 56 16 400 26 (New-Font 13 $true) $C.Ink)
-$U.patchSummary = Add-Label $card 'PatchSummary' '' 16 52 470 62 (New-Font 10.5) $C.Muted
-$U.patchButton = Add-Button $card 'Patches' 'Choose extras...' 500 40 204 56 'secondary' 13
-$U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 486 460 20 (New-Font 10) $C.Muted 'TopRight'
-$U.chooseBack = Add-Button $w 'Back' 'Back' 40 512 150 52 'secondary' 13
-$U.build = Add-Button $w 'Build' 'Build' 440 508 320 60 'primary' 17
+[void](Add-Label $card 'cardTitle2' 'Extras (optional)' 56 16 200 26 (New-Font 13 $true) $C.Ink)
+$U.patchSummary = Add-Label $card 'PatchSummary' '' 260 12 240 44 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.patchButton = Add-Button $card 'Patches' 'Choose extras...' 506 12 198 44 'secondary' 12
+$card = New-Glass $w 'TrophiesCard' 40 434 720 56
+[void](Add-Badge $card 'badge3' '3' 16 14)
+[void](Add-Label $card 'cardTitle3' 'Trophies (optional)' 56 16 200 26 (New-Font 13 $true) $C.Ink)
+$U.chooseTrophiesSummary = Add-Label $card 'ChooseTrophiesSummary' 'None selected.' 260 8 240 40 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.chooseTrophiesButton = Add-Button $card 'ChooseTrophies' 'Choose trophies...' 506 8 198 40 'secondary' 11
+$U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 494 460 18 (New-Font 9.5) $C.Muted 'TopRight'
+$U.chooseBack = Add-Button $w 'Back' 'Back' 40 516 150 48 'secondary' 13
+$U.build = Add-Button $w 'Build' 'Build' 440 512 320 56 'primary' 17
+
+# --- customize: hub for an already-built game (Extras + Achievements)
+$w = $P['customize']
+$U.custTitle = Add-Label $w 'CustTitle' 'Customize' 38 16 720 50 (New-Font 26 $false $TitleFont) $C.Ink
+[void](Add-Label $w 'custSub' 'Change extras or achievements for this game.' 41 68 720 26 (New-Font 11.5) $C.Muted)
+$card = New-Glass $w 'CustExtrasCard' 40 112 720 120
+[void](Add-Badge $card 'custBadge1' '1' 16 14)
+[void](Add-Label $card 'custTitle1' 'Extras (widescreen, 60 fps, patches)' 56 16 420 26 (New-Font 13 $true) $C.Ink)
+$U.custExtrasSummary = Add-Label $card 'CustExtrasSummary' 'Open to inspect or change patches and widescreen.' 16 52 470 52 (New-Font 10.5) $C.Muted
+$U.custExtrasBtn = Add-Button $card 'CustExtrasBtn' 'Choose extras...' 500 34 204 52 'secondary' 12
+$card = New-Glass $w 'CustAchvCard' 40 248 720 120
+[void](Add-Badge $card 'custBadge2' '2' 16 14)
+[void](Add-Label $card 'custTitle2' 'Achievements' 56 16 420 26 (New-Font 13 $true) $C.Ink)
+$U.custAchvSummary = Add-Label $card 'CustAchvSummary' 'None selected.' 16 52 470 52 (New-Font 10.5) $C.Muted
+$U.custAchvBtn = Add-Button $card 'CustAchvBtn' 'Choose achievements...' 500 34 204 52 'secondary' 12
+$U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
+$U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 56 'primary' 16
+
+# --- trophies_source (optional): pick between PS2 Classic Lua or RetroAchievements
+$w = $P['trophies_source']
+[void](Add-Label $w 'title' 'Trophies (optional)' 38 16 720 50 (New-Font 26 $false $TitleFont) $C.Ink)
+[void](Add-Label $w 'tsSub' 'Choose how to import local achievements for this game. Progress stays on this PC only.' 41 68 720 26 (New-Font 11.5) $C.Muted)
+$card = New-Glass $w 'TsLuaCard' 40 112 720 162
+[void](Add-Label $card 'tsLuaTitle' 'PS2 Classic / PS4 PKG (Lua + TRP)' 20 18 680 28 (New-Font 15 $true) $C.Ink)
+[void](Add-Label $card 'tsLuaDesc' 'Import a local *_trophies.lua script and optional trophy00.trp icon container (PS3/PS4 unencrypted SFM/PNG).' 20 52 680 42 (New-Font 10.5) $C.Muted)
+$U.tsLuaBtn = Add-Button $card 'TsLuaBtn' 'Use PS2 Classic Lua...' 20 104 310 42 'primary' 12
+$card = New-Glass $w 'TsRaCard' 40 292 720 162
+[void](Add-Label $card 'tsRaTitle' 'RetroAchievements (Local Offline)' 20 18 680 28 (New-Font 15 $true) $C.Ink)
+[void](Add-Label $card 'tsRaDesc' 'Look up this disc on RetroAchievements and download definitions and badges locally. Progress is saved on this PC only and never uploaded.' 20 52 680 42 (New-Font 10.5) $C.Muted)
+$U.tsRaBtn = Add-Button $card 'TsRaBtn' 'Use RetroAchievements...' 20 104 310 42 'primary' 12
+$U.tsBack = Add-Button $w 'TsBack' 'Back' 40 512 150 52 'secondary' 13
+
+# --- trophies: PS2 Classic Lua + optional TRP importer
+$w = $P['trophies']
+[void](Add-Label $w 'title' 'PS2 Classic Trophies' 38 16 720 50 (New-Font 24 $false $TitleFont) $C.Ink)
+$card = New-Glass $w 'TrophiesLuaCard' 40 84 720 168
+[void](Add-Label $card 'trLuaLabel' 'Trophy Lua script (*_trophies.lua)' 16 14 688 22 (New-Font 11 $true) $C.Ink)
+$U.trophiesLuaChoose = Add-Button $card 'TrophiesLuaChoose' 'Choose trophies.lua...' 16 44 250 44 'primary' 12
+$U.trophiesLuaPath = Add-Label $card 'TrophiesLuaPath' 'No Lua file selected.' 282 44 422 44 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.trophiesLuaPath.AutoEllipsis = $true
+[void](Add-Label $card 'trTrpLabel' 'Icon container (optional trophy00.trp)' 16 98 688 22 (New-Font 11 $true) $C.Ink)
+$U.trophiesTrpChoose = Add-Button $card 'TrophiesTrpChoose' 'Choose trophy00.trp...' 16 120 250 38 'secondary' 11
+$U.trophiesTrpPath = Add-Label $card 'TrophiesTrpPath' 'Optional.' 282 120 422 38 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.trophiesTrpPath.AutoEllipsis = $true
+$U.trophiesStatus = Add-Label $w 'TrophiesStatus' 'Select a *_trophies.lua file to enable local trophies.' 40 272 720 60 (New-Font 10.5) $C.Muted
+$U.trophiesClear = Add-Button $w 'TrophiesClear' 'Clear selection' 40 512 180 52 'secondary' 12
+$U.trophiesDone = Add-Button $w 'TrophiesDone' 'Done' 560 512 200 52 'primary' 13
+
+# --- ra_login: RetroAchievements local offline lookup & Confirm & Download
+$w = $P['ra_login']
+[void](Add-Label $w 'title' 'RetroAchievements (Local Offline)' 38 16 720 46 (New-Font 24 $false $TitleFont) $C.Ink)
+$U.raWarn = Add-Label $w 'raWarn' 'NOTE: This will NOT update progress on RetroAchievements - this is only to collect achievement data. All progress is local.' 40 62 720 34 (New-Font 9.5 $true) $C.Muted
+$card = New-Glass $w 'RaCard' 40 100 720 170
+[void](Add-Label $card 'raUserLabel' 'Username' 16 18 110 24 (New-Font 10.5 $true) $C.Ink)
+$U.raUser = New-Object Windows.Forms.TextBox
+$U.raUser.Location = New-Point 130 16; $U.raUser.Size = New-Size 240 28; $U.raUser.Font = New-Font 11
+$card.Controls.Add($U.raUser)
+[void](Add-Label $card 'raPassLabel' 'Password' 390 18 90 24 (New-Font 10.5 $true) $C.Ink)
+$U.raPass = New-Object Windows.Forms.TextBox
+$U.raPass.Location = New-Point 480 16; $U.raPass.Size = New-Size 220 28; $U.raPass.Font = New-Font 11; $U.raPass.UseSystemPasswordChar = $true
+$card.Controls.Add($U.raPass)
+$U.raNotice = Add-Label $card 'raNotice' 'Password is only used once to get a Connect token (never saved). https://retroachievements.org' 16 54 688 22 (New-Font 9) $C.Muted
+$U.raSubmit = Add-Button $card 'RaSubmit' 'Submit' 16 90 180 44 'primary' 12
+$U.raStatus = Add-Label $card 'raStatus' 'Enter your RetroAchievements username and password, then click Submit.' 210 86 494 52 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.raConfirmCard = New-Glass $w 'RaConfirmCard' 40 282 720 144
+$U.raConfirmCard.Visible = $false
+[void](Add-Label $U.raConfirmCard 'raMatchHeader' 'Matched RetroAchievements Set' 18 12 684 22 (New-Font 11 $true) $C.Ink)
+$U.raMatchText = Add-Label $U.raConfirmCard 'raMatchText' '' 18 40 684 42 (New-Font 10.5) $C.Muted
+$U.raConfirmBtn = Add-Button $U.raConfirmCard 'RaConfirmBtn' 'Confirm & Download' 18 88 250 42 'primary' 12
+$U.raBack = Add-Button $w 'RaBack' 'Back' 40 512 150 52 'secondary' 13
+$U.raClear = Add-Button $w 'RaClear' 'Clear' 204 512 150 52 'secondary' 12
 
 # --- extras (the patches): what they are, what was found for this game, what is switched on
 $w = $P['patches']
@@ -1497,6 +1574,10 @@ function Show-Screen([string]$name) {
     switch ($name) {
         'welcome' { $form.AcceptButton = $U.start; Update-Welcome }
         'choose' { $form.AcceptButton = $U.build; Update-ChooseState }
+        'customize' { $form.AcceptButton = $U.custRebuild; Update-CustomizeScreen }
+        'trophies_source' { $form.AcceptButton = $null }
+        'trophies' { $form.AcceptButton = $U.trophiesDone }
+        'ra_login' { $form.AcceptButton = $U.raSubmit }
         'patches' { $form.AcceptButton = $U.patchesDone; Update-PatchScreen }
         'done' { $form.AcceptButton = $U.play; Update-FasterOffers; Update-Graphics }
         'update' { $form.AcceptButton = $null }
@@ -1537,6 +1618,7 @@ function Get-ExtraLabels($game) {
     if ($game) {
         foreach ($section in @($game.sections)) { $labels += (Get-ExtraKind $section '' $false).Short }
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
+        if ($game.trophy_lua -or $game.trophy_ra) { $labels += 'Trophies' }
     }
     @($labels | Select-Object -Unique)
 }
@@ -1736,14 +1818,14 @@ function Update-Welcome {
             $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 328 4 94 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
             $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Extras...) to get it.')
         }
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 424 8 114 44 'secondary' 10
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 408 8 112 44 'secondary' 9.5
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
-        $e = Add-Button $row "Extras-$gameName" 'Extras...' 538 8 84 44 'secondary' 10
-        $e.AccessibleName = "Change the extras of $gameName"
-        $Tip.SetToolTip($e, 'Change the extras (widescreen, 60 fps ...) of this game. The game is built again with them.')
-        $e.Add_Click({ Open-ExtrasFor $gameName }.GetNewClosure())
+        $e = Add-Button $row "Extras-$gameName" 'Customize...' 524 8 96 44 'secondary' 9.5
+        $e.AccessibleName = "Customize $gameName"
+        $Tip.SetToolTip($e, 'Change extras (widescreen, 60 fps ...) or achievements for this game.')
+        $e.Add_Click({ Open-CustomizeFor $gameName }.GetNewClosure())
         $b = Add-Button $row "Play-$gameName" 'Play' 624 6 88 48 'primary' 13
         $b.AccessibleName = "Play $gameName"
         $b.Add_Click({ if (Start-Game $gameName) { } }.GetNewClosure())
@@ -1844,6 +1926,183 @@ function Format-RecordedText([int]$count) {
     "$count new vector programs were recorded since the last build."
 }
 
+function Update-ChooseTrophiesSummary {
+    if ($State.TrophyLua) {
+        $label = [IO.Path]::GetFileName($State.TrophyLua)
+        if ($State.TrophyTrp) { $label += ' + ' + [IO.Path]::GetFileName($State.TrophyTrp) }
+        $U.chooseTrophiesSummary.Text = "PS2 Classic: $label"
+        $U.chooseTrophiesSummary.ForeColor = $C.Ink
+    } elseif ($State.TrophyRa) {
+        $U.chooseTrophiesSummary.Text = "RetroAchievements (local): $($State.TrophyRa)"
+        $U.chooseTrophiesSummary.ForeColor = $C.Ink
+    } else {
+        $U.chooseTrophiesSummary.Text = 'None selected.'
+        $U.chooseTrophiesSummary.ForeColor = $C.Muted
+    }
+}
+
+function Update-CustomizeScreen {
+    $name = if ($State.CustomizeGame) { $State.CustomizeGame } else { $State.Name }
+    $U.custTitle.Text = if ($name) { "Customize: $name" } else { 'Customize' }
+    if ($State.Image) {
+        $U.custExtrasSummary.Text = Get-PatchSummary
+        $U.custExtrasSummary.ForeColor = $C.Ink
+    } else {
+        $U.custExtrasSummary.Text = 'Open to inspect or change patches and widescreen.'
+        $U.custExtrasSummary.ForeColor = $C.Muted
+    }
+    if ($State.TrophyLua) {
+        $label = [IO.Path]::GetFileName($State.TrophyLua)
+        if ($State.TrophyTrp) { $label += ' + ' + [IO.Path]::GetFileName($State.TrophyTrp) }
+        $U.custAchvSummary.Text = "PS2 Classic: $label"
+        $U.custAchvSummary.ForeColor = $C.Ink
+    } elseif ($State.TrophyRa) {
+        $U.custAchvSummary.Text = "RetroAchievements (local): $($State.TrophyRa)"
+        $U.custAchvSummary.ForeColor = $C.Ink
+    } else {
+        $U.custAchvSummary.Text = 'None selected.'
+        $U.custAchvSummary.ForeColor = $C.Muted
+    }
+}
+
+function Open-CustomizeFor([string]$name) {
+    $game = Read-Game $name
+    if (-not $game) { return }
+    $State.CustomizeGame = $name
+    $State.Name = $name
+    $State.Image = if ($game.source) { [string]$game.source } else { '' }
+    $State.TrophyLua = if ($game.trophy_lua) { [string]$game.trophy_lua } else { '' }
+    $State.TrophyTrp = if ($game.trophy_trp) { [string]$game.trophy_trp } else { '' }
+    $State.TrophyRa = if ($game.trophy_ra) { [string]$game.trophy_ra } else { '' }
+    $U.name.Text = $name
+    Update-CustomizeScreen
+    Show-Screen 'customize'
+}
+
+$U.custExtrasBtn.Add_Click({
+    if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } else { Show-Screen 'patches' }
+})
+$U.custAchvBtn.Add_Click({ $State.TrophiesFrom = 'customize'; Show-Screen 'trophies_source' })
+$U.custBack.Add_Click({ Show-Screen 'welcome' })
+$U.custRebuild.Add_Click({
+    if ($State.CustomizeGame) { $State.Name = $State.CustomizeGame; $U.name.Text = $State.CustomizeGame }
+    Show-Screen 'choose'
+})
+
+$U.chooseTrophiesButton.Add_Click({ $State.TrophiesFrom = 'choose'; Show-Screen 'trophies_source' })
+$U.tsLuaBtn.Add_Click({ Show-Screen 'trophies' })
+$U.tsRaBtn.Add_Click({ Show-Screen 'ra_login' })
+$U.tsBack.Add_Click({ Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' }) })
+$U.trophiesLuaChoose.Add_Click({
+    $d = New-Object Windows.Forms.OpenFileDialog
+    $d.Title = 'Choose PS2 Classic trophy Lua script'
+    $d.Filter = 'Trophy Lua scripts (*_trophies.lua;*.lua)|*_trophies.lua;*.lua|All files (*.*)|*.*'
+    if ($d.ShowDialog($form) -eq 'OK') {
+        $State.TrophyLua = $d.FileName
+        $State.TrophyRa = ''
+        $U.trophiesLuaPath.Text = $d.FileName
+        $U.trophiesLuaPath.ForeColor = $C.Ink
+        $U.trophiesStatus.Text = 'Lua trophy script selected. Click Done to keep it for the next build.'
+    }
+})
+$U.trophiesTrpChoose.Add_Click({
+    $d = New-Object Windows.Forms.OpenFileDialog
+    $d.Title = 'Choose trophy icon container (trophy00.trp)'
+    $d.Filter = 'Trophy container (*.trp)|*.trp|All files (*.*)|*.*'
+    if ($d.ShowDialog($form) -eq 'OK') {
+        $State.TrophyTrp = $d.FileName
+        $U.trophiesTrpPath.Text = $d.FileName
+        $U.trophiesTrpPath.ForeColor = $C.Ink
+    }
+})
+$U.trophiesClear.Add_Click({
+    $State.TrophyLua = ''; $State.TrophyTrp = ''; $State.TrophyRa = ''
+    $U.trophiesLuaPath.Text = 'No Lua file selected.'; $U.trophiesLuaPath.ForeColor = $C.Muted
+    $U.trophiesTrpPath.Text = 'Optional.'; $U.trophiesTrpPath.ForeColor = $C.Muted
+    $U.trophiesStatus.Text = 'Selection cleared.'
+    Update-ChooseTrophiesSummary
+})
+$U.trophiesDone.Add_Click({
+    Update-ChooseTrophiesSummary
+    Update-CustomizeScreen
+    $gname = if ($State.TrophiesFrom -eq 'customize' -and $State.CustomizeGame) { $State.CustomizeGame } else { '' }
+    if ($gname) {
+        $g = Read-Game $gname
+        if ($g) { $g.trophy_lua = $State.TrophyLua; $g.trophy_trp = $State.TrophyTrp; $g.trophy_ra = $State.TrophyRa; Write-Game $g }
+    }
+    Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
+})
+$U.raBack.Add_Click({ Show-Screen 'trophies_source' })
+$U.raClear.Add_Click({
+    $State.TrophyRa = ''; $State.RaToken = ''; $State.RaMatchId = ''; $State.RaMatchTitle = ''
+    $State.RaMatchCount = 0; $State.RaMatchPoints = 0; $State.RaSetTitle = ''; $State.RaSetCount = 0
+    $U.raPass.Text = ''
+    $U.raConfirmCard.Visible = $false
+    $U.raStatus.Text = 'Selection cleared.'
+    Update-ChooseTrophiesSummary
+    Update-CustomizeScreen
+})
+$U.raSubmit.Add_Click({
+    $user = $U.raUser.Text.Trim()
+    $pass = $U.raPass.Text
+    if (-not $user) { $U.raStatus.Text = 'Please enter your RetroAchievements username.'; return }
+    if (-not $State.Image) { $U.raStatus.Text = 'Choose a disc image first before looking up RetroAchievements.'; return }
+    if (-not $pass -and -not $State.RaToken) { $U.raStatus.Text = 'Please enter your RetroAchievements password.'; return }
+    $script = Join-Path $Root 'scripts\retroachievements.py'
+    $argsList = @($script, 'lookup', '--json', '--user', $user)
+    if ($pass) { $argsList += @('--password', $pass) } else { $argsList += @('--token', $State.RaToken) }
+    $argsList += $State.Image
+    $U.raStatus.Text = 'Looking up game on RetroAchievements...'
+    $U.raConfirmCard.Visible = $false
+    try {
+        $raw = & python @argsList 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { $U.raStatus.Text = "Lookup failed: $($raw.Trim())"; return }
+        $json = $raw | ConvertFrom-Json
+        $errProp = $json.PSObject.Properties['error']
+        if ($errProp -and $errProp.Value) { $U.raStatus.Text = [string]$errProp.Value; return }
+        $tokProp = $json.PSObject.Properties['token']
+        if ($tokProp -and $tokProp.Value) { $State.RaToken = [string]$tokProp.Value; $U.raPass.Text = '' }
+        $State.RaMatchId = if ($json.PSObject.Properties['game_id']) { [string]$json.game_id } else { '' }
+        $State.RaMatchTitle = if ($json.PSObject.Properties['title']) { [string]$json.title } else { '' }
+        $State.RaMatchCount = if ($json.PSObject.Properties['num_achievements']) { [int]$json.num_achievements } elseif ($json.PSObject.Properties['achievements']) { [int]@($json.achievements).Count } else { 0 }
+        $State.RaMatchPoints = if ($json.PSObject.Properties['points']) { [int]$json.points } else { 0 }
+        $U.raMatchText.Text = "$($State.RaMatchTitle)  (ID: $($State.RaMatchId))`n$($State.RaMatchCount) achievements  |  $($State.RaMatchPoints) points"
+        $U.raConfirmCard.Visible = $true
+        $U.raStatus.Text = 'Match found. Click Confirm & Download to save locally.'
+    } catch {
+        $U.raStatus.Text = "Lookup error: $($_.Exception.Message)"
+    }
+})
+$U.raConfirmBtn.Add_Click({
+    $user = $U.raUser.Text.Trim()
+    if (-not $user -or -not $State.RaMatchId) { return }
+    $gname = if ($State.CustomizeGame) { $State.CustomizeGame } elseif ($State.Name) { $State.Name } else { 'ra_game' }
+    $outDir = Join-Path $Root "games\$gname\trophy-assets"
+    if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+    $script = Join-Path $Root 'scripts\retroachievements.py'
+    $argsList = @($script, 'fetch', '--json', '--user', $user, '--game-id', $State.RaMatchId, '--out-dir', $outDir)
+    if ($State.RaToken) { $argsList += @('--token', $State.RaToken) } elseif ($U.raPass.Text) { $argsList += @('--password', $U.raPass.Text) }
+    $U.raStatus.Text = 'Downloading achievement set and badges locally...'
+    try {
+        $raw = & python @argsList 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { $U.raStatus.Text = "Download failed: $($raw.Trim())"; return }
+        $setPath = Join-Path $outDir 'ra_set.json'
+        $State.TrophyRa = $setPath
+        $State.TrophyLua = ''; $State.TrophyTrp = ''
+        $State.RaSetTitle = $State.RaMatchTitle
+        $State.RaSetCount = $State.RaMatchCount
+        Update-ChooseTrophiesSummary
+        Update-CustomizeScreen
+        if ($State.TrophiesFrom -eq 'customize' -and $State.CustomizeGame) {
+            $g = Read-Game $State.CustomizeGame
+            if ($g) { $g.trophy_lua = ''; $g.trophy_trp = ''; $g.trophy_ra = $setPath; Write-Game $g }
+        }
+        Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
+    } catch {
+        $U.raStatus.Text = "Download error: $($_.Exception.Message)"
+    }
+})
+
 function Update-ChooseState {
     $problem = if ($State.Image) { Get-NameProblem $U.name.Text.Trim() $State.Image } else { $null }
     $U.nameError.Text = if ($State.Image -and $problem) { $problem } else { '' }
@@ -1851,6 +2110,7 @@ function Update-ChooseState {
     Set-ButtonEnabled $U.patchButton ([bool]$State.Image)
     $U.patchSummary.Text = if ($State.Image) { Get-PatchSummary } else { 'Choose a disc image first. Then you can look for widescreen, 60 fps and other extras for this game.' }
     $U.patchSummary.ForeColor = if ($State.Image) { $C.Ink } else { $C.Muted }
+    Update-ChooseTrophiesSummary
 }
 
 function Set-Image([string]$path) {
@@ -2562,6 +2822,15 @@ function Start-Stage([int]$index) {
                 $portArguments += ' --pnach ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Patch.File))
                 foreach ($section in $b.Patch.Sections) { $portArguments += ' --pnach-section ' + (ConvertTo-Arg $section) }
             }
+            if ($State.TrophyLua -and (Test-Path -LiteralPath $State.TrophyLua)) {
+                $portArguments += ' --trophy-lua ' + (ConvertTo-Arg (ConvertTo-PosixPath $State.TrophyLua))
+            }
+            if ($State.TrophyTrp -and (Test-Path -LiteralPath $State.TrophyTrp)) {
+                $portArguments += ' --trophy-trp ' + (ConvertTo-Arg (ConvertTo-PosixPath $State.TrophyTrp))
+            }
+            if ($State.TrophyRa -and (Test-Path -LiteralPath $State.TrophyRa)) {
+                $portArguments += ' --trophy-ra ' + (ConvertTo-Arg (ConvertTo-PosixPath $State.TrophyRa))
+            }
             # Make it faster: the same build without the testing rounds. Step 5 compiles every vector program that ps2run recorded in
             # games\<name>\vu1; the patch options above are the ones the game was built with, port.sh applies them again.
             if ($b.Faster) { $portArguments += ' --no-explore' }
@@ -2927,7 +3196,8 @@ function Complete-Build($b) {
     $took = [string][int]$b.Clock.Elapsed.TotalSeconds
     if ($b.Faster) { $old = Read-Game $name; if ($old -and $old.source) { $source = $old.source }; if ($old) { $took = $old.took } }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
-                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }) }
+                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' })
+                  trophy_lua = $State.TrophyLua; trophy_trp = $State.TrophyTrp; trophy_ra = $State.TrophyRa }
     try { Use-RendererChoice $name } catch { Write-AppLog $_.Exception.ToString() }
     if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
     $State.Game = $name

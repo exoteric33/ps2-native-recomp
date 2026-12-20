@@ -1608,7 +1608,7 @@ $form.Font = New-Font 11
 try { $form.Icon = New-AppIcon } catch { Write-AppLog $_.Exception.ToString() }
 
 $P = @{}   # the screens
-foreach ($screen in 'welcome', 'choose', 'customize', 'patches', 'build', 'done', 'update', 'pack', 'report') {
+foreach ($screen in 'welcome', 'choose', 'customize', 'texpack', 'patches', 'build', 'done', 'update', 'pack', 'report') {
     $panel = New-Object Ps2Ui.Page
     $panel.Name = "screen-$screen"
     $panel.Dock = 'Fill'
@@ -1782,30 +1782,7 @@ $card = New-Glass $w 'TexPackCard' 40 424 720 58
 $U.chooseTexSummary = Add-Label $card 'TexPackSummary' 'No pack chosen. You can also add or change one after building (no rebuild needed).' 56 31 438 22 (New-Font 9.5) $C.Muted
 $U.chooseTexSummary.AutoEllipsis = $true
 $U.chooseTexButton = Add-Button $card 'ChooseTexPack' 'Choose pack...' 506 9 198 40 'secondary' 11
-$U.chooseTexButton.Add_Click({
-    $dlg = New-Object Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Choose a PCSX2 HD texture replacement pack folder'
-    $dlg.ShowNewFolderButton = $false
-    if ($State.TexPack -and (Test-Path -LiteralPath $State.TexPack)) { $dlg.SelectedPath = $State.TexPack }
-    if ($dlg.ShowDialog($form) -eq 'OK') {
-        $chosen = $dlg.SelectedPath
-        $scan = Scan-TexturePack $chosen
-        $State.TexPackScan = $scan
-        if ($scan.Ok) {
-            $State.TexPack = $scan.Path
-            $State.TexPackTouched = $true
-            $U.chooseTexSummary.Text = Get-TexPackSummary $State.TexPack
-            $U.chooseTexSummary.ForeColor = $C.Ink
-            $gameName = $U.name.Text.Trim()
-            if ($gameName -and (Test-GameName $gameName) -and (Read-Game $gameName)) {
-                [void](Set-GameTexturePack $gameName $State.TexPack)
-            }
-        } else {
-            [void][Windows.Forms.MessageBox]::Show("Could not use that folder as a PCSX2 texture pack:`n`n$($scan.Error)", $AppTitle, 'OK', 'Warning')
-        }
-    }
-    $dlg.Dispose()
-})
+$U.chooseTexButton.Add_Click({ Open-TexPackScreen 'choose' ($U.name.Text.Trim()) })
 $U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 488 460 18 (New-Font 10) $C.Muted 'TopRight'
 $U.chooseBack = Add-Button $w 'Back' 'Back' 40 512 150 52 'secondary' 13
 $U.build = Add-Button $w 'Build' 'Build' 440 508 320 60 'primary' 17
@@ -1828,27 +1805,114 @@ $card = New-Glass $w 'CustTexCard' 40 222 720 86
 $U.custTexSummary = Add-Label $card 'CustTexSummary' '' 56 42 420 28 (New-Font 10) $C.Muted
 $U.custTexSummary.AutoEllipsis = $true
 $U.custTexBtn = Add-Button $card 'CustTexBtn' 'Choose pack...' 496 21 204 44 'secondary' 11.5
-$U.custTexBtn.Add_Click({
-    $gn = $State.CustomizeGame
-    if (-not $gn) { return }
+$U.custTexBtn.Add_Click({ if ($State.CustomizeGame) { Open-TexPackScreen 'customize' $State.CustomizeGame } })
+
+# --- texpack (optional): choose a PCSX2 texture replacement pack folder (no rebuild required)
+$w = $P['texpack']
+[void](Add-Label $w 'texTitle' 'HD texture pack' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink)
+[void](Add-Label $w 'texSub' 'Use a PCSX2 HD texture replacement pack folder (DDS or PNG).' 41 72 720 26 (New-Font 12) $C.Muted)
+
+$card = New-Glass $w 'TexPackSelectCard' 40 112 720 156
+$U.texPathLabel = Add-Label $card 'TexPathLabel' 'No pack folder selected.' 18 16 684 42 (New-Font 10.5 $true) $C.Ink
+$U.texPathLabel.AutoEllipsis = $true
+$U.texStatusLabel = Add-Label $card 'TexStatusLabel' '' 18 62 684 26 (New-Font 10 $true) $C.Accent
+$U.texChooseBtn = Add-Button $card 'TexChooseFolder' 'Choose folder...' 18 98 184 42 'primary' 11
+$U.texClearBtn = Add-Button $card 'TexClearFolder' 'Clear' 214 98 110 42 'secondary' 11
+$U.texOpenBtn = Add-Button $card 'TexOpenFolder' 'Open folder' 336 98 140 42 'secondary' 11
+
+$infoCard = New-Glass $w 'TexPackInfoCard' 40 284 720 132
+[void](Add-Label $infoCard 'TexInfoTitle' 'Good to know' 18 14 400 24 (New-Font 12 $true) $C.Ink)
+[void](Add-Label $infoCard 'TexInfoBody' "Texture packs take effect immediately without rebuilding the game.`nPick the folder containing the .dds or .png replacement files (or a 'replacements' subfolder).`nThe path is saved into app.json and switches.txt (PS2_TEX_PACK). Toggle live in-game with F1." 18 44 684 76 (New-Font 10) $C.Muted)
+
+$U.texDone = Add-Button $w 'TexDone' 'Done' 560 508 200 56 'primary' 15
+
+function Update-TexPackScreen {
+    $pack = $State.TexPack
+    if (-not $pack) {
+        $U.texPathLabel.Text = 'No pack folder selected.'
+        $U.texPathLabel.ForeColor = $C.Muted
+        $U.texStatusLabel.Text = ''
+        $U.texClearBtn.Enabled = $false
+        $U.texOpenBtn.Enabled = $false
+        return
+    }
+    $U.texPathLabel.Text = $pack
+    $U.texPathLabel.ForeColor = $C.Ink
+    $U.texClearBtn.Enabled = $true
+    $U.texOpenBtn.Enabled = (Test-Path -LiteralPath $pack -PathType Container)
+    $scan = $State.TexPackScan
+    if (-not $scan -or $scan.Path -ne $pack) {
+        $scan = Scan-TexturePack $pack
+        $State.TexPackScan = $scan
+    }
+    if ($scan.Ok) {
+        $U.texStatusLabel.Text = "$($scan.Count) replacement texture(s) ready."
+        $U.texStatusLabel.ForeColor = $C.Good
+    } else {
+        $U.texStatusLabel.Text = "Not usable: $($scan.Error)"
+        $U.texStatusLabel.ForeColor = $C.Danger
+    }
+}
+
+function Open-TexPackScreen([string]$from, [string]$gameName) {
+    $State.TexPackFrom = $from
+    $State.TexPackGame = $gameName
+    if ($from -eq 'customize' -and $gameName) {
+        $State.TexPack = Get-GameTexturePack $gameName
+        $State.TexPackScan = $null
+    }
+    Update-TexPackScreen
+    Show-Screen 'texpack'
+}
+
+$U.texChooseBtn.Add_Click({
     $dlg = New-Object Windows.Forms.FolderBrowserDialog
     $dlg.Description = 'Choose a PCSX2 HD texture replacement pack folder'
     $dlg.ShowNewFolderButton = $false
-    $cur = Get-GameTexturePack $gn
-    if ($cur -and (Test-Path -LiteralPath $cur)) { $dlg.SelectedPath = $cur }
+    if ($State.TexPack -and (Test-Path -LiteralPath $State.TexPack)) { $dlg.SelectedPath = $State.TexPack }
     if ($dlg.ShowDialog($form) -eq 'OK') {
         $scan = Scan-TexturePack $dlg.SelectedPath
+        $State.TexPackScan = $scan
         if ($scan.Ok) {
-            if (Set-GameTexturePack $gn $scan.Path) {
-                $U.custTexSummary.Text = Get-TexPackSummary $scan.Path
-                $U.custTexSummary.ForeColor = $C.Ink
-                Update-Welcome
-            }
+            $State.TexPack = $scan.Path
+            $State.TexPackTouched = $true
+            Update-TexPackScreen
         } else {
             [void][Windows.Forms.MessageBox]::Show("Could not use that folder as a PCSX2 texture pack:`n`n$($scan.Error)", $AppTitle, 'OK', 'Warning')
         }
     }
     $dlg.Dispose()
+})
+
+$U.texClearBtn.Add_Click({
+    $State.TexPack = ''
+    $State.TexPackScan = $null
+    $State.TexPackTouched = $true
+    Update-TexPackScreen
+})
+
+$U.texOpenBtn.Add_Click({
+    if ($State.TexPack -and (Test-Path -LiteralPath $State.TexPack -PathType Container)) {
+        Start-Process explorer.exe -ArgumentList ('"' + $State.TexPack + '"')
+    }
+})
+
+$U.texDone.Add_Click({
+    $gn = $State.TexPackGame
+    if ($gn -and (Test-GameName $gn) -and (Read-Game $gn)) {
+        [void](Set-GameTexturePack $gn $State.TexPack)
+        [void](Sync-TexturePackSwitch $gn $State.TexPack)
+    }
+    $U.chooseTexSummary.Text = Get-TexPackSummary $State.TexPack
+    $U.chooseTexSummary.ForeColor = if ($State.TexPack) { $C.Ink } else { $C.Muted }
+    if ($State.TexPackFrom -eq 'customize' -and $gn) {
+        $U.custTexSummary.Text = Get-TexPackSummary $State.TexPack
+        $U.custTexSummary.ForeColor = if ($State.TexPack) { $C.Ink } else { $C.Muted }
+        Update-Welcome
+        Show-Screen 'customize'
+    } else {
+        Show-Screen 'choose'
+    }
 })
 
 [void](Add-Label $w 'custNote' 'Texture replacements take effect immediately without rebuilding.' 42 326 700 22 (New-Font 10) $C.Muted)

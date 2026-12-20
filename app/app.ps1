@@ -898,7 +898,7 @@ $State = @{ Build = $null; Image = ''; Name = ''; Game = $null; Playing = $null;
 # this game) or error. Chosen holds the ticked section names; Items the tick boxes (Key = section name, S = what pnach.py says).
 $WholeFile = '<the patch file as it is>'
 function New-PatchState {
-    @{ Status = 'idle'; Message = ''; Detail = ''; File = ''; Title = ''; Items = @(); Always = $null; Chosen = (New-Object 'Collections.Generic.List[string]'); Run = $null; Remembered = $false }
+    @{ Status = 'idle'; Message = ''; Detail = ''; File = ''; Title = ''; Warning = ''; Local = $false; Items = @(); Always = $null; Chosen = (New-Object 'Collections.Generic.List[string]'); Run = $null; Remembered = $false }
 }
 $State.Patch = New-PatchState
 
@@ -1293,6 +1293,7 @@ $U.patchGame = Add-Label $w 'patchGame' '' 41 70 720 26 (New-Font 12) $C.Muted
 $U.patchCard = New-Glass $w 'ExtrasInfoCard' 40 104 720 176
 $U.patchIntro = Add-Label $U.patchCard 'patchIntro' '' 16 12 688 200 (New-Font 10.5) $C.Ink
 $U.lookup = Add-Button $U.patchCard 'LookForPatches' 'Look for extras for this game' 16 120 330 46 'primary' 13
+$U.browsePatch = Add-Button $U.patchCard 'ChoosePatchFile' 'Choose .pnach file...' 358 120 220 46 'secondary' 13
 $U.patchStatus = Add-Label $U.patchCard 'PatchStatus' '' 362 118 342 50 (New-Font 11.5 $true) $C.Ink 'MiddleLeft'
 $U.patchDetail = Add-Label $U.patchCard 'PatchDetail' '' 16 38 520 30 (New-Font 10) $C.Muted
 $U.patchList = New-Object Windows.Forms.Panel
@@ -1946,7 +1947,7 @@ function Get-PatchSummary {
         'none' { return 'The patch collection has nothing for this game. It will be built as it is.' }
         'found' { return 'Extras exist for this game, but none is chosen. It will be built as it is.' }
     }
-    'Widescreen, 60 fps and other community patches. Nothing is downloaded until you ask.'
+    'Widescreen, 60 fps, community or local .pnach patches. Nothing is downloaded until you ask.'
 }
 
 function Reset-Patches {
@@ -1985,11 +1986,12 @@ function Set-PatchError([string]$message, [string]$detail) {
     $p.Detail = $detail
 }
 
-function Start-PatchRun([string]$mode, [string]$then = '') {
+function Start-PatchRun([string]$mode, [string]$then = '', [string]$file = '') {
     $p = $State.Patch
     $image = Get-PatchImage
     $script = Join-Path $Root 'scripts\pnach.py'
     $python = Join-Path $ToolsDir 'python\python.exe'
+    $targetFile = if ($file) { $file } else { $p.File }
     try {
         switch ($mode) {
             'python' {
@@ -2003,7 +2005,8 @@ function Start-PatchRun([string]$mode, [string]$then = '') {
                 $p.Message = 'Asking the patch collection about this game ...'
             }
             'sections' {
-                $child = Start-Child $python ('-I -X utf8 "{0}" sections --json "{1}" "{2}"' -f $script, $p.File, $image) $false
+                $secArgs = if ($image) { '-I -X utf8 "{0}" sections --json "{1}" "{2}"' -f $script, $targetFile, $image } else { '-I -X utf8 "{0}" sections --json "{1}"' -f $script, $targetFile }
+                $child = Start-Child $python $secArgs $false
                 $p.Message = 'Reading the patch file ...'
             }
         }
@@ -2016,7 +2019,7 @@ function Start-PatchRun([string]$mode, [string]$then = '') {
     }
     $p.Status = 'working'
     $p.Detail = ''
-    $p.Run = @{ Mode = $mode; Then = $then; Child = $child; Lines = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew(); ExitSeen = $null; Error = '' }
+    $p.Run = @{ Mode = $mode; Then = $then; File = $targetFile; Local = [bool]$file; Child = $child; Lines = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew(); ExitSeen = $null; Error = '' }
     Show-PatchState
     $patchTimer.Start()
 }
@@ -2035,11 +2038,41 @@ function Start-PatchLookup {
     $p = $State.Patch
     if ($p.Run) { return }
     if (-not (Get-PatchImage)) {
-        Set-PatchError 'This disc image is not a plain .iso file.' 'Looking for patches needs a plain .iso file. Unpack or convert the image to an .iso and choose that file instead.'
+        Set-PatchError 'This disc image is not a plain .iso file.' 'Looking for patches needs a plain .iso file. Unpack or convert the image to an .iso, or choose a local .pnach file instead.'
         Show-PatchState
         return
     }
     if (Test-AppPython) { Start-PatchRun 'fetch' } else { Start-PatchRun 'python' 'fetch' }
+}
+
+function Start-PatchFile([string]$path) {
+    $p = $State.Patch
+    if ($p.Run) { return }
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        Set-PatchError 'The patch file could not be found.' $path
+        Show-PatchState
+        return
+    }
+    if (Test-AppPython) { Start-PatchRun 'sections' '' $path } else { Start-PatchRun 'python' 'sections' $path }
+}
+
+function Select-LocalPatchFile {
+    if ($State.Patch.Run) { return }
+    $dialog = New-Object Windows.Forms.OpenFileDialog
+    $dialog.Title = 'Choose a PCSX2 patch file (.pnach)'
+    $dialog.Filter = 'PCSX2 patch files (*.pnach)|*.pnach|All files (*.*)|*.*'
+    $dialog.CheckFileExists = $true
+    $initDir = ''
+    if ($State.Patch.File -and (Test-Path -LiteralPath $State.Patch.File)) {
+        $initDir = [IO.Path]::GetDirectoryName($State.Patch.File)
+    } elseif (Test-Path -LiteralPath (Join-Path $Root 'isos\patches')) {
+        $initDir = Join-Path $Root 'isos\patches'
+    } elseif ($State.Image -and (Test-Path -LiteralPath $State.Image)) {
+        $initDir = [IO.Path]::GetDirectoryName($State.Image)
+    }
+    if ($initDir -and (Test-Path -LiteralPath $initDir)) { $dialog.InitialDirectory = $initDir }
+    if ($dialog.ShowDialog($form) -eq 'OK') { Start-PatchFile $dialog.FileName }
+    $dialog.Dispose()
 }
 
 function Update-PatchRun {
@@ -2080,7 +2113,7 @@ function Complete-PatchRun {
         if ($code -ne 0 -or -not (Test-AppPython)) {
             Set-PatchError 'The helper program could not be downloaded.' 'Please check your internet connection and press the button again.'
         } else {
-            Start-PatchRun $run.Then
+            Start-PatchRun $run.Then '' $(if ($run.Local) { $run.File } else { '' })
             return
         }
         Show-PatchState
@@ -2095,7 +2128,8 @@ function Complete-PatchRun {
         Set-PatchError 'The lookup did not work.' "The log of the lookup says: $last"
     }
     elseif ($answer.status -eq 'ok') {
-        if ($run.Mode -eq 'fetch') { $p.Remembered = $false }   # a fresh answer from the collection, not the choice kept from the last build
+        if ($run.Mode -eq 'fetch') { $p.Remembered = $false; $p.Local = $false }   # a fresh answer from the collection, not the choice kept from the last build
+        elseif ($run.Local) { $p.Remembered = $false; $p.Local = $true }
         Set-PatchInfo $answer
     }
     elseif ($answer.status -eq 'none') {
@@ -2113,7 +2147,8 @@ function Complete-PatchRun {
         if ($message -like 'cannot reach*') {
             Set-PatchError 'The patch collection could not be reached.' 'Is this PC online? Connect to the internet and press the button again. (The game can be built without patches.)'
         } else {
-            Set-PatchError 'The patches could not be fetched.' $message
+            $errTitle = if ($run.Mode -eq 'sections') { 'The patch file could not be read.' } else { 'The patches could not be fetched.' }
+            Set-PatchError $errTitle $message
         }
     }
     Show-PatchState
@@ -2122,16 +2157,20 @@ function Complete-PatchRun {
 # pnach.py said ok: show the sections of the file as tick boxes. Ticks of an earlier choice stay when the section still exists.
 function Set-PatchInfo($answer) {
     $p = $State.Patch
-    $p.File = [string]$answer.file
+    $newFile = [string]$answer.file
+    $changedFile = ($p.File -and $newFile -and ($p.File -ine $newFile))
+    $p.File = $newFile
     $p.Title = ''
     $titleProp = $answer.PSObject.Properties['title']
     if ($titleProp -and $titleProp.Value) { $p.Title = ([string]$titleProp.Value) -replace '\s+\S+_[0-9A-Fa-f]{8}$', '' }
+    $p.Warning = [string](Get-Prop $answer 'warning' '')
     $items = @()
     foreach ($section in @($answer.sections)) { $items += [pscustomobject]@{ Key = [string]$section.name; S = $section } }
     $p.Always = $null
     if ($items.Count -eq 0 -and $answer.always) { $items += [pscustomobject]@{ Key = $WholeFile; S = $answer.always } }
     elseif ($answer.always) { $p.Always = $answer.always }
     $p.Items = $items
+    if ($changedFile -and -not $p.Remembered) { $p.Chosen.Clear() }
     $keys = @($items | ForEach-Object { $_.Key })
     foreach ($old in @($p.Chosen)) { if ($keys -notcontains $old) { [void]$p.Chosen.Remove($old) } }
     $p.Status = 'found'
@@ -2309,7 +2348,7 @@ function Update-PatchScreen {
     $U.patchGame.Text = 'For "{0}". This step is optional: you can skip it.' -f $U.name.Text.Trim()
     Show-PatchState
     $p = $State.Patch
-    if ($p.Remembered -and $p.Items.Count -eq 0 -and -not $p.Run -and (Test-AppPython) -and (Get-PatchImage)) { Start-PatchRun 'sections' }
+    if ($p.Remembered -and $p.Items.Count -eq 0 -and -not $p.Run -and (Test-AppPython)) { Start-PatchRun 'sections' }
 }
 
 # The line under the list and the label of the big button: what is switched on right now.
@@ -2338,25 +2377,40 @@ function Show-PatchState {
     $working = ($p.Status -eq 'working')
     $found = ($p.Status -eq 'found' -and $p.Items.Count -gt 0)
     Set-ButtonEnabled $U.lookup (-not $working)
+    Set-ButtonEnabled $U.browsePatch (-not $working)
     $U.patchStatus.ForeColor = if ($p.Status -eq 'error') { $C.Danger } else { $C.Ink }
-    $intro = "Extras are small patches from the PCSX2 community. They change how a game looks or plays, for example:`r`n    Widescreen: a 16:9 picture for a wide monitor.`r`n    60 fps: smoother movement (some games then run too fast).`r`n    Skipping videos, camera and picture fixes, cheats.`r`n`r`nHow it works: press the button, switch on the extras you want, then press Build. Extras are built into the game, so changing them later means building it again.`r`n`r`nThe button asks PCSX2's free patch collection on GitHub whether it has a file for your game. Only the game's ID number is sent; the game itself never leaves this PC. Nothing is sent before you press it."
+    $intro = "Extras are small patches from the PCSX2 community or your own local .pnach files. They change how a game looks or plays, for example:`r`n    Widescreen: a 16:9 picture for a wide monitor.`r`n    60 fps: smoother movement (some games then run too fast).`r`n    Skipping videos, camera and picture fixes, cheats.`r`n`r`nHow it works: look for patches online or choose a local .pnach file, switch on the extras you want, then press Build. Extras are built into the game, so changing them later means building it again.`r`n`r`nThe online button asks PCSX2's free patch collection on GitHub whether it has a file for your game. Only the game's ID number is sent; the game itself never leaves this PC. Nothing is sent before you press it."
     if (-not (Test-AppPython)) { $intro += ' The first time, a small helper program (Python, 11 MB) is downloaded too.' }
     $status = ''
     $detail = ''
     switch ($p.Status) {
         'working' { $status = $p.Message }
         'found' {
-            if ($p.Items.Count -eq 0) { $status = 'The patch file has nothing to switch on.'; $intro = 'The patch collection has a file for this game, but it has no parts that can be switched on.' }
+            if ($p.Items.Count -eq 0) {
+                $status = 'The patch file has nothing to switch on.'
+                $intro = if ($p.Local) { 'The chosen .pnach file has no parts that can be switched on.' } else { 'The patch collection has a file for this game, but it has no parts that can be switched on.' }
+            }
             else {
                 $count = $p.Items.Count
                 $what = if ($count -eq 1) { '1 extra' } else { "$count extras" }
                 $for = if ($p.Title) { " for $($p.Title)" } else { ' for this game' }
-                $status = if ($p.Remembered) { "Your $what from last time$for." } else { "Found $what$for." }
-                $detail = 'Switch on what you want. They come from the PCSX2 community: most work here, none is guaranteed. If the game acts up, build it again without them.'
+                $leaf = if ($p.File) { [IO.Path]::GetFileName($p.File) } else { '' }
+                if ($p.Remembered) { $status = "Your $what from last time$for." }
+                elseif ($p.Local -and $leaf) { $status = "Loaded $what from $leaf." }
+                else { $status = "Found $what$for." }
+                $detailParts = @()
+                if ($p.Warning) { $detailParts += ($p.Warning -replace '^warning:\s*', 'Warning: ') + '.' }
+                if ($p.Local) {
+                    $detailParts += 'Switch on what you want. If the game acts up, build it again without them.'
+                    if (-not (Get-PatchImage)) { $detailParts += 'Fit against the disc will be checked when you build.' }
+                } else {
+                    $detailParts += 'Switch on what you want. They come from the PCSX2 community: most work here, none is guaranteed. If the game acts up, build it again without them.'
+                }
                 if ($p.Always) {
                     $count = [int]$p.Always.lines
-                    $detail += $(if ($count -eq 1) { ' The file also has 1 change that always applies when you use any of its extras.' } else { " The file also has $count changes that always apply when you use any of its extras." })
+                    $detailParts += $(if ($count -eq 1) { 'The file also has 1 change that always applies when you use any of its extras.' } else { "The file also has $count changes that always apply when you use any of its extras." })
                 }
+                $detail = ($detailParts -join ' ')
             }
         }
         'none' { $status = $p.Message; $intro = $p.Detail }
@@ -2364,34 +2418,56 @@ function Show-PatchState {
     }
     $U.patchStatus.Text = $status
     $U.patchDetail.Text = $detail
+    $U.patchDetail.ForeColor = if ($p.Warning) { $C.Warn } else { $C.Muted }
     $U.patchIntro.Text = $intro
     if ($found) {
         if ($U.patchMode -ne 'list') {
             $U.patchMode = 'list'
-            $U.patchCard.Height = S 96
             $U.patchIntro.Visible = $false
             $U.patchDetail.Visible = $true
-            $U.patchStatus.Location = New-Point 16 8; $U.patchStatus.Size = New-Size 530 26
-            $U.patchDetail.Location = New-Point 16 34; $U.patchDetail.Size = New-Size 530 56
-            $U.lookup.Kind = 0; $U.lookup.Text = 'Look again'; $U.lookup.AccessibleName = 'Look again'
-            $U.lookup.Location = New-Point 560 24; $U.lookup.Size = New-Size 144 46
-            $U.lookup.Font = New-Font 13 $false
+            $U.patchStatus.Visible = $true
+            $U.patchStatus.Location = New-Point 16 8; $U.patchStatus.Size = New-Size 526 26
+            $U.patchDetail.Location = New-Point 16 34; $U.patchDetail.Width = S 526
+            $U.lookup.Kind = 0; $U.lookup.Text = 'Look online'; $U.lookup.AccessibleName = 'Look online'
+            $U.lookup.Location = New-Point 554 10; $U.lookup.Size = New-Size 150 36
+            $U.lookup.Font = New-Font 11 $false
             $U.lookup.Invalidate()
+            $U.browsePatch.Kind = 0; $U.browsePatch.Text = 'Choose file...'; $U.browsePatch.AccessibleName = 'Choose .pnach file'
+            $U.browsePatch.Location = New-Point 554 52; $U.browsePatch.Size = New-Size 150 36
+            $U.browsePatch.Font = New-Font 11 $false
+            $U.browsePatch.Invalidate()
         }
+        $detailH = [Math]::Max((S 54), (Measure-Height $detail $U.patchDetail.Font $U.patchDetail.Width))
+        $U.patchDetail.Height = $detailH
+        $U.patchCard.Height = [Math]::Max((S 98), (S 34) + $detailH + (S 10))
     } else {
-        # The intro grows with its text; the button and the answer sit under it.
+        # The intro grows with its text; the buttons and the answer sit under it.
         $U.patchMode = 'intro'
         $U.patchIntro.Visible = $true
         $U.patchDetail.Visible = $false
         $U.patchIntro.Height = Measure-Height $intro $U.patchIntro.Font $U.patchIntro.Width
         $below = $U.patchIntro.Bottom + (S 8)
-        $U.patchStatus.Location = New-Object Drawing.Point((S 362), $below); $U.patchStatus.Size = New-Size 342 50
         $U.lookup.Kind = 1; $U.lookup.Text = 'Look for extras for this game'; $U.lookup.AccessibleName = $U.lookup.Text
         $U.lookup.Location = New-Object Drawing.Point((S 16), $below); $U.lookup.Size = New-Size 330 46
         $U.lookup.Font = New-Font 13 $true
-        $U.patchCard.Height = $below + (S 46) + (S 14)
+        $U.browsePatch.Kind = 0; $U.browsePatch.Text = 'Choose .pnach file...'; $U.browsePatch.AccessibleName = 'Choose a local .pnach file'
+        $U.browsePatch.Location = New-Object Drawing.Point((S 358), $below); $U.browsePatch.Size = New-Size 220 46
+        $U.browsePatch.Font = New-Font 13 $false
+        if ($status) {
+            $statusY = $below + (S 54)
+            $U.patchStatus.Visible = $true
+            $U.patchStatus.Location = New-Object Drawing.Point((S 16), $statusY)
+            $U.patchStatus.Width = S 688
+            $U.patchStatus.Height = Measure-Height $status $U.patchStatus.Font $U.patchStatus.Width
+            $U.patchCard.Height = $U.patchStatus.Bottom + (S 14)
+        } else {
+            $U.patchStatus.Visible = $false
+            $U.patchCard.Height = $below + (S 46) + (S 14)
+        }
         $U.lookup.Invalidate()
+        $U.browsePatch.Invalidate()
     }
+    $U.patchList.Visible = $found
     if ($found) {
         $U.patchList.Top = $U.patchCard.Bottom + (S 10)
         $U.patchList.Height = (S 496) - $U.patchList.Top
@@ -2405,6 +2481,7 @@ $patchTimer.Interval = 200
 $patchTimer.Add_Tick({ try { Update-PatchRun } catch { $patchTimer.Stop(); Write-AppLog $_.Exception.ToString(); Stop-PatchRun; Set-PatchError 'The app hit a problem.' $_.Exception.Message; Show-PatchState } })
 
 $U.lookup.Add_Click({ Start-PatchLookup })
+$U.browsePatch.Add_Click({ Select-LocalPatchFile })
 $U.patchesDone.Add_Click({ Stop-PatchRun; Show-Screen 'choose' })
 
 # ---------------------------------------------------------------------------------------------------------------------

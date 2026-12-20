@@ -440,6 +440,76 @@ void draw_footer_pill(Picture &pic, int center_x, int y,
     }
 }
 
+// --- Crisp 16x16 vector row icons ---
+void draw_icon(Picture &pic, int x, int y, Command cmd, std::uint32_t color) {
+    auto px = [&](int dx, int dy, int w = 1, int h = 1) {
+        for (int yy = 0; yy < h; ++yy)
+            for (int xx = 0; xx < w; ++xx) blend_pixel(pic, x + dx + xx, y + dy + yy, color);
+    };
+    switch (cmd) {
+    case Command::resume:
+        for (int i = 0; i < 6; ++i) px(4 + i, 3 + i, 1, 10 - i * 2);
+        break;
+    case Command::save:
+        px(7, 2, 2, 7); px(5, 7, 6, 1); px(6, 8, 4, 1); px(7, 9, 2, 1);
+        px(2, 11, 12, 2); px(2, 9, 2, 2); px(12, 9, 2, 2);
+        break;
+    case Command::load:
+        px(7, 4, 2, 7); px(5, 5, 6, 1); px(6, 4, 4, 1); px(7, 3, 2, 1);
+        px(2, 11, 12, 2); px(2, 9, 2, 2); px(12, 9, 2, 2);
+        break;
+    case Command::look:
+        stroke_rounded_rect(pic, x + 1, y + 2, 14, 12, 2.0f, color, color, 1.2f);
+        px(4, 9, 3, 2); px(6, 7, 3, 4); px(9, 8, 3, 3); px(10, 5, 2, 2);
+        break;
+    case Command::renderer:
+        // Chip/GPU icon for Classic vs PCSX2 renderer
+        stroke_rounded_rect(pic, x + 3, y + 3, 10, 10, 1.5f, color, color, 1.2f);
+        px(6, 6, 4, 4);
+        px(5, 1, 1, 2); px(8, 1, 1, 2); px(11, 1, 1, 2);
+        px(5, 13, 1, 2); px(8, 13, 1, 2); px(11, 13, 1, 2);
+        break;
+    case Command::scale:
+    case Command::fullscreen:
+        stroke_rounded_rect(pic, x + 1, y + 2, 14, 9, 1.5f, color, color, 1.2f);
+        px(6, 11, 4, 2); px(4, 13, 8, 1);
+        break;
+    case Command::sharp_2d:
+        px(3, 3, 10, 2); px(7, 5, 2, 8);
+        break;
+    case Command::overscan:
+        px(1, 1, 4, 2); px(1, 1, 2, 4);
+        px(11, 1, 4, 2); px(13, 1, 2, 4);
+        px(1, 13, 4, 2); px(1, 11, 2, 4);
+        px(11, 13, 4, 2); px(13, 11, 2, 4);
+        break;
+    case Command::widescreen:
+        stroke_rounded_rect(pic, x + 1, y + 3, 14, 10, 1.5f, color, color, 1.2f);
+        px(4, 7, 2, 2); px(10, 7, 2, 2);
+        break;
+    case Command::theme:
+        stroke_rounded_rect(pic, x + 2, y + 2, 12, 12, 6.0f, color, color, 1.3f);
+        px(6, 5, 2, 2); px(9, 7, 2, 2); px(6, 9, 2, 2);
+        break;
+    case Command::keys:
+        stroke_rounded_rect(pic, x + 1, y + 4, 14, 8, 2.0f, color, color, 1.2f);
+        px(3, 6, 2, 1); px(6, 6, 2, 1); px(9, 6, 2, 1); px(12, 6, 1, 1);
+        px(4, 9, 8, 1);
+        break;
+    case Command::change_keys:
+        stroke_rounded_rect(pic, x + 1, y + 4, 14, 8, 3.0f, color, color, 1.2f);
+        px(4, 7, 4, 1); px(5, 6, 1, 3); px(10, 6, 2, 1); px(11, 8, 2, 1);
+        break;
+    case Command::quit:
+        stroke_rounded_rect(pic, x + 2, y + 2, 8, 12, 1.5f, color, color, 1.2f);
+        px(7, 7, 7, 2); px(11, 5, 2, 6);
+        break;
+    default:
+        stroke_rounded_rect(pic, x + 2, y + 2, 12, 12, 2.0f, color, color, 1.2f);
+        break;
+    }
+}
+
 bool of_the_picture(Command c) { return c == Command::look || c == Command::sharp_2d || c == Command::overscan; }
 
 std::string entry_label(int i, bool quit_armed, bool usable) {
@@ -613,9 +683,12 @@ bool Menu::select_at(int x, int y) {
         selected_ = now;
         return true;
     }
-    if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_ || y < entry_y_ || y >= entry_y_ + kEntries * entry_h_) return false;
-    const int now = (y - entry_y_) / entry_h_;
-    if (!usable(now)) return false;
+    if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
+    int now = -1;
+    for (int i = 0; i < kEntries; ++i) {
+        if (y >= main_row_y_[i] && y < main_row_y_[i] + entry_h_) { now = i; break; }
+    }
+    if (now < 0 || !usable(now)) return false;
     if (now != selected_) quit_armed_ = false;
     selected_ = now;
     return true;
@@ -623,9 +696,11 @@ bool Menu::select_at(int x, int y) {
 
 int Menu::click_delta(int x, int y) const {
     if (page_ != Page::main || entry_h_ <= 0) return 1;
-    if (y < entry_y_ || y >= entry_y_ + kEntries * entry_h_) return 1;
-    const int row = (y - entry_y_) / entry_h_;
-    if (row < 0 || row >= kEntries || main_val_w_[row] <= 0) return 1;
+    int row = -1;
+    for (int i = 0; i < kEntries; ++i) {
+        if (y >= main_row_y_[i] && y < main_row_y_[i] + entry_h_) { row = i; break; }
+    }
+    if (row < 0 || main_val_w_[row] <= 0) return 1;
     if (x >= main_val_x_[row] - 6 && x < main_val_x_[row] + main_val_w_[row] / 2) return -1;
     return 1;
 }
@@ -839,9 +914,10 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     const int panel_w = std::clamp(window_width - 80, 440, 560);
     const int pad_x = 22;
     const int row_h = 30;
+    const int sep_h = 10;
     const int header_h = 54;
     const int footer_info_h = 36;
-    const int panel_h = header_h + kEntries * row_h + 14 + footer_info_h;
+    const int panel_h = header_h + kEntries * row_h + 2 * sep_h + 14 + footer_info_h;
     const int total_h = panel_h + 40;
 
     out.width = panel_w;
@@ -852,9 +928,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
 
     draw_glass_panel(out, 0, 0, panel_w, panel_h, 14.0f, th);
     const std::string title = "QUICK MENU";
-    draw_text_px(out, pad_x, 16, title, 18, th.title, true);
-    const std::string sub = "The game waits";
-    draw_text_px(out, panel_w - pad_x - text_width_px(sub, 12), 20, sub, 12, th.dim);
+    draw_text_px(out, (panel_w - text_width_px(title, 20, true)) / 2, 14, title, 20, th.title, true);
     hline(out, pad_x, 48, panel_w - pad_x * 2, th.divider);
 
     int y = header_h;
@@ -864,11 +938,14 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     entry_h_ = row_h;
 
     for (int i = 0; i < kEntries; ++i) {
+        main_row_y_[i] = out.y + y;
         const bool lit = (i == selected_);
         const bool can = usable(i);
         if (lit) draw_active_pill(out, pad_x, y + 2, panel_w - pad_x * 2, row_h - 4, 8.0f, th);
+        const std::uint32_t fg = lit ? th.pill_text : (can ? th.text : th.dim);
+        draw_icon(out, pad_x + 12, y + 7, kCommands[i], fg);
         const std::string label = entry_label(i, quit_armed_, can);
-        draw_text_px(out, pad_x + 14, y + 6, label, 13, lit ? th.pill_text : (can ? th.text : th.dim), lit);
+        draw_text_px(out, pad_x + 36, y + 6, label, 13, fg, lit);
 
         const std::string val = entry_value(i, values, can);
         int right_edge = panel_w - pad_x - 14;
@@ -887,6 +964,10 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
             main_val_x_[i] = main_val_w_[i] = 0;
         }
         y += row_h;
+        if (i == 2 || i == 10) {
+            hline(out, pad_x + 6, y + sep_h / 2, panel_w - pad_x * 2 - 12, th.divider);
+            y += sep_h;
+        }
     }
 
     y += 6;

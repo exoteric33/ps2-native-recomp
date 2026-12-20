@@ -1863,8 +1863,8 @@ function Open-CustomizeFor([string]$gameName) {
     $U.custTexSummary.Text = Get-TexPackSummary $pack
     $U.custTexSummary.ForeColor = if ($pack) { $C.Ink } else { $C.Muted }
     $game = Read-Game $gameName
-    $extras = if ($game) { @(Get-ExtraLabels $game) | Where-Object { $_ -ne 'HD textures' } } else { @() }
-    $U.custExtrasSummary.Text = if ($extras.Count -gt 0) { 'Current: ' + ($extras -join ', ') } else { 'No extras enabled yet.' }
+    $extras = if ($game) { @(@(Get-ExtraLabels $game) | Where-Object { $_ -ne 'HD textures' }) } else { @() }
+    $U.custExtrasSummary.Text = if (@($extras).Count -gt 0) { 'Current: ' + ($extras -join ', ') } else { 'No extras enabled yet.' }
     Show-Screen 'customize'
 }
 
@@ -2325,11 +2325,11 @@ function Update-Welcome {
             $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 328 4 94 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
             $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Extras...) to get it.')
         }
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 424 8 114 44 'secondary' 10
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 408 8 110 44 'secondary' 10
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
-        $e = Add-Button $row "Customize-$gameName" 'Customize...' 530 8 92 44 'secondary' 10
+        $e = Add-Button $row "Customize-$gameName" 'Customize...' 520 8 102 44 'secondary' 10
         $e.AccessibleName = "Customize $gameName"
         $Tip.SetToolTip($e, 'Change extras or HD texture replacements for this game.')
         $e.Add_Click({ Open-CustomizeFor $gameName }.GetNewClosure())

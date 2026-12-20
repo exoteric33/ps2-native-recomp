@@ -1810,11 +1810,11 @@ function Update-Welcome {
             $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 328 4 94 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
             $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Extras...) to get it.')
         }
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 424 8 114 44 'secondary' 10
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 408 8 112 44 'secondary' 9.5
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
-        $e = Add-Button $row "Extras-$gameName" 'Customize...' 538 8 84 44 'secondary' 9.5
+        $e = Add-Button $row "Extras-$gameName" 'Customize...' 524 8 96 44 'secondary' 9.5
         $e.AccessibleName = "Customize $gameName"
         $Tip.SetToolTip($e, 'Change extras (widescreen, 60 fps ...) or achievements for this game.')
         $e.Add_Click({ Open-CustomizeFor $gameName }.GetNewClosure())

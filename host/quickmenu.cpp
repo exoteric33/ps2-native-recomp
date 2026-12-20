@@ -602,6 +602,7 @@ bool Menu::back() {
     selected_ = main_selected_;
     capturing_ = false;
     defaults_armed_ = false;
+    sb_dragging_ = false;
     return true;
 }
 
@@ -611,6 +612,7 @@ void Menu::open() {
     page_ = Page::main;
     capturing_ = false;
     defaults_armed_ = false;
+    sb_dragging_ = false;
     top_ = 0;
     selected_ = 0;  // always starts on Resume, so a second press of the key that opened it gives the game back
 }
@@ -711,6 +713,34 @@ int Menu::footer_pill_hit(int x, int y) const {
     return 0;
 }
 
+bool Menu::scrollbar_hit(int x, int y) {
+    if (page_ != Page::keys || sb_w_ <= 0 || sb_h_ <= 0) return false;
+    if (x < sb_x_ - 4 || x >= sb_x_ + sb_w_ + 4 || y < sb_y_ || y >= sb_y_ + sb_h_) return false;
+    sb_dragging_ = true;
+    scrollbar_drag(y);
+    return true;
+}
+
+bool Menu::scrollbar_drag(int y) {
+    if (!sb_dragging_ || page_ != Page::keys || sb_h_ <= 0) return false;
+    const int max_top = std::max(0, key_rows_ - keys_shown_);
+    if (max_top <= 0) return false;
+    const float t = std::clamp(static_cast<float>(y - sb_y_) / static_cast<float>(std::max(1, sb_h_)), 0.0f, 1.0f);
+    const int next_top = static_cast<int>(t * static_cast<float>(max_top) + 0.5f);
+    if (next_top == top_) return false;
+    top_ = next_top;
+    return true;
+}
+
+bool Menu::scroll_wheel(int delta) {
+    if (page_ != Page::keys || keys_shown_ <= 0) return false;
+    const int max_top = std::max(0, key_rows_ - keys_shown_);
+    const int next_top = std::clamp(top_ + delta, 0, max_top);
+    if (next_top == top_) return false;
+    top_ = next_top;
+    return true;
+}
+
 void Menu::draw_keys(int window_width, int window_height, const Values &values, Picture &out) {
     const ThemePalette &th = palette(values.menu_theme);
     key_rows_ = static_cast<int>(values.key_rows.size());
@@ -770,6 +800,24 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
         const int idx = top_ + r;
         const Values::KeyRow &row = values.key_rows[idx];
         draw_row(idx, row.label, row.keys, idx == selected_ && capturing_);
+    }
+
+    if (n > shown) {
+        const int sb_x = panel_w - pad_x + 6;
+        const int sb_y = header_h + 2;
+        const int sb_w = 6;
+        const int sb_h = shown * row_h - 4;
+        fill_rounded_rect(out, sb_x, sb_y, sb_w, sb_h, 3.0f, th.prog_track);
+        const int thumb_h = std::max(18, sb_h * shown / n);
+        const int max_top = n - shown;
+        const int thumb_y = sb_y + (max_top > 0 ? (sb_h - thumb_h) * top_ / max_top : 0);
+        fill_rounded_rect(out, sb_x, thumb_y, sb_w, thumb_h, 3.0f, th.pill_border_l);
+        sb_x_ = out.x + sb_x;
+        sb_y_ = out.y + sb_y;
+        sb_w_ = sb_w;
+        sb_h_ = sb_h;
+    } else {
+        sb_x_ = sb_y_ = sb_w_ = sb_h_ = 0;
     }
 
     y += 10;

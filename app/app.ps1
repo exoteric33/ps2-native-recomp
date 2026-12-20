@@ -3579,8 +3579,11 @@ function Complete-Build($b) {
     $source = $b.Image
     $took = [string][int]$b.Clock.Elapsed.TotalSeconds
     if ($b.Faster) { $old = Read-Game $name; if ($old -and $old.source) { $source = $old.source }; if ($old) { $took = $old.took } }
+    $oldGame = Read-Game $name
+    $texPack = if ($State.TexPackTouched) { [string]$State.TexPack } elseif ($State.TexPack) { [string]$State.TexPack } elseif ($oldGame -and $oldGame.tex_pack) { [string]$oldGame.tex_pack } else { '' }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
-                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }) }
+                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $texPack }
+    if ($texPack) { [void](Sync-TexturePackSwitch $name $texPack) }
     try { Use-RendererChoice $name } catch { Write-AppLog $_.Exception.ToString() }
     if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
     $State.Game = $name

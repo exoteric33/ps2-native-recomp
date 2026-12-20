@@ -590,7 +590,7 @@ bool Menu::usable(int entry) const { return kCommands[entry] == Command::rendere
 
 int Menu::count() const {
     if (page_ == Page::keys) return key_rows_ + 2;
-    if (page_ == Page::trophies) return trophy_rows_ + 1;
+    if (page_ == Page::trophies) return trophy_rows_;
     return kEntries;
 }
 
@@ -767,6 +767,14 @@ Command Menu::side() const {
 
 bool Menu::select_at(int x, int y) {
     if (page_ == Page::show_keys) return false;
+    if (page_ == Page::trophies) {
+        if (entry_h_ <= 0 || trophy_rows_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
+        if (y < rows_y_ || y >= rows_y_ + keys_shown_ * entry_h_) return false;
+        const int now = top_ + (y - rows_y_) / entry_h_;
+        if (now < 0 || now >= trophy_rows_) return false;
+        selected_ = now;
+        return true;
+    }
     if (page_ == Page::keys) {
         if (capturing_ || entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
         int now = -1;
@@ -803,6 +811,24 @@ int Menu::footer_pill_hit(int x, int y) const {
     if (pill1_w_ > 0 && x >= pill1_x_ && x < pill1_x_ + pill1_w_ && y >= pill1_y_ && y < pill1_y_ + pill1_h_) return 1;
     if (pill2_w_ > 0 && x >= pill2_x_ && x < pill2_x_ + pill2_w_ && y >= pill2_y_ && y < pill2_y_ + pill2_h_) return 2;
     return 0;
+}
+
+bool Menu::scrollbar_hit(int x, int y, bool begin_drag) {
+    if (page_ != Page::trophies || sb_w_ <= 0 || sb_h_ <= 0 || trophy_rows_ <= 5) return false;
+    const bool inside = (x >= sb_x_ - 6 && x < sb_x_ + sb_w_ + 6 && y >= sb_y_ && y < sb_y_ + sb_h_);
+    if (!sb_dragging_ && !(begin_drag && inside)) return false;
+    if (begin_drag && inside) sb_dragging_ = true;
+    const int max_top = std::max(0, trophy_rows_ - 5);
+    const int rel = std::clamp(y - sb_y_, 0, sb_h_);
+    top_ = max_top > 0 ? std::clamp(rel * max_top / std::max(1, sb_h_ - 1), 0, max_top) : 0;
+    return true;
+}
+
+bool Menu::scroll_wheel(int delta) {
+    if (page_ != Page::trophies || trophy_rows_ <= 5) return false;
+    const int max_top = std::max(0, trophy_rows_ - 5);
+    top_ = std::clamp(top_ + delta, 0, max_top);
+    return true;
 }
 
 void Menu::draw_keys(int window_width, int window_height, const Values &values, Picture &out) {
@@ -1159,10 +1185,15 @@ void Menu::draw_trophies(int window_width, int window_height, const Values &valu
     }
 
     // Thin vertical scrollbar along the right edge of the left trophy list
+    sb_x_ = sb_y_ = sb_w_ = sb_h_ = 0;
     if (total_rows > shown && shown > 0) {
         const int sb_x = pad_x + left_w + 6;
         const int sb_w = 6;
         const int sb_h = shown * (card_h + gap) - gap;
+        sb_x_ = out.x + sb_x;
+        sb_y_ = out.y + list_y;
+        sb_w_ = sb_w;
+        sb_h_ = sb_h;
         fill_rounded_rect(out, sb_x, list_y, sb_w, sb_h, 3.0f, th.prog_track);
         const int thumb_h = std::max(24, sb_h * shown / total_rows);
         const int max_top = std::max(1, total_rows - shown);

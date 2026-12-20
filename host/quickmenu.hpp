@@ -126,6 +126,10 @@ public:
     bool select_at(int x, int y);              // the mouse: highlight the entry under the pointer (window pixels); false when none is
     int click_delta(int x, int y) const;       // -1 when clicking the left half ('<') of an option row's value, else +1
     int footer_pill_hit(int x, int y) const;   // 1 = Select/Change, 2 = Back/Resume, 0 = miss
+    bool scrollbar_hit(int x, int y, bool begin_drag = false);  // true if inside scrollbar (or dragging); updates top_
+    void scrollbar_drag_end() { sb_dragging_ = false; }
+    bool scrollbar_dragging() const { return sb_dragging_; }
+    bool scroll_wheel(int delta);              // clamped scroll on Page::trophies (returns true if handled)
     // --- the keys page (Change keys): the same panel, one line per button ---
     bool on_keys_page() const { return page_ == Page::keys; }
     bool on_show_keys_page() const { return page_ == Page::show_keys; }
@@ -170,6 +174,8 @@ private:
     int main_val_x_[14] = {}, main_val_w_[14] = {};
     int pill1_x_ = 0, pill1_y_ = 0, pill1_w_ = 0, pill1_h_ = 0;
     int pill2_x_ = 0, pill2_y_ = 0, pill2_w_ = 0, pill2_h_ = 0;
+    int sb_x_ = 0, sb_y_ = 0, sb_w_ = 0, sb_h_ = 0;
+    bool sb_dragging_ = false;
 };
 
 }  // namespace quickmenu

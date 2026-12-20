@@ -546,6 +546,72 @@ bool Menu::back() {
     return true;
 }
 
+void draw_trophy_cup(Picture &pic, int x, int y, int sz, std::uint32_t color) {
+    if (sz <= 0) return;
+    const std::uint32_t shade_dark = lerp_color(color, rgba(20, 22, 28, 255), 0.45f);
+    const std::uint32_t shade_hi = lerp_color(color, rgba(255, 255, 255, 255), 0.55f);
+    auto metal = [&](float nx) {
+        const float spec = std::exp(-std::pow((nx + 0.32f) / 0.38f, 2.0f));
+        const float rim_dark = std::clamp((std::fabs(nx) - 0.55f) / 0.45f, 0.0f, 1.0f);
+        std::uint32_t c = lerp_color(color, shade_hi, spec * 0.85f);
+        return lerp_color(c, shade_dark, rim_dark * 0.65f);
+    };
+    const float fsz = static_cast<float>(sz);
+    for (int py = 0; py < sz; ++py) {
+        const float v = (py + 0.5f) / fsz;
+        for (int px = 0; px < sz; ++px) {
+            const float u = (px + 0.5f) / fsz - 0.5f;
+            const float au = std::fabs(u);
+            float cov = 0.0f;
+            std::uint32_t c = color;
+            if (v >= 0.07f && v <= 0.57f) {
+                const float t = std::clamp((v - 0.09f) / 0.47f, 0.0f, 1.0f);
+                const float hw = 0.27f - 0.16f * std::pow(t, 1.65f);
+                const float d = au - hw;
+                if (d < 0.025f && v >= 0.085f && v <= 0.56f) {
+                    cov = std::max(cov, std::clamp((0.025f - d) / 0.04f, 0.0f, 1.0f));
+                    c = metal(hw > 0.01f ? (u / hw) : 0.0f);
+                }
+            }
+            if (v >= 0.055f && v <= 0.13f) {
+                const float hw = 0.30f;
+                const float d = au - hw;
+                if (d < 0.025f) {
+                    const float a = std::clamp((0.025f - d) / 0.04f, 0.0f, 1.0f);
+                    if (a > cov * 0.9f) { cov = std::max(cov, a); c = lerp_color(metal(u / hw), shade_hi, 0.35f); }
+                }
+            }
+            if (v >= 0.12f && v <= 0.46f) {
+                const float hx = au - 0.24f;
+                const float hy = (v - 0.28f) * 1.15f;
+                const float ring = std::fabs(std::sqrt(hx * hx + hy * hy) - 0.145f);
+                if (au >= 0.18f && ring < 0.048f) {
+                    const float a = std::clamp((0.048f - ring) / 0.03f, 0.0f, 1.0f);
+                    if (a > cov) { cov = a; c = lerp_color(color, shade_hi, u < 0.0f ? 0.25f : 0.05f); }
+                }
+            }
+            if (v >= 0.55f && v <= 0.77f) {
+                const float collar = std::exp(-std::pow((v - 0.63f) / 0.04f, 2.0f));
+                const float hw = 0.058f + 0.052f * collar + 0.035f * std::clamp((v - 0.68f) / 0.08f, 0.0f, 1.0f);
+                const float d = au - hw;
+                if (d < 0.025f) {
+                    const float a = std::clamp((0.025f - d) / 0.04f, 0.0f, 1.0f);
+                    if (a > cov) { cov = a; c = metal(hw > 0.01f ? (u / hw) : 0.0f); }
+                }
+            }
+            if (v >= 0.755f && v <= 0.945f) {
+                const float hw = (v < 0.835f) ? 0.21f : 0.29f;
+                const float d = au - hw;
+                if (d < 0.025f) {
+                    const float a = std::clamp((0.025f - d) / 0.04f, 0.0f, 1.0f);
+                    if (a > cov) { cov = a; c = lerp_color(metal(u / hw), shade_dark, (v >= 0.835f && v <= 0.86f) ? 0.35f : 0.10f); }
+                }
+            }
+            if (cov > 0.01f) blend_pixel(pic, x + px, y + py, c, cov);
+        }
+    }
+}
+
 void Menu::open() {
     open_ = true;
     quit_armed_ = false;

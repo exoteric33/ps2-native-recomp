@@ -112,6 +112,7 @@ struct ThemePalette {
 const ThemePalette &theme_palette(int theme);
 void draw_ui_text(Picture &pic, int x, int y, int px_size, bool bold, const std::string &text, std::uint32_t col, int max_w = 0);
 int measure_ui_text(int px_size, bool bold, const std::string &text);
+void draw_trophy_cup(Picture &pic, int x, int y, int size, std::uint32_t color);
 
 class Menu {
 public:

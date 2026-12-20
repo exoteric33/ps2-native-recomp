@@ -492,6 +492,9 @@ void draw_icon(Picture &pic, int x, int y, Command cmd, std::uint32_t color) {
         stroke_rounded_rect(pic, x + 2, y + 2, 12, 12, 6.0f, color, color, 1.3f);
         px(6, 5, 2, 2); px(9, 7, 2, 2); px(6, 9, 2, 2);
         break;
+    case Command::trophies:
+        draw_trophy_cup(pic, x, y, 16, rgba(0xFF, 0xD5, 0x4F, 0xFF));
+        break;
     case Command::keys:
         stroke_rounded_rect(pic, x + 1, y + 4, 14, 8, 2.0f, color, color, 1.2f);
         px(3, 6, 2, 1); px(6, 6, 2, 1); px(9, 6, 2, 1); px(12, 6, 1, 1);

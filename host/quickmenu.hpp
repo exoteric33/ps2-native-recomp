@@ -14,9 +14,20 @@ namespace quickmenu {
 
 enum class Command {
     none, resume, save, load, look, scale, tex_pack, sharp_2d, overscan, widescreen, fullscreen, keys, quit,
-    change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
-    key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
-    key_defaults   // keys page: put back the default keys (asked once, like Quit)
+    change_keys,        // the main menu's entry that opens the controls/keys page
+    input_mode,         // controls page: cycle InputMode (Keyboard + Mouse | Controller | K+M Passthrough)
+    controller_device,  // controls page: cycle active Port 1 controller
+    key_edit,           // controls page: the highlighted cell waits for input (capturing() is true)
+    key_defaults        // controls page: confirmed restore defaults from modal popup
+};
+
+enum class CaptureColumn : std::uint8_t { None = 0, KeyboardMouse = 1, Controller = 2 };
+
+struct CaptureState {
+    CaptureColumn column = CaptureColumn::None;
+    int row = -1;                  // Action index (0..kChangeableCount-1)
+    std::uint32_t deadline_ms = 0; // now_ms + 3000
+    int last_shown_sec = 0;        // 3, 2, 1 (triggers redraw only on tick change)
 };
 
 // What the entries show; the window fills it in before each drawing.
@@ -33,9 +44,12 @@ struct Values {
     bool widescreen = false;    // 16:9 picture (and the game's widescreen patch words, when the run has them)
     bool widescreen_built = false;  // the 16:9 picture is built into the game (its patch): the row cannot switch it
     bool fullscreen = false;
-    // the keys page: one row per button (label and its keys, in the order of keys.ini) and a message line (what the last change did)
+    // the controls/keys page: input mode, controller selector, 2-column binding rows, and status note
+    int input_mode = 0;            // 0 KeyboardMouse, 1 Controller, 2 KmPassthrough
+    std::string input_mode_name;   // "Keyboard + Mouse", "Controller", "K+M Passthrough"
+    std::string controller_label;  // "Xbox 360 Controller (1/2)" or "None detected"
     struct KeyRow {
-        std::string label, keys;
+        std::string label, keys, pad;
     };
     std::vector<KeyRow> key_rows;
     std::string key_note;
@@ -54,17 +68,26 @@ public:
     void close() { open_ = false; }
     void move(int delta);                      // up (-1) and down (+1), round at the ends
     Command choose();                          // Enter, Cross, a click: what the highlighted entry does (Quit asks once: the first time it only arms itself)
-    Command side() const;                      // left and right: the entries that go through values (look, resolution), else none
+    Command side(int delta = 1);               // left (-1) and right (+1): entries that cycle values or switch binding columns, else none
     bool quit_armed() const { return quit_armed_; }
     bool select_at(int x, int y);
     void set_tex_pack_usable(bool usable) { tex_pack_usable_ = usable; }  // left/right on the texture pack row switch it only when a pack is in use
-    // --- the keys page (Change keys): the same panel, one line per button ---
+    // --- the controls/keys page (Change keys): input mode, controller selector, 2-column table, 3s capture, defaults popup ---
     bool on_keys_page() const { return page_ == Page::keys; }
-    void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)
-    bool capturing() const { return capturing_; }        // a line waits for the next key or mouse button
-    int key_row() const { return selected_; }            // the highlighted line (a button of the controller, in the order of keys.ini)
-    void stop_capture() { capturing_ = false; }
-    bool back();                                         // from the keys page to the main page; false when already there              // the mouse: highlight the entry under the pointer (window pixels); false when none is
+    void set_key_rows(int count) { key_rows_ = count; }
+    void set_input_mode(int mode);             // 0 KeyboardMouse, 1 Controller, 2 KmPassthrough
+    bool capturing() const { return capture_.column != CaptureColumn::None; }
+    const CaptureState &capture_state() const { return capture_; }
+    CaptureColumn active_column() const { return active_col_; }
+    int key_row() const;                       // action index (0..key_rows_-1) when on a binding row, else -1
+    void start_capture(CaptureColumn col, int action_row, std::uint32_t now_ms);
+    void stop_capture();
+    bool tick_capture(std::uint32_t now_ms, bool &timed_out);
+    bool is_in_capture_cell(int x, int y) const;
+    bool defaults_popup_open() const { return defaults_popup_; }
+    void defaults_popup_cancel();
+    int defaults_popup_hit(int x, int y) const;  // 0 = Yes, 1 = Cancel, -1 = outside
+    bool back();                               // from the keys page to the main page (or closes defaults popup); false when already on main
     void draw(int window_width, int window_height, const Values &values, Picture &out);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
@@ -76,14 +99,24 @@ private:
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back
     enum class Page { main, keys } page_ = Page::main;
     int main_selected_ = 0;    // the main page's highlight while the keys page is shown
-    int key_rows_ = 0, top_ = 0;  // keys page: number of lines, first line shown
-    int keys_shown_ = 0;       // lines the last drawing showed
-    bool capturing_ = false;
-    bool defaults_armed_ = false;  // "Put back the default keys" was chosen once
-    void fit();                // scrolls the keys page so that the highlighted line is shown
+    int input_mode_ = 0;       // 0 KeyboardMouse, 1 Controller, 2 KmPassthrough
+    int key_rows_ = 0, top_ = 0;  // controls page: number of binding actions, first action row shown
+    int keys_shown_ = 0;       // binding rows the last drawing showed
+    CaptureColumn active_col_ = CaptureColumn::KeyboardMouse;
+    CaptureState capture_;
+    bool defaults_popup_ = false;
+    int defaults_popup_choice_ = 1;  // 0 = Yes, 1 = Cancel
+    int header_rows() const { return input_mode_ == 1 ? 2 : 1; }
+    int table_rows() const { return input_mode_ == 2 ? 0 : key_rows_; }
+    int footer_rows() const { return input_mode_ == 2 ? 1 : 2; }
+    void fit();                // scrolls the binding table so that the highlighted action row is shown
     int count() const;         // lines that can be highlighted on the current page
     void draw_keys(int window_width, int window_height, const Values &values, Picture &out);
-    int rows_y_ = 0, footer_y_ = 0;
+    int header_y_ = 0, rows_y_ = 0, footer_y_ = 0;
+    int km_col_x_ = 0, km_col_w_ = 0, pad_col_x_ = 0, pad_col_w_ = 0;
+    int cap_x_ = 0, cap_y_ = 0, cap_w_ = 0, cap_h_ = 0;
+    int popup_yes_x_ = 0, popup_yes_y_ = 0, popup_yes_w_ = 0, popup_yes_h_ = 0;
+    int popup_cancel_x_ = 0, popup_cancel_y_ = 0, popup_cancel_w_ = 0, popup_cancel_h_ = 0;
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
 };

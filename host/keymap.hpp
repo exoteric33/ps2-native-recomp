@@ -3,6 +3,7 @@
 // The keyboard and mouse layout of a window run (docs/keys.md): which key or mouse button works which button of the console's
 // controller, the key file the player can edit (keys.ini), and the key card (the quick menu's Keys entry) made from what is in force.
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -27,8 +28,31 @@ enum Action {
 constexpr int kMouseLeft = 1000, kMouseMiddle = 1001, kMouseRight = 1002, kMouseX1 = 1003, kMouseX2 = 1004;
 constexpr int kWheelUp = 1010, kWheelDown = 1011;
 
+enum class InputMode : int {
+    KeyboardMouse = 0,  // Keyboard + Mouse mapped to DualShock 2
+    Controller    = 1,  // Selected SDL_GameController mapped to DualShock 2
+    KmPassthrough = 2,  // Raw host Keyboard + Mouse forwarded to PS2 USB HID
+};
+
+enum class PadBindKind : std::uint8_t {
+    None    = 0,
+    Button  = 1,
+    AxisPos = 2,
+    AxisNeg = 3,
+};
+
+struct PadBind {
+    PadBindKind kind = PadBindKind::None;
+    int code = -1;  // SDL_GameControllerButton or SDL_GameControllerAxis
+    bool operator==(const PadBind &) const = default;
+};
+
 struct Config {
     std::vector<int> inputs[ActionCount];
+    InputMode input_mode = InputMode::KeyboardMouse;
+    std::string controller_port1_guid;
+    std::string controller_port1_name;
+    PadBind pad_inputs[ActionCount];
     int mouse_stick = 0;       // 0 the mouse moves no stick, 1 it pushes the left stick, 2 the right stick
     double mouse_speed = 1.0;  // 0.1 to 10
     int mouse_invert = 0;      // 0 none, 1 left-right, 2 up-down, 3 both
@@ -54,6 +78,19 @@ std::string with_sharp_2d(const std::string &file_text, int sharp);
 const char *sharp_2d_word(int sharp);  // "soft", "sharp", "sharpest"
 // the same for the 'widescreen' line (on / off; the quick menu writes it the moment it switches)
 std::string with_widescreen(const std::string &file_text, bool on);
+
+const char *input_mode_word(InputMode mode);  // "keyboard_mouse", "controller", "km_passthrough"
+const char *input_mode_name(InputMode mode);  // "Keyboard + Mouse", "Controller", "K+M Passthrough"
+bool parse_input_mode(const std::string &text, InputMode &out);
+std::string with_input_mode(const std::string &file_text, InputMode mode);
+std::string with_controller_port1(const std::string &file_text, const std::string &guid, const std::string &name);
+
+std::string pad_bind_word(PadBind bind);      // "a", "axis:lefttrigger+", "none" (for keys.ini)
+std::string pad_bind_name(PadBind bind);      // "A", "LT", "None" (for UI)
+bool parse_pad_bind(const std::string &text, PadBind &out);
+std::string with_pad_input(const std::string &file_text, int action, PadBind bind);
+bool assign_pad_input(Config &config, int action, PadBind bind, std::vector<int> &changed, std::string &message);
+void restore_default_pad_inputs(Config &config, std::vector<int> &changed);
 
 const char *action_name(int action);  // the word used in keys.ini
 

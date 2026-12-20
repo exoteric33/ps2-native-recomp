@@ -87,6 +87,16 @@ Not promises, just where this can go:
 - **The Steam Deck and other handhelds:** Linux already works; it needs testing there.
 - **More games:** every report shows me what to fix next.
 
+## Controls & Input
+
+Press **`F1`** in-game to open the Quick Menu and choose **Change Keys**. Three input modes are supported and saved in `keys.ini`:
+
+- **Keyboard + Mouse** (`keyboard_mouse`): maps keyboard and mouse to DualShock 2 Port 1.
+- **Controller** (`controller`): selects any connected `SDL_GameController` for Port 1 (with GUID persistence and hotplug support) and lets you rebind buttons, triggers, and axes in a unified 2-column table with 3-second countdown capture.
+- **K+M Passthrough** (`km_passthrough`): forwards raw keyboard and mouse input directly to the emulated PS2 USB HID (`USBD.IRX`) boot-protocol keyboard and mouse for games with native PS2 K+M support (`F1` always releases the cursor).
+
+See [`docs/controller_input.md`](docs/controller_input.md) for UI screenshots, `keys.ini` schema, and USB HID details.
+
 ## Offline runtime inspection
 
 Developers can request exact screenshot frames and opt-in EE RAM window captures for repeatable offline recompilation

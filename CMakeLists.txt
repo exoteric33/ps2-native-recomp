@@ -152,7 +152,8 @@ else()
         runtime/src/iop/sif.cpp
         runtime/src/iop/romdir.cpp
         runtime/src/iop/mcfs.cpp
-        runtime/src/iop/cdvdfsv.cpp)
+        runtime/src/iop/cdvdfsv.cpp
+        runtime/src/iop/usbd.cpp)
     target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
     # the interpreter (runtime/src/interp.cpp) decodes with the recompiler's tables
     target_include_directories(ps2runtime PRIVATE recomp)
@@ -331,6 +332,10 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2displaylinestest PRIVATE synchronization)
     endif()
+    # USB HID K+M passthrough state, scancode mapping and boot-protocol reports (no game needed): ninja ps2usbhidtest
+    add_executable(ps2usbhidtest EXCLUDE_FROM_ALL tests/usb_hid_test.cpp runtime/src/iop/usbd.cpp)
+    target_include_directories(ps2usbhidtest PRIVATE runtime/include)
+    target_compile_options(ps2usbhidtest PRIVATE -Wall -Wextra)
 endif()
 
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
@@ -984,5 +989,13 @@ if(PS2_GENERATED)
         add_executable(ps2keymapwidescreentest EXCLUDE_FROM_ALL tests/keymap_widescreen.cpp host/keymap.cpp)
         target_include_directories(ps2keymapwidescreentest PRIVATE runtime/src host)
         target_link_libraries(ps2keymapwidescreentest PRIVATE ps2runtime SDL2::SDL2)
+        # the keys.ini input_mode, controller_port1_* and pad_* bindings, no game and no window needed: ninja -C build/native-<game> ps2keymaptest
+        add_executable(ps2keymaptest EXCLUDE_FROM_ALL tests/keymap_input_mode.cpp host/keymap.cpp)
+        target_include_directories(ps2keymaptest PRIVATE runtime/src host)
+        target_link_libraries(ps2keymaptest PRIVATE ps2runtime SDL2::SDL2)
+        # the quick menu controls page, 3s countdown capture, defaults popup, and K+M vs controller isolation
+        add_executable(ps2quickmenuinputtest EXCLUDE_FROM_ALL tests/quickmenu_input_test.cpp host/quickmenu.cpp host/keymap.cpp)
+        target_include_directories(ps2quickmenuinputtest PRIVATE runtime/src host)
+        target_link_libraries(ps2quickmenuinputtest PRIVATE ps2runtime SDL2::SDL2)
     endif()
 endif()

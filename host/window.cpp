@@ -1360,7 +1360,7 @@ bool menu_event(const SDL_Event &e) {
             SDL_GetMouseState(&x, &y);
             SDL_GetWindowSize(g_window, &ww, &wh);
             window_pixels(pw, ph);
-            if (g_menu.scrollbar_hit(x * pw / std::max(ww, 1), y * ph / std::max(wh, 1), false)) menu_paint();
+            if (g_menu.scrollbar_drag(y * ph / std::max(wh, 1))) menu_paint();
         } else if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) {
             menu_paint();  // only a pointer that moved (not one that the window moved under)
         }
@@ -1373,20 +1373,25 @@ bool menu_event(const SDL_Event &e) {
             window_pixels(pw, ph);
             const int px = x * pw / std::max(ww, 1);
             const int py = y * ph / std::max(wh, 1);
-            const int pill = g_menu.footer_pill_hit(px, py);
-            if (pill == 1) menu_command(g_menu.choose(), 1);
-            else if (pill == 2) back("the footer Back pill");
-            else if (g_menu.scrollbar_hit(px, py, true)) menu_paint();
-            else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
+            if (g_menu.scrollbar_hit(px, py)) menu_paint();
+            else {
+                const int pill = g_menu.footer_pill_hit(px, py);
+                if (pill == 1) menu_command(g_menu.choose(), 1);
+                else if (pill == 2) back("the footer Back pill");
+                else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
+            }
         } else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;
     case SDL_MOUSEBUTTONUP:
-        g_menu.scrollbar_drag_end();
+        g_menu.scrollbar_release();
         return true;
     case SDL_MOUSEWHEEL:
         if (e.wheel.y) {
-            if (g_menu.scroll_wheel(e.wheel.y > 0 ? -1 : 1)) menu_paint();
-            else move(e.wheel.y > 0 ? -1 : 1);
+            if (g_menu.on_keys_page() || g_menu.on_trophies_page()) {
+                if (g_menu.scroll_wheel(e.wheel.y > 0 ? -1 : 1)) menu_paint();
+            } else {
+                move(e.wheel.y > 0 ? -1 : 1);
+            }
         }
         return true;
     default: return false;

@@ -617,6 +617,7 @@ bool Menu::back() {
     defaults_armed_ = false;
     trophy_popup_open_ = false;
     trophy_popup_index_ = -1;
+    sb_dragging_ = false;
     return true;
 }
 
@@ -692,6 +693,7 @@ void Menu::open() {
     page_ = Page::main;
     capturing_ = false;
     defaults_armed_ = false;
+    sb_dragging_ = false;
     top_ = 0;
     selected_ = 0;  // always starts on Resume, so a second press of the key that opened it gives the game back
 }
@@ -813,21 +815,36 @@ int Menu::footer_pill_hit(int x, int y) const {
     return 0;
 }
 
-bool Menu::scrollbar_hit(int x, int y, bool begin_drag) {
-    if (page_ != Page::trophies || sb_w_ <= 0 || sb_h_ <= 0 || trophy_rows_ <= 5) return false;
-    const bool inside = (x >= sb_x_ - 6 && x < sb_x_ + sb_w_ + 6 && y >= sb_y_ && y < sb_y_ + sb_h_);
-    if (!sb_dragging_ && !(begin_drag && inside)) return false;
-    if (begin_drag && inside) sb_dragging_ = true;
-    const int max_top = std::max(0, trophy_rows_ - 5);
-    const int rel = std::clamp(y - sb_y_, 0, sb_h_);
-    top_ = max_top > 0 ? std::clamp(rel * max_top / std::max(1, sb_h_ - 1), 0, max_top) : 0;
+bool Menu::scrollbar_hit(int x, int y) {
+    if ((page_ != Page::keys && page_ != Page::trophies) || sb_w_ <= 0 || sb_h_ <= 0) return false;
+    if (x < sb_x_ - 6 || x >= sb_x_ + sb_w_ + 6 || y < sb_y_ || y >= sb_y_ + sb_h_) return false;
+    sb_dragging_ = true;
+    scrollbar_drag(y);
+    return true;
+}
+
+bool Menu::scrollbar_drag(int y) {
+    if (!sb_dragging_ || (page_ != Page::keys && page_ != Page::trophies) || sb_h_ <= 0) return false;
+    const int rows = (page_ == Page::trophies) ? trophy_rows_ : key_rows_;
+    const int shown = (page_ == Page::trophies) ? 5 : keys_shown_;
+    const int max_top = std::max(0, rows - shown);
+    if (max_top <= 0) return false;
+    const float t = std::clamp(static_cast<float>(y - sb_y_) / static_cast<float>(std::max(1, sb_h_)), 0.0f, 1.0f);
+    const int next_top = static_cast<int>(t * static_cast<float>(max_top) + 0.5f);
+    if (next_top == top_) return false;
+    top_ = next_top;
     return true;
 }
 
 bool Menu::scroll_wheel(int delta) {
-    if (page_ != Page::trophies || trophy_rows_ <= 5) return false;
-    const int max_top = std::max(0, trophy_rows_ - 5);
-    top_ = std::clamp(top_ + delta, 0, max_top);
+    if (page_ != Page::keys && page_ != Page::trophies) return false;
+    const int rows = (page_ == Page::trophies) ? trophy_rows_ : key_rows_;
+    const int shown = (page_ == Page::trophies) ? 5 : keys_shown_;
+    if (shown <= 0) return false;
+    const int max_top = std::max(0, rows - shown);
+    const int next_top = std::clamp(top_ + delta, 0, max_top);
+    if (next_top == top_) return false;
+    top_ = next_top;
     return true;
 }
 
@@ -890,6 +907,24 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
         const int idx = top_ + r;
         const Values::KeyRow &row = values.key_rows[idx];
         draw_row(idx, row.label, row.keys, idx == selected_ && capturing_);
+    }
+
+    if (n > shown) {
+        const int sb_x = panel_w - pad_x + 6;
+        const int sb_y = header_h + 2;
+        const int sb_w = 6;
+        const int sb_h = shown * row_h - 4;
+        fill_rounded_rect(out, sb_x, sb_y, sb_w, sb_h, 3.0f, th.prog_track);
+        const int thumb_h = std::max(18, sb_h * shown / n);
+        const int max_top = n - shown;
+        const int thumb_y = sb_y + (max_top > 0 ? (sb_h - thumb_h) * top_ / max_top : 0);
+        fill_rounded_rect(out, sb_x, thumb_y, sb_w, thumb_h, 3.0f, th.pill_border_l);
+        sb_x_ = out.x + sb_x;
+        sb_y_ = out.y + sb_y;
+        sb_w_ = sb_w;
+        sb_h_ = sb_h;
+    } else {
+        sb_x_ = sb_y_ = sb_w_ = sb_h_ = 0;
     }
 
     y += 10;

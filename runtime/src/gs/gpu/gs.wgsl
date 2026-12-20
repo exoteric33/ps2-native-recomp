@@ -810,11 +810,17 @@ fn tent_weight(i: i32, n: i32, g: i32) -> u32 {
 }
 
 fn texel_x_hd(s: Setup, xi: i32, hd_shift: u32) -> u32 {
-    return u32(wrap_coord(xi, 1 << (s.tw + hd_shift), mode(s, 24u, 2u), s.minu << hd_shift, ((s.maxu + 1u) << hd_shift) - 1u));
+    let m = mode(s, 24u, 2u);
+    let mn = select(s.minu << hd_shift, (s.minu << hd_shift) | ((1u << hd_shift) - 1u), m == 3u);
+    let mx = select(((s.maxu + 1u) << hd_shift) - 1u, s.maxu << hd_shift, m == 3u);
+    return u32(wrap_coord(xi, 1 << (s.tw + hd_shift), m, mn, mx));
 }
 
 fn texel_y_hd(s: Setup, yi: i32, hd_shift: u32) -> u32 {
-    return u32(wrap_coord(yi, 1 << (s.th + hd_shift), mode(s, 26u, 2u), s.minv << hd_shift, ((s.maxv + 1u) << hd_shift) - 1u));
+    let m = mode(s, 26u, 2u);
+    let mn = select(s.minv << hd_shift, (s.minv << hd_shift) | ((1u << hd_shift) - 1u), m == 3u);
+    let mx = select(((s.maxv + 1u) << hd_shift) - 1u, s.maxv << hd_shift, m == 3u);
+    return u32(wrap_coord(yi, 1 << (s.th + hd_shift), m, mn, mx));
 }
 
 fn fetch(s: Setup, xi: i32, yi: i32, k: u32) -> u32 {
@@ -1023,7 +1029,7 @@ fn mip_levels(s: Setup) -> bool {
     }
     let mxl = (s.mip >> 1u) & 7u;
     let mmin = (s.mip >> 5u) & 7u;
-    if (mxl == 0u || mmin < 2u) {
+    if (mxl == 0u || mmin < 2u || mmin > 5u) {
         return false;
     }
     if ((s.mip & 1u) != 0u) {

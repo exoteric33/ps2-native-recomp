@@ -99,6 +99,9 @@ struct Rend {
 struct Server {
     bool hle = false;
     HleServer invoke;
+    // An HLE server's RPC thread (register_hle_server): servers with the same value are served by one thread, one call after the other;
+    // kHleNoQueue: its held calls never keep another call waiting. Not in save states: set again from the registration when one loads.
+    std::uint32_t thread = 0;
     std::uint32_t sd = 0, sid = 0, func = 0, buf = 0, cfunc = 0, cbuf = 0, queue = 0;
 };
 
@@ -169,7 +172,24 @@ std::map<std::uint32_t, PendingBind> g_binds;
 std::map<std::uint32_t, std::uint64_t> g_absent_servers;
 constexpr std::uint64_t kBindWait = kEeClock * 4;
 constexpr std::uint64_t kBindRetryWait = kEeClock / 60;
+// The call an HLE or guest server is working on and has not answered yet (by HLE server id, or a guest server's endpoint): at most one
+// per server, as a server's thread runs one call at a time.
 std::map<std::uint32_t, Call> g_held_calls;
+// HLE calls that came while their server's thread was still working on a held call, by thread (Server::thread), in the order they came,
+// with the EE address of their data. On the console the IOP's sifcmd puts a call that comes while the server's thread is busy on the
+// thread's queue, and sceSifRpcLoop takes the next one only when the function before has returned and its answer has gone out (ps2sdk
+// iop/system/sifcmd sifrpc.c, AFL-2.0). cdvdfsv's N-command server is such a thread: a read (N 1) returns only once the sectors are in
+// EE memory (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, cbrpc_rpc5_cdvdncmds), so a poll (N 0xE, sceCdNCmdDiskReady) that comes meanwhile is
+// answered after the read. Until this list existed the second call took the first one's place in g_held_calls and the first answer was
+// never sent (issue #283, NHL Hitz 20-03). In save states since version 13.
+struct WaitingCall {
+    Call call;
+    std::uint32_t data;  // where the EE's data for the call lies (g_data_addr when it came)
+};
+std::map<std::uint32_t, std::deque<WaitingCall>> g_hle_waiting;
+// How many HLE calls had to wait this run, for the summary in dump() (only for the log: not in save states, not cleared by an IOP reset).
+std::uint64_t g_hle_waited = 0;
+bool g_in_hle_call = false;  // an HLE server's function runs: a call it ends at once (complete_call) does not start the next one itself
 std::deque<Call> g_hle_replies;
 std::map<std::uint32_t, std::deque<Request>> g_requests;
 std::map<std::uint32_t, int> g_queue_threads;
@@ -498,6 +518,47 @@ void bind(const std::uint8_t *packet) {
     g_binds[server] = PendingBind{r, now() + kBindWait};
 }
 
+// Whether an HLE server thread is working on a held call (a call to one of its servers is in g_held_calls).
+bool hle_thread_busy(std::uint32_t thread) {
+    for (const auto &[id, held] : g_held_calls) {
+        const auto server = g_servers.find(id);
+        if (server != g_servers.end() && server->second.hle && server->second.thread == thread) return true;
+    }
+    return false;
+}
+
+// An HLE server's function takes the call: answered at once (the answer goes out after kHleReplyUsec), or held in g_held_calls until
+// the job it started ends (complete_call).
+void run_hle_call(const Server &server, const Call &c, std::uint32_t data) {
+    g_held_calls[server.sid] = c;
+    g_in_hle_call = true;
+    const bool answered = server.invoke(c.rpc_number, data, c.send_size, c.recv & (kRamSize - 1), c.recv_size);
+    g_in_hle_call = false;
+    if (answered) {
+        g_held_calls.erase(server.sid);
+        g_hle_replies.push_back(c);
+        iop::kernel::schedule(iop::kernel::now() + iop::kernel::usec_to_cycles(kHleReplyUsec), iop::kernel::Job{iop::kernel::kJobSifReply});
+    }
+}
+
+// The thread is free again: it takes the calls that waited for it, in order, until one is held.
+void run_waiting_calls(std::uint32_t thread) {
+    const auto list = g_hle_waiting.find(thread);
+    if (list == g_hle_waiting.end()) return;
+    while (!list->second.empty() && !hle_thread_busy(thread)) {
+        const WaitingCall next = list->second.front();
+        list->second.pop_front();
+        const auto server = g_servers.find(next.call.server_data ^ kServerXor);
+        if (server == g_servers.end() || !server->second.hle) {
+            std::fprintf(stderr, "[sif] waiting call %u lost endpoint 0x%08X\n", next.call.rpc_number, next.call.server_data);
+            reply_call(next.call);
+            continue;
+        }
+        run_hle_call(server->second, next.call, next.data);
+    }
+    if (list->second.empty()) g_hle_waiting.erase(list);
+}
+
 // Remember a call for the report's list; reply_call forgets it.
 void note_open_call(const std::uint8_t *packet) {
     Call c;
@@ -530,12 +591,15 @@ void call(const std::uint8_t *packet) {
         // The IOP runs behind the EE by up to a slice; catch it up so the reply
         // latency counts from the moment of the call.
         sync_iop();
-        g_held_calls[sid] = c;
-        if (it->second.invoke(c.rpc_number, g_data_addr, c.send_size, c.recv & (kRamSize - 1), c.recv_size)) {
-            g_held_calls.erase(sid);
-            g_hle_replies.push_back(c);
-            iop::kernel::schedule(iop::kernel::now() + iop::kernel::usec_to_cycles(kHleReplyUsec), iop::kernel::Job{iop::kernel::kJobSifReply});
+        const std::uint32_t thread = it->second.thread;
+        if (thread != kHleNoQueue && (hle_thread_busy(thread) || g_hle_waiting.count(thread))) {
+            if (iop::kernel::g_trace_hle)
+                std::fprintf(stderr, "[sif] call fn %u to 0x%08X waits: its server's thread is still on a call\n", c.rpc_number, sid);
+            g_hle_waiting[thread].push_back(WaitingCall{c, g_data_addr});
+            ++g_hle_waited;
+            return;
         }
+        run_hle_call(it->second, c, g_data_addr);
         return;
     }
     const Server &s = legacy ? *legacy : guest->second;
@@ -1616,6 +1680,8 @@ void reset() {
     g_absent_servers.clear();
     g_iop_binds.clear();
     g_held_calls.clear();
+    g_hle_waiting.clear();
+    g_in_hle_call = false;
     g_open_calls.clear();
     g_hle_replies.clear();
     g_requests.clear();
@@ -1759,17 +1825,23 @@ void pump() {
     hw::dmac_raise(5);
 }
 
-void register_hle_server(std::uint32_t id, HleServer server) {
+void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t thread) {
     Server s;
     s.hle = true;
     s.sid = id;
     s.invoke = std::move(server);
+    s.thread = thread ? thread : id;
     g_servers[id] = std::move(s);
     complete_pending_bind(id);
 }
 
 void dump() {
     for (const auto &[id, c] : g_held_calls) std::fprintf(stderr, "[sif] endpoint 0x%08X call fn %u is waiting for its reply\n", id, c.rpc_number);
+    if (g_hle_waited) std::fprintf(stderr, "[sif] %llu calls waited for their server's thread\n", static_cast<unsigned long long>(g_hle_waited));
+    for (const auto &[thread, list] : g_hle_waiting)
+        for (const WaitingCall &w : list)
+            std::fprintf(stderr, "[sif] call fn %u to 0x%08X waits for its server's thread 0x%08X\n", w.call.rpc_number,
+                         w.call.server_data ^ kServerXor, thread);
     for (const auto &[queue, list] : g_requests)
         if (!list.empty()) std::fprintf(stderr, "[sif] queue 0x%08X has %zu requests\n", queue, list.size());
     for (const auto &[id, b] : g_binds) std::fprintf(stderr, "[sif] bind to 0x%08X is waiting\n", id);
@@ -1872,6 +1944,10 @@ void complete_call(std::uint32_t id) {
     const Call c = it->second;
     g_held_calls.erase(it);
     reply_call(c);
+    // The server's thread goes on with the calls that came meanwhile (from inside a server's function, run_waiting_calls' own loop does).
+    const auto server = g_servers.find(id);
+    if (!g_in_hle_call && server != g_servers.end() && server->second.hle && server->second.thread != kHleNoQueue)
+        run_waiting_calls(server->second.thread);
 }
 
 }
@@ -1921,6 +1997,7 @@ void state(ps2::state::Stream &s) {
             const auto it = g_servers.find(id);
             if (it == g_servers.end() || !it->second.hle) throw std::runtime_error("an HLE RPC server is missing");
             server.invoke = it->second.invoke;
+            server.thread = it->second.thread;
         }
         g_servers = std::move(servers);
     }
@@ -1945,6 +2022,26 @@ void state(ps2::state::Stream &s) {
     s.map(g_binds);
     if (s.loading()) g_absent_servers.clear();
     s.map(g_held_calls);
+    // Version 13: the HLE calls that wait for their server's thread. An older state has none: its runner kept one held call per server and
+    // a second call took the first one's place, so what such a state holds is exactly g_held_calls above.
+    if (s.version() >= 13) {
+        s.map(g_hle_waiting, [&s](std::deque<WaitingCall> &list) {
+            s.deque(list, [&s](WaitingCall &w) {
+                s.pod(w.call);
+                s.pod(w.data);
+            });
+        });
+    } else if (s.loading()) {
+        g_hle_waiting.clear();
+    }
+    if (s.loading()) {
+        g_in_hle_call = false;
+        // Said once per load: a state saved in the middle of a disc read goes on with that read.
+        for (const auto &[id, c] : g_held_calls)
+            std::fprintf(stderr, "[sif] the state holds call fn %u to 0x%08X, answered when its work ends\n", c.rpc_number, id);
+        for (const auto &[thread, list] : g_hle_waiting)
+            if (!list.empty()) std::fprintf(stderr, "[sif] the state holds %zu calls waiting for thread 0x%08X\n", list.size(), thread);
+    }
     s.map(g_requests, [&s](std::deque<Request> &queue) {
         s.deque(queue, [&s](Request &r) {
             s.pod(r.call);

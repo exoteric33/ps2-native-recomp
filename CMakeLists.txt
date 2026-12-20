@@ -787,6 +787,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2sifcalloverlaptest PRIVATE synchronization)
     endif()
+    # calls to cdvdfsv's N server while a read is held wait their turn and all get their end, also over a saved state (issue #283, no game needed): ninja ps2sifheldtest
+    add_executable(ps2sifheldtest EXCLUDE_FROM_ALL tests/sif_held_calls.cpp)
+    target_include_directories(ps2sifheldtest PRIVATE runtime/src)
+    target_link_libraries(ps2sifheldtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2sifheldtest PRIVATE synchronization)
+    endif()
     # a bind to an RPC server nobody registered waits once, later binds to it are answered within a frame (Mercenaries, no game needed): ninja ps2sifbindtest
     add_executable(ps2sifbindtest EXCLUDE_FROM_ALL tests/sif_bind_wait.cpp)
     target_include_directories(ps2sifbindtest PRIVATE runtime/src)

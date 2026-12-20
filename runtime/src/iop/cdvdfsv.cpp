@@ -105,10 +105,14 @@ void install_cdvdfsv() {
         for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
         sif::complete_call(0x80000595u);
     });
+    // cdvdfsv's RPC threads (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, AFL-2.0): one serves init (0x80000592), sceCdDiskReady (0x8000059A) and
+    // the S commands (0x80000593); one the file search (0x80000597) and the N commands (0x80000595), so a search or a poll that comes
+    // during a read waits until the read has ended; one 0x8000059C. Each thread takes one call after the other (sif.cpp, g_hle_waiting).
+    constexpr std::uint32_t kInitThread = 0x80000592u, kNcmdThread = 0x80000595u;
     sif::register_hle_server(0x80000592u, [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         if (ret_size >= 16) set_ee32(ret + 12, 0xFF);
         return true;
-    });
+    }, kInitThread);
     sif::register_hle_server(0x80000593u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         switch (method) {
         case 0x01: {
@@ -151,7 +155,7 @@ void install_cdvdfsv() {
             break;
         }
         return true;
-    });
+    }, kInitThread);
     sif::register_hle_server(0x80000595u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         const std::uint32_t sector = ee32(args), dst = ee32(args + 8);
         std::uint32_t count = ee32(args + 4);
@@ -204,10 +208,12 @@ void install_cdvdfsv() {
             set_ee32(ret, 1);
             return true;
         }
-    });
+    }, kNcmdThread);
+    // The old EE library's power-off server: its call 1 waits for the console to be switched off, which never happens here, so it is held
+    // for good and must not keep later calls waiting.
     sif::register_hle_server(0x80000596u, [](std::uint32_t method, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
         return method != 0x01;
-    });
+    }, sif::kHleNoQueue);
     sif::register_hle_server(0x80000597u, [](std::uint32_t, std::uint32_t args, std::uint32_t size, std::uint32_t ret, std::uint32_t) {
         const std::uint32_t offset = size == 0x124 ? 0x20u : 0x24u;
         const std::string path = ee_text((args & (ps2::kRamSize - 1)) + offset, 1024);
@@ -222,12 +228,12 @@ void install_cdvdfsv() {
         std::fprintf(stderr, "[cdvdfsv] search %s%s -> %s\n", path.c_str(), layer ? " (layer 1)" : "", entry ? "found" : "missing");
         set_ee32(ret, entry ? 1u : 0u);
         return true;
-    });
+    }, kNcmdThread);
     const auto ready = [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t) {
         set_ee32(ret, 2);
         return true;
     };
-    sif::register_hle_server(0x8000059Au, ready);
+    sif::register_hle_server(0x8000059Au, ready, kInitThread);
     sif::register_hle_server(0x8000059Cu, ready);
 }
 

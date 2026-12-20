@@ -32,7 +32,12 @@ std::string iop_thread_rpc_wait(int thread, int queue);
 // How many SIF commands with this id came from the EE with no IOP handler for them this run (dropped, as the console does).
 std::uint64_t unhandled_commands(std::uint32_t cid);
 
-void register_hle_server(std::uint32_t id, HleServer server);
+// `thread`: the IOP thread that serves the server on the console. Servers with the same value take their calls one after the other: a call
+// that comes while the thread holds another (its function returned false and the answer waits for complete_call) waits its turn. 0 means
+// a thread of its own. kHleNoQueue is for a server whose held calls are never answered (a call that waits for an event that does not
+// come here): it never keeps a later call waiting.
+constexpr std::uint32_t kHleNoQueue = 0xFFFFFFFFu;
+void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t thread = 0);
 std::optional<std::uint32_t> held_method(std::uint32_t id);
 void complete_call(std::uint32_t id);
 

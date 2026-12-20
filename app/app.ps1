@@ -135,7 +135,7 @@ function Read-Game([string]$name, [switch]$Strict) {
 # game was built with: the patch file and the ticked sections (the choice is offered again at the next build), the list of
 # data patches that ps2run writes into memory while the game runs, and whether the game is played in 16:9.
 function New-GameRecord([string]$name) {
-    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = ''; trophy_lua = ''; trophy_trp = ''; trophy_meta = '' }
+    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = ''; trophy_lua = ''; trophy_trp = ''; trophy_meta = ''; trophy_ra = '' }
 }
 
 function Write-Game($game) {
@@ -396,6 +396,15 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
         $tmp = "$file.tmp.$([Guid]::NewGuid().ToString('N'))"
         try {
             New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
+    if ($b.Trophies -and $b.Trophies.Ra -and (Test-Path -LiteralPath $b.Trophies.Ra)) {
+        $raSrcDir = Split-Path -Parent $b.Trophies.Ra
+        $raDstDir = Join-Path (Join-Path $GamesDir $name) 'trophy-assets'
+        if ([IO.Path]::GetFullPath($raSrcDir).TrimEnd('\') -ine [IO.Path]::GetFullPath($raDstDir).TrimEnd('\')) {
+            New-Item -ItemType Directory -Force -Path $raDstDir | Out-Null
+            Get-ChildItem -LiteralPath $raSrcDir | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $raDstDir -Recurse -Force }
+            $b.Trophies.Ra = Join-Path $raDstDir 'ra_set.json'
+        }
+    }
             $text = ($kept -join "`r`n") + "`r`n"
             [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
             if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, $null) }
@@ -1317,7 +1326,8 @@ function New-PatchState {
 }
 $State.Patch = New-PatchState
 function New-TrophiesState {
-    @{ Lua = ''; Trp = ''; Meta = ''; Status = 'idle'; Summary = ''; Detail = ''; Error = ''; Run = $null }
+    @{ Lua = ''; Trp = ''; Meta = ''; Ra = ''; TrpVersion = ''; Status = 'idle'; Summary = ''; Detail = ''; Error = ''; Run = $null
+       RaGameId = ''; RaTitle = ''; RaCount = 0; RaPoints = 0; RaRetroPoints = 0; RaStatus = 'idle'; RaError = ''; RaLoading = $false; RaRun = $null; RaMode = ''; RaToken = ''; RaCachedToken = '' }
 }
 $State.Trophies = New-TrophiesState
 
@@ -1534,7 +1544,7 @@ $form.Font = New-Font 11
 try { $form.Icon = New-AppIcon } catch { Write-AppLog $_.Exception.ToString() }
 
 $P = @{}   # the screens
-foreach ($screen in 'welcome', 'choose', 'patches', 'texpack', 'trophies', 'build', 'done', 'update', 'pack', 'report') {
+foreach ($screen in 'welcome', 'choose', 'customize', 'patches', 'texpack', 'trophies_source', 'trophies', 'ra_login', 'build', 'done', 'update', 'pack', 'report') {
     $panel = New-Object Ps2Ui.Page
     $panel.Name = "screen-$screen"
     $panel.Dock = 'Fill'
@@ -1718,12 +1728,50 @@ $texHelpText = "Extract .zip or .7z packs first, then pick the extracted folder 
 $U.texNote = Add-Label $w 'texNote' '' 40 504 380 56 (New-Font 10.5) $C.Muted
 $U.texDone = Add-Button $w 'TexDone' 'Done' 440 504 320 60 'primary' 16
 
-# --- trophies (optional): select PS2-on-PS4 *_trophies.lua, trophy00.trp, and trophy_meta.json
-$w = $P['trophies']
+# --- customize: unified hub for Extras, Texture Replacements, and Achievements of an already-built game
+$w = $P['customize']
+$U.custTitle = Add-Label $w 'custTitle' 'Customize' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink
+[void](Add-Label $w 'custHint' 'Choose what to change for this game. Texture replacements apply immediately.' 41 70 720 26 (New-Font 12) $C.Muted)
+$card = New-Glass $w 'CustExtrasCard' 40 118 720 84
+[void](Add-Label $card 'custExtrasTitle' 'Extras (widescreen, 60 fps, patches)' 20 14 460 26 (New-Font 13.5 $true) $C.Ink)
+$U.custExtrasSum = Add-Label $card 'custExtrasSum' '' 20 44 460 24 (New-Font 10) $C.Muted
+$U.custExtrasSum.AutoEllipsis = $true
+$U.custExtrasBtn = Add-Button $card 'CustExtrasBtn' 'Choose extras...' 496 20 204 44 'secondary' 11.5
+$card = New-Glass $w 'CustTexCard' 40 218 720 84
+[void](Add-Label $card 'custTexTitle' 'Texture Replacements' 20 14 460 26 (New-Font 13.5 $true) $C.Ink)
+$U.custTexSum = Add-Label $card 'custTexSum' '' 20 44 460 24 (New-Font 10) $C.Muted
+$U.custTexSum.AutoEllipsis = $true
+$U.custTexBtn = Add-Button $card 'CustTexBtn' 'Choose pack...' 496 20 204 44 'secondary' 11.5
+$card = New-Glass $w 'CustAchvCard' 40 318 720 84
+[void](Add-Label $card 'custAchvTitle' 'Achievements' 20 14 460 26 (New-Font 13.5 $true) $C.Ink)
+$U.custAchvSum = Add-Label $card 'custAchvSum' '' 20 44 460 24 (New-Font 10) $C.Muted
+$U.custAchvSum.AutoEllipsis = $true
+$U.custAchvBtn = Add-Button $card 'CustAchvBtn' 'Choose achievements...' 496 20 204 44 'secondary' 11.5
+$U.custNote = Add-Label $w 'custNote' '' 40 424 720 24 (New-Font 10.5) $C.Muted
+$U.custBack = Add-Button $w 'CustBack' 'Back' 40 508 160 52 'secondary' 13
+$U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 520 508 240 52 'primary' 15
+
+# --- trophies_source (optional): pick between PS2 Classic Lua or RetroAchievements
+$w = $P['trophies_source']
 [void](Add-Label $w 'title' 'Trophies (optional)' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink)
+[void](Add-Label $w 'trophiesSourceHint' 'Choose where to load achievement definitions and icons for this game.' 41 70 720 26 (New-Font 12) $C.Muted)
+$card = New-Glass $w 'TrophiesSrcLuaCard' 40 116 720 156
+[void](Add-Label $card 'tsLuaTitle' 'PS2 Classic Trophies (*_trophies.lua)' 20 18 680 28 (New-Font 15 $true) $C.Ink)
+[void](Add-Label $card 'tsLuaDesc' 'Import a PS2 Classics *_trophies.lua script and optional trophy00.trp container (PS3 v1, PS3/PSVita v2, or PS4 v3) with trophy_meta.json.' 20 52 680 38 (New-Font 10.5) $C.Muted)
+$U.tsLuaBtn = Add-Button $card 'TsLuaBtn' 'Choose PS2 Classic Trophies...' 20 98 310 42 'primary' 12
+$card = New-Glass $w 'TrophiesSrcRaCard' 40 288 720 166
+[void](Add-Label $card 'tsRaTitle' 'RetroAchievements (Local Offline)' 20 18 680 28 (New-Font 15 $true) $C.Ink)
+[void](Add-Label $card 'tsRaDesc' 'Look up this disc on RetroAchievements using your Web API key and download badges locally. Progress is saved on this PC only and never uploaded.' 20 52 680 42 (New-Font 10.5) $C.Muted)
+$U.tsRaBtn = Add-Button $card 'TsRaBtn' 'Use RetroAchievements...' 20 104 310 42 'primary' 12
+$U.tsBack = Add-Button $w 'TsBack' 'Back' 40 492 160 48 'secondary' 13
+$U.tsClear = Add-Button $w 'TsClear' 'Clear achievements' 216 492 220 48 'secondary' 13
+
+# --- trophies (optional): select PS2 Classic *_trophies.lua, trophy00.trp, and trophy_meta.json
+$w = $P['trophies']
+[void](Add-Label $w 'title' 'PS2 Classic Trophies' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink)
 $U.trophiesGame = Add-Label $w 'trophiesGame' '' 41 70 720 26 (New-Font 12) $C.Muted
 $card = New-Glass $w 'TrophiesLuaCard' 40 106 720 176
-[void](Add-Label $card 'trophiesLuaLabel' 'PS4 Trophy Lua script (*_trophies.lua)' 16 12 688 24 (New-Font 12 $true) $C.Ink)
+[void](Add-Label $card 'trophiesLuaLabel' 'PS2 Classic Trophy Lua script (*_trophies.lua)' 16 12 688 24 (New-Font 12 $true) $C.Ink)
 $U.trophiesLuaChoose = Add-Button $card 'TrophiesLuaChoose' 'Choose trophies.lua...' 16 44 250 44 'primary' 12
 $U.trophiesLuaClear = Add-Button $card 'TrophiesLuaClear' 'Clear' 278 44 120 44 'secondary' 12
 $U.trophiesStatus = Add-Label $card 'trophiesStatus' 'No trophy script chosen.' 16 98 688 26 (New-Font 11.5 $true) $C.Ink
@@ -1741,6 +1789,44 @@ $U.trophiesMetaPath = Add-Label $card 'trophiesMetaPath' 'None' 392 110 312 36 (
 $U.trophiesMetaPath.AutoEllipsis = $true
 $U.trophiesNote = Add-Label $w 'trophiesNote' '' 40 504 380 56 (New-Font 10.5) $C.Muted
 $U.trophiesDone = Add-Button $w 'TrophiesDone' 'Done' 440 504 320 60 'primary' 16
+
+# --- ra_login: RetroAchievements local offline lookup and download
+$w = $P['ra_login']
+[void](Add-Label $w 'title' 'RetroAchievements (Local Offline)' 38 16 720 50 (New-Font 24 $false $TitleFont) $C.Ink)
+$U.raWarn = Add-Label $w 'raWarn' 'NOTE: This will NOT update progress on RetroAchievements - this is only to collect achievement data. All progress is local.' 40 68 720 38 (New-Font 10 $true) $C.Warn
+$card = New-Glass $w 'RaLoginCard' 40 112 720 202
+[void](Add-Label $card 'raUserLabel' 'Username' 18 14 200 22 (New-Font 11 $true) $C.Ink)
+$U.raUser = New-Object Windows.Forms.TextBox
+$U.raUser.Location = New-Point 18 38
+$U.raUser.Size = New-Size 320 28
+$U.raUser.Font = New-Font 11
+$card.Controls.Add($U.raUser)
+[void](Add-Label $card 'raKeyLabel' 'Password (or cached token)' 360 14 280 22 (New-Font 11 $true) $C.Ink)
+$U.raKey = New-Object Windows.Forms.TextBox
+$U.raKey.Location = New-Point 360 38
+$U.raKey.Size = New-Size 340 28
+$U.raKey.Font = New-Font 11
+$U.raKey.UseSystemPasswordChar = $true
+$card.Controls.Add($U.raKey)
+$U.raApiLink = New-Object Windows.Forms.LinkLabel
+$U.raApiLink.Text = 'Password is only used once to get a Connect token (never saved). https://retroachievements.org'
+$U.raApiLink.Location = New-Point 18 74
+$U.raApiLink.Size = New-Size 682 22
+$U.raApiLink.Font = New-Font 9.5
+$U.raApiLink.LinkColor = $C.Accent
+$U.raApiLink.ActiveLinkColor = $C.Ink
+$U.raApiLink.VisitedLinkColor = $C.Accent
+$card.Controls.Add($U.raApiLink)
+$U.raLookup = Add-Button $card 'RaLookup' 'Submit' 18 108 180 42 'primary' 12
+$U.raStatus = Add-Label $card 'raStatus' 'Enter your RetroAchievements username and password to look up this game.' 214 108 486 44 (New-Font 10) $C.Muted 'MiddleLeft'
+$U.raConfirmCard = New-Glass $w 'RaConfirmCard' 40 326 720 156
+$U.raConfirmCard.Visible = $false
+[void](Add-Label $U.raConfirmCard 'raMatchHeader' 'Matched RetroAchievements Set' 18 12 684 22 (New-Font 11 $true) $C.Muted)
+$U.raMatchTitle = Add-Label $U.raConfirmCard 'raMatchTitle' '' 18 36 684 28 (New-Font 14 $true) $C.Ink
+$U.raMatchMeta = Add-Label $U.raConfirmCard 'raMatchMeta' '' 18 68 684 24 (New-Font 10.5) $C.Muted
+$U.raConfirm = Add-Button $U.raConfirmCard 'RaConfirm' 'Confirm & Download' 18 102 250 40 'primary' 12
+$U.raBack = Add-Button $w 'RaBack' 'Back' 40 500 160 48 'secondary' 13
+$U.raClear = Add-Button $w 'RaClear' 'Clear' 214 500 120 48 'secondary' 13
 
 # --- build
 $w = $P['build']
@@ -1804,8 +1890,7 @@ $U.fasterCount = Add-Label $U.fasterBox 'FasterCount' '' 16 54 470 22 (New-Font 
 $U.faster = Add-Button $U.fasterBox 'MakeFaster' 'Make it faster' 496 15 208 50 'secondary' 14
 [void](Add-Label $w 'doneTip' 'Tip: in the game window, F1 opens the menu (saves, keys, picture) and F11 switches full screen on and off.' 40 470 720 22 (New-Font 10) $C.Muted 'TopCenter')
 $U.another = Add-Button $w 'BuildAnother' 'Add another game' 40 512 186 48 'secondary' 11.5
-$U.changeExtras = Add-Button $w 'ChangeExtras' 'Change extras...' 238 512 174 48 'secondary' 11.5
-$U.changeTexPack = Add-Button $w 'ChangeTexPack' 'Texture pack...' 424 512 184 48 'secondary' 11.5
+$U.customize = Add-Button $w 'Customize' 'Customize...' 238 512 370 48 'secondary' 11.5
 $U.myGames = Add-Button $w 'MyGames' 'My games' 620 512 140 48 'secondary' 12
 
 # --- update: downloading the newest version, a failure, and the result of Build my games again
@@ -1911,8 +1996,11 @@ function Show-Screen([string]$name) {
         'welcome' { $form.AcceptButton = $U.start; Update-Welcome }
         'choose' { $form.AcceptButton = $U.build; Update-ChooseState }
         'patches' { $form.AcceptButton = $U.patchesDone; Update-PatchScreen }
+        'customize' { $form.AcceptButton = $U.custRebuild; Update-CustomizeScreen }
         'texpack' { $form.AcceptButton = $U.texDone; Update-TexPackScreen }
+        'trophies_source' { $form.AcceptButton = $null }
         'trophies' { $form.AcceptButton = $U.trophiesDone; Update-TrophiesScreen }
+        'ra_login' { $form.AcceptButton = $U.raLookup; Update-RaLoginScreen }
         'done' { $form.AcceptButton = $U.play; Update-FasterOffers }
         'update' { $form.AcceptButton = $null }
         'pack' { $form.AcceptButton = $U.packOpen }
@@ -1954,7 +2042,7 @@ function Get-ExtraLabels($game) {
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
         $hasPack = if ($game.name) { [bool](Get-GameTexturePack $game.name) } else { [bool]$game.tex_pack }
         if ($hasPack) { $labels += 'HD textures' }
-        if ($game.trophy_lua) { $labels += 'Trophies' }
+        if ($game.trophy_lua -or $game.trophy_ra) { $labels += 'Trophies' }
     }
     @($labels | Select-Object -Unique)
 }
@@ -1974,6 +2062,8 @@ function Add-ExtraChips($parent, $labels, [int]$x, [int]$y, [int]$maxRight, [str
         if ($x + $chip.Width -gt (S $maxRight) -and $index -gt 1) {
             $chip.Text = '+{0}' -f ($labels.Count - $index + 1); $chip.Tone = 0; $chip.Fit()
             $chip.Location = New-Object Drawing.Point($x, (S $y)); $parent.Controls.Add($chip)
+            $skipped = @($labels[($index - 1)..($labels.Count - 1)])
+            $Tip.SetToolTip($chip, ($skipped -join "`r`n"))
             return
         }
         $chip.Location = New-Object Drawing.Point($x, (S $y))
@@ -2141,15 +2231,11 @@ function Update-Welcome {
         $b = Add-Button $row "Play-$gameName" 'Play' 632 9 80 48 'primary' 13
         $b.AccessibleName = "Play $gameName"
         $b.Add_Click({ if (Start-Game $gameName) { } }.GetNewClosure())
-        $tx = Add-Button $row "TexPack-$gameName" 'Textures...' 538 9 88 48 'secondary' 9.5
-        $tx.AccessibleName = "HD texture pack for $gameName"
-        $Tip.SetToolTip($tx, 'Choose a PCSX2 HD texture pack folder for this game (no rebuild needed).')
-        $tx.Add_Click({ Open-TexPackScreen 'welcome' $gameName }.GetNewClosure())
-        $e = Add-Button $row "Extras-$gameName" 'Extras...' 456 9 76 48 'secondary' 10
-        $e.AccessibleName = "Change the extras of $gameName"
-        $Tip.SetToolTip($e, 'Change the extras (widescreen, 60 fps ...) of this game. The game is built again with them.')
-        $e.Add_Click({ Open-ExtrasFor $gameName }.GetNewClosure())
-        $o = Add-Button $row "OneFile-$gameName" 'Portable' 362 9 88 48 'secondary' 9.5
+        $cust = Add-Button $row "Customize-$gameName" 'Customize...' 486 9 138 48 'secondary' 10
+        $cust.AccessibleName = "Customize $gameName"
+        $Tip.SetToolTip($cust, 'Change extras, HD texture pack, and trophies for this game.')
+        $cust.Add_Click({ Open-CustomizeScreen 'welcome' $gameName }.GetNewClosure())
+        $o = Add-Button $row "OneFile-$gameName" 'Portable' 388 9 90 48 'secondary' 9.5
         $o.AccessibleName = "Make portable copy of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
@@ -2159,7 +2245,7 @@ function Update-Welcome {
         $f.Add_Click({ Start-Faster $gameName }.GetNewClosure())
         $U.fasterButtons[$gameName] = $f
         # Tab (or any keyboard focus) on a button of a row that is cut off scrolls the row into view; a mouse click does not move the list.
-        foreach ($focusable in @($b, $tx, $e, $o, $f)) {
+        foreach ($focusable in @($b, $cust, $o, $f)) {
             $focusable.Add_Enter({ param($sender, $args2) if ([Windows.Forms.Control]::MouseButtons -eq 'None') { $U.gamesScroll.ScrollIntoView($sender.Parent) } })
         }
         $y += 72
@@ -2202,15 +2288,19 @@ function Update-ChooseState {
     Set-ButtonEnabled $U.build ([bool]$State.Image -and -not $problem)
     Set-ButtonEnabled $U.patchButton ([bool]$State.Image)
     Set-ButtonEnabled $U.chooseTexButton ([bool]$State.Image)
+    if ($U.chooseTrophiesButton) { Set-ButtonEnabled $U.chooseTrophiesButton ([bool]$State.Image) }
     $U.patchSummary.Text = if ($State.Image) { Get-PatchSummary } else { 'Choose a disc image first. Then you can look for widescreen, 60 fps and other extras for this game.' }
     $U.patchSummary.ForeColor = if ($State.Image) { $C.Ink } else { $C.Muted }
     $U.chooseTexSummary.Text = if ($State.Image) { Get-TexPackSummary $State.TexPack } else { 'Choose a disc image first. Optional PCSX2 HD texture pack folder.' }
     $U.chooseTexSummary.ForeColor = if ($State.Image -and $State.TexPack) { $C.Ink } else { $C.Muted }
+    Update-ChooseTrophiesSummary
 }
 
 function Set-Image([string]$path) {
     $problem = Test-DiscImage $path
     Reset-Patches
+    Stop-RaRun
+    $State.Trophies = New-TrophiesState
     $State.TexPack = ''
     $State.TexPackTouched = $false
     $U.imageError.Text = if ($problem) { $problem } else { '' }
@@ -2241,7 +2331,27 @@ function Set-Image([string]$path) {
     Update-ChooseState
 }
 
-$U.start.Add_Click({ Show-Screen 'choose' })
+function Reset-ChooseForm {
+    Stop-RaRun
+    Reset-Patches
+    $State.Image = ''
+    $State.TexPack = ''
+    $State.TexPackTouched = $false
+    $State.Trophies = New-TrophiesState
+    $State.SubReturn = ''
+    $U.fileName.Text = 'No file chosen yet.'
+    $U.fileName.ForeColor = $C.Muted
+    $U.filePath.Text = ''
+    $U.imageError.Text = ''
+    $U.name.Text = ''
+    $U.nameError.Text = ''
+    $U.chooseSub.Text = 'Pick your disc, choose extras if you like, then press Build.'
+    $U.choose.Kind = 1
+    $U.choose.Invalidate()
+    Update-ChooseState
+}
+
+$U.start.Add_Click({ Reset-ChooseForm; Show-Screen 'choose' })
 $U.chooseBack.Add_Click({ Show-Screen 'welcome' })
 $U.choose.Add_Click({
     $dialog = New-Object Windows.Forms.OpenFileDialog
@@ -2253,7 +2363,7 @@ $U.choose.Add_Click({
     $dialog.Dispose()
 })
 $U.name.Add_TextChanged({ Update-ChooseState })
-$U.patchButton.Add_Click({ Show-Screen 'patches' })
+$U.patchButton.Add_Click({ $State.SubReturn = 'choose'; Show-Screen 'patches' })
 $U.chooseTexButton.Add_Click({ Open-TexPackScreen 'choose' ($U.name.Text.Trim()) })
 
 function Update-ChooseTrophiesSummary {
@@ -2261,6 +2371,11 @@ function Update-ChooseTrophiesSummary {
     if (-not $State.Image) {
         $U.chooseTrophiesSummary.Text = 'Choose a disc image first.'
         $U.chooseTrophiesSummary.ForeColor = $C.Muted
+    } elseif ($State.Trophies.Ra) {
+        $raLabel = if ($State.Trophies.RaTitle) { "RA: $($State.Trophies.RaTitle)" } else { [IO.Path]::GetFileName($State.Trophies.Ra) }
+        if ($State.Trophies.RaCount -gt 0) { $raLabel += " ($($State.Trophies.RaCount) achievements)" }
+        $U.chooseTrophiesSummary.Text = $raLabel
+        $U.chooseTrophiesSummary.ForeColor = $C.Ink
     } elseif ($State.Trophies.Lua) {
         $fileName = [IO.Path]::GetFileName($State.Trophies.Lua)
         $U.chooseTrophiesSummary.Text = if ($State.Trophies.Summary) { "$fileName - $($State.Trophies.Summary)" } else { $fileName }
@@ -2292,7 +2407,10 @@ function Update-TrophiesScreen {
         $U.trophiesDetail.Text = ''
         $U.trophiesDetail.ForeColor = $C.Muted
     }
-    $U.trophiesTrpPath.Text = if ($t.Trp) { [IO.Path]::GetFileName($t.Trp) } else { 'None' }
+    $U.trophiesTrpPath.Text = if ($t.Trp) {
+        $trpName = [IO.Path]::GetFileName($t.Trp)
+        if ($t.TrpVersion) { "$trpName [$($t.TrpVersion)]" } else { $trpName }
+    } else { 'None' }
     $U.trophiesMetaPath.Text = if ($t.Meta) { [IO.Path]::GetFileName($t.Meta) } else { 'None' }
     $canDone = (-not $t.Lua) -or ($t.Status -ne 'error')
     Set-ButtonEnabled $U.trophiesDone $canDone
@@ -2359,9 +2477,305 @@ function Start-TrophiesInspect {
     Update-TrophiesScreen
 }
 
+function Get-TrpVersionLabel([string]$path) {
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return '' }
+    try {
+        $fs = [IO.File]::OpenRead($path)
+        try {
+            $hdr = New-Object byte[] 8
+            $read = $fs.Read($hdr, 0, 8)
+            if ($read -lt 8) { return '' }
+            if ($hdr[0] -ne 0xDC -or $hdr[1] -ne 0xA2 -or $hdr[2] -ne 0x4D -or $hdr[3] -ne 0x00) { return 'Unknown TRP' }
+            $ver = ([int]$hdr[4] -shl 24) -bor ([int]$hdr[5] -shl 16) -bor ([int]$hdr[6] -shl 8) -bor [int]$hdr[7]
+            if ($ver -eq 1) { return 'PS3 (v1)' }
+            if ($ver -eq 2) { return 'PS3/PSVita (v2)' }
+            if ($ver -eq 3) { return 'PS4 (v3)' }
+            return "TRP (v$ver)"
+        } finally { $fs.Dispose() }
+    } catch { return '' }
+}
+
 $U.chooseTrophiesButton.Add_Click({
     if (-not $State.Image) { return }
-    Show-Screen 'trophies'
+    $State.SubReturn = 'choose'
+    Show-Screen 'trophies_source'
+})
+$U.tsLuaBtn.Add_Click({ Show-Screen 'trophies' })
+$U.tsRaBtn.Add_Click({ Show-Screen 'ra_login' })
+$U.tsBack.Add_Click({
+    Update-ChooseTrophiesSummary
+    Show-Screen $(if ($State.SubReturn) { $State.SubReturn } else { 'choose' })
+})
+$U.tsClear.Add_Click({
+    Stop-RaRun
+    $State.Trophies = New-TrophiesState
+    Update-ChooseTrophiesSummary
+    Show-Screen $(if ($State.SubReturn) { $State.SubReturn } else { 'choose' })
+})
+
+$script:RaAnimTick = 0
+$script:RaTimer = New-Object Windows.Forms.Timer
+$script:RaTimer.Interval = 400
+function Stop-RaRun {
+    $t = $State.Trophies
+    if ($t -and $t.RaRun) {
+        try { Stop-Child $t.RaRun } catch { }
+        $t.RaRun = $null
+    }
+    if ($t) {
+        $t.RaLoading = $false
+        $t.RaMode = ''
+        $t.RaExitSeen = $null
+        $t.RaLines = $null
+    }
+    $script:RaTimer.Stop()
+}
+function Read-RaCredentials {
+    $credPath = Join-Path (Join-Path $GamesDir '_ra_cache') 'ra_credentials.json'
+    if (-not (Test-Path -LiteralPath $credPath -PathType Leaf)) { return $null }
+    try {
+        $raw = Get-Content -LiteralPath $credPath -Raw -Encoding UTF8
+        $obj = $raw | ConvertFrom-Json
+        $tok = if ($obj.token) { [string]$obj.token } elseif ($obj.key) { [string]$obj.key } else { '' }
+        if ($obj -and ($obj.user -or $tok)) {
+            return @{ user = [string]$obj.user; token = $tok }
+        }
+    } catch { }
+    return $null
+}
+function Save-RaCredentials([string]$user, [string]$token) {
+    try {
+        $dir = Join-Path $GamesDir '_ra_cache'
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            New-Item -ItemType Directory -LiteralPath $dir -Force | Out-Null
+        }
+        $credPath = Join-Path $dir 'ra_credentials.json'
+        $json = (@{ user = $user; token = $token } | ConvertTo-Json -Compress)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($credPath, $json, $utf8NoBom)
+    } catch { }
+}
+function Update-RaLoginScreen {
+    $t = $State.Trophies
+    $busy = [bool]$t.RaLoading
+    if (-not $t.RaCachedToken) {
+        $creds = Read-RaCredentials
+        if ($creds) {
+            if (-not $U.raUser.Text -and -not $U.raKey.Text) {
+                $U.raUser.Text = $creds.user
+                $U.raKey.Text = $creds.token
+                $t.RaCachedToken = $creds.token
+                $t.RaToken = $creds.token
+            } elseif ($U.raKey.Text.Trim() -eq $creds.token) {
+                $t.RaCachedToken = $creds.token
+                $t.RaToken = $creds.token
+            }
+        }
+    }
+    $U.raLookup.Enabled = -not $busy
+    $U.raConfirm.Enabled = (-not $busy) -and [bool]$t.RaGameId
+    $U.raUser.Enabled = -not $busy
+    $U.raKey.Enabled = -not $busy
+    if ($t.RaGameId) {
+        $U.raConfirmCard.Visible = $true
+        $U.raMatchTitle.Text = "$($t.RaTitle) (ID: $($t.RaGameId))"
+        $U.raMatchMeta.Text = "$($t.RaCount) achievements - $($t.RaPoints) points ($($t.RaRetroPoints) RetroPoints)"
+    } else {
+        $U.raConfirmCard.Visible = $false
+    }
+    if (-not $busy) {
+        if ($t.RaError) {
+            $U.raStatus.Text = $t.RaError
+            $U.raStatus.ForeColor = $C.Danger
+        } elseif ($t.RaStatus -eq 'downloaded') {
+            $U.raStatus.Text = "Saved locally: $($t.RaTitle) ($($t.RaCount) achievements). Ready to build."
+            $U.raStatus.ForeColor = $C.Ink
+        } elseif ($t.RaStatus -eq 'found') {
+            $U.raStatus.Text = 'Game matched. Review the details below and click Confirm & Download.'
+            $U.raStatus.ForeColor = $C.Ink
+        } else {
+            $U.raStatus.Text = 'Enter your RetroAchievements username and password to look up this game.'
+            $U.raStatus.ForeColor = $C.Muted
+        }
+    }
+    Update-ChooseTrophiesSummary
+}
+$script:RaTimer.Add_Tick({
+    $t = $State.Trophies
+    if (-not $t.RaRun) {
+        $script:RaTimer.Stop()
+        $t.RaLoading = $false
+        return
+    }
+    $script:RaAnimTick = ($script:RaAnimTick + 1) % 4
+    $dots = '.' * $script:RaAnimTick
+    if ($t.RaMode -eq 'lookup') {
+        $U.raStatus.Text = "Looking up game on RetroAchievements$dots"
+    } else {
+        $U.raStatus.Text = "Downloading achievement data and badges$dots"
+    }
+    if (-not $t.RaLines) { $t.RaLines = New-Object 'Collections.Generic.List[string]' }
+    foreach ($ln in @(Read-ChildOutput $t.RaRun)) { $t.RaLines.Add([string]$ln) }
+    $U.raStatus.ForeColor = $C.Ink
+    if ($t.RaRun.Process.HasExited) {
+        if ($null -eq $t.RaExitSeen) { $t.RaExitSeen = [DateTime]::Now; return }
+        if (([DateTime]::Now - $t.RaExitSeen).TotalSeconds -lt 0.6) { return }
+    } else {
+        return
+    }
+    $mode = $t.RaMode
+    $allLines = @($t.RaLines)
+    try { Stop-Child $t.RaRun } catch { }
+    $t.RaRun = $null
+    $t.RaLoading = $false
+    $t.RaMode = ''
+    $t.RaExitSeen = $null
+    $t.RaLines = $null
+    $script:RaTimer.Stop()
+    $out = ''
+    foreach ($ln in $allLines) {
+        if ($ln.Trim().StartsWith('{')) { $out = $ln.Trim() }
+    }
+    $err = ($allLines -join "`r`n").Trim()
+    if (-not $out) {
+        $t.RaError = if ($err) { $err.Trim() } else { 'RetroAchievements request failed with no output.' }
+        $t.RaStatus = 'error'
+        Update-RaLoginScreen
+        return
+    }
+    try {
+        $json = $out | ConvertFrom-Json
+        if (-not $json.ok) {
+            $t.RaError = if ($json.error) { [string]$json.error } else { 'RetroAchievements returned an error.' }
+            $t.RaStatus = 'error'
+        } elseif ($mode -eq 'lookup') {
+            if ($json.token) {
+                $tok = [string]$json.token
+                Save-RaCredentials ($U.raUser.Text.Trim()) $tok
+                $t.RaToken = $tok
+                $t.RaCachedToken = $tok
+                $U.raKey.Text = $tok
+            }
+            $t.RaGameId = [string]$json.game_id
+            $t.RaTitle = [string]$json.title
+            $t.RaCount = [int]$json.num_achievements
+            $t.RaPoints = [int]$json.points
+            $t.RaRetroPoints = [int]$json.retro_points
+            $t.RaError = ''
+            $t.RaStatus = 'found'
+        } elseif ($mode -eq 'fetch') {
+            $cacheDir = Join-Path (Join-Path $GamesDir '_ra_cache') $t.RaGameId
+            $raJson = Join-Path $cacheDir 'ra_set.json'
+            $t.Ra = $raJson
+            $t.Lua = ''
+            $t.Trp = ''
+            $t.Meta = ''
+            $t.TrpVersion = ''
+            $t.Error = ''
+            $t.RaError = ''
+            $t.RaStatus = 'downloaded'
+            Update-ChooseTrophiesSummary
+            Show-Screen $(if ($State.SubReturn) { $State.SubReturn } else { 'choose' })
+            return
+        }
+    } catch {
+        $t.RaError = "Failed to parse RetroAchievements response: $($_.Exception.Message)"
+        $t.RaStatus = 'error'
+    }
+    Update-RaLoginScreen
+})
+$U.raApiLink.Add_LinkClicked({
+    try { Start-Process 'https://retroachievements.org/settings?tab=applications' | Out-Null } catch { }
+})
+$U.raLookup.Add_Click({
+    $user = $U.raUser.Text.Trim()
+    $secret = $U.raKey.Text.Trim()
+    if (-not $user -or -not $secret) {
+        $State.Trophies.RaError = 'Please enter both your username and password (or cached token).'
+        Update-RaLoginScreen
+        return
+    }
+    if (-not $State.Image) {
+        $State.Trophies.RaError = 'Choose a disc image first.'
+        Update-RaLoginScreen
+        return
+    }
+    if (-not (Test-AppPython)) {
+        $State.Trophies.RaError = 'Portable Python is not available yet. Run a build once to install tools.'
+        Update-RaLoginScreen
+        return
+    }
+    Stop-RaRun
+    $t = $State.Trophies
+    $t.RaError = ''
+    $t.RaGameId = ''
+    $t.RaTitle = ''
+    $t.RaCount = 0
+    $t.RaPoints = 0
+    $t.RaRetroPoints = 0
+    $t.RaLoading = $true
+    $t.RaMode = 'lookup'
+    $t.RaExitSeen = $null
+    $t.RaLines = New-Object 'Collections.Generic.List[string]'
+    $script:RaAnimTick = 0
+    $py = Join-Path $ToolsDir 'python\python.exe'
+    $script = Join-Path $Root 'scripts\retroachievements.py'
+    if ($t.RaCachedToken -and ($secret -eq $t.RaCachedToken)) {
+        $argsStr = '-I -X utf8 "{0}" lookup --json --user "{1}" --token "{2}" "{3}"' -f $script, $user, $secret, $State.Image
+    } else {
+        $argsStr = '-I -X utf8 "{0}" lookup --json --user "{1}" --password "{2}" "{3}"' -f $script, $user, $secret, $State.Image
+    }
+    $t.RaRun = Start-Child $py $argsStr $true
+    if (-not $t.RaRun) {
+        $t.RaLoading = $false
+        $t.RaMode = ''
+        $t.RaError = 'Could not start RetroAchievements lookup.'
+        Update-RaLoginScreen
+        return
+    }
+    $U.raStatus.Text = 'Looking up game on RetroAchievements'
+    $U.raStatus.ForeColor = $C.Ink
+    Update-RaLoginScreen
+    $script:RaTimer.Start()
+})
+$U.raConfirm.Add_Click({
+    $t = $State.Trophies
+    $user = $U.raUser.Text.Trim()
+    $tok = if ($t.RaToken) { [string]$t.RaToken } else { $U.raKey.Text.Trim() }
+    if (-not $t.RaGameId -or -not $user -or -not $tok) { return }
+    $outDir = Join-Path (Join-Path $GamesDir '_ra_cache') $t.RaGameId
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    Stop-RaRun
+    $t.RaError = ''
+    $t.RaLoading = $true
+    $t.RaMode = 'fetch'
+    $t.RaExitSeen = $null
+    $t.RaLines = New-Object 'Collections.Generic.List[string]'
+    $script:RaAnimTick = 0
+    $py = Join-Path $ToolsDir 'python\python.exe'
+    $script = Join-Path $Root 'scripts\retroachievements.py'
+    $argsStr = '-I -X utf8 "{0}" fetch --json --user "{1}" --token "{2}" --game-id "{3}" --out-dir "{4}"' -f $script, $user, $tok, $t.RaGameId, $outDir
+    $t.RaRun = Start-Child $py $argsStr $true
+    if (-not $t.RaRun) {
+        $t.RaLoading = $false
+        $t.RaMode = ''
+        $t.RaError = 'Could not start RetroAchievements download.'
+        Update-RaLoginScreen
+        return
+    }
+    $U.raStatus.Text = 'Downloading achievement data and badges'
+    $U.raStatus.ForeColor = $C.Ink
+    Update-RaLoginScreen
+    $script:RaTimer.Start()
+})
+$U.raBack.Add_Click({
+    Stop-RaRun
+    Show-Screen 'trophies_source'
+})
+$U.raClear.Add_Click({
+    Stop-RaRun
+    $State.Trophies = New-TrophiesState
+    Update-RaLoginScreen
 })
 $U.trophiesLuaChoose.Add_Click({
     $dlg = New-Object Windows.Forms.OpenFileDialog
@@ -2375,7 +2789,10 @@ $U.trophiesLuaChoose.Add_Click({
         $dir = Split-Path -Parent $dlg.FileName
         if (-not $State.Trophies.Trp) {
             $trpCand = Join-Path $dir '..\sce_sys\trophy\trophy00.trp'
-            if (Test-Path -LiteralPath $trpCand -PathType Leaf) { $State.Trophies.Trp = (Resolve-Path -LiteralPath $trpCand).Path }
+            if (Test-Path -LiteralPath $trpCand -PathType Leaf) {
+                $State.Trophies.Trp = (Resolve-Path -LiteralPath $trpCand).Path
+                $State.Trophies.TrpVersion = Get-TrpVersionLabel $State.Trophies.Trp
+            }
         }
         if (-not $State.Trophies.Meta) {
             $metaCand = Join-Path $dir 'trophy_meta.json'
@@ -2391,12 +2808,16 @@ $U.trophiesLuaClear.Add_Click({
 })
 $U.trophiesTrpChoose.Add_Click({
     $dlg = New-Object Windows.Forms.OpenFileDialog
-    $dlg.Filter = 'PS4 Trophy Container (*.trp)|*.trp'
+    $dlg.Filter = 'Trophy Container (*.trp)|*.trp'
     $dlg.Title = 'Choose trophy00.trp'
-    if ($dlg.ShowDialog($form) -eq 'OK') { $State.Trophies.Trp = $dlg.FileName; Update-TrophiesScreen }
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $State.Trophies.Trp = $dlg.FileName
+        $State.Trophies.TrpVersion = Get-TrpVersionLabel $dlg.FileName
+        Update-TrophiesScreen
+    }
     $dlg.Dispose()
 })
-$U.trophiesTrpClear.Add_Click({ $State.Trophies.Trp = ''; Update-TrophiesScreen })
+$U.trophiesTrpClear.Add_Click({ $State.Trophies.Trp = ''; $State.Trophies.TrpVersion = ''; Update-TrophiesScreen })
 $U.trophiesMetaChoose.Add_Click({
     $dlg = New-Object Windows.Forms.OpenFileDialog
     $dlg.Filter = 'Trophy Metadata (*.json)|*.json'
@@ -2407,7 +2828,7 @@ $U.trophiesMetaChoose.Add_Click({
 $U.trophiesMetaClear.Add_Click({ $State.Trophies.Meta = ''; Update-TrophiesScreen })
 $U.trophiesDone.Add_Click({
     Update-ChooseTrophiesSummary
-    Show-Screen 'choose'
+    Show-Screen $(if ($State.SubReturn) { $State.SubReturn } else { 'choose' })
 })
 
 function Open-TexPackScreen([string]$from, [string]$gameName) {
@@ -2630,7 +3051,8 @@ function Reset-Patches {
     if ($State.Patch -and $State.Patch.Run) { Stop-PatchRun }
     $State.Patch = New-PatchState
 function New-TrophiesState {
-    @{ Lua = ''; Trp = ''; Meta = ''; Status = 'idle'; Summary = ''; Detail = ''; Error = ''; Run = $null }
+    @{ Lua = ''; Trp = ''; Meta = ''; Ra = ''; TrpVersion = ''; Status = 'idle'; Summary = ''; Detail = ''; Error = ''; Run = $null
+       RaGameId = ''; RaTitle = ''; RaCount = 0; RaPoints = 0; RaRetroPoints = 0; RaStatus = 'idle'; RaError = ''; RaLoading = $false; RaRun = $null; RaMode = ''; RaToken = ''; RaCachedToken = '' }
 }
 $State.Trophies = New-TrophiesState
     Clear-PatchList
@@ -3162,7 +3584,7 @@ $patchTimer.Add_Tick({ try { Update-PatchRun } catch { $patchTimer.Stop(); Write
 
 $U.lookup.Add_Click({ Start-PatchLookup })
 $U.browsePatch.Add_Click({ Select-LocalPatchFile })
-$U.patchesDone.Add_Click({ Stop-PatchRun; Show-Screen 'choose' })
+$U.patchesDone.Add_Click({ Stop-PatchRun; Show-Screen $(if ($State.SubReturn) { $State.SubReturn } else { 'choose' }) })
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Build
@@ -3213,16 +3635,25 @@ function Start-Build([string]$name, [string]$image, [bool]$faster = $false, $pat
     if (-not $faster) {
         $patch = Get-BuildPatches
         if (-not $texPack) { $texPack = $State.TexPack }
-        if (-not $trophies) { $trophies = @{ Lua = $State.Trophies.Lua; Trp = $State.Trophies.Trp; Meta = $State.Trophies.Meta } }
+        if (-not $trophies) { $trophies = @{ Lua = $State.Trophies.Lua; Trp = $State.Trophies.Trp; Meta = $State.Trophies.Meta; Ra = $State.Trophies.Ra } }
     } elseif (-not $texPack) {
         $texPack = Get-GameTexturePack $name
     }
-    if (-not $trophies) { $trophies = @{ Lua = ''; Trp = ''; Meta = '' } }
+    if (-not $trophies) { $trophies = @{ Lua = ''; Trp = ''; Meta = ''; Ra = '' } }
     $tpTouched = (-not $faster) -and $State.TexPackTouched
     $b = @{ Name = $name; Image = $image; Plan = @(); Index = -1; Pending = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew()
             LogFile = (Get-GameFile $name 'build.log'); Child = $null; Bar = 0.0; Tail = New-Object 'Collections.Generic.List[string]'; Error = ''; Failed = $false; Step = 0
             Patch = $patch; Wide = $false; Faster = $faster; Batch = $batch; Pack = $null; TexPack = $texPack; TexPackTouched = $tpTouched; Trophies = $trophies }
     New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
+    if ($b.Trophies -and $b.Trophies.Ra -and (Test-Path -LiteralPath $b.Trophies.Ra)) {
+        $raSrcDir = Split-Path -Parent $b.Trophies.Ra
+        $raDstDir = Join-Path (Join-Path $GamesDir $name) 'trophy-assets'
+        if ([IO.Path]::GetFullPath($raSrcDir).TrimEnd('\') -ine [IO.Path]::GetFullPath($raDstDir).TrimEnd('\')) {
+            New-Item -ItemType Directory -Force -Path $raDstDir | Out-Null
+            Get-ChildItem -LiteralPath $raSrcDir | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $raDstDir -Recurse -Force }
+            $b.Trophies.Ra = Join-Path $raDstDir 'ra_set.json'
+        }
+    }
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
     $State.Build = $b
     $U.log.Clear()
@@ -3278,7 +3709,8 @@ function Start-Build([string]$name, [string]$image, [bool]$faster = $false, $pat
     $tlRel = if ($b.Trophies -and $b.Trophies.Lua) { Get-RootRelative $b.Trophies.Lua } else { '' }
     $ttRel = if ($b.Trophies -and $b.Trophies.Trp) { Get-RootRelative $b.Trophies.Trp } else { '' }
     $tmRel = if ($b.Trophies -and $b.Trophies.Meta) { Get-RootRelative $b.Trophies.Meta } else { '' }
-    if (-not $faster) { Write-Game @{ name = $name; source = $image; pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); tex_pack = $tpRel; trophy_lua = $tlRel; trophy_trp = $ttRel; trophy_meta = $tmRel } }
+    $trRel = if ($b.Trophies -and $b.Trophies.Ra) { Get-RootRelative $b.Trophies.Ra } else { '' }
+    if (-not $faster) { Write-Game @{ name = $name; source = $image; pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); tex_pack = $tpRel; trophy_lua = $tlRel; trophy_trp = $ttRel; trophy_meta = $tmRel; trophy_ra = $trRel } }
     Start-Stage 0
     $timer.Start()
 }
@@ -3337,7 +3769,9 @@ function Start-Stage([int]$index) {
                 $portArguments += ' --pnach ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Patch.File))
                 foreach ($section in $b.Patch.Sections) { $portArguments += ' --pnach-section ' + (ConvertTo-Arg $section) }
             }
-            if ($b.Trophies -and $b.Trophies.Lua) {
+            if ($b.Trophies -and $b.Trophies.Ra) {
+                $portArguments += ' --trophy-ra ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Ra))
+            } elseif ($b.Trophies -and $b.Trophies.Lua) {
                 $portArguments += ' --trophy-lua ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Lua))
                 if ($b.Trophies.Trp) { $portArguments += ' --trophy-trp ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Trp)) }
                 if ($b.Trophies.Meta) { $portArguments += ' --trophy-meta ' + (ConvertTo-Arg (ConvertTo-PosixPath $b.Trophies.Meta)) }
@@ -3724,11 +4158,13 @@ function Complete-Build($b) {
     $tlVal = if ($b.Trophies -and $b.Trophies.Lua) { $b.Trophies.Lua } elseif ($b.Faster -and $old -and $old.trophy_lua) { $old.trophy_lua } else { '' }
     $ttVal = if ($b.Trophies -and $b.Trophies.Trp) { $b.Trophies.Trp } elseif ($b.Faster -and $old -and $old.trophy_trp) { $old.trophy_trp } else { '' }
     $tmVal = if ($b.Trophies -and $b.Trophies.Meta) { $b.Trophies.Meta } elseif ($b.Faster -and $old -and $old.trophy_meta) { $old.trophy_meta } else { '' }
+    $trVal = if ($b.Trophies -and $b.Trophies.Ra) { $b.Trophies.Ra } elseif ($b.Faster -and $old -and $old.trophy_ra) { $old.trophy_ra } else { '' }
     $tlRel = if ($tlVal) { Get-RootRelative (Resolve-AppPath $tlVal) } else { '' }
     $ttRel = if ($ttVal) { Get-RootRelative (Resolve-AppPath $ttVal) } else { '' }
     $tmRel = if ($tmVal) { Get-RootRelative (Resolve-AppPath $tmVal) } else { '' }
+    $trRel = if ($trVal) { Get-RootRelative (Resolve-AppPath $trVal) } else { '' }
     Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
-                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpStored; trophy_lua = $tlRel; trophy_trp = $ttRel; trophy_meta = $tmRel }
+                  pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = $tpStored; trophy_lua = $tlRel; trophy_trp = $ttRel; trophy_meta = $tmRel; trophy_ra = $trRel }
     if ($b.Batch) { Complete-Rebuild $b 'done' $packWarning; return }
     $State.Game = $name
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }
@@ -4004,7 +4440,14 @@ function Get-FasterPlan([string]$name) {
         }
         $patch = @{ File = $file; Sections = @($game.sections | Where-Object { $_ -ne $WholeFile }); Chosen = @($game.sections) }
     }
-    $trophies = @{ Lua = ''; Trp = ''; Meta = '' }
+    $trophies = @{ Lua = ''; Trp = ''; Meta = ''; Ra = '' }
+    if ($game.trophy_ra) {
+        $tr = Resolve-AppPath $game.trophy_ra
+        if (-not (Test-Path -LiteralPath $tr)) {
+            return @{ Error = "The RetroAchievements set file the game was built with is not there any more:`n$tr`nBuild the game again so that it keeps its trophies." }
+        }
+        $trophies.Ra = $tr
+    }
     if ($game.trophy_lua) {
         $tl = Resolve-AppPath $game.trophy_lua
         if (-not (Test-Path -LiteralPath $tl)) {
@@ -4181,6 +4624,15 @@ function Start-PackRun([string]$name, [string]$folder) {
             Patch = @{ File = ''; Sections = @(); Chosen = @() }; Wide = $false; Faster = $false; Batch = $null
             Pack = @{ Name = $name; Folder = $folder; Out = $out; Runner = $runner; Disc = $plan.Iso; TexPack = $plan.TexPack; Patches = $plan.Patches; PatchedElf = $plan.PatchedElf; Widescreen = $plan.Widescreen; TrophyAssets = $plan.TrophyAssets; Expect = ($plan.Size + 70MB); Writing = $false; Done = $false } }
     New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
+    if ($b.Trophies -and $b.Trophies.Ra -and (Test-Path -LiteralPath $b.Trophies.Ra)) {
+        $raSrcDir = Split-Path -Parent $b.Trophies.Ra
+        $raDstDir = Join-Path (Join-Path $GamesDir $name) 'trophy-assets'
+        if ([IO.Path]::GetFullPath($raSrcDir).TrimEnd('\') -ine [IO.Path]::GetFullPath($raDstDir).TrimEnd('\')) {
+            New-Item -ItemType Directory -Force -Path $raDstDir | Out-Null
+            Get-ChildItem -LiteralPath $raSrcDir | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $raDstDir -Recurse -Force }
+            $b.Trophies.Ra = Join-Path $raDstDir 'ra_set.json'
+        }
+    }
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
     $State.Build = $b
     $U.log.Clear()
@@ -4575,8 +5027,80 @@ $U.play.Add_Click({
     if (Start-Game $State.Game) { $U.doneResult.Text = 'The game was started. If no window shows up, give it a few seconds.' }
 })
 $U.faster.Add_Click({ if ($State.Game) { Start-Faster $State.Game } })
-$U.changeExtras.Add_Click({ if ($State.Game) { Open-ExtrasFor $State.Game } })
-$U.changeTexPack.Add_Click({ if ($State.Game) { Open-TexPackScreen 'done' $State.Game } })
+function Open-CustomizeScreen([string]$returnTo, [string]$gameName) {
+    $game = Read-Game $gameName
+    if (-not $game) { return }
+    $State.Customize = @{ Return = $returnTo; Game = $gameName; NeedsRebuild = $false }
+    $State.Game = $gameName
+    $State.Name = $gameName
+    $img = if ($game.source -and (Test-Path -LiteralPath $game.source)) { $game.source } else { Resolve-AppPath $game.iso }
+    $State.Image = $img
+    $U.name.Text = $gameName
+    Show-Screen 'customize'
+}
+
+function Update-CustomizeScreen {
+    $c = $State.Customize
+    if (-not $c -or -not $c.Game) { return }
+    $game = Read-Game $c.Game
+    $U.custTitle.Text = "Customize: $($c.Game)"
+    $extrasLabels = @()
+    if ($game) { $extrasLabels = @(Get-ExtraLabels $game | Where-Object { $_ -ne 'HD textures' -and $_ -ne 'Trophies' }) }
+    $U.custExtrasSum.Text = if ($extrasLabels.Count -gt 0) { $extrasLabels -join ', ' } else { 'None' }
+    $tp = Get-GameTexturePack $c.Game
+    $U.custTexSum.Text = if ($tp) { Split-Path -Leaf $tp } else { 'None' }
+    $achvSum = 'None'
+    if ($game) {
+        if ($game.trophy_ra) { $achvSum = 'RetroAchievements (local offline)' }
+        elseif ($game.trophy_lua) { $achvSum = 'PS2 Classic: ' + (Split-Path -Leaf $game.trophy_lua) }
+    }
+    $U.custAchvSum.Text = $achvSum
+    $U.custNote.Text = if ($c.NeedsRebuild) { 'Changes require a rebuild. Click Rebuild to apply them.' } else { 'Texture replacements take effect immediately without rebuilding.' }
+    $U.custRebuild.Enabled = $true
+}
+
+$U.custExtrasBtn.Add_Click({
+    if ($State.Customize -and $State.Customize.Game) {
+        $State.SubReturn = 'customize'
+        $State.Customize.NeedsRebuild = $true
+        Open-ExtrasFor $State.Customize.Game
+    }
+})
+$U.custTexBtn.Add_Click({
+    if ($State.Customize -and $State.Customize.Game) {
+        Open-TexPackScreen 'customize' $State.Customize.Game
+    }
+})
+$U.custAchvBtn.Add_Click({
+    if ($State.Customize -and $State.Customize.Game) {
+        $State.SubReturn = 'customize'
+        $State.Customize.NeedsRebuild = $true
+        Show-Screen 'trophies_source'
+    }
+})
+$U.custBack.Add_Click({
+    $ret = if ($State.Customize -and $State.Customize.Return) { $State.Customize.Return } else { 'welcome' }
+    Show-Screen $ret
+})
+$U.custRebuild.Add_Click({
+    if ($State.Customize -and $State.Customize.Game) {
+        $gn = $State.Customize.Game
+        $plan = Get-FasterPlan $gn
+        if ($plan.ContainsKey('Error')) {
+            [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information')
+            return
+        }
+        $tp = Get-GameTexturePack $gn
+        $trophies = if ($State.Trophies -and ($State.Trophies.Ra -or $State.Trophies.Lua)) {
+            @{ Lua = $State.Trophies.Lua; Trp = $State.Trophies.Trp; Meta = $State.Trophies.Meta; Ra = $State.Trophies.Ra }
+        } else {
+            $plan.Trophies
+        }
+        Start-Build $gn $plan.Image $true $plan.Patch $null $tp $trophies
+    }
+})
+
+$U.customize.Add_Click({ if ($State.Game) { Open-CustomizeScreen 'done' $State.Game } })
 $U.shortcut.Add_Click({
     $play = Get-PlayCommand $State.Game
     if (-not $play) { return }

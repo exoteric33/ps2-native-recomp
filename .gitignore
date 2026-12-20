@@ -52,6 +52,8 @@ __pycache__/
 # Screenshots and recordings of a game (the runner writes them with --frames-dir, the report tool as PNG).
 # A picture that is not from a game can still be added with `git add -f`.
 *.png
+!/docs/images/
+!/docs/images/**
 *.jpg
 *.jpeg
 *.gif
@@ -75,3 +77,7 @@ __pycache__/
 
 # Portable game bundles (scripts/extract_disc.py bundle).
 /dist/
+
+# RetroAchievements cache and saved credentials (never commit).
+games/_ra_cache/
+ra_credentials.json

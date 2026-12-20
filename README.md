@@ -93,6 +93,16 @@ Developers can request exact screenshot frames and opt-in EE RAM window captures
 work. See [`docs/aot-window-capture.md`](docs/aot-window-capture.md). Capturing RAM does not itself prove that a
 translated cache is complete or correct; the offline build and cache validation must establish that.
 
+## Achievements
+
+Games support strictly **local, offline** achievements and trophies via either PS2 Classic `*_trophies.lua` + `trophy00.trp`
+containers (zero-overhead EE codegen hooks) or RetroAchievements Connect API offline imports (full `rcheevos` `MemAddr`
+evaluation on `on_vblank`; progress is never uploaded). Manage extras, texture replacements, achievements, and rebuilds
+in the app's **Customize** hub, and browse unlocked trophies with full descriptions in the **F1** quick menu under
+**Trophies (X/N)**, complete with translucent grade-styled unlock toasts and optional chimes (`PS2_NO_BEEP=1`). See
+[`docs/achievements.md`](docs/achievements.md) for the full architecture, customization, persistence, Builder UI
+walkthrough, and CLI reference.
+
 ## What runs
 
 Tried with real discs (mine are mostly US releases), as far as each was played; known problems are named in the row:

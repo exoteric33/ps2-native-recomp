@@ -989,15 +989,15 @@ def analyze_and_emit(parser, game_id="game", meta_titles=None):
             if ftype == "str":
                 cpp.append(f"    {{")
                 cpp.append(f"        std::uint32_t len = static_cast<std::uint32_t>(g_state.{fname}.size());")
-                cpp.append(f"        s.value(len);")
-                cpp.append(f"        if (s.reading()) {{")
+                cpp.append(f"        s.pod(len);")
+                cpp.append(f"        if (s.loading()) {{")
                 cpp.append(f"            if (len > 4096u) len = 4096u;")
                 cpp.append(f"            g_state.{fname}.resize(len);")
                 cpp.append(f"        }}")
                 cpp.append(f"        if (len > 0u) s.bytes(g_state.{fname}.data(), len);")
                 cpp.append(f"    }}")
             else:
-                cpp.append(f"    s.value(g_state.{fname});")
+                cpp.append(f"    s.pod(g_state.{fname});")
     cpp.append("}")
     cpp.append("")
     cpp.append("void dispatch_hook(ps2::Cpu &c, std::uint32_t pc, ps2::achievements::Runtime &rt) {")
@@ -1221,6 +1221,8 @@ def cmd_unpack_trp(args):
     embedded_sfm = {}
     default_png_data = None
     default_png_00_data = None
+    trp_version = None
+    platform_label = None
 
     try:
         if trp_path:
@@ -1238,6 +1240,15 @@ def cmd_unpack_trp(args):
                 raise TrophyError(f"invalid TRP element_size {element_size} (must be >= 64)")
             if file_size != actual_len:
                 raise TrophyError(f"TRP file_size mismatch: header={file_size}, actual={actual_len}")
+            trp_version = version
+            if version == 1:
+                platform_label = "PS3 (v1)"
+            elif version == 2:
+                platform_label = "PS3/PSVita (v2)"
+            elif version == 3:
+                platform_label = "PS4 (v3)"
+            else:
+                platform_label = f"Unknown (v{version})"
             table_offset = 0x60 if version >= 3 else 0x40
             if table_offset + files_count * element_size > actual_len:
                 raise TrophyError("TRP entry table exceeds file length")
@@ -1324,6 +1335,8 @@ def cmd_unpack_trp(args):
 
         summary = {
             "ok": True,
+            "trp_version": trp_version,
+            "platform_label": platform_label,
             "icons_extracted": icons_extracted,
             "metadata_encrypted": metadata_encrypted,
             "meta_written": meta_written,

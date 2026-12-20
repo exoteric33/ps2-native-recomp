@@ -958,7 +958,7 @@ int main(int argc, char **argv) {
         if (!patches_given) {
             std::vector<std::uint8_t> bundled_patches;
             if (ps2::disc::read_bundle_asset("patches.txt", bundled_patches) && !bundled_patches.empty()) {
-                if (ps2::load_patches_bytes(bundled_patches.data(), bundled_patches.size(), "bundle:patches.txt")) {
+                if (ps2::load_patches_bytes(std::string_view(reinterpret_cast<const char *>(bundled_patches.data()), bundled_patches.size()))) {
                     patches_given = true;
                 }
             }

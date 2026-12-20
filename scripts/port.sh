@@ -54,6 +54,7 @@ options:
   --trophy-lua FILE  PS2-on-PS4 *_trophies.lua script to compile into the game
   --trophy-trp FILE  PS4 trophy00.trp container to unpack icons from
   --trophy-meta FILE optional trophy_meta.json sidecar with grades and text
+  --trophy-ra FILE   RetroAchievements ra_set.json to compile into the game
 EOF
 }
 
@@ -71,7 +72,7 @@ norm_path() {
   printf '%s/%s\n' "$d" "$(basename "$1")"
 }
 frames=3600; rounds=8; explore=1; web=1; presses=(); pnach=(); wide=()
-trophy_lua=; trophy_trp=; trophy_meta=
+trophy_lua=; trophy_trp=; trophy_meta=; trophy_ra=
 while [ $# -gt 0 ]; do
   case "$1" in
     --frames) frames="$2"; shift ;;
@@ -85,6 +86,7 @@ while [ $# -gt 0 ]; do
     --trophy-lua) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_lua="$(norm_path "$2")"; shift ;;
     --trophy-trp) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_trp="$(norm_path "$2")"; shift ;;
     --trophy-meta) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_meta="$(norm_path "$2")"; shift ;;
+    --trophy-ra) [ -f "$2" ] || { echo "$2: no such file" >&2; exit 1; }; trophy_ra="$(norm_path "$2")"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -273,7 +275,12 @@ if [ ${#pnach[@]} -gt 0 ]; then
 fi
 echo "${elf#$ROOT/}"
 rm -f "$generated/trophy_hooks.txt" "$generated/trophies_generated.cpp"
-rm -f "$game/trophy-assets/icons"/*.png "$game/trophy-assets/default.png" "$game/trophy-assets/trophy_meta.json"
+if [ -z "$trophy_ra" ]; then
+  rm -f "$game/trophy-assets/icons"/*.png "$game/trophy-assets/default.png" "$game/trophy-assets/trophy_meta.json"
+fi
+if [ -n "$trophy_ra" ]; then
+  "${py[@]}" -I "$here/retroachievements.py" generate "$trophy_ra" --out-dir "$generated"
+fi
 if [ -n "$trophy_lua" ]; then
   trophy_gen_args=(generate "$trophy_lua" "$elf" --out-dir "$generated")
   [ ! -f "$game/patches.txt" ] || trophy_gen_args+=(--patches "$game/patches.txt")

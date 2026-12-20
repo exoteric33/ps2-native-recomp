@@ -1,5 +1,7 @@
 #pragma once
 
+#include "quickmenu.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <string>

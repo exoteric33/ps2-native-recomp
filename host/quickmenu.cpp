@@ -1,5 +1,6 @@
 #include "quickmenu.hpp"
 #include "overlay_font.hpp"
+#include "trophy_toast.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -79,11 +80,18 @@ void Menu::fit() {
 }
 
 bool Menu::back() {
+    if (page_ == Page::trophies && trophy_popup_open_) {
+        trophy_popup_open_ = false;
+        trophy_popup_index_ = -1;
+        return true;
+    }
     if (page_ != Page::keys && page_ != Page::trophies) return false;
     page_ = Page::main;
     selected_ = main_selected_;
     capturing_ = false;
     defaults_armed_ = false;
+    trophy_popup_open_ = false;
+    trophy_popup_index_ = -1;
     return true;
 }
 
@@ -93,11 +101,14 @@ void Menu::open() {
     page_ = Page::main;
     capturing_ = false;
     defaults_armed_ = false;
+    trophy_popup_open_ = false;
+    trophy_popup_index_ = -1;
     top_ = 0;
     selected_ = 0;  // always starts on Resume, so a second press of the key that opened it gives the game back
 }
 
 void Menu::move(int delta) {
+    if (page_ == Page::trophies && trophy_popup_open_) return;
     quit_armed_ = false;
     defaults_armed_ = false;
     const int n = count();
@@ -107,9 +118,18 @@ void Menu::move(int delta) {
 
 Command Menu::choose() {
     if (page_ == Page::trophies) {
+        if (trophy_popup_open_) {
+            trophy_popup_open_ = false;
+            trophy_popup_index_ = -1;
+            return Command::none;
+        }
         if (selected_ == trophy_rows_) {
             back();
             return Command::none;
+        }
+        if (selected_ >= 0 && selected_ < trophy_rows_) {
+            trophy_popup_open_ = true;
+            trophy_popup_index_ = selected_;
         }
         return Command::none;
     }
@@ -165,6 +185,7 @@ Command Menu::side() const {
 
 bool Menu::select_at(int x, int y) {
     if (page_ == Page::trophies) {
+        if (trophy_popup_open_) return true;
         if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
         int now = -1;
         if (y >= rows_y_ && y < rows_y_ + keys_shown_ * entry_h_) now = top_ + (y - rows_y_) / entry_h_;
@@ -321,6 +342,116 @@ void Menu::draw_trophies(int window_width, int window_height, const Values &valu
     c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
     y += 6 * s;
     c.text(text_x, y, s, kHint, kDim);
+
+    if (trophy_popup_open_ && trophy_popup_index_ >= 0 && trophy_popup_index_ < n) {
+        const Values::TrophyRow &row = values.trophy_rows[trophy_popup_index_];
+        const bool masked = row.hidden && !row.unlocked;
+        const std::string p_title = masked ? "Hidden Trophy" : row.title;
+        const std::string p_desc = masked ? "Hidden Trophy" : row.desc;
+        std::string grade_label;
+        if (row.badge == "[B]") grade_label = "BRONZE";
+        else if (row.badge == "[S]") grade_label = "SILVER";
+        else if (row.badge == "[G]") grade_label = "GOLD";
+        else if (row.badge == "[P]") grade_label = "PLATINUM";
+        const std::string status_label = row.unlocked ? "UNLOCKED" : "LOCKED";
+
+        // Dim backdrop over the trophy list
+        for (std::uint32_t &px : out.rgba) {
+            const std::uint32_t r = (px & 0xFFu) / 2u;
+            const std::uint32_t g = ((px >> 8) & 0xFFu) / 2u;
+            const std::uint32_t b = ((px >> 16) & 0xFFu) / 2u;
+            px = r | (g << 8) | (b << 16) | (px & 0xFF000000u);
+        }
+
+        const int pw = std::min(out.width - 2 * pad * s, std::max(280, out.width * 4 / 5));
+        const int ppad = 8 * s;
+        const int icon_sz = std::min(64, std::max(32, pw / 4));
+        const int text_left = ppad + icon_sz + ppad;
+        const int wrap_w = std::max(1, pw - text_left - ppad);
+        const int char_w = 6 * s;
+        const int max_chars = std::max(12, wrap_w / std::max(1, char_w));
+
+        auto wrap_text = [&](const std::string &src) {
+            std::vector<std::string> lines;
+            if (src.empty()) return lines;
+            std::size_t pos = 0;
+            while (pos < src.size()) {
+                if (src.size() - pos <= static_cast<std::size_t>(max_chars)) {
+                    lines.push_back(src.substr(pos));
+                    break;
+                }
+                std::size_t cut = pos + static_cast<std::size_t>(max_chars);
+                std::size_t sp = src.rfind(' ', cut);
+                if (sp != std::string::npos && sp > pos) {
+                    lines.push_back(src.substr(pos, sp - pos));
+                    pos = sp + 1;
+                } else {
+                    lines.push_back(src.substr(pos, static_cast<std::size_t>(max_chars)));
+                    pos += static_cast<std::size_t>(max_chars);
+                }
+            }
+            return lines;
+        };
+
+        const auto desc_lines = wrap_text(p_desc);
+        const int line_h = 10 * s;
+        const int header_lines = 2;  // title + grade/status
+        const int body_h = std::max(icon_sz, (header_lines + static_cast<int>(desc_lines.size())) * line_h + 4 * s);
+        const int ph = std::min(out.height - 2 * pad * s, ppad + body_h + 6 * s + 8 * s + ppad);
+        const int px0 = (out.width - pw) / 2;
+        const int py0 = (out.height - ph) / 2;
+
+        c.fill(px0, py0, pw, ph, kPanel);
+        c.fill(px0, py0, pw, frame, kFrame);
+        c.fill(px0, py0 + ph - frame, pw, frame, kFrame);
+        c.fill(px0, py0, frame, ph, kFrame);
+        c.fill(px0 + pw - frame, py0, frame, ph, kFrame);
+
+        const int ix = px0 + ppad;
+        const int iy = py0 + ppad;
+        std::vector<std::uint32_t> icon_rgba;
+        if (trophy_toast::load_icon_rgba(row.id, !row.unlocked, static_cast<std::uint32_t>(icon_sz), icon_rgba)) {
+            for (int dy = 0; dy < icon_sz; ++dy) {
+                const int ry = iy + dy;
+                if (ry < 0 || ry >= out.height) continue;
+                for (int dx = 0; dx < icon_sz; ++dx) {
+                    const int rx = ix + dx;
+                    if (rx < 0 || rx >= out.width) continue;
+                    const std::uint32_t src = icon_rgba[static_cast<std::size_t>(dy) * icon_sz + dx];
+                    const std::uint32_t sa = (src >> 24) & 0xFFu;
+                    if (sa == 0) continue;
+                    std::uint32_t &dst = out.rgba[static_cast<std::size_t>(ry) * out.width + rx];
+                    if (sa == 255) {
+                        dst = src;
+                    } else {
+                        const std::uint32_t inv = 255u - sa;
+                        const std::uint32_t r = ((src & 0xFFu) * sa + (dst & 0xFFu) * inv + 127u) / 255u;
+                        const std::uint32_t g = (((src >> 8) & 0xFFu) * sa + ((dst >> 8) & 0xFFu) * inv + 127u) / 255u;
+                        const std::uint32_t b = (((src >> 16) & 0xFFu) * sa + ((dst >> 16) & 0xFFu) * inv + 127u) / 255u;
+                        dst = r | (g << 8) | (b << 16) | 0xFF000000u;
+                    }
+                }
+            }
+        } else {
+            c.fill(ix, iy, icon_sz, icon_sz, 0xFF282E3Au);
+            c.text(ix + icon_sz / 2 - 3 * s, iy + icon_sz / 2 - 4 * s, s, "?", kDim);
+        }
+
+        const int tx = px0 + text_left;
+        int ty = py0 + ppad;
+        c.text(tx, ty, s, p_title, row.unlocked ? kTitle : kText);
+        ty += line_h;
+        std::string meta = status_label;
+        if (!grade_label.empty()) meta = grade_label + "  |  " + status_label;
+        c.text(tx, ty, s, meta, row.unlocked ? kTitle : kDim);
+        ty += line_h + 4 * s;
+        for (const auto &dl : desc_lines) {
+            if (ty + 8 * s > py0 + ph - ppad - 10 * s) break;
+            c.text(tx, ty, s, dl, kText);
+            ty += line_h;
+        }
+        c.text(px0 + ppad, py0 + ph - ppad - 8 * s, s, "Enter / Esc / Circle / Click: close", kDim);
+    }
 }
 
 void Menu::draw(int window_width, int window_height, const Values &values, Picture &out) {

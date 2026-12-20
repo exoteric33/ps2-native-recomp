@@ -266,6 +266,13 @@ void reset_transient() {
     }
 }
 
+void on_vblank() {
+    if (g_module && g_module->on_vblank) {
+        Runtime rt;
+        g_module->on_vblank(rt);
+    }
+}
+
 void load_profile() {
     const std::string path = ps2::quick_folder("achievements.json");
     if (path.empty()) return;

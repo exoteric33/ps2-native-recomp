@@ -55,12 +55,14 @@ struct Module {
     void (*dispatch)(Cpu &c, std::uint32_t pc, Runtime &rt);
     void (*reset_transient)();
     void (*serialize_transient)(state::Stream &s);       // writes/reads module transient fields
+    void (*on_vblank)(Runtime &rt) = nullptr;
 };
 
 void register_module(const Module &mod);
 bool has_module();
 void set_save_mode(SaveMode mode);                       // relaxed std::atomic<SaveMode> store; exempt from mutex contract
 void reset_transient();                                  // called on boot and LoadExecPS2 boot_itself
+void on_vblank();                                        // called once per vblank from runtime/src/system.cpp
 void load_profile();                                     // called once before emulation starts
 void flush_profile(bool force = false);                  // atomic write via ps2::os::replace_file; g_write_mutex -> g_state_mutex
 void serialize_state(state::Stream &s);                  // called inside machine_state() under s.tag("achv")

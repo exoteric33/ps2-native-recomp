@@ -45,8 +45,10 @@ struct Values {
     int trophies_unlocked = 0;
     int trophies_total = 0;
     struct TrophyRow {
+        std::uint32_t id = 0;
         std::string badge, title, desc;
         bool unlocked = false;
+        bool hidden = false;
     };
     std::vector<TrophyRow> trophy_rows;
 };
@@ -92,6 +94,8 @@ private:
     int keys_shown_ = 0;       // lines the last drawing showed
     bool capturing_ = false;
     bool defaults_armed_ = false;  // "Put back the default keys" was chosen once
+    bool trophy_popup_open_ = false;
+    int trophy_popup_index_ = -1;
     void fit();                // scrolls the sub-page so that the highlighted line is shown
     int count() const;         // lines that can be highlighted on the current page
     void draw_keys(int window_width, int window_height, const Values &values, Picture &out);

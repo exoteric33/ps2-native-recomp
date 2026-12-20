@@ -816,6 +816,20 @@ int Menu::footer_pill_hit(int x, int y) const {
     return 0;
 }
 
+bool Menu::scrollbar_hit(int x, int y) {
+    if (page_ != Page::keys || input_mode_ == 2 || sb_w_ <= 0 || sb_h_ <= 0) return false;
+    if (x < sb_x_ || x >= sb_x_ + sb_w_ || y < sb_y_ || y >= sb_y_ + sb_h_) return false;
+    const int t_rows = table_rows();
+    const int shown = keys_shown_ > 0 ? keys_shown_ : std::min(t_rows, kVisibleRows);
+    if (t_rows <= shown) return false;
+    const int max_top = t_rows - shown;
+    const int rel_y = std::clamp(y - sb_y_, 0, sb_h_ - 1);
+    const int new_top = std::clamp(rel_y * max_top / std::max(1, sb_h_ - 1), 0, max_top);
+    if (new_top == top_) return false;
+    top_ = new_top;
+    return true;
+}
+
 void Menu::draw_keys(int window_width, int window_height, const Values &values, Picture &out) {
     const ThemePalette &th = palette(values.menu_theme);
     input_mode_ = std::clamp(values.input_mode, 0, 2);
@@ -906,13 +920,14 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
         draw_text_px(out, pad_x_rel + 8, y + 5, "Controller", 12, th.dim, true);
         y += row_h;
         rows_y_ = out.y + y;
+        const int list_top_y = y;
 
         for (int r = 0; r < shown; ++r) {
             const int action = top_ + r;
             const int idx = h_rows + action;
             const Values::KeyRow &row = values.key_rows[action];
             const bool row_lit = !defaults_popup_ && idx == selected_;
-            if (row_lit) fill_rounded_rect(out, pad_x, y + 2, inner_w, row_h - 4, 8.0f, th.card_bg);
+            if (row_lit) fill_rounded_rect(out, pad_x, y + 2, inner_w - (t_rows > shown ? 10 : 0), row_h - 4, 8.0f, th.card_bg);
 
             const bool cap_km = capturing() && capture_.row == action && capture_.column == CaptureColumn::KeyboardMouse;
             const bool cap_pad = capturing() && capture_.row == action && capture_.column == CaptureColumn::Controller;
@@ -921,6 +936,7 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
 
             draw_text_px(out, pad_x + 12, y + 6, clip_text(row.label, label_w - 18, 13, row_lit), 13, row_lit ? th.title : th.text, row_lit);
 
+            const int pad_cell_w = pad_w_px - (t_rows > shown ? 10 : 0);
             if (cap_km) {
                 fill_rounded_rect(out, km_x_rel + 2, y + 2, km_w_px - 4, row_h - 4, 7.0f, th.capture_bg);
                 stroke_rounded_rect(out, km_x_rel + 2, y + 2, km_w_px - 4, row_h - 4, 7.0f, th.capture_border, th.capture_border, 1.4f);
@@ -933,16 +949,32 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
             }
 
             if (cap_pad) {
-                fill_rounded_rect(out, pad_x_rel + 2, y + 2, pad_w_px - 4, row_h - 4, 7.0f, th.capture_bg);
-                stroke_rounded_rect(out, pad_x_rel + 2, y + 2, pad_w_px - 4, row_h - 4, 7.0f, th.capture_border, th.capture_border, 1.4f);
-                cap_x_ = out.x + pad_x_rel + 2; cap_y_ = out.y + y + 2; cap_w_ = pad_w_px - 4; cap_h_ = row_h - 4;
+                fill_rounded_rect(out, pad_x_rel + 2, y + 2, pad_cell_w - 4, row_h - 4, 7.0f, th.capture_bg);
+                stroke_rounded_rect(out, pad_x_rel + 2, y + 2, pad_cell_w - 4, row_h - 4, 7.0f, th.capture_border, th.capture_border, 1.4f);
+                cap_x_ = out.x + pad_x_rel + 2; cap_y_ = out.y + y + 2; cap_w_ = pad_cell_w - 4; cap_h_ = row_h - 4;
                 const std::string prompt = "Press input... (" + std::to_string(capture_.last_shown_sec) + ")";
-                draw_text_px(out, pad_x_rel + 10, y + 7, clip_text(prompt, pad_w_px - 20, 12, true), 12, th.capture_text, true);
+                draw_text_px(out, pad_x_rel + 10, y + 7, clip_text(prompt, pad_cell_w - 20, 12, true), 12, th.capture_text, true);
             } else {
-                if (lit_pad) draw_active_pill(out, pad_x_rel + 2, y + 2, pad_w_px - 4, row_h - 4, 7.0f, th);
-                draw_text_px(out, pad_x_rel + 10, y + 7, clip_text(row.pad, pad_w_px - 20, 12), 12, lit_pad ? th.pill_text : th.text);
+                if (lit_pad) draw_active_pill(out, pad_x_rel + 2, y + 2, pad_cell_w - 4, row_h - 4, 7.0f, th);
+                draw_text_px(out, pad_x_rel + 10, y + 7, clip_text(row.pad, pad_cell_w - 20, 12), 12, lit_pad ? th.pill_text : th.text);
             }
             y += row_h;
+        }
+        sb_x_ = sb_y_ = sb_w_ = sb_h_ = 0;
+        if (t_rows > shown) {
+            const int track_w = 5;
+            const int track_x = panel_w - pad_x - track_w;
+            const int track_y = list_top_y + 2;
+            const int track_h = std::max(1, shown * row_h - 4);
+            const int max_top = t_rows - shown;
+            const int thumb_h = std::max(18, track_h * shown / t_rows);
+            const int thumb_y = track_y + (max_top > 0 ? (track_h - thumb_h) * top_ / max_top : 0);
+            fill_rounded_rect(out, track_x, track_y, track_w, track_h, 2.5f, th.prog_track);
+            fill_rounded_rect(out, track_x, thumb_y, track_w, thumb_h, 2.5f, th.pill_bg_l);
+            sb_x_ = out.x + track_x - 3;
+            sb_y_ = out.y + track_y;
+            sb_w_ = track_w + 6;
+            sb_h_ = track_h;
         }
         y += 4;
     }

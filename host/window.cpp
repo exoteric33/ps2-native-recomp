@@ -1623,6 +1623,7 @@ bool menu_event(const SDL_Event &e) {
             const int pill = g_menu.footer_pill_hit(px, py);
             if (pill == 1) menu_command(g_menu.choose(), 1);
             else if (pill == 2) back("the footer Back pill");
+            else if (g_menu.scrollbar_hit(px, py)) menu_paint();
             else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
         } else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;

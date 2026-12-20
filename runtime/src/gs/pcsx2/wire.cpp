@@ -585,7 +585,25 @@ bool attach(int kind, void* display, std::uint64_t window, void* surface, std::u
 
 void resize_window(std::uint32_t width, std::uint32_t height) { GSResizeDisplayWindow(width, height, 1.0f); }
 
-void present_again() { GSPresentCurrentFrame(); }
+void present_again()
+{
+	if (ps2::tex_pack_loaded())
+	{
+		const bool want = ps2::tex_pack_on();
+		if (want != g_plain.LoadTextureReplacements)
+		{
+			g_plain.LoadTextureReplacements = want;
+			Pcsx2Config::GSOptions next = g_plain;
+			set_fixes(next);
+			next.Renderer = GSConfig.Renderer;
+			next.DisableShaderCache = GSConfig.DisableShaderCache;
+			next.TexturePreloading = std::min(next.TexturePreloading, GSConfig.TexturePreloading);
+			EmuConfig.GS = next;
+			GSUpdateConfig(next);
+		}
+	}
+	GSPresentCurrentFrame();
+}
 
 constexpr std::uint32_t kMaxScale = 8;
 

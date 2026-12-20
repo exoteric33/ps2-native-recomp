@@ -1,29 +1,53 @@
 # Texture Replacement
 
-Texture pack support follows PCSX2 naming and hashing conventions (XXH3-64 texture and CLUT hashes, format bits, and mip/dump flags) so existing PCSX2 HD texture packs can be loaded by the Classic WebGPU GS renderer (`PS2_GPU_HW=0`).
+Texture pack support follows PCSX2 naming and hashing conventions (XXH3-64 texture and CLUT hashes, format bits, and region/dump flags) so existing PCSX2 HD texture packs can be loaded in-game with a live F1 toggle and no rebuild required.
 
-## Modules
+## Modules & Licenses
 
 | File | Purpose | License |
 | --- | --- | --- |
-| `runtime/src/gs/gpu/pcsx2tex.hpp` / `.cpp` | Pack discovery, PCSX2 naming/hashing, DDS/BC1/BC2/BC3/BC7/PNG decoders, validation, and per-frame decode budgeting | GPL-3.0-or-later (PCSX2 conventions) |
+| `runtime/src/gs/gpu/pcsx2tex.hpp` / `.cpp` | Pack discovery, PCSX2 naming/hashing, DDS/BC1/BC2/BC3/BC7/PNG decoders, validation, and per-frame decode budgeting | GPL-3.0-or-later (PCSX2 attribution) |
 | `runtime/src/gs/gpu/bc7.hpp` | Self-contained BC7 (`DXGI_FORMAT_BC7_UNORM` / BPTC) 4x4 block decoder per the Khronos Data Format Specification | GPL-3.0-or-later |
 | `runtime/src/gs/gpu/xxh3.hpp` | Self-contained XXH3-64 hash implementation (Yann Collet's xxHash algorithm) | BSD-2-Clause |
 | `runtime/src/gs/gpu/override_arena.hpp` | Free-list VRAM override arena for resident pack replacements (up to 512 MiB cap, coalescing free ranges, eviction tracking) | GPL-3.0-or-later |
+| `runtime/src/gs/gpu/gpu.cpp`, `gs.wgsl`, `hwdraw.wgsl` | Classic WebGPU GS renderer (`PS2_GPU_HW=0`) pack loading, override binding, and live toggle | GPL-3.0-or-later |
+| `runtime/src/gs/pcsx2/wire.cpp` | New PCSX2 GS renderer bridge for `PS2_TEX_PACK` / replacement toggle | GPL-3.0-or-later |
+| `host/quickmenu.{hpp,cpp}`, `host/window.cpp` | Live F1 quick menu **Texture pack** toggle row (`Command::tex_pack`) | GPL-3.0-or-later |
+| `runtime/include/ps2/video.hpp`, `runtime/src/system.cpp` | Shared atomic state (`set_tex_pack_loaded`, `tex_pack_loaded`, `set_tex_pack_on`, `tex_pack_on`) | GPL-3.0-or-later |
+
+## Using Texture Packs
+
+### Via the Windows Launcher (`app/app.ps1`)
+
+- **Add a game:** Use card **3: HD texture pack (optional)** -> **Choose pack...** to open the dedicated **HD texture pack** screen.
+- **Built games:** Click **Customize...** on the game tile (next to **Make one file** and **Play**) -> **Texture Replacements** -> **Choose pack...**.
+- On the **HD texture pack** screen:
+  - **Choose folder...** validates the folder with `Scan-TexturePack` and shows the ready replacement count.
+  - **Clear** removes the selected pack.
+  - **Open folder** opens the pack folder in Explorer.
+  - **Done** persists `tex_pack` to `games/<name>/app.json`, syncs `PS2_TEX_PACK` into `games/<name>/switches.txt`, and updates the game tile with the **HD textures** pill.
+- Texture pack changes take effect immediately on the next launch without rebuilding the game.
+
+### Via `switches.txt` / Environment
+
+```text
+PS2_TEX_PACK=C:\path\to\replacements
+```
+
+In-game, press **F1** to open the quick menu and toggle **Texture pack: `< on | off >` this run** live.
 
 ## Supported Formats & Contracts
 
 - **DDS:** Uncompressed RGBA8/BGRA8 and block-compressed BC1, BC2, BC3, and BC7 (`DXGI_FORMAT_BC7_UNORM`).
-- **PNG:** Self-contained zlib/inflate decoder with strict chunk/bounds validation.
+- **PNG:** Self-contained zlib/inflate decoder with strict chunk and bounds validation.
 - **Alpha scaling:** Pack alpha values are normalized to the PS2 GS `0..128` range before upload.
 - **Decode budget:** Pack decode work is capped per frame so large packs do not stall frame pacing.
 - **Override residency:** `override_arena.hpp` keeps decoded replacements resident in a free-list arena instead of resetting the entire arena on eviction.
 
-## Classic Renderer vs. PCSX2 GS Renderer Hook Status
+## Classic vs. New PCSX2 Renderer
 
-- **Classic renderer (`PS2_GPU_HW=0`):** Core loader, codecs, hashing, and free-list override arena are implemented in `runtime/src/gs/gpu/` (`pcsx2tex.*`, `bc7.hpp`, `xxh3.hpp`, `override_arena.hpp`).
-- **Hardware renderer (`PS2_GPU_HW=1`):** Texture-pack loading is explicitly skipped/refused on the Classic HW path (`hwdraw.*`), since the override arena is designed for the Classic shader path.
-- **New PCSX2 GS renderer (`pcsx2-gs/`):** Upstream PCSX2 already includes `pcsx2-gs/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp`, `GSTextureReplacements.h`, and `GSTextureReplacementLoaders.cpp`, along with the config flags `LoadTextureReplacements`, `LoadTextureReplacementsAsync`, `PrecacheTextureReplacements`, and `OsdShowTextureReplacements` in `pcsx2-gs/pcsx2/Config.h` and `Pcsx2Config.cpp`. However, neither `runtime/` nor `host/` currently calls or wires those `pcsx2-gs` flags or hooks. Enabling packs on the PCSX2 GS renderer is a separate integration step that will map `PS2_TEX_PACK` and the replacement directory into `GSConfig.LoadTextureReplacements`.
+- **Classic renderer (`PS2_GPU_HW=0`):** Core loader, codecs, hashing, free-list override arena, and shader hooks live in `runtime/src/gs/gpu/` (`pcsx2tex.*`, `bc7.hpp`, `xxh3.hpp`, `override_arena.hpp`, `gpu.cpp`, `gs.wgsl`, `hwdraw.wgsl`).
+- **New PCSX2 GS renderer (`pcsx2-gs/`):** Upstream `GSTextureReplacements.{h,cpp}` and `GSTextureReplacementLoaders.cpp` provide PCSX2's native replacement loader, controlled by `LoadTextureReplacements`, `LoadTextureReplacementsAsync`, `PrecacheTextureReplacements`, and `OsdShowTextureReplacements`, bridged through `runtime/src/gs/pcsx2/wire.cpp`.
 
 ## Tests
 
@@ -31,4 +55,4 @@ Texture pack support follows PCSX2 naming and hashing conventions (XXH3-64 textu
   - `ps2pcsx2textest` (`tests/pcsx2tex.cpp`): naming grammar, DDS/BC/PNG codecs, bounds checks, and alpha scaling.
   - `ps2overridearenatest` (`tests/override_arena.cpp`): free-list arena allocation, coalescing, and eviction.
 - **Launcher test:**
-  - `tests/app-tex-pack.ps1`: PowerShell launcher texture-pack picker and validation checks.
+  - `tests/app-tex-pack.ps1`: PowerShell launcher texture-pack helper and validation checks.

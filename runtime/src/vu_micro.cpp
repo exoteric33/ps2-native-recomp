@@ -660,6 +660,16 @@ struct BranchView {
         view[reg] = at(j).before[reg];
         u.branch_vi = view;
     }
+    // Whether a branch at or after the instruction pair at `code` can need a value of before the last instruction: that one wrote an
+    // integer register, and the pair is a branch or writes the same register again.
+    bool old_value_at(const std::uint8_t *code) const {
+        const unsigned reg = at(0).def;
+        if (reg == 0 || (reg & 0x80u)) return false;
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code, 4);
+        std::memcpy(&hi, code + 4, 4);
+        return !(hi & 0x80000000u) && (is_branch(lo) || vi_written_reg(lo, hi) == reg);
+    }
     // Keep the registers as they are before this instruction for the next one.
     void snapshot(const Vu0Regs &r, std::uint16_t (&now)[16]) const { std::memcpy(now, r.vi, sizeof now); }
     void commit(const std::uint16_t (&was)[16], std::uint32_t lo, std::uint32_t hi) {
@@ -896,7 +906,7 @@ void vu0_yield(std::uint32_t mask) {
     g_vu0_wait_fn = g_vu0_running_fn;
 }
 
-void run_fast(int n, std::uint32_t address);
+void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe = nullptr, bool hand_back = true);
 
 std::unordered_map<std::uint64_t, ProgramFn> g_programs;
 std::unordered_map<std::uint64_t, ProgramFn> g_vu0_programs;
@@ -1093,6 +1103,8 @@ struct EntryCache {
 std::unordered_map<std::uint64_t, ProgramFn> g_jit_programs;  // by key and address: the code the web JIT writes is made for the address it was started at
 std::vector<std::uint32_t> *g_kick_log = nullptr;
 std::int64_t *g_capture = nullptr;
+vuops::FlagPipe *g_capture_pipe = nullptr;  // PS2_VU_CHECK: the pipeline a captured hop hands over (interpret_pipe)
+bool g_capture_piped = false;
 
 ProgramFn jit_program(std::uint64_t key, std::uint32_t address) {
     const std::uint64_t slot = key ^ (0x9E3779B97F4A7C15ull * ((address & 16383u) + 1u));
@@ -1296,6 +1308,24 @@ void interpret(int unit, std::uint32_t pc) {
     g_chaining = false;
 }
 
+void interpret_pipe(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe) {
+    if (unit == 1 && g_capture) {
+        *g_capture = pc;
+        if (g_capture_pipe) {
+            *g_capture_pipe = *pipe;
+            g_capture_piped = true;
+        }
+        return;
+    }
+    if (unit != 1) {
+        run_reference(unit, pc);
+        return;
+    }
+    // Bridge the remaining cycles of the caller's 4-cycle FlagPipe in run_fast,
+    // which hands back to compiled code via interpret() once the pipe drains.
+    run_fast(1, pc, pipe);
+}
+
 // PS2_VU_TIME=1: the time stamp counter ticks spent in each compiled vector program, printed when the runner ends (a headless
 // run of N frames from a state: the same work every time, so two builds can be compared program by program).
 std::uint64_t time_stamp() {
@@ -1391,10 +1421,14 @@ void run_entry(int unit, std::uint32_t pc) {
                 std::int64_t escape = -1;
                 const std::uint64_t key = program_key_moved(g_vu1_code, reachable(g_vu1_code, 16383u, pc & 16383u), pc & 16383u, 16383u);
                 std::vector<std::uint32_t> run_kicks, reference_kicks;
+                static vuops::FlagPipe escape_pipe;
                 g_capture = &escape;
+                g_capture_pipe = &escape_pipe;
+                g_capture_piped = false;
                 g_kick_log = &run_kicks;
                 fn(g_vu1, g_vu1_mem);
                 g_kick_log = nullptr;
+                g_capture_pipe = nullptr;
                 g_capture = nullptr;
                 if (escape >= 0) {
                     // The rest of the call, for real (its kicks go to the GIF), in the interpreter loop itself: interpret()
@@ -1402,7 +1436,7 @@ void run_entry(int unit, std::uint32_t pc) {
                     ++finished;
                     checking = true;
                     g_check_kicks = &run_kicks;
-                    run_fast(1, static_cast<std::uint32_t>(escape));
+                    run_fast(1, static_cast<std::uint32_t>(escape), g_capture_piped ? &escape_pipe : nullptr, false);
                     g_check_kicks = nullptr;
                     checking = false;
                 }
@@ -1560,17 +1594,39 @@ bool note_unended(int n, std::uint32_t address) {
     return true;
 }
 
-void run_fast(int n, std::uint32_t address) {
+void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe, bool hand_back) {
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
     if (g_scan[n]) scan_flags(n, u.code, u.code_mask + 1);
     const bool flags = g_flags_used[n], clock = g_clock_used[n];
     Decoded *cache = g_decoded[n];
     vuops::FlagPipe pipe;
-    pipe.start(r);
-    u.pipe = &pipe;
-    u.start = address & u.code_mask;
     std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
+    std::uint32_t ready_max = 0;  // bridge only: the last cycle anything in flight makes an instruction wait for
+    if (initial_pipe) {
+        pipe = *initial_pipe;
+        ready_max = std::max(pipe.q_ready, pipe.p_ready);
+        for (unsigned i = 0; i < 128u; ++i) {
+            if (pipe.vf_rem[i]) {
+                const std::uint32_t ready = pipe.t + pipe.vf_rem[i];
+                vf_ready[i >> 2][i & 3u] = ready;
+                ready_max = std::max(ready_max, ready);
+            }
+        }
+        for (unsigned i = 0; i < 16u; ++i) {
+            if (pipe.vi_rem[i]) {
+                const std::uint32_t ready = pipe.t + pipe.vi_rem[i];
+                vi_ready[i] = ready;
+                ready_max = std::max(ready_max, ready);
+            }
+        }
+    } else {
+        pipe.start(r);
+    }
+    u.pipe = &pipe;
+    // a read of Q in the bridge is decided as if the interpreter had run the caller too: its divide may be the one in flight
+    u.start = initial_pipe ? g_vu1_entry : address & u.code_mask;
+    hand_back = hand_back && initial_pipe;
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
     UpperOut out;
@@ -1582,6 +1638,25 @@ void run_fast(int n, std::uint32_t address) {
     const std::uint32_t limit = step_limit(n);
     for (std::uint32_t steps = 0; steps < limit; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        // When entered via interpret_pipe to bridge a compiled JR/JALR with in-flight FlagPipe or register-stall
+        // entries, hand back to compiled code as soon as everything in flight has landed (what the bridge itself started
+        // included) and we are not in a branch delay slot, E-bit delay slot or pending XGKICK, and the next pair does not
+        // need the old value of an integer register for a branch. The program there starts with the status register as it
+        // stands, so the newest flags must hold it too (the bits a divide sets enter the pipeline with the next FMAC only).
+        // It asks for a program once: every address asked for is a program of its own to record and to compile, so when
+        // there is none here the interpreter finishes the target.
+        if (hand_back && steps > 0 && !ending && !u.xgkick_pending && npc == ((pc + 8u) & u.code_mask)
+            && ready_max <= pipe.t + 1u
+            && pipe.mac_ts[(pipe.mh - 1u) & 7u] + 4u <= pipe.t + 1u && pipe.status_v[(pipe.mh - 1u) & 7u] == r.status
+            && pipe.clip_ts[(pipe.ch - 1u) & 7u] + 4u <= pipe.t + 1u
+            && !view.old_value_at(u.code + pc)) {
+            hand_back = false;
+            if (lookup(pc)) {
+                pipe.flush_q(r);
+                interpret(1, pc);
+                return;
+            }
+        }
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);
@@ -1597,6 +1672,7 @@ void run_fast(int n, std::uint32_t address) {
             pipe.t = issue_cycle(d.use, pipe.t + 1u, vf_ready, vi_ready, pipe.q_ready, pipe.p_ready);
             if (d.use.p_set) pipe.p_ready = pipe.t + d.use.p_set;
             retire(d.use, pipe.t, vf_ready, vi_ready);
+            if (hand_back) ready_max = std::max({ready_max, pipe.p_ready, pipe.t + std::max<std::uint32_t>(d.use.nw || d.use.vi_load ? 4u : 0u, d.use.q_set)});
         } else {
             ++pipe.t;
         }

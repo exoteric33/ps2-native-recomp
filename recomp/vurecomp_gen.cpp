@@ -774,8 +774,6 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         }
     }
     const Program &p = dyn ? merged : p0;
-    const ps2::vu::StallPlan plan = ps2::vu::stall_plan(p.code.data(), kMask, pcs, p.entry, dyn ? &calls.targets : nullptr);
-    if (!plan.ok) return {};
     std::set<std::uint32_t> in(pcs.begin(), pcs.end());
     std::map<std::uint32_t, Lower> lowers;
     // A VU0 program's MAC and status are read by the EE after it: every way out counts as a reader in live_in below, so the last flag
@@ -857,8 +855,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // If a VU1 program exits via JR/JALR while MAC/STATUS/CLIP writes are still in the 4-cycle FlagPipe,
     // calling fl.finish(r) before hopping collapses the pipeline latency. That only changes results if a jump
     // target assigned to the jump register reads the same flag kind before the pipeline would have caught up
-    // (e.g. Ratchet: Deadlocked's clip-plane stubs 1B98..1BE8 -> 17E8, where 17F8/1800 read MAC at cycles +2/+3).
-    // Leave only those programs to the interpreter so FlagPipe stays continuous across the jump.
+    // (e.g. Ratchet: Deadlocked's clip-plane stubs 1B98..1BE8 -> 17E8, or Ape Escape 2's 2000 -> 27D8).
+    // Rather than falling back to the interpreter for the whole caller, keep FlagPipe eager and pass the live
+    // FlagPipe across the hop via vu::interpret_pipe so the first few target cycles see exact pipeline latency.
+    bool pipe_hop = false, old_vi = false;
     if (p.unit == 1) {
         std::map<std::uint32_t, std::vector<std::uint32_t>> preds;
         for (std::uint32_t pc : pcs) {
@@ -882,7 +882,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 note_write(p1, 2u);
                 for (std::uint32_t p2 : preds[p1]) note_write(p2, 1u);
             }
-            if (!depth_mac && !depth_clip) continue;
+            // A branch reads an integer register as it was before the instructions just ahead of it that write it one after the other (up to
+            // four). When the delay slot is one of them, the target needs a value the pipeline does not carry.
+            const auto branch_vi = [&](std::uint32_t at) {
+                const std::uint32_t lo = word(p.code, at);
+                if ((word(p.code, at + 4) & 0x80000000u) || ps2::vu::branch_delay_exempt(lo)) return 0u;
+                return static_cast<unsigned>(std::max(vi_written(lower(lo, at, kMask, false, true).code), 0));
+            };
+            const unsigned slot_vi = in.count(slot) ? branch_vi(slot) : 0u;
+            if (!depth_mac && !depth_clip && !slot_vi) continue;
             const unsigned reg = (word(p.code, pc) >> 11) & 15u;
             const auto target_reads_early = [&](std::uint32_t tpc) {
                 const unsigned max_k = std::max(depth_mac, depth_clip);
@@ -909,10 +917,30 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                     const unsigned imm = (slo >> 6) & 31u;
                     tpc = (imm * 8u) & kMask;
                 }
-                if (tpc != ~0u && target_reads_early(tpc)) return {};
+                if (tpc == ~0u) continue;
+                pipe_hop = pipe_hop || target_reads_early(tpc);
+                for (unsigned k = 0; slot_vi && k < 4; ++k) {
+                    const std::uint32_t at = (tpc + k * 8u) & kMask, tlo = word(p.code, at), top = tlo >> 25;
+                    if (!(word(p.code, at + 4) & 0x80000000u) && (top == 0x28u || top == 0x29u || (top >= 0x2Cu && top <= 0x2Fu)))
+                        old_vi = old_vi || ((tlo >> 11) & 15u) == slot_vi || (top <= 0x29u && ((tlo >> 16) & 15u) == slot_vi);
+                    if (branch_vi(at) != slot_vi) break;
+                }
+            }
+        }
+        // What the hand-over does not carry stays with the interpreter, as every such program did before it: an XGKICK in the delay slot of
+        // the jump (it starts after the first pair of the target), an E bit there (that pair is the last one), an old integer register
+        // (above), and a program that also leaves at a pair it cannot compile (the cycle of that pair has been counted by then).
+        if (pipe_hop) {
+            if (old_vi) return {};
+            for (std::uint32_t pc : pcs) {
+                if (hops_interp(pc)) return {};
+                const std::uint32_t slot = (pc + 8u) & kMask;
+                if (lowers[pc].jump && in.count(slot) && ((word(p.code, slot + 4) & 0x40000000u) || lowers[slot].kick)) return {};
             }
         }
     }
+    const ps2::vu::StallPlan plan = ps2::vu::stall_plan(p.code.data(), kMask, pcs, p.entry, dyn ? &calls.targets : nullptr, pipe_hop);
+    if (!plan.ok) return {};
     for (std::uint32_t pc : pcs) live_in[pc] = false;
     for (bool changed = true; changed;) {
         changed = false;
@@ -1176,16 +1204,17 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // Unit 1: the program is a body that every float instruction lives in, and a small function around it that sets the rounding
     // toward zero and the "denormals are zero" bit of the processor for the body (when the program has float arithmetic at all) and
     // does a hop to the interpreter after it.
+    const std::string hop_param = pipe_hop ? ", FlagPipe &hop_pipe" : "";
     const std::string head = !lazy ? std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n", name)
-                             : any_arith ? std::format("PS2_VU_BODY void {}_b(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop) {{\n    (void)daz;\n", name)
-                                         : std::format("static inline __attribute__((always_inline)) void {}_b(Vu0Regs &r, std::uint8_t *mem, std::uint32_t &hop) {{\n", name);
+                             : any_arith ? std::format("PS2_VU_BODY void {}_b(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop{}) {{\n    (void)daz;\n", name, hop_param)
+                                         : std::format("static inline __attribute__((always_inline)) void {}_b(Vu0Regs &r, std::uint8_t *mem, std::uint32_t &hop{}) {{\n", name, hop_param);
     // The MAC flags worked out where they are read (vu-sticky): for VU1 programs that read the MAC flags but not the status. The
     // flag sites stay the same (live_in above), so the reader, the next program and the interpreter see the same bits.
     // A VU1 program that reads no flags at all still leaves the MAC and status of its last results, as the interpreter
     // does: its live flag sites (the last ones before a way out) keep their result as the last one, every other one only adds to
     // the sticky bits (FlagPipeV::push_last, stick).
-    const bool end_flags = p.unit != 0 && !any_flags && !any_status && !any_status_low && !g_eager_flags;
-    const bool late_flags = (p.unit != 0 && any_flags && !any_status && !g_eager_flags) || end_flags;
+    const bool end_flags = !pipe_hop && p.unit != 0 && !any_flags && !any_status && !any_status_low && !g_eager_flags;
+    const bool late_flags = !pipe_hop && ((p.unit != 0 && any_flags && !any_status && !g_eager_flags) || end_flags);
     const FlagMode flag_mode = end_flags ? kFlagsEnd : late_flags ? kFlagsLate : kFlagsEager;
     // With FlagPipeV the body is a template on kSticky, and the function the table calls runs it with kSticky false when the status
     // it starts with already has the sticky zero and sign bits (0xC0): the sticky bits of a FlagPipeV program only go from 0 to 1
@@ -1299,8 +1328,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         bool out_live = false;
         for (std::int64_t s : successors(pc)) out_live = out_live || s < 0 || !in.count(static_cast<std::uint32_t>(s)) || live_in[static_cast<std::uint32_t>(s)];
-        // A program that reads the status keeps every flag site live; elsewhere a dead site only adds to the sticky bits (upper()).
-        const bool site_live = any_status || any_status_low || out_live;
+        // A program that reads the status (or hands a live FlagPipe across a JR/JALR hop) keeps every flag site live; elsewhere a dead site only adds to the sticky bits (upper()).
+        const bool site_live = any_status || any_status_low || pipe_hop || out_live;
         const Upper u = upper(hi, site_live, p.unit == 0, flag_mode);
         const Lower &l = lowers[pc];
         std::string body;
@@ -1439,7 +1468,28 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                     o += std::format("        case {}u: if (vu::vu0_key({}u) == 0x{:016X}ull) {{ {}goto {}; }} break;\n", t, t, key, edge(t), label(t));
                 o += "        default: break;\n        }\n        goto bail;\n    }\n";
             } else if (pl.jump) {
-                o += std::format("    if (pendj) {{ pendj = false; {}goto dispatch; }}\n", leave(pc));
+                std::string stall_out;
+                if (pipe_hop && !plan.exit_pipe[pc >> 3].empty()) {
+                    const auto emit_rem = [](const ps2::vu::PipeState &es) {
+                        std::string s;
+                        for (unsigned i = 0; i < 128u; ++i)
+                            if (es[i]) s += std::format("fl.vf_rem[{}] = {}u; ", i, es[i]);
+                        for (unsigned i = 0; i < 16u; ++i)
+                            if (es[ps2::vu::kPipeVi + i]) s += std::format("fl.vi_rem[{}] = {}u; ", i, es[ps2::vu::kPipeVi + i]);
+                        if (es[ps2::vu::kPipeP]) s += std::format("fl.p_ready = fl.t + {}u; ", es[ps2::vu::kPipeP]);
+                        return s;
+                    };
+                    const auto &ex = plan.exit_pipe[pc >> 3];
+                    if (!plan.tracked[pc >> 3]) {
+                        stall_out = emit_rem(ex[0]);
+                    } else {
+                        stall_out = "switch (st) { ";
+                        for (std::size_t i = 0; i < ex.size(); ++i)
+                            if (const std::string body = emit_rem(ex[i]); !body.empty()) stall_out += std::format("case {}u: {}break; ", i, body);
+                        stall_out += "default: break; } ";
+                    }
+                }
+                o += std::format("    if (pendj) {{ pendj = false; {}{}goto dispatch; }}\n", leave(pc), stall_out);
             }
         }
         const std::uint32_t next = (pc + 8u) & kMask;
@@ -1471,7 +1521,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         replace_all(o, "vu::give_up(", "fl.finish(r); vu::give_up(");
     }
     if (any_q) {
-        replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+        // a quotient still in the divide unit goes over with the pipeline: the target may read the old one
+        if (!pipe_hop) replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
         replace_all(o, "vu::give_up(", "fl.flush_q(r); vu::give_up(");
     }
@@ -1493,25 +1544,32 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem) {{ {0}_s<true>(r, mem); }}\n\n", name);
             o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    if ((r.status & 0xC0u) == 0xC0u) {0}_s<false>(r, mem);\n    else {0}_c(r, mem);\n}}\n\n", name);
         }
+        if (pipe_hop) {
+            // Preserve the live 4-cycle FlagPipe across non-lazy VU1 hops.
+            replace_all(o, "vu::interpret(1, jpc);", "vu::interpret_pipe(1, jpc, &fl);");
+        }
         return o;
     }
     o = local_vi(o);
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
-    replace_all(o, "vu::interpret(1, ", "vhop(hop, ");
+    replace_all(o, "vu::interpret(1, ", pipe_hop ? "hop_pipe = fl; vhop(hop, " : "vhop(hop, ");
     if (any_arith) {
         replace_all(o, "vu::kick(1, ", "vkick(daz.csr, 1, ");
         replace_all(o, "efu(r, ", "vefu(daz.csr, r, ");
     }
     o.erase(o.size() - 1);  // one empty line after the two functions, not between them
-    const std::string args = any_arith ? "r, mem, daz, hop" : "r, mem, hop";
+    const std::string args = (any_arith ? std::string("r, mem, daz, hop") : std::string("r, mem, hop")) + (pipe_hop ? ", hop_pipe" : "");
     if (sticky_split)
         o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem, {1}std::uint32_t &hop) {{ {0}_b<true>({2}); }}\n", name,
                          any_arith ? "VuDaz &daz, " : "", args);
     const std::string pad = any_arith ? "        " : "    ";
     const std::string run = !sticky_split ? std::format("{}_b({});", name, args)
                                           : std::format("if ((r.status & 0xC0u) == 0xC0u) {0}_b<false>({1});\n{2}else {0}_c({1});", name, args, pad);
-    o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    std::uint32_t hop = kNoHop;\n    {1}\n    if (hop != kNoHop) vu::interpret(1, hop);\n}}\n\n", name,
-                     !any_arith ? run : sticky_split ? std::format("{{\n        VuDaz daz;\n        {}\n    }}", run) : std::format("{{ VuDaz daz; {} }}", run));
+    const std::string pipe_decl = pipe_hop ? "    FlagPipe hop_pipe;\n" : "";
+    const std::string hop_call = pipe_hop ? "vu::interpret_pipe(1, hop, &hop_pipe)" : "vu::interpret(1, hop)";
+    o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    std::uint32_t hop = kNoHop;\n{2}    {1}\n    if (hop != kNoHop) {3};\n}}\n\n", name,
+                     !any_arith ? run : sticky_split ? std::format("{{\n        VuDaz daz;\n        {}\n    }}", run) : std::format("{{ VuDaz daz; {} }}", run),
+                     pipe_decl, hop_call);
     return o;
 }
 
@@ -1532,7 +1590,8 @@ namespace ps2::vurecomp {
 // 26: Live VU0 compilation via LiveHost.
 // 27: walk directly-targeted stopping delay slots, split E-bit/jump slots, and propagate handoff/wrap-around guards (#263).
 // 28: the packet of an XGKICK is taken after the stores that follow it in a row (kick_delay, #127).
-const char *const kGeneratorVersion = "vurecomp 28";
+// 29: Preserve live 4-cycle FlagPipe across VU1 JR/JALR hops via vu::interpret_pipe (#274).
+const char *const kGeneratorVersion = "vurecomp 29";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
@@ -1677,6 +1736,7 @@ ps2::vu::LiveHost g_host;
 namespace ps2::vu {{
 const std::atomic<bool> *g_stop = nullptr;  // host->stop, set below
 void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
+void interpret_pipe(int unit, std::uint32_t pc, const ps2::vuops::FlagPipe *pipe) {{ g_host.interpret_pipe(unit, pc, pipe); }}
 void kick(int unit, std::uint32_t address) {{ g_host.kick(unit, address); }}
 std::uint32_t top() {{ return g_host.top(); }}
 std::uint32_t itop() {{ return g_host.itop(); }}

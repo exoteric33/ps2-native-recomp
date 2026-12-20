@@ -380,7 +380,7 @@ static int check_live_vu0(const char *path, bool poll) {
     if (!stamp || !init || stamp() != 0x123456789ABCDEF0ull) { std::fprintf(stderr, "bad live VU0 stamp\n"); return 11; }
     static const std::atomic<bool> stop_flag{false};
     static const vu::LiveHost host = {
-        &vu::interpret, &vu::kick, &vu::top,
+        &vu::interpret, &vu::interpret_pipe, &vu::kick, &vu::top,
         static_cast<std::uint32_t (*)()>(&vu::itop),
         static_cast<std::uint32_t (*)(int)>(&vu::itop),
         &vu::entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart, &vu::vu0_yield,

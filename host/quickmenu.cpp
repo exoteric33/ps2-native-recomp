@@ -816,15 +816,34 @@ int Menu::footer_pill_hit(int x, int y) const {
     return 0;
 }
 
-bool Menu::scrollbar_hit(int x, int y) {
-    if (page_ != Page::keys || input_mode_ == 2 || sb_w_ <= 0 || sb_h_ <= 0) return false;
-    if (x < sb_x_ || x >= sb_x_ + sb_w_ || y < sb_y_ || y >= sb_y_ + sb_h_) return false;
+bool Menu::scrollbar_drag(int y) {
+    if (!sb_dragging_ || page_ != Page::keys || input_mode_ == 2 || sb_h_ <= 0) return false;
     const int t_rows = table_rows();
     const int shown = keys_shown_ > 0 ? keys_shown_ : std::min(t_rows, kVisibleRows);
     if (t_rows <= shown) return false;
     const int max_top = t_rows - shown;
     const int rel_y = std::clamp(y - sb_y_, 0, sb_h_ - 1);
     const int new_top = std::clamp(rel_y * max_top / std::max(1, sb_h_ - 1), 0, max_top);
+    if (new_top == top_) return false;
+    top_ = new_top;
+    return true;
+}
+
+bool Menu::scrollbar_hit(int x, int y) {
+    if (page_ != Page::keys || input_mode_ == 2 || sb_w_ <= 0 || sb_h_ <= 0) return false;
+    if (x < sb_x_ || x >= sb_x_ + sb_w_ || y < sb_y_ || y >= sb_y_ + sb_h_) return false;
+    sb_dragging_ = true;
+    scrollbar_drag(y);
+    return true;
+}
+
+bool Menu::scroll_wheel(int delta) {
+    if (page_ != Page::keys || input_mode_ == 2 || delta == 0) return false;
+    const int t_rows = table_rows();
+    const int shown = keys_shown_ > 0 ? keys_shown_ : std::min(t_rows, kVisibleRows);
+    if (t_rows <= shown) return false;
+    const int max_top = t_rows - shown;
+    const int new_top = std::clamp(top_ + delta, 0, max_top);
     if (new_top == top_) return false;
     top_ = new_top;
     return true;

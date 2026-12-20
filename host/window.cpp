@@ -1610,7 +1610,16 @@ bool menu_event(const SDL_Event &e) {
         }
         return true;
     case SDL_MOUSEMOTION:
-        if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) menu_paint();  // only a pointer that moved (not one that the window moved under)
+        if (g_menu.scrollbar_dragging()) {
+            int x = 0, y = 0, ww = 0, wh = 0, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            const int py = y * ph / std::max(wh, 1);
+            if (g_menu.scrollbar_drag(py)) menu_paint();
+        } else if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) {
+            menu_paint();  // only a pointer that moved (not one that the window moved under)
+        }
         return true;
     case SDL_MOUSEBUTTONDOWN:
         if (e.button.button == SDL_BUTTON_LEFT) {
@@ -1627,9 +1636,17 @@ bool menu_event(const SDL_Event &e) {
             else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
         } else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;
-    case SDL_MOUSEBUTTONUP: return true;
+    case SDL_MOUSEBUTTONUP:
+        if (e.button.button == SDL_BUTTON_LEFT) g_menu.scrollbar_release();
+        return true;
     case SDL_MOUSEWHEEL:
-        if (e.wheel.y) move(e.wheel.y > 0 ? -1 : 1);
+        if (e.wheel.y) {
+            if (g_menu.on_keys_page()) {
+                if (g_menu.scroll_wheel(e.wheel.y > 0 ? -1 : 1)) menu_paint();
+            } else {
+                move(e.wheel.y > 0 ? -1 : 1);
+            }
+        }
         return true;
     default: return false;
     }

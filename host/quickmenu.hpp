@@ -147,7 +147,11 @@ public:
     bool defaults_popup_open() const { return defaults_popup_; }
     void defaults_popup_cancel();
     int defaults_popup_hit(int x, int y) const;  // 0 = Yes, 1 = Cancel, -1 = outside
-    bool scrollbar_hit(int x, int y);            // jumps scroll position when clicking the Change Keys scrollbar track
+    bool scrollbar_hit(int x, int y);            // jumps scroll position and starts dragging when clicking the Change Keys scrollbar
+    bool scrollbar_drag(int y);                  // updates scroll position while dragging the scrollbar
+    void scrollbar_release() { sb_dragging_ = false; }
+    bool scrollbar_dragging() const { return sb_dragging_; }
+    bool scroll_wheel(int delta);                // clamps top_ (0..max_top) on Page::keys without wrap-around
     bool back();                               // from the keys / show_keys page to the main page (or closes defaults popup); false when already on main
     void draw(int window_width, int window_height, const Values &values, Picture &out);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
@@ -181,6 +185,7 @@ private:
     int popup_yes_x_ = 0, popup_yes_y_ = 0, popup_yes_w_ = 0, popup_yes_h_ = 0;
     int popup_cancel_x_ = 0, popup_cancel_y_ = 0, popup_cancel_w_ = 0, popup_cancel_h_ = 0;
     int sb_x_ = 0, sb_y_ = 0, sb_w_ = 0, sb_h_ = 0;
+    bool sb_dragging_ = false;
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
     int main_row_y_[14] = {};

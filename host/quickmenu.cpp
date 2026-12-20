@@ -107,12 +107,12 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 13;
+constexpr int kEntries = 14;
 constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::renderer, Command::scale,
-                                         Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
+                                         Command::tex_pack, Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
                                          Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "F11", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -159,6 +159,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         const int n = std::max(v.scale_next, 1);
         return "Resolution:  < " + std::to_string(n) + "x" + (n <= 4 ? kSize[n - 1] : "") + " >";
     }
+    case Command::tex_pack:
+        if (!v.tex_pack_loaded) return "Texture pack: none in use";
+        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run";
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
         const auto name = [](int n) { return kNames[n >= 0 && n <= 2 ? n : 1]; };
@@ -260,7 +263,7 @@ Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
     return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::overscan ||
-                   c == Command::widescreen || c == Command::fullscreen
+                   c == Command::widescreen || c == Command::fullscreen || (c == Command::tex_pack && tex_pack_usable_)
                ? c
                : Command::none;
 }

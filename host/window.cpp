@@ -967,6 +967,8 @@ void menu_paint(bool show_again = true) {
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
+        v.tex_pack_loaded = ps2::tex_pack_loaded();
+        v.tex_pack_on = ps2::tex_pack_on();
         v.overscan = g_overscan;
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
@@ -1032,6 +1034,7 @@ void open_menu(const char *why) {
     g_menu.open();
     g_menu.set_picture_entries(!ps2::gs::backend_on());
     g_menu.set_renderer_entry(ps2::gs::offered_backend() && g_gpu_present);
+    g_menu.set_tex_pack_usable(ps2::tex_pack_loaded());
     g_menu.set_key_rows(keymap::kChangeableCount);
     g_menu_hold.store(true, std::memory_order_release);
     g_menu_opened_ticks = SDL_GetTicks();
@@ -1158,6 +1161,15 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice("Resolution " + std::to_string(g_scale_next) + "x" +
                    (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
+        break;
+    case Command::tex_pack:
+        if (!ps2::tex_pack_loaded()) {
+            set_notice("No texture pack is loaded for this run");
+            break;
+        }
+        ps2::set_tex_pack_on(!ps2::tex_pack_on());
+        set_notice(std::string("Texture pack: ") + (ps2::tex_pack_on() ? "on" : "off") + " (this run)");
+        std::fprintf(stderr, "[menu] texture pack switched %s for this run\n", ps2::tex_pack_on() ? "on" : "off");
         break;
     case Command::sharp_2d:
         if (g_sharp_locked) {

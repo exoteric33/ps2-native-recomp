@@ -1842,6 +1842,7 @@ $U.custTexBtn.Add_Click({
             if (Set-GameTexturePack $gn $scan.Path) {
                 $U.custTexSummary.Text = Get-TexPackSummary $scan.Path
                 $U.custTexSummary.ForeColor = $C.Ink
+                Update-Welcome
             }
         } else {
             [void][Windows.Forms.MessageBox]::Show("Could not use that folder as a PCSX2 texture pack:`n`n$($scan.Error)", $AppTitle, 'OK', 'Warning')
@@ -1852,7 +1853,7 @@ $U.custTexBtn.Add_Click({
 
 [void](Add-Label $w 'custNote' 'Texture replacements take effect immediately without rebuilding.' 42 326 700 22 (New-Font 10) $C.Muted)
 $U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
-$U.custBack.Add_Click({ Refresh-Home; Show-Screen 'welcome' })
+$U.custBack.Add_Click({ Update-Welcome; Show-Screen 'welcome' })
 $U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 60 'primary' 17
 $U.custRebuild.Add_Click({ if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } })
 
@@ -2325,11 +2326,11 @@ function Update-Welcome {
             $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 328 4 94 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
             $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Extras...) to get it.')
         }
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 408 8 110 44 'secondary' 10
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 396 8 110 44 'secondary' 10
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
-        $e = Add-Button $row "Customize-$gameName" 'Customize...' 520 8 102 44 'secondary' 10
+        $e = Add-Button $row "Customize-$gameName" 'Customize...' 508 8 112 44 'secondary' 10
         $e.AccessibleName = "Customize $gameName"
         $Tip.SetToolTip($e, 'Change extras or HD texture replacements for this game.')
         $e.Add_Click({ Open-CustomizeFor $gameName }.GetNewClosure())

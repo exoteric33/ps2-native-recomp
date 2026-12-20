@@ -6574,9 +6574,11 @@ void flush() {
     else if (g_vblanks + 1 == g_bench.vblank) bench_start();
 }
 
-void wait_idle() {
-    flush_all();
-    submit();
+void wait_idle(bool submit_pending) {
+    if (submit_pending) {
+        flush_all();
+        submit();
+    }
     post::drain();
     bool done = false;
     WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;

@@ -665,6 +665,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2stuckroutinetest PRIVATE synchronization)
     endif()
+    # PS2_WATCH_REGS=2 names what moves in each turn of a loop that keeps writing into the watched range; no game needed: ninja ps2watchlooptest
+    add_executable(ps2watchlooptest EXCLUDE_FROM_ALL tests/watch_loop.cpp)
+    target_include_directories(ps2watchlooptest PRIVATE runtime/src)
+    target_link_libraries(ps2watchlooptest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2watchlooptest PRIVATE synchronization)
+    endif()
     # the IPU's inverse transform (BDEC) gives the same pixels bit for bit as the one it replaced, on millions of random blocks (no game needed): ninja ps2idctexacttest
     add_executable(ps2idctexacttest EXCLUDE_FROM_ALL tests/idct_exact.cpp)
     target_include_directories(ps2idctexacttest PRIVATE runtime/src)

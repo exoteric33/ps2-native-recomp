@@ -1453,7 +1453,15 @@ void run_entry(int unit, std::uint32_t pc) {
                 g_check_kicks = nullptr;
                 g_reference_dry = false;
                 checking = false;
-                if (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0 || run_kicks != reference_kicks) {
+                // The interpreter leaves MAC and status alone while no instruction in the code memory reads them (g_flags_used, scan_flags),
+                // and the compiled program still leaves its last flags, so those two differ then and nobody can see it: compare them only
+                // while the interpreter works them out.
+                Vu0Regs shown = after;
+                if (!g_flags_used[1]) {
+                    shown.mac = g_vu1.mac;
+                    shown.status = g_vu1.status;
+                }
+                if (std::memcmp(&shown, &g_vu1, sizeof shown) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0 || run_kicks != reference_kicks) {
                     if (++mismatches <= 20) {
                         int vf = -1;
                         for (int i = 0; i < 32 && vf < 0; ++i)

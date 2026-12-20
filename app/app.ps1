@@ -1384,7 +1384,8 @@ if (-not $created) {
 # Child processes
 
 $State = @{ Build = $null; Image = ''; Name = ''; Game = $null; Playing = $null; PlayStarted = [datetime]::MinValue; Seq = 0; Patch = $null; Newest = ''; UpdateJob = $null; Batch = $null; Restarting = $false; AutoUpdate = $false; CheckStarted = [datetime]::MinValue; PackOut = ''
-           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{} }
+           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}
+           TexPack = ''; TexPackTouched = $false; TexPackGame = ''; TexPackFrom = ''; TexPackScan = $null; TexPackCandidateScan = $null; TexPackCurrentValid = $true }
 
 # PCSX2 patches of the chosen game (optional). Status: idle (not asked yet), working, found, none (the collection has no file for
 # this game) or error. Chosen holds the ticked section names; Items the tick boxes (Key = section name, S = what pnach.py says).
@@ -1769,12 +1770,43 @@ $U.name.Add_Enter({ $U.nameField.Hot = $true; $U.nameField.Invalidate() })
 $U.name.Add_Leave({ $U.nameField.Hot = $false; $U.nameField.Invalidate() })
 $U.nameHint = Add-Label $card 'nameHint' "Letters, numbers, - and _ only. It names the game's folder and its memory card." 336 176 368 38 (New-Font 10) $C.Muted
 $U.nameError = Add-Label $card 'nameError' '' 16 214 688 20 (New-Font 10.5 $true) $C.Danger
-$card = New-Glass $w 'ExtrasCard' 40 358 720 120
-[void](Add-Badge $card 'badge2' '2' 16 14)
-[void](Add-Label $card 'cardTitle2' 'Extras (optional)' 56 16 400 26 (New-Font 13 $true) $C.Ink)
-$U.patchSummary = Add-Label $card 'PatchSummary' '' 16 52 470 62 (New-Font 10.5) $C.Muted
-$U.patchButton = Add-Button $card 'Patches' 'Choose extras...' 500 40 204 56 'secondary' 13
-$U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 486 460 20 (New-Font 10) $C.Muted 'TopRight'
+$card = New-Glass $w 'ExtrasCard' 40 358 720 60
+[void](Add-Badge $card 'badge2' '2' 16 12)
+[void](Add-Label $card 'cardTitle2' 'Extras (optional)' 56 10 400 22 (New-Font 11.5 $true) $C.Ink)
+$U.patchSummary = Add-Label $card 'PatchSummary' '' 56 32 438 22 (New-Font 9.5) $C.Muted
+$U.patchSummary.AutoEllipsis = $true
+$U.patchButton = Add-Button $card 'Patches' 'Choose extras...' 506 10 198 40 'secondary' 11
+$card = New-Glass $w 'TexPackCard' 40 424 720 58
+[void](Add-Badge $card 'badge3' '3' 16 11)
+[void](Add-Label $card 'cardTitle3' 'HD texture pack (optional)' 56 9 420 22 (New-Font 11.5 $true) $C.Ink)
+$U.chooseTexSummary = Add-Label $card 'TexPackSummary' 'No pack chosen. You can also add or change one after building (no rebuild needed).' 56 31 438 22 (New-Font 9.5) $C.Muted
+$U.chooseTexSummary.AutoEllipsis = $true
+$U.chooseTexButton = Add-Button $card 'ChooseTexPack' 'Choose pack...' 506 9 198 40 'secondary' 11
+$U.chooseTexButton.Add_Click({
+    $dlg = New-Object Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Choose a PCSX2 HD texture replacement pack folder'
+    $dlg.ShowNewFolderButton = $false
+    if ($State.TexPack -and (Test-Path -LiteralPath $State.TexPack)) { $dlg.SelectedPath = $State.TexPack }
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $chosen = $dlg.SelectedPath
+        $scan = Scan-TexturePack $chosen
+        $State.TexPackScan = $scan
+        if ($scan.Ok) {
+            $State.TexPack = $scan.Path
+            $State.TexPackTouched = $true
+            $U.chooseTexSummary.Text = Get-TexPackSummary $State.TexPack
+            $U.chooseTexSummary.ForeColor = $C.Ink
+            $gameName = $U.name.Text.Trim()
+            if ($gameName -and (Test-GameName $gameName) -and (Read-Game $gameName)) {
+                [void](Set-GameTexturePack $gameName $State.TexPack)
+            }
+        } else {
+            [void][Windows.Forms.MessageBox]::Show("Could not use that folder as a PCSX2 texture pack:`n`n$($scan.Error)", $AppTitle, 'OK', 'Warning')
+        }
+    }
+    $dlg.Dispose()
+})
+$U.buildNote = Add-Label $w 'buildNote' 'The first build takes 5 to 30 minutes.' 300 488 460 18 (New-Font 10) $C.Muted 'TopRight'
 $U.chooseBack = Add-Button $w 'Back' 'Back' 40 512 150 52 'secondary' 13
 $U.build = Add-Button $w 'Build' 'Build' 440 508 320 60 'primary' 17
 

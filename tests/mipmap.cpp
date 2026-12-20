@@ -193,7 +193,8 @@ void check_levels(const Case &c, float constant_q = 0, int expected_lod16 = 0) {
     std::printf("%s %-44s wrong: software %d, chip %s\n", ok ? "ok  " : "FAIL", c.name, bad[0], have_gpu ? std::to_string(bad[1]).c_str() : "-");
 }
 
-// Both sides of LOD 0 read level 0. At (0, 0) MMAG averages the checkerboard and MMIN takes the first texel.
+// Both sides of LOD 0 read level 0. At (0, 0) MMAG averages the checkerboard (half of 0 and 255 with the fraction cut: 127; alpha is
+// 128 in both) and MMIN takes the first texel.
 void check_filter(const Case &c, float q, std::uint32_t want) {
     write_levels(true);
     std::vector<std::uint32_t> cpu, chip;
@@ -263,9 +264,9 @@ int main(int argc, char **argv) {
     check_levels({"LCM 0, bin 115, L 2", 0, 3, 0, 5, 0, 2, 67, true}, 0x1.e6p0f, 8);
     check_levels({"LCM 0, bin 115, L 3", 0, 3, 0, 5, 0, 3, 126, true}, 0x1.e6p0f, 8);
     check_levels({"LCM 1, K 17/16, truncate blended channels", 1, 3, 0, 3, 0, 0, 17, true});
-    check_filter({"LOD 0, MMAG linear", 0, 3, 1, 2, 0, 0, 0, true}, 0x1.fep-1f, 0x80808080u);
+    check_filter({"LOD 0, MMAG linear", 0, 3, 1, 2, 0, 0, 0, true}, 0x1.fep-1f, 0x807F7F7Fu);
     check_filter({"LOD 1/16, MMIN nearest", 0, 3, 1, 2, 0, 0, 0, true}, 0x1.f6p-1f, level_colour(0));
-    check_filter({"LOD 0, MXL 0, MMAG linear", 0, 0, 1, 0, 0, 0, 0, true}, 0x1.fep-1f, 0x80808080u);
+    check_filter({"LOD 0, MXL 0, MMAG linear", 0, 0, 1, 0, 0, 0, 0, true}, 0x1.fep-1f, 0x807F7F7Fu);
     check_agree({"agree: LINEAR_MIPMAP_LINEAR, patterned", 0, 6, 1, 5, 0, 0, 0, true});
     check_agree({"agree: NEAREST_MIPMAP_NEAREST, patterned", 0, 6, 0, 2, 0, 0, 0, true});
     check_agree({"agree: no mipmaps, MMAG 1 MMIN 0, K -3", 0, 0, 1, 0, 0, 0, -48, true});

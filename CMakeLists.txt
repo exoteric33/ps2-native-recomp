@@ -403,6 +403,10 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         add_executable(ps2mipmaptest EXCLUDE_FROM_ALL tests/mipmap.cpp)
         target_include_directories(ps2mipmaptest PRIVATE runtime/src)
         target_link_libraries(ps2mipmaptest PRIVATE ps2runtime)
+        # the smooth texture filter's two cuts in the software reference (--chip: and the draw program), no game data: ninja ps2bilinearcuttest
+        add_executable(ps2bilinearcuttest EXCLUDE_FROM_ALL tests/bilinear_cut.cpp)
+        target_include_directories(ps2bilinearcuttest PRIVATE runtime/src)
+        target_link_libraries(ps2bilinearcuttest PRIVATE ps2runtime)
     endif()
 endif()
 

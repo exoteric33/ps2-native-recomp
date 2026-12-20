@@ -119,6 +119,16 @@ fn unpack(c: u32) -> vec4<f32> {
     return vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u));
 }
 
+// The smooth filter as the GS does it, the same as the painter (gs.wgsl, blend4): the position in whole sixteenths of a texel, each row mixed
+// across and the fraction cut off, then the two rows mixed and cut again. The texels are whole numbers, so every step is exact in floats.
+fn cut_twice(t00: vec4<f32>, t10: vec4<f32>, t01: vec4<f32>, t11: vec4<f32>, fx: f32, fy: f32) -> vec4<f32> {
+    let gx = floor(fx * 16.0);
+    let gy = floor(fy * 16.0);
+    let top = floor((t00 * (16.0 - gx) + t10 * gx) * 0.0625);
+    let bottom = floor((t01 * (16.0 - gx) + t11 * gx) * 0.0625);
+    return min(floor((top * (16.0 - gy) + bottom * gy) * 0.0625), vec4<f32>(255.0));
+}
+
 
 // ---- Reading a texel straight from graphics memory (the rules of gs.wgsl: addr, convert, expand16). Everything about a texture sits in the
 // setup: the format words of the texture at [25..29] (base, pages per row, table, bits, mask), PSM [14], palette format [16], palette offset
@@ -496,9 +506,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
                 t01 = vram_texel_sub(tex, wxa, wyb);
                 t11 = vram_texel_sub(tex, wxb, wyb);
             }
-            let top = mix(t00, t10, fx);
-            let bottom = mix(t01, t11, fx);
-            t = floor(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+            t = cut_twice(t00, t10, t01, t11, fx, fy);
         } else {
             let uu = u - 0.5;
             let vf = vv - 0.5;
@@ -546,9 +554,7 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
                 t01 = unpack(decoded[dec + (yb << tw) + xa]);
                 t11 = unpack(decoded[dec + (yb << tw) + xb]);
             }
-            let top = mix(t00, t10, fx);
-            let bottom = mix(t01, t11, fx);
-            t = floor(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+            t = cut_twice(t00, t10, t01, t11, fx, fy);
         }
         let tr = i32(t.x);
         let tg = i32(t.y);

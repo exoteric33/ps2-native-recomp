@@ -149,14 +149,18 @@ std::uint32_t sample_with(const Setup &s, float u, float v, bool bilinear) {
     u -= 0.5f;
     v -= 0.5f;
     const int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(v));
-    const float fx = u - static_cast<float>(x0), fy = v - static_cast<float>(y0);
+    // The GS weighs the four texels by the position in whole sixteenths of a texel, mixes each row across and cuts the fraction
+    // off, then mixes the two rows and cuts again, all in whole numbers (project-emotion's console notes, "Bilinear filtering",
+    // BSD-3-Clause; PCSX2's software renderer gives the same values). Rounding instead left God of War II's 13 glow passes about
+    // 6 of 255 levels too bright. gs.wgsl (blend4) and hwdraw.wgsl do the same.
+    const int gx = static_cast<int>((u - static_cast<float>(x0)) * 16.0f), gy = static_cast<int>((v - static_cast<float>(y0)) * 16.0f);
     const std::uint32_t c00 = fetch(s, x0, y0), c10 = fetch(s, x0 + 1, y0), c01 = fetch(s, x0, y0 + 1), c11 = fetch(s, x0 + 1, y0 + 1);
     std::uint32_t out = 0;
     for (int ch = 0; ch < 32; ch += 8) {
-        const float a = static_cast<float>((c00 >> ch) & 0xFFu), b = static_cast<float>((c10 >> ch) & 0xFFu);
-        const float c = static_cast<float>((c01 >> ch) & 0xFFu), d = static_cast<float>((c11 >> ch) & 0xFFu);
-        const float top = a + (b - a) * fx, bottom = c + (d - c) * fx;
-        out |= static_cast<std::uint32_t>(std::clamp(top + (bottom - top) * fy + 0.5f, 0.0f, 255.0f)) << ch;
+        const int a = static_cast<int>((c00 >> ch) & 0xFFu), b = static_cast<int>((c10 >> ch) & 0xFFu);
+        const int c = static_cast<int>((c01 >> ch) & 0xFFu), d = static_cast<int>((c11 >> ch) & 0xFFu);
+        const int top = (a * (16 - gx) + b * gx) >> 4, bottom = (c * (16 - gx) + d * gx) >> 4;
+        out |= static_cast<std::uint32_t>((top * (16 - gy) + bottom * gy) >> 4) << ch;
     }
     return out;
 }

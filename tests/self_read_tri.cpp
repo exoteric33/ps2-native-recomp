@@ -791,21 +791,22 @@ int case_neg_bilinear() {
     draw_quad_untex(init_st, 0.0, 0.0, 32.0, 64.0, 0x100u, 0x00, 0x00, 0x00, 0x80);
     draw_quad_untex(init_st, 32.0, 0.0, 64.0, 64.0, 0x100u, 0xFF, 0xFF, 0xFF, 0x80);
 
-    // Bilinear with u = x + 0.55: at x=31, u - 0.5 = 31.05 -> mixes texel 31 (0x00) and texel 32 (0xFF) -> > 0!
+    // Bilinear with u = x + 0.625: at x=31, u - 0.5 = 31.125 -> two sixteenths of texel 32 (0xFF) into texel 31 (0x00) -> 31, > 0!
+    // (The GS weighs by whole sixteenths: an offset below one sixteenth, such as 0.05, reads texel 31 alone.)
     // If kSelfTex fired wrongly, pixel x=31 would stay pure 0x00.
     const State st = make_state(kFbp, kZbp, true, false, PSMCT32, PSMCT32, PSMZ24,
                                 0u, false, true, 1u, false, 1u, 0u, 0u, false, false, true /* bilinear */, 1u /* DECAL */);
     ++g_setup_generation;
     gpu::texflush();
     Vertex t0[3] = {
-        make_tex_vtx(0.0, 0.0, 0.55, 0.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
-        make_tex_vtx(64.0, 0.0, 64.55, 0.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
-        make_tex_vtx(64.0, 48.0, 64.55, 48.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
+        make_tex_vtx(0.0, 0.0, 0.625, 0.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
+        make_tex_vtx(64.0, 0.0, 64.625, 0.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
+        make_tex_vtx(64.0, 48.0, 64.625, 48.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
     };
     Vertex t1[3] = {
-        make_tex_vtx(0.0, 0.0, 0.55, 0.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
-        make_tex_vtx(64.0, 48.0, 64.55, 48.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
-        make_tex_vtx(0.0, 48.0, 0.55, 48.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
+        make_tex_vtx(0.0, 0.0, 0.625, 0.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
+        make_tex_vtx(64.0, 48.0, 64.625, 48.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
+        make_tex_vtx(0.0, 48.0, 0.625, 48.5, 0x100u, false, 0x80, 0x80, 0x80, 0x80),
     };
     gpu::draw(st, t0, 3);
     gpu::draw(st, t1, 3);

@@ -766,19 +766,8 @@ fn fetch_sub(s: Setup, xs: i32, ys: i32) -> u32 {
     return fetch(s, tx, ty, u32(ys - ty * n) * SCALE + u32(xs - tx * n));
 }
 
-fn unpack4(c: u32) -> vec4<f32> {
-    return vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u));
-}
-
-// A bilinear read on the inner-resolution grid (u, v in inner texels, the half-texel shift already taken off).
-fn bilinear_sub(s: Setup, u: f32, v: f32) -> vec4<f32> {
-    let x0 = i32(floor(u));
-    let y0 = i32(floor(v));
-    let fx = u - f32(x0);
-    let fy = v - f32(y0);
-    let top = lerp4(unpack4(fetch_sub(s, x0, y0)), unpack4(fetch_sub(s, x0 + 1, y0)), fx);
-    let bottom = lerp4(unpack4(fetch_sub(s, x0, y0 + 1)), unpack4(fetch_sub(s, x0 + 1, y0 + 1)), fx);
-    return lerp4(top, bottom, fy);
+fn unpack4(c: u32) -> vec4<u32> {
+    return vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u);
 }
 
 // The console's bilinear filter spreads over one console texel each way (a tent of half-width 1); on the inner grid that tent is
@@ -790,18 +779,34 @@ fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
     if (!has(s, F_BILINEAR)) {
         return fetch_sub(s, i32(floor(uin * nf)), i32(floor(vin * nf)));
     }
-    let u = uin * nf - 0.5;
-    let v = vin * nf - 0.5;
+    // The same sum, taken apart by axis: each inner row is filtered across and cut, then the rows are filtered down and cut, in whole
+    // numbers, as blend4 cuts its two mixes (rounded once at the end, a copy came out brighter than at native size). The position is
+    // taken in whole sixteenths of a console texel first, as the console does; on the inner grid that is SCALE * k + 8 * SCALE - 8
+    // sixteenths of an inner texel (k: the console position less half a texel, in sixteenths). Inner pixel x0 + i weighs
+    // tent(i) * (16 - g) + tent(i - 1) * g, which is the bilinear sum above, gathered by pixel.
     let n = i32(SCALE);
-    var acc = vec4<f32>(0.0);
-    for (var my = 1 - n; my < n; my = my + 1) {
-        for (var mx = 1 - n; mx < n; mx = mx + 1) {
-            let w = f32((n - abs(mx)) * (n - abs(my)));
-            acc = acc + w * bilinear_sub(s, u + f32(mx), v + f32(my));
+    let us = n * i32(floor((uin - 0.5) * 16.0)) + 8 * n - 8;
+    let vs = n * i32(floor((vin - 0.5) * 16.0)) + 8 * n - 8;
+    let x0 = us >> 4u;
+    let y0 = vs >> 4u;
+    let gx = us & 15;
+    let gy = vs & 15;
+    let den = u32(16 * n * n);
+    var acc = vec4<u32>(0u);
+    for (var j = 1 - n; j <= n; j = j + 1) {
+        var row = vec4<u32>(0u);
+        for (var i = 1 - n; i <= n; i = i + 1) {
+            row = row + tent_weight(i, n, gx) * unpack4(fetch_sub(s, x0 + i, y0 + j));
         }
+        acc = acc + tent_weight(j, n, gy) * (row / den);
     }
-    let o = vec4<u32>(clamp(acc / f32(n * n * n * n) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    let o = min(acc / den, vec4<u32>(255u));
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+}
+
+// Weight of inner pixel i (from the one left of the position) in sample_scaled: the tent at i and at i - 1, by the position g in sixteenths
+fn tent_weight(i: i32, n: i32, g: i32) -> u32 {
+    return u32(max(n - abs(i), 0) * (16 - g) + max(n - abs(i - 1), 0) * g);
 }
 
 fn texel_x_hd(s: Setup, xi: i32, hd_shift: u32) -> u32 {
@@ -1065,9 +1070,13 @@ fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
     let b = vec4<f32>(vec4<u32>(c10 & 0xFFu, (c10 >> 8u) & 0xFFu, (c10 >> 16u) & 0xFFu, c10 >> 24u));
     let c = vec4<f32>(vec4<u32>(c01 & 0xFFu, (c01 >> 8u) & 0xFFu, (c01 >> 16u) & 0xFFu, c01 >> 24u));
     let d = vec4<f32>(vec4<u32>(c11 & 0xFFu, (c11 >> 8u) & 0xFFu, (c11 >> 16u) & 0xFFu, c11 >> 24u));
-    let top = lerp4(a, b, fx);
-    let bottom = lerp4(c, d, fx);
-    let o = vec4<u32>(clamp(lerp4(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+    // As the GS (raster.cpp, sample_with): the position in whole sixteenths, each row mixed across and cut, then the rows mixed and
+    // cut again. All values are whole numbers below 4096, so the floats are exact; * 0.0625 rather than / 16, which may be inexact.
+    let gx = floor(fx * 16.0);
+    let gy = floor(fy * 16.0);
+    let top = floor((a * (16.0 - gx) + b * gx) * 0.0625);
+    let bottom = floor((c * (16.0 - gx) + d * gx) * 0.0625);
+    let o = vec4<u32>(min(floor((top * (16.0 - gy) + bottom * gy) * 0.0625), vec4<f32>(255.0)));
     return o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
 }
 

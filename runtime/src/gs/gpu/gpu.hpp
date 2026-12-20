@@ -3,6 +3,7 @@
 #include "../gs.hpp"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace ps2::gs::gpu {
@@ -27,6 +28,11 @@ struct SurfaceTarget {
 extern Mode g_current_mode;  // set by init(); read through mode() on every shape, so it is not a call
 inline Mode mode() { return g_current_mode; }
 bool init(Mode m, std::uint32_t scale = 0);  // scale 0: PS2_SCALE
+// The same with real graphics chips only: false, and nothing kept open, when every API offers only a software adapter (Direct3D's WARP,
+// "Microsoft Basic Render Driver") or none. gs.cpp asks this first when another renderer is built in (it may have a real chip on Direct3D 11).
+bool init_hardware_only(Mode m);
+// Windows: whether Direct3D 11 opens on a real graphics chip, named in `adapter` (d3d11_probe.cpp). Elsewhere false.
+bool hardware_d3d11(std::string &adapter);
 void draw(const State &s, const Vertex *v, int count);
 void draw_strip(const State &s, const Vertex *v, int verts, std::uint64_t draw_mask);
 void image_begin(const State &s);

@@ -53,6 +53,9 @@
 #include "ps2/video.hpp"
 #include "stretch.hpp"
 #include "../runtime/src/gs/backend.hpp"
+namespace ps2::gs {
+bool backend_automatic();  // gs.cpp: PCSX2's renderer was chosen at the start because the classic one has no real graphics chip here
+}
 #ifdef PS2_GPU
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
 #endif
@@ -1350,6 +1353,7 @@ void show_notice() {
             g_keys.renderer = renderer;
             rewrite_keys_file([renderer](const std::string &t) { return keymap::with_renderer(t, renderer); }, "renderer");
             if (g_renderer_locked) n.text += " (PS2_GS still sets the next start)";
+            else if (!renderer && ps2::gs::backend_automatic()) n.text += " (this PC still starts with PCSX2's: no graphics chip for the classic one)";
         }
         g_notice_text = n.text;
         g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);
@@ -2204,6 +2208,11 @@ int run_window(const std::function<int()> &emulate) {
     g_other_renderer = ps2::gs::backend_on();
     if (g_other_renderer) g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());  // PS2_SCALE can say more than the painter's 4
     std::fprintf(stderr, "[window] %s\n", !g_gpu_present ? "presenting through SDL" : ps2::gs::backend_on() ? "presented by PCSX2's renderer" : "presenting through WebGPU");
+    if (g_other_renderer && ps2::gs::backend_automatic()) {  // said once, in the title bar, for as long as the start note
+        g_notice_text = "No graphics chip for the classic renderer here: PCSX2's draws. F1 = menu";
+        g_notice_until = SDL_GetTicks() + 30000;
+        refresh_title();
+    }
     if (!g_gpu_present && !create_renderer()) return 1;
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {

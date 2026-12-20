@@ -637,6 +637,11 @@ static std::uint32_t g_scale_beyond = 0;  // the resolution asked for when it is
 void offer(const Backend &backend) { g_offered = &backend; }
 const char *offered_backend() { return g_offered ? g_offered->name : nullptr; }
 
+// The graphics API the other renderer is told when it was chosen at the start because the classic one has no real graphics chip here (init):
+// Direct3D 11. Empty: it was chosen by PS2_GS or keys.ini, and PS2_GS_API or its own automatic choice picks.
+static std::string g_automatic_api;
+bool backend_automatic() { return !g_automatic_api.empty(); }  // host/window.cpp: the note in the title bar
+
 static bool backend_stats() {
     static const bool on = !os::env("PS2_GS_STATS").empty();
     return on;
@@ -647,7 +652,7 @@ static bool open_offered(std::uint32_t scale) {
     const Backend *b = g_offered;
     BackendOptions options;
     options.api = os::env("PS2_GS_API");
-    if (options.api.empty()) options.api = "auto";
+    if (options.api.empty()) options.api = g_automatic_api.empty() ? "auto" : g_automatic_api;
     options.cache_folder = os::env("PS2_GS_CACHE");
     if (options.cache_folder.empty()) options.cache_folder = quick_folder("gs-cache");
     if (!options.cache_folder.empty()) {
@@ -768,7 +773,30 @@ void init() {
     if (chosen == "pcsx2") std::fprintf(stderr, "[gs] PS2_GS=pcsx2: this program was built without that renderer, the painter draws\n");
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
-    const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 || chosen == "pcsx2" ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
+    // PS2_GS=classic is the painter, as gpu (the word keys.ini and the quick menu use)
+    const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 || chosen == "classic" || chosen == "pcsx2" ? gpu::Mode::primary
+                             : std::strcmp(backend, "both") == 0                                                       ? gpu::Mode::mirror
+                                                                                                                          : gpu::Mode::off;
+#ifdef _WIN32
+    // Nobody set PS2_GS (keys.ini's "renderer = pcsx2" sets it; "classic" does not) and the other renderer is in the program: the painter takes
+    // only a real graphics chip first. Some PCs have none for Direct3D 12 or Vulkan (an old GeForce driver, an Intel HD 4000; issues
+    // #150 and #151), and the painter on Direct3D's software adapter (WARP) crawls. PCSX2's renderer also draws with Direct3D 11, which such chips
+    // have: it draws then, for this run only (keys.ini is not touched, the quick menu can still change it). If Direct3D 11 also has no real
+    // chip, the painter takes what there is, as before. PS2_GS=classic keeps the painter on any PC.
+    if (g_offered && chosen.empty() && wanted == gpu::Mode::primary) {
+        if (gpu::init_hardware_only(wanted)) return;
+        std::string adapter;
+        if (gpu::hardware_d3d11(adapter)) {
+            g_automatic_api = "d3d11";
+            std::fprintf(stderr, "[gs] the classic renderer has no real graphics chip on this PC (only a software adapter or none on Direct3D 12 and Vulkan): "
+                                 "PCSX2's renderer draws instead, with Direct3D 11 on %s (PS2_GS=classic keeps the classic one)\n",
+                         adapter.c_str());
+            g_backend.store(g_offered);  // opened on the drawing thread, as when PS2_GS chose it
+            return;
+        }
+        std::fprintf(stderr, "[gs] Direct3D 11 has no real graphics chip either: the classic renderer takes what there is\n");
+    }
+#endif
     if (wanted != gpu::Mode::off && !gpu::init(wanted)) std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
 #endif
 }

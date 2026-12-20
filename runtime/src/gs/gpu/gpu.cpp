@@ -5393,6 +5393,15 @@ static void make_memory() {
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 }
 
+static bool g_hardware_only = false;  // init_hardware_only: no second round with software adapters
+
+bool init_hardware_only(Mode m) {
+    g_hardware_only = true;
+    const bool opened = init(m, 0);
+    g_hardware_only = false;
+    return opened;
+}
+
 bool init(Mode m, std::uint32_t wanted_scale) {
     if (m == Mode::off) return false;
     if (const std::string v = os::env("PS2_BATCH_LOG"); !v.empty()) {
@@ -5446,17 +5455,18 @@ bool init(Mode m, std::uint32_t wanted_scale) {
             const bool dx12 = (t.backends & WGPUInstanceBackend_DX12) != 0;
 #endif
             // DXC where Direct3D 12 may run; if that cannot start with it, the same API is tried again with FXC before the next API.
-            bool opened = dx12 && !dxc.empty() && open_backend(t.backends, t.name, round == 1 || order.size() == 1, dxc);
+            const bool software_ok = !g_hardware_only && (round == 1 || order.size() == 1);
+            bool opened = dx12 && !dxc.empty() && open_backend(t.backends, t.name, software_ok, dxc);
             if (!opened) {
                 if (dx12 && !dxc.empty()) std::fprintf(stderr, "[gpu] Direct3D 12 could not start with DXC: trying FXC\n");
-                opened = open_backend(t.backends, t.name, round == 1 || order.size() == 1, std::string());
+                opened = open_backend(t.backends, t.name, software_ok, std::string());
             }
             if (opened) {
                 chosen = &t;
                 break;
             }
         }
-        if (order.size() == 1) break;
+        if (order.size() == 1 || g_hardware_only) break;
     }
     if (!chosen) return false;
     if (forced) std::fprintf(stderr, "[gpu] graphics API: %s (asked for by PS2_GPU_BACKEND)\n", chosen->name);

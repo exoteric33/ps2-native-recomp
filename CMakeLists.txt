@@ -161,8 +161,10 @@ else()
         runtime/src/iop/cdvdfsv.cpp
         runtime/src/achievements.cpp
         runtime/src/achievements_json.cpp
-        runtime/src/achievements_default.cpp
         runtime/src/png_decode.cpp)
+    if(NOT (PS2_GENERATED AND EXISTS "${PS2_GENERATED}/trophies_generated.cpp"))
+        target_sources(ps2runtime PRIVATE runtime/src/achievements_default.cpp)
+    endif()
     target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
     # the interpreter (runtime/src/interp.cpp) decodes with the recompiler's tables
     target_include_directories(ps2runtime PRIVATE recomp)

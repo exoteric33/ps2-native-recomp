@@ -979,6 +979,13 @@ void menu_paint(bool show_again = true) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
         }
+        v.trophies_available = ps2::achievements::has_module();
+        if (v.trophies_available) {
+            const auto rows = trophy_toast::build_menu_rows(v.trophies_unlocked, v.trophies_total);
+            v.trophy_rows.reserve(rows.size());
+            for (const auto &r : rows) v.trophy_rows.push_back({r.id, r.badge, r.title, r.desc, r.unlocked, r.hidden});
+            g_menu.set_trophy_rows(static_cast<int>(v.trophy_rows.size()));
+        }
         g_menu.draw(w, h, v, g_menu_picture);
     } else if (!g_note_text.empty()) {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);

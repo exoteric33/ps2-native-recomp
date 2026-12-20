@@ -19,8 +19,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 // The depth round trip's copy of a depth target, the size of the target's texture, so that it is read at the same samples.
 struct TripCopy
@@ -434,10 +436,21 @@ bool open(const BackendOptions& options)
 	EmuConfig.GS.FXAA = false;
 	if (const char* pack = std::getenv("PS2_TEX_PACK"); pack && *pack)
 	{
-		EmuFolders::Textures = pack;
+		// PCSX2's GSTextureReplacements appends <serial>/replacements to EmuFolders::Textures.
+		auto lower = [](std::string s) {
+			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			return s;
+		};
+		std::filesystem::path root(pack);
+		if (lower(root.filename().string()) == "replacements")
+			root = root.parent_path();
+		const std::string serial = lower(VMManager::GetDiscSerial());
+		if (!serial.empty() && lower(root.filename().string()) == serial)
+			root = root.parent_path();
+		EmuFolders::Textures = root.string();
 		EmuConfig.GS.LoadTextureReplacements = true;
 		ps2::set_tex_pack_loaded(true);
-		std::fprintf(stderr, "[gs] texture pack: %s\n", pack);
+		std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack, EmuFolders::Textures.c_str());
 	}
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");

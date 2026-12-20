@@ -61,6 +61,8 @@ __pycache__/
 *.webm
 *.avi
 *.mkv
+!/docs/images/
+!/docs/images/**
 
 # Per-lane git worktrees, and the old fork clone until it is removed.
 /wt/

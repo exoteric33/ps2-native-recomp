@@ -172,6 +172,7 @@ int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
 // A short note drawn over the picture for a moment after the menu is closed ("Saved", "Loaded"): the menu asked for a quick save or load
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
+bool g_reopen_menu_after_renderer = false;  // close -> swap -> reopen flow for Command::renderer
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
@@ -971,13 +972,15 @@ void menu_paint(bool show_again = true) {
         v.widescreen = ps2::widescreen_wanted();
         v.widescreen_built = ps2::g_options.widescreen_built;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
-        if (g_menu.on_keys_page()) {
+        v.menu_theme = g_keys.menu_theme;
+        v.menu_theme_name = keymap::menu_theme_name(g_keys.menu_theme);
+        if (g_menu.on_keys_page() || g_menu.on_show_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
-            v.key_note = g_key_note;
+            if (g_menu.on_keys_page()) v.key_note = g_key_note;
         }
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
-        quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+        quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture, g_keys.menu_theme);
     }
     const quickmenu::Picture &p = g_menu_picture;
     if (g_gpu_present) {
@@ -1145,9 +1148,9 @@ void menu_command(quickmenu::Command c, int step) {
         g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::load);
         return;
-    case Command::renderer:  // two of them: left, right and Enter all mean the other one
+    case Command::renderer:  // close -> swap -> reopen flow for clean renderer swap
+        g_reopen_menu_after_renderer = true;
         close_menu("Renderer");
-        g_note_wanted = true;
         ps2::quick_request(ps2::QuickKey::renderer);
         return;
     case Command::look: cycle_look(step); break;
@@ -1194,6 +1197,14 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     }
     case Command::fullscreen: toggle_fullscreen(); break;
+    case Command::theme: {
+        const int next = (g_keys.menu_theme + step + keymap::kMenuThemeCount) % keymap::kMenuThemeCount;
+        g_keys.menu_theme = next;
+        rewrite_keys_file([next](const std::string &t) { return keymap::with_menu_theme(t, next); }, "menu theme");
+        set_notice(std::string("Menu theme: ") + keymap::menu_theme_name(next));
+        std::fprintf(stderr, "[menu] menu theme: %s\n", keymap::menu_theme_name(next));
+        break;
+    }
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
     case Command::key_defaults: {
@@ -1205,8 +1216,7 @@ void menu_command(quickmenu::Command c, int step) {
         break;
     }
     case Command::keys:
-        // the menu stays open behind the card (the game keeps holding); the card's own buttons close it when they save or load
-        show_key_card("Keys in the quick menu");
+        g_menu.show_keys_page();
         break;
     case Command::quit:
         std::fprintf(stderr, "[menu] Quit the game: the memory card is written, the game ends\n");
@@ -1331,15 +1341,42 @@ bool menu_event(const SDL_Event &e) {
         }
         return true;
     case SDL_MOUSEMOTION:
-        if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) menu_paint();  // only a pointer that moved (not one that the window moved under)
+        if (g_menu.scrollbar_dragging()) {
+            int x = 0, y = 0, ww = 0, wh = 0, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            if (g_menu.scrollbar_drag(y * ph / std::max(wh, 1))) menu_paint();
+        } else if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) menu_paint();  // only a pointer that moved (not one that the window moved under)
         return true;
     case SDL_MOUSEBUTTONDOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && menu_pointer_select()) menu_command(g_menu.choose(), 1);
-        else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            int x = 0, y = 0, ww = 0, wh = 0, pw = 0, ph = 0;
+            SDL_GetMouseState(&x, &y);
+            SDL_GetWindowSize(g_window, &ww, &wh);
+            window_pixels(pw, ph);
+            const int px = x * pw / std::max(ww, 1);
+            const int py = y * ph / std::max(wh, 1);
+            if (g_menu.scrollbar_hit(px, py)) menu_paint();
+            else {
+                const int pill = g_menu.footer_pill_hit(px, py);
+                if (pill == 1) menu_command(g_menu.choose(), 1);
+                else if (pill == 2) back("the footer Back pill");
+                else if (menu_pointer_select()) menu_command(g_menu.choose(), g_menu.click_delta(px, py));
+            }
+        } else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;
-    case SDL_MOUSEBUTTONUP: return true;
+    case SDL_MOUSEBUTTONUP:
+        g_menu.scrollbar_release();
+        return true;
     case SDL_MOUSEWHEEL:
-        if (e.wheel.y) move(e.wheel.y > 0 ? -1 : 1);
+        if (e.wheel.y) {
+            if (g_menu.on_keys_page()) {
+                if (g_menu.scroll_wheel(e.wheel.y > 0 ? -1 : 1)) menu_paint();
+            } else {
+                move(e.wheel.y > 0 ? -1 : 1);
+            }
+        }
         return true;
     default: return false;
     }
@@ -1354,6 +1391,10 @@ void show_notice() {
             rewrite_keys_file([renderer](const std::string &t) { return keymap::with_renderer(t, renderer); }, "renderer");
             if (g_renderer_locked) n.text += " (PS2_GS still sets the next start)";
             else if (!renderer && ps2::gs::backend_automatic()) n.text += " (this PC still starts with PCSX2's: no graphics chip for the classic one)";
+            if (g_reopen_menu_after_renderer) {
+                g_reopen_menu_after_renderer = false;
+                open_menu("Renderer");
+            }
         }
         g_notice_text = n.text;
         g_notice_until = SDL_GetTicks() + (n.kind == 0 ? 5000u : 6000u);

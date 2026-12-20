@@ -39,6 +39,7 @@ struct Config {
     int sharp_2d = -1;         // how upscaled 2D art is filtered (0 soft, 1 sharp, 2 sharpest) at the next start, -1 when the file has no line
     std::string pace;          // the picture pace ('30', '60', 'off', ...; ps2/pace.hpp) used at the next start, "" when the file has no 'pace' line
     int widescreen = -1;       // the quick menu's widescreen switch: 1 on (16:9), 0 off (4:3), -1 when the file has no 'widescreen' line
+    int menu_theme = 0;        // 0 = Dark (default) .. 10 = Steam
 };
 
 // The picture looks the F2 key goes through. The number is also the video option bits (ps2/video.hpp): bit 0 smooth edges, bit 1 soft, bit 2 sharp (look 4: cubic enlargement + light sharpening; look 5 = sharp + smooth edges).
@@ -60,6 +61,11 @@ std::string with_sharp_2d(const std::string &file_text, int sharp);
 const char *sharp_2d_word(int sharp);  // "soft", "sharp", "sharpest"
 // the same for the 'widescreen' line (on / off; the quick menu writes it the moment it switches)
 std::string with_widescreen(const std::string &file_text, bool on);
+// the quick menu's colour theme (dark, light, blue, green, red, purple, ps2, ps3, ps4, xbox, steam)
+constexpr int kMenuThemeCount = 11;
+const char *menu_theme_word(int theme);
+const char *menu_theme_name(int theme);
+std::string with_menu_theme(const std::string &file_text, int theme);
 
 const char *action_name(int action);  // the word used in keys.ini
 

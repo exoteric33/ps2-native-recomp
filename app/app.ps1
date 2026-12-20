@@ -1810,7 +1810,15 @@ $U.custTexBtn.Add_Click({ if ($State.CustomizeGame) { Open-TexPackScreen 'custom
 $U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
 $U.custBack.Add_Click({ Update-Welcome; Show-Screen 'welcome' })
 $U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 60 'primary' 17
-$U.custRebuild.Add_Click({ if ($State.CustomizeGame) { Open-ExtrasFor $State.CustomizeGame } })
+$U.custRebuild.Add_Click({
+    $gn = $State.CustomizeGame
+    if (-not $gn) { return }
+    $g = Read-Game $gn
+    $img = if ($g -and $g.source) { [string]$g.source } else { '' }
+    if (-not $img -or -not (Test-Path -LiteralPath $img)) { Open-ExtrasFor $gn; return }
+    $State.TexPack = Get-GameTexturePack $gn
+    Start-Build $gn $img $false $null $null
+})
 
 # --- texpack (optional): choose a PCSX2 texture replacement pack folder (no rebuild required)
 $w = $P['texpack']

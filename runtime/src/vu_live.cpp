@@ -139,7 +139,7 @@ bool load_library(const fs::path &path, std::size_t &count) {
         &ps2::vu::top,
         static_cast<std::uint32_t (*)()>(&ps2::vu::itop),
         static_cast<std::uint32_t (*)(int)>(&ps2::vu::itop),
-        &ps2::vu::entry,
+        ps2::vu::g_entry,
         ps2::vu::g_stop,
         &ps2::vu::stopped,
         &ps2::vu::vu0_key,

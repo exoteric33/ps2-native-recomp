@@ -383,7 +383,7 @@ static int check_live_vu0(const char *path, bool poll) {
         &vu::interpret, &vu::interpret_pipe, &vu::kick, &vu::top,
         static_cast<std::uint32_t (*)()>(&vu::itop),
         static_cast<std::uint32_t (*)(int)>(&vu::itop),
-        &vu::entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart, &vu::vu0_yield,
+        vu::g_entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart, &vu::vu0_yield,
     };
     std::uint32_t count = 0;
     const vu::Program *table = init(&host, &count);

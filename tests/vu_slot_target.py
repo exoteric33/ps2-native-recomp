@@ -65,17 +65,17 @@ static std::uint32_t mtir(unsigned it, unsigned fs) { return (0x40u << 25) | (it
 int main(int, char **argv) {
     std::ofstream out(argv[1]);
     out << "#include \"ps2/vu_ops.hpp\"\n#include <atomic>\n#include <cstdio>\n"
-           "namespace ps2::vu { unsigned g_hops = 0, g_hop_pc = 0, g_entry = 0, g_kicks = 0; "
+           "namespace ps2::vu { unsigned g_hops = 0, g_hop_pc = 0, g_kicks = 0; "
            "std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; "
            "void interpret(int, std::uint32_t pc) { ++g_hops; g_hop_pc = pc; } "
-           "void kick(int, std::uint32_t) { ++g_kicks; } "
+           "void kick(Kick &, std::uint32_t) { ++g_kicks; } "
            "bool stopped() { return g_stop_flag.load(std::memory_order_relaxed); } "
-           "std::uint32_t entry() { return g_entry; } }\n"
+           "Entry g_entry_obj; Entry *g_entry = &g_entry_obj; }\n"
            "using namespace ps2; using namespace ps2::vuops;\n";
     std::string table = "static void (*const kFns[])(Vu0Regs &, std::uint8_t *) = {\n";
     const auto check_jit = [](const Program &p, bool want_ok, const char *what) -> bool {
         std::vector<std::uint8_t> wasm;
-        const bool ok = ps2::vu::jit::translate(p.code.data(), p.entry, {0x1000}, wasm);
+        const bool ok = ps2::vu::jit::translate(p.code.data(), p.entry, {0x1000, 0x2000, 0x2100}, wasm);
         if (ok != want_ok) {
             std::fprintf(stderr, "vu_jit %s: translate() returned %d (want %d)\n", what, ok ? 1 : 0, want_ok ? 1 : 0);
             return false;
@@ -321,7 +321,8 @@ int main() {
         vu::g_hops = 0;
         vu::g_hop_pc = 0;
         vu::g_kicks = 0;
-        vu::g_entry = run.entry;
+        *vu::g_entry = vu::Entry{};
+        vu::g_entry->pc = run.entry;
         vu::g_stop_flag.store(run.stop_flag, std::memory_order_relaxed);
         kFns[run.fn](r, mem);
 #if PS2_VU_DAZ

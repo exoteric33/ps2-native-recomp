@@ -892,7 +892,8 @@ if (-not $created) {
 # Child processes
 
 $State = @{ Build = $null; Image = ''; Name = ''; Game = $null; Playing = $null; PlayStarted = [datetime]::MinValue; Seq = 0; Patch = $null; Newest = ''; UpdateJob = $null; Batch = $null; Restarting = $false; AutoUpdate = $false; CheckStarted = [datetime]::MinValue; PackOut = ''
-           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}; TrophyLua = ''; TrophyTrp = ''; TrophyRa = ''; CustomizeGame = ''; TrophiesFrom = 'choose' }
+           Report = $null; ReportSystem = $null; ReportFrom = ''; ReportFilling = $false; ReportJob = $null; ReportSent = @{}; TrophyLua = ''; TrophyTrp = ''; TrophyRa = ''; CustomizeGame = ''; TrophiesFrom = 'choose'
+           RaToken = ''; RaMatchId = ''; RaMatchTitle = ''; RaMatchCount = 0; RaMatchPoints = 0; RaSetTitle = ''; RaSetCount = 0 }
 
 # PCSX2 patches of the chosen game (optional). Status: idle (not asked yet), working, found, none (the collection has no file for
 # this game) or error. Chosen holds the ticked section names; Items the tick boxes (Key = section name, S = what pnach.py says).
@@ -1338,22 +1339,29 @@ $U.trophiesStatus = Add-Label $w 'TrophiesStatus' 'Select a *_trophies.lua file 
 $U.trophiesClear = Add-Button $w 'TrophiesClear' 'Clear selection' 40 512 180 52 'secondary' 12
 $U.trophiesDone = Add-Button $w 'TrophiesDone' 'Done' 560 512 200 52 'primary' 13
 
-# --- ra_login: RetroAchievements local offline lookup
+# --- ra_login: RetroAchievements local offline lookup & Confirm & Download
 $w = $P['ra_login']
-[void](Add-Label $w 'title' 'RetroAchievements (Local Offline)' 38 16 720 50 (New-Font 24 $false $TitleFont) $C.Ink)
-$U.raWarn = Add-Label $w 'raWarn' 'NOTE: This will NOT update progress on RetroAchievements - this is only to collect achievement data. All progress is local.' 40 68 720 38 (New-Font 10 $true) $C.Muted
-$card = New-Glass $w 'RaCard' 40 116 720 180
-[void](Add-Label $card 'raUserLabel' 'Username' 16 18 140 24 (New-Font 10.5 $true) $C.Ink)
+[void](Add-Label $w 'title' 'RetroAchievements (Local Offline)' 38 16 720 46 (New-Font 24 $false $TitleFont) $C.Ink)
+$U.raWarn = Add-Label $w 'raWarn' 'NOTE: This will NOT update progress on RetroAchievements - this is only to collect achievement data. All progress is local.' 40 62 720 34 (New-Font 9.5 $true) $C.Muted
+$card = New-Glass $w 'RaCard' 40 100 720 170
+[void](Add-Label $card 'raUserLabel' 'Username' 16 18 110 24 (New-Font 10.5 $true) $C.Ink)
 $U.raUser = New-Object Windows.Forms.TextBox
-$U.raUser.Location = New-Point 160 16; $U.raUser.Size = New-Size 260 28; $U.raUser.Font = New-Font 11
+$U.raUser.Location = New-Point 130 16; $U.raUser.Size = New-Size 240 28; $U.raUser.Font = New-Font 11
 $card.Controls.Add($U.raUser)
-[void](Add-Label $card 'raPassLabel' 'Password' 16 58 140 24 (New-Font 10.5 $true) $C.Ink)
+[void](Add-Label $card 'raPassLabel' 'Password' 390 18 90 24 (New-Font 10.5 $true) $C.Ink)
 $U.raPass = New-Object Windows.Forms.TextBox
-$U.raPass.Location = New-Point 160 56; $U.raPass.Size = New-Size 260 28; $U.raPass.Font = New-Font 11; $U.raPass.UseSystemPasswordChar = $true
+$U.raPass.Location = New-Point 480 16; $U.raPass.Size = New-Size 220 28; $U.raPass.Font = New-Font 11; $U.raPass.UseSystemPasswordChar = $true
 $card.Controls.Add($U.raPass)
-$U.raStatus = Add-Label $card 'raStatus' 'Password is only used once to get a Connect token (never saved). https://retroachievements.org' 16 102 688 60 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.raNotice = Add-Label $card 'raNotice' 'Password is only used once to get a Connect token (never saved). https://retroachievements.org' 16 54 688 22 (New-Font 9) $C.Muted
+$U.raSubmit = Add-Button $card 'RaSubmit' 'Submit' 16 90 180 44 'primary' 12
+$U.raStatus = Add-Label $card 'raStatus' 'Enter your RetroAchievements username and password, then click Submit.' 210 86 494 52 (New-Font 9.5) $C.Muted 'MiddleLeft'
+$U.raConfirmCard = New-Glass $w 'RaConfirmCard' 40 282 720 144
+$U.raConfirmCard.Visible = $false
+[void](Add-Label $U.raConfirmCard 'raMatchHeader' 'Matched RetroAchievements Set' 18 12 684 22 (New-Font 11 $true) $C.Ink)
+$U.raMatchText = Add-Label $U.raConfirmCard 'raMatchText' '' 18 40 684 42 (New-Font 10.5) $C.Muted
+$U.raConfirmBtn = Add-Button $U.raConfirmCard 'RaConfirmBtn' 'Confirm & Download' 18 88 250 42 'primary' 12
 $U.raBack = Add-Button $w 'RaBack' 'Back' 40 512 150 52 'secondary' 13
-$U.raDone = Add-Button $w 'RaDone' 'Done' 560 512 200 52 'primary' 13
+$U.raClear = Add-Button $w 'RaClear' 'Clear' 204 512 150 52 'secondary' 12
 
 # --- extras (the patches): what they are, what was found for this game, what is switched on
 $w = $P['patches']
@@ -1569,7 +1577,7 @@ function Show-Screen([string]$name) {
         'customize' { $form.AcceptButton = $U.custRebuild; Update-CustomizeScreen }
         'trophies_source' { $form.AcceptButton = $null }
         'trophies' { $form.AcceptButton = $U.trophiesDone }
-        'ra_login' { $form.AcceptButton = $U.raDone }
+        'ra_login' { $form.AcceptButton = $U.raSubmit }
         'patches' { $form.AcceptButton = $U.patchesDone; Update-PatchScreen }
         'done' { $form.AcceptButton = $U.play; Update-FasterOffers; Update-Graphics }
         'update' { $form.AcceptButton = $null }
@@ -2025,21 +2033,72 @@ $U.trophiesDone.Add_Click({
     Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
 })
 $U.raBack.Add_Click({ Show-Screen 'trophies_source' })
-$U.raDone.Add_Click({
-    $user = $U.raUser.Text.Trim()
-    if ($user) {
-        $State.TrophyRa = $user
-        $State.TrophyLua = ''; $State.TrophyTrp = ''
-        $U.raStatus.Text = "Saved RetroAchievements user '$user' for local offline import."
-    }
+$U.raClear.Add_Click({
+    $State.TrophyRa = ''; $State.RaToken = ''; $State.RaMatchId = ''; $State.RaMatchTitle = ''
+    $State.RaMatchCount = 0; $State.RaMatchPoints = 0; $State.RaSetTitle = ''; $State.RaSetCount = 0
+    $U.raPass.Text = ''
+    $U.raConfirmCard.Visible = $false
+    $U.raStatus.Text = 'Selection cleared.'
     Update-ChooseTrophiesSummary
     Update-CustomizeScreen
-    $gname = if ($State.TrophiesFrom -eq 'customize' -and $State.CustomizeGame) { $State.CustomizeGame } else { '' }
-    if ($gname) {
-        $g = Read-Game $gname
-        if ($g) { $g.trophy_lua = $State.TrophyLua; $g.trophy_trp = $State.TrophyTrp; $g.trophy_ra = $State.TrophyRa; Write-Game $g }
+})
+$U.raSubmit.Add_Click({
+    $user = $U.raUser.Text.Trim()
+    $pass = $U.raPass.Text
+    if (-not $user) { $U.raStatus.Text = 'Please enter your RetroAchievements username.'; return }
+    if (-not $State.Image) { $U.raStatus.Text = 'Choose a disc image first before looking up RetroAchievements.'; return }
+    if (-not $pass -and -not $State.RaToken) { $U.raStatus.Text = 'Please enter your RetroAchievements password.'; return }
+    $script = Join-Path $Root 'scripts\retroachievements.py'
+    $argsList = @($script, 'lookup', '--json', '--user', $user)
+    if ($pass) { $argsList += @('--password', $pass) } else { $argsList += @('--token', $State.RaToken) }
+    $argsList += $State.Image
+    $U.raStatus.Text = 'Looking up game on RetroAchievements...'
+    $U.raConfirmCard.Visible = $false
+    try {
+        $raw = & python @argsList 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { $U.raStatus.Text = "Lookup failed: $($raw.Trim())"; return }
+        $json = $raw | ConvertFrom-Json
+        if ($json.error) { $U.raStatus.Text = [string]$json.error; return }
+        if ($json.token) { $State.RaToken = [string]$json.token; $U.raPass.Text = '' }
+        $State.RaMatchId = [string]$json.game_id
+        $State.RaMatchTitle = [string]$json.title
+        $State.RaMatchCount = [int]($json.num_achievements)
+        $State.RaMatchPoints = [int]($json.points)
+        $U.raMatchText.Text = "$($State.RaMatchTitle)  (ID: $($State.RaMatchId))`n$($State.RaMatchCount) achievements  |  $($State.RaMatchPoints) points"
+        $U.raConfirmCard.Visible = $true
+        $U.raStatus.Text = 'Match found. Click Confirm & Download to save locally.'
+    } catch {
+        $U.raStatus.Text = "Lookup error: $($_.Exception.Message)"
     }
-    Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
+})
+$U.raConfirmBtn.Add_Click({
+    $user = $U.raUser.Text.Trim()
+    if (-not $user -or -not $State.RaMatchId) { return }
+    $gname = if ($State.CustomizeGame) { $State.CustomizeGame } elseif ($State.Name) { $State.Name } else { 'ra_game' }
+    $outDir = Join-Path $Root "games\$gname\trophy-assets"
+    if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+    $script = Join-Path $Root 'scripts\retroachievements.py'
+    $argsList = @($script, 'fetch', '--json', '--user', $user, '--game-id', $State.RaMatchId, '--out-dir', $outDir)
+    if ($State.RaToken) { $argsList += @('--token', $State.RaToken) } elseif ($U.raPass.Text) { $argsList += @('--password', $U.raPass.Text) }
+    $U.raStatus.Text = 'Downloading achievement set and badges locally...'
+    try {
+        $raw = & python @argsList 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { $U.raStatus.Text = "Download failed: $($raw.Trim())"; return }
+        $setPath = Join-Path $outDir 'ra_set.json'
+        $State.TrophyRa = $setPath
+        $State.TrophyLua = ''; $State.TrophyTrp = ''
+        $State.RaSetTitle = $State.RaMatchTitle
+        $State.RaSetCount = $State.RaMatchCount
+        Update-ChooseTrophiesSummary
+        Update-CustomizeScreen
+        if ($State.TrophiesFrom -eq 'customize' -and $State.CustomizeGame) {
+            $g = Read-Game $State.CustomizeGame
+            if ($g) { $g.trophy_lua = ''; $g.trophy_trp = ''; $g.trophy_ra = $setPath; Write-Game $g }
+        }
+        Show-Screen $(if ($State.TrophiesFrom) { $State.TrophiesFrom } else { 'choose' })
+    } catch {
+        $U.raStatus.Text = "Download error: $($_.Exception.Message)"
+    }
 })
 
 function Update-ChooseState {

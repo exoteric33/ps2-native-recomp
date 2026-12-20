@@ -2058,12 +2058,14 @@ $U.raSubmit.Add_Click({
         $raw = & python @argsList 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { $U.raStatus.Text = "Lookup failed: $($raw.Trim())"; return }
         $json = $raw | ConvertFrom-Json
-        if ($json.error) { $U.raStatus.Text = [string]$json.error; return }
-        if ($json.token) { $State.RaToken = [string]$json.token; $U.raPass.Text = '' }
-        $State.RaMatchId = [string]$json.game_id
-        $State.RaMatchTitle = [string]$json.title
-        $State.RaMatchCount = [int]($json.num_achievements)
-        $State.RaMatchPoints = [int]($json.points)
+        $errProp = $json.PSObject.Properties['error']
+        if ($errProp -and $errProp.Value) { $U.raStatus.Text = [string]$errProp.Value; return }
+        $tokProp = $json.PSObject.Properties['token']
+        if ($tokProp -and $tokProp.Value) { $State.RaToken = [string]$tokProp.Value; $U.raPass.Text = '' }
+        $State.RaMatchId = if ($json.PSObject.Properties['game_id']) { [string]$json.game_id } else { '' }
+        $State.RaMatchTitle = if ($json.PSObject.Properties['title']) { [string]$json.title } else { '' }
+        $State.RaMatchCount = if ($json.PSObject.Properties['num_achievements']) { [int]$json.num_achievements } elseif ($json.PSObject.Properties['achievements']) { [int]@($json.achievements).Count } else { 0 }
+        $State.RaMatchPoints = if ($json.PSObject.Properties['points']) { [int]$json.points } else { 0 }
         $U.raMatchText.Text = "$($State.RaMatchTitle)  (ID: $($State.RaMatchId))`n$($State.RaMatchCount) achievements  |  $($State.RaMatchPoints) points"
         $U.raConfirmCard.Visible = $true
         $U.raStatus.Text = 'Match found. Click Confirm & Download to save locally.'

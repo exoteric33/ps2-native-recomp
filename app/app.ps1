@@ -2179,6 +2179,11 @@ function Start-Game([string]$name) {
     $psi.WorkingDirectory = $play.Dir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $packPath = Get-GameTexturePack $name
+    if ($packPath -and (Test-Path -LiteralPath $packPath -PathType Container)) {
+        [void](Sync-TexturePackSwitch $name $packPath)
+        $psi.EnvironmentVariables['PS2_TEX_PACK'] = $packPath
+    }
     $State.PlayStarted = Get-Date
     $State.Playing = [Diagnostics.Process]::Start($psi)
     $State.PlayingName = $name

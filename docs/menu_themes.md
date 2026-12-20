@@ -30,6 +30,17 @@ menu_theme = dark
 
 Valid values are `dark`, `light`, `blue`, `green`, `red`, `purple`, `ps2`, `ps3`, `ps4`, `xbox`, and `steam` (case-insensitive). Unrecognised values fall back to `dark`.
 
+## Quick Menu Features & Interactions
+
+- **PlayStation Glass Chrome:** Vertical glass gradient (`panel_top` → `panel_bot`), outer border, top sheen strip, centered **`QUICK MENU`** header, rounded active selection pill, and shortcut keycap badges (`F1`, `F2`, `F5`, `F8`, `F11`, `Esc`).
+- **Vector Row Icons & Section Dividers:** Procedural 16×16 vector icons on every row (including a chip/GPU icon for **Renderer**) and horizontal section dividers after **Quick load** and **Menu theme**. Per-row hit-testing (`main_row_y_`) ensures separator gaps never misalign mouse clicks.
+- **Direct Mouse Controls:**
+  - Click the left (`<`) or right (`>`) half of any option row's value to step backward or forward (`click_delta`).
+  - Click the bottom footer pills to select/change or return/resume (`footer_pill_hit`).
+- **Themed Change Keys (`Page::keys`):** PlayStation Glass binding editor with a grab-and-drag vertical scrollbar (`scrollbar_hit` / `scrollbar_drag` / `scrollbar_release`) and clamped mouse-wheel scrolling (`scroll_wheel`, no wrap-around).
+- **Themed Show Keys (`Page::show_keys`):** Balanced 3-column Controls reference overlay with live binding keycaps.
+- **Clean Renderer Switch:** Selecting **Renderer** runs a **close → swap → reopen** sequence (`g_reopen_menu_after_renderer`) so the renderer swap finishes cleanly before the Quick Menu reopens.
+
 ## `ThemePalette` Fields
 
 `ThemePalette` (`host/quickmenu.hpp`) defines **29** RGBA colour fields (`r | g<<8 | b<<16 | a<<24`, 0–255 per channel):

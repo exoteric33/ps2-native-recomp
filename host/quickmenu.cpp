@@ -39,6 +39,7 @@ constexpr std::uint32_t rgba(int r, int g, int b, int a) {
            (static_cast<std::uint32_t>(std::clamp(a, 0, 255)) << 24);
 }
 
+
 constexpr ThemePalette kThemes[11] = {
     // 0: Dark (PlayStation Glass, default reference template)
     {
@@ -510,15 +511,81 @@ int measure_ui_text(int px_size, bool bold, const std::string &text) {
 
 bool Menu::usable(int entry) const { return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]); }
 
-int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
+int Menu::count() const {
+    if (page_ != Page::keys) return kEntries;
+    return header_rows() + table_rows() + footer_rows();
+}
+
+void Menu::set_input_mode(int mode) {
+    input_mode_ = std::clamp(mode, 0, 2);
+    if (input_mode_ == 1) active_col_ = CaptureColumn::Controller;
+    else if (input_mode_ == 0) active_col_ = CaptureColumn::KeyboardMouse;
+    const int n = count();
+    if (selected_ >= n) selected_ = std::max(0, n - 1);
+    fit();
+}
+
+int Menu::key_row() const {
+    if (page_ != Page::keys) return -1;
+    const int h = header_rows(), t = table_rows();
+    if (selected_ >= h && selected_ < h + t) return selected_ - h;
+    return -1;
+}
+
+void Menu::start_capture(CaptureColumn col, int action_row, std::uint32_t now_ms) {
+    capture_.column = col;
+    capture_.row = action_row;
+    capture_.deadline_ms = now_ms + 3000u;
+    capture_.last_shown_sec = 3;
+}
+
+void Menu::stop_capture() {
+    capture_ = CaptureState{};
+}
+
+bool Menu::tick_capture(std::uint32_t now_ms, bool &timed_out) {
+    timed_out = false;
+    if (!capturing()) return false;
+    const std::int32_t rem_ms = static_cast<std::int32_t>(capture_.deadline_ms - now_ms);
+    if (rem_ms <= 0) {
+        stop_capture();
+        timed_out = true;
+        return true;
+    }
+    const int sec = std::clamp((rem_ms + 999) / 1000, 1, 3);
+    if (sec != capture_.last_shown_sec) {
+        capture_.last_shown_sec = sec;
+        return true;
+    }
+    return false;
+}
+
+bool Menu::is_in_capture_cell(int x, int y) const {
+    return capturing() && cap_w_ > 0 && cap_h_ > 0 &&
+           x >= cap_x_ && x < cap_x_ + cap_w_ && y >= cap_y_ && y < cap_y_ + cap_h_;
+}
+
+void Menu::defaults_popup_cancel() {
+    defaults_popup_ = false;
+    defaults_popup_choice_ = 1;
+}
+
+int Menu::defaults_popup_hit(int x, int y) const {
+    if (!defaults_popup_) return -1;
+    if (x >= popup_yes_x_ && x < popup_yes_x_ + popup_yes_w_ && y >= popup_yes_y_ && y < popup_yes_y_ + popup_yes_h_) return 0;
+    if (x >= popup_cancel_x_ && x < popup_cancel_x_ + popup_cancel_w_ && y >= popup_cancel_y_ && y < popup_cancel_y_ + popup_cancel_h_) return 1;
+    return -1;
+}
 
 void Menu::fit() {
-    const int shown = std::min(key_rows_, kVisibleRows);
-    if (selected_ < key_rows_) {
-        if (selected_ < top_) top_ = selected_;
-        if (selected_ >= top_ + shown) top_ = selected_ - shown + 1;
+    const int t = table_rows();
+    const int shown = std::min(t, kVisibleRows);
+    const int row = key_row();
+    if (row >= 0) {
+        if (row < top_) top_ = row;
+        if (row >= top_ + shown) top_ = row - shown + 1;
     }
-    top_ = std::clamp(top_, 0, std::max(0, key_rows_ - shown));
+    top_ = std::clamp(top_, 0, std::max(0, t - shown));
 }
 
 void Menu::show_keys_page() {
@@ -528,10 +595,14 @@ void Menu::show_keys_page() {
 
 bool Menu::back() {
     if (page_ == Page::main) return false;
+    if (page_ == Page::keys && defaults_popup_) {
+        defaults_popup_cancel();
+        return true;
+    }
     page_ = Page::main;
     selected_ = main_selected_;
-    capturing_ = false;
-    defaults_armed_ = false;
+    stop_capture();
+    defaults_popup_ = false;
     return true;
 }
 
@@ -539,17 +610,22 @@ void Menu::open() {
     open_ = true;
     quit_armed_ = false;
     page_ = Page::main;
-    capturing_ = false;
-    defaults_armed_ = false;
+    stop_capture();
+    defaults_popup_ = false;
+    defaults_popup_choice_ = 1;
     top_ = 0;
     selected_ = 0;  // always starts on Resume, so a second press of the key that opened it gives the game back
 }
 
 void Menu::move(int delta) {
     if (page_ == Page::show_keys) return;
+    if (defaults_popup_) {
+        defaults_popup_choice_ = (defaults_popup_choice_ + (delta != 0 ? 1 : 0)) % 2;
+        return;
+    }
     quit_armed_ = false;
-    defaults_armed_ = false;
     const int n = count();
+    if (n <= 0) return;
     selected_ = (selected_ + delta % n + n) % n;
     while (page_ == Page::main && !usable(selected_)) selected_ = (selected_ + (delta < 0 ? n - 1 : 1)) % n;
     if (page_ == Page::keys) fit();
@@ -561,17 +637,20 @@ Command Menu::choose() {
         return Command::none;
     }
     if (page_ == Page::keys) {
-        if (selected_ < key_rows_) {
-            capturing_ = true;
-            return Command::key_edit;
+        if (defaults_popup_) {
+            const bool yes = defaults_popup_choice_ == 0;
+            defaults_popup_cancel();
+            return yes ? Command::key_defaults : Command::none;
         }
-        if (selected_ == key_rows_) {
-            if (!defaults_armed_) {
-                defaults_armed_ = true;
-                return Command::none;
-            }
-            defaults_armed_ = false;
-            return Command::key_defaults;
+        if (selected_ == 0) return Command::input_mode;
+        if (input_mode_ == 1 && selected_ == 1) return Command::controller_device;
+        const int h = header_rows(), t = table_rows();
+        if (selected_ >= h && selected_ < h + t) return Command::key_edit;
+        const int f_idx = selected_ - (h + t);
+        if (input_mode_ != 2 && f_idx == 0) {
+            defaults_popup_ = true;
+            defaults_popup_choice_ = 1;  // default to Cancel for safety
+            return Command::none;
         }
         back();
         return Command::none;
@@ -582,8 +661,8 @@ Command Menu::choose() {
         page_ = Page::keys;
         selected_ = 0;
         top_ = 0;
-        capturing_ = false;
-        defaults_armed_ = false;
+        stop_capture();
+        defaults_popup_ = false;
         return c;
     }
     if (c != Command::quit) return c;
@@ -592,8 +671,21 @@ Command Menu::choose() {
     return Command::none;
 }
 
-Command Menu::side() const {
-    if (page_ != Page::main) return Command::none;
+Command Menu::side(int delta) {
+    if (page_ == Page::show_keys) return Command::none;
+    if (page_ == Page::keys) {
+        if (defaults_popup_) {
+            if (delta != 0) defaults_popup_choice_ = (defaults_popup_choice_ + 1) % 2;
+            return Command::none;
+        }
+        if (selected_ == 0) return Command::input_mode;
+        if (input_mode_ == 1 && selected_ == 1) return Command::controller_device;
+        if (key_row() >= 0 && delta != 0) {
+            active_col_ = active_col_ == CaptureColumn::KeyboardMouse ? CaptureColumn::Controller : CaptureColumn::KeyboardMouse;
+            return Command::none;
+        }
+        return Command::none;
+    }
     const Command c = kCommands[selected_];
     return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d ||
                    c == Command::overscan || c == Command::widescreen || c == Command::fullscreen || c == Command::theme
@@ -604,12 +696,25 @@ Command Menu::side() const {
 bool Menu::select_at(int x, int y) {
     if (page_ == Page::show_keys) return false;
     if (page_ == Page::keys) {
-        if (capturing_ || entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
+        if (defaults_popup_) {
+            const int hit = defaults_popup_hit(x, y);
+            if (hit < 0) return false;
+            defaults_popup_choice_ = hit;
+            return true;
+        }
+        if (capturing() || entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
+        const int h = header_rows(), t = table_rows(), f = footer_rows();
         int now = -1;
-        if (y >= rows_y_ && y < rows_y_ + keys_shown_ * entry_h_) now = top_ + (y - rows_y_) / entry_h_;
-        else if (y >= footer_y_ && y < footer_y_ + 2 * entry_h_) now = key_rows_ + (y - footer_y_) / entry_h_;
+        if (y >= header_y_ && y < header_y_ + h * entry_h_) {
+            now = (y - header_y_) / entry_h_;
+        } else if (t > 0 && y >= rows_y_ && y < rows_y_ + keys_shown_ * entry_h_) {
+            now = h + top_ + (y - rows_y_) / entry_h_;
+            if (x >= pad_col_x_ && x < pad_col_x_ + pad_col_w_) active_col_ = CaptureColumn::Controller;
+            else if (x >= km_col_x_ && x < km_col_x_ + km_col_w_) active_col_ = CaptureColumn::KeyboardMouse;
+        } else if (y >= footer_y_ && y < footer_y_ + f * entry_h_) {
+            now = h + t + (y - footer_y_) / entry_h_;
+        }
         if (now < 0) return false;
-        if (now != selected_) defaults_armed_ = false;
         selected_ = now;
         return true;
     }
@@ -638,18 +743,24 @@ int Menu::footer_pill_hit(int x, int y) const {
 
 void Menu::draw_keys(int window_width, int window_height, const Values &values, Picture &out) {
     const ThemePalette &th = palette(values.menu_theme);
+    input_mode_ = std::clamp(values.input_mode, 0, 2);
     key_rows_ = static_cast<int>(values.key_rows.size());
     fit();
-    const int n = key_rows_, shown = std::min(n, kVisibleRows);
+    const int h_rows = header_rows();
+    const int t_rows = table_rows();
+    const int f_rows = footer_rows();
+    const int shown = std::min(t_rows, kVisibleRows);
     keys_shown_ = shown;
 
-    const int panel_w = std::clamp(window_width - 80, 520, 680);
+    const int panel_w = std::clamp(window_width - 60, 560, 740);
     const int pad_x = 22;
     const int row_h = 30;
     const int header_h = 54;
-    const int footer_rows_h = 2 * row_h + 8;
-    const int note_h = 40;
-    const int panel_h = header_h + shown * row_h + 12 + footer_rows_h + note_h + 16;
+    const int sel_h = h_rows * row_h + 8;
+    const int body_h = input_mode_ == 2 ? (5 * row_h + 12) : (row_h + shown * row_h + 4);
+    const int footer_rows_h = f_rows * row_h + 8;
+    const int note_h = 44;
+    const int panel_h = header_h + sel_h + body_h + footer_rows_h + note_h + 16;
     const int total_h = panel_h + 42;
 
     out.width = panel_w;
@@ -659,62 +770,163 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, 0u);
 
     draw_glass_panel(out, 0, 0, panel_w, panel_h, 14.0f, th);
-    const std::string title = "CHANGE KEYS";
+    const std::string title = "CONTROLS";
     draw_text_px(out, pad_x, 16, title, 18, th.title, true);
-    if (n > shown) {
-        const std::string where = std::to_string(top_ + 1) + "-" + std::to_string(top_ + shown) + " of " + std::to_string(n);
+    if (t_rows > shown) {
+        const std::string where = std::to_string(top_ + 1) + "-" + std::to_string(top_ + shown) + " of " + std::to_string(t_rows);
         draw_text_px(out, panel_w - pad_x - text_width_px(where, 12), 20, where, 12, th.dim);
     }
     hline(out, pad_x, 48, panel_w - pad_x * 2, th.divider);
 
+    const int inner_w = panel_w - pad_x * 2;
+    const int label_w = 180;
+    const int km_x_rel = pad_x + label_w;
+    const int km_w_px = (inner_w - label_w) / 2;
+    const int pad_x_rel = km_x_rel + km_w_px;
+    const int pad_w_px = panel_w - pad_x - pad_x_rel;
+    km_col_x_ = out.x + km_x_rel;
+    km_col_w_ = km_w_px;
+    pad_col_x_ = out.x + pad_x_rel;
+    pad_col_w_ = pad_w_px;
+    cap_x_ = cap_y_ = cap_w_ = cap_h_ = 0;
+
     int y = header_h;
     entry_x_ = out.x + pad_x;
-    entry_w_ = panel_w - pad_x * 2;
+    entry_w_ = inner_w;
     entry_h_ = row_h;
-    rows_y_ = out.y + y;
+    header_y_ = out.y + y;
 
-    auto draw_row = [&](int index, const std::string &left, const std::string &right, bool cap) {
-        const bool lit = (index == selected_);
-        if (cap) {
-            fill_rounded_rect(out, pad_x, y + 2, panel_w - pad_x * 2, row_h - 4, 8.0f, th.capture_bg);
-            stroke_rounded_rect(out, pad_x, y + 2, panel_w - pad_x * 2, row_h - 4, 8.0f, th.capture_border, th.capture_border, 1.4f);
-            draw_text_px(out, pad_x + 12, y + 6, "Press a key or mouse button... (Esc: cancel)", 13, th.capture_text, true);
-        } else {
-            if (lit) draw_active_pill(out, pad_x, y + 2, panel_w - pad_x * 2, row_h - 4, 8.0f, th);
-            draw_text_px(out, pad_x + 12, y + 6, left, 13, lit ? th.pill_text : th.text, lit);
-            if (!right.empty()) {
-                const std::string clipped = clip_text(right, panel_w / 2 - 20, 12, false);
-                const int rw = text_width_px(clipped, 12);
-                draw_text_px(out, panel_w - pad_x - 12 - rw, y + 7, clipped, 12, lit ? th.pill_dim : th.dim);
-            }
+    auto draw_full_row = [&](int index, const std::string &left, const std::string &right) {
+        const bool lit = !defaults_popup_ && index == selected_;
+        if (lit) draw_active_pill(out, pad_x, y + 2, inner_w, row_h - 4, 8.0f, th);
+        draw_text_px(out, pad_x + 12, y + 6, left, 13, lit ? th.pill_text : th.text, lit);
+        if (!right.empty()) {
+            const std::string clipped = clip_text(right, inner_w / 2, 12, false);
+            const int rw = text_width_px(clipped, 12);
+            draw_text_px(out, panel_w - pad_x - 12 - rw, y + 7, clipped, 12, lit ? th.pill_dim : th.dim);
         }
         y += row_h;
     };
 
-    for (int r = 0; r < shown; ++r) {
-        const int idx = top_ + r;
-        const Values::KeyRow &row = values.key_rows[idx];
-        draw_row(idx, row.label, row.keys, idx == selected_ && capturing_);
+    draw_full_row(0, "Input mode", "<  " + values.input_mode_name + "  >");
+    if (input_mode_ == 1) {
+        const std::string ctrl = values.controller_label.empty() ? "None detected" : values.controller_label;
+        draw_full_row(1, "Controller", "<  " + ctrl + "  >");
+    }
+    y += 8;
+
+    if (input_mode_ == 2) {
+        rows_y_ = out.y + y;
+        const int card_h = 5 * row_h;
+        fill_rounded_rect(out, pad_x, y, inner_w, card_h, 10.0f, th.card_bg);
+        stroke_rounded_rect(out, pad_x, y, inner_w, card_h, 10.0f, th.card_border, th.card_border, 1.0f);
+        draw_text_px(out, pad_x + 16, y + 18, "K+M Passthrough (PS2 USB HID)", 14, th.title, true);
+        draw_text_px(out, pad_x + 16, y + 48, "Keyboard and Mouse are passed directly to the PS2 USB ports.", 12, th.text);
+        draw_text_px(out, pad_x + 16, y + 72, "Configure controls inside the game.", 12, th.text);
+        draw_text_px(out, pad_x + 16, y + 102, "Press F1 at any time to release the mouse and open this menu.", 12, th.dim);
+        y += card_h + 12;
+    } else {
+        draw_text_px(out, pad_x + 12, y + 5, "Action", 12, th.dim, true);
+        draw_text_px(out, km_x_rel + 8, y + 5, "Keyboard / Mouse", 12, th.dim, true);
+        draw_text_px(out, pad_x_rel + 8, y + 5, "Controller", 12, th.dim, true);
+        y += row_h;
+        rows_y_ = out.y + y;
+
+        for (int r = 0; r < shown; ++r) {
+            const int action = top_ + r;
+            const int idx = h_rows + action;
+            const Values::KeyRow &row = values.key_rows[action];
+            const bool row_lit = !defaults_popup_ && idx == selected_;
+            if (row_lit) fill_rounded_rect(out, pad_x, y + 2, inner_w, row_h - 4, 8.0f, th.card_bg);
+
+            const bool cap_km = capturing() && capture_.row == action && capture_.column == CaptureColumn::KeyboardMouse;
+            const bool cap_pad = capturing() && capture_.row == action && capture_.column == CaptureColumn::Controller;
+            const bool lit_km = row_lit && active_col_ == CaptureColumn::KeyboardMouse;
+            const bool lit_pad = row_lit && active_col_ == CaptureColumn::Controller;
+
+            draw_text_px(out, pad_x + 12, y + 6, clip_text(row.label, label_w - 18, 13, row_lit), 13, row_lit ? th.title : th.text, row_lit);
+
+            if (cap_km) {
+                fill_rounded_rect(out, km_x_rel + 2, y + 2, km_w_px - 4, row_h - 4, 7.0f, th.capture_bg);
+                stroke_rounded_rect(out, km_x_rel + 2, y + 2, km_w_px - 4, row_h - 4, 7.0f, th.capture_border, th.capture_border, 1.4f);
+                cap_x_ = out.x + km_x_rel + 2; cap_y_ = out.y + y + 2; cap_w_ = km_w_px - 4; cap_h_ = row_h - 4;
+                const std::string prompt = "Press input... (" + std::to_string(capture_.last_shown_sec) + ")";
+                draw_text_px(out, km_x_rel + 10, y + 7, clip_text(prompt, km_w_px - 20, 12, true), 12, th.capture_text, true);
+            } else {
+                if (lit_km) draw_active_pill(out, km_x_rel + 2, y + 2, km_w_px - 4, row_h - 4, 7.0f, th);
+                draw_text_px(out, km_x_rel + 10, y + 7, clip_text(row.keys, km_w_px - 20, 12), 12, lit_km ? th.pill_text : th.text);
+            }
+
+            if (cap_pad) {
+                fill_rounded_rect(out, pad_x_rel + 2, y + 2, pad_w_px - 4, row_h - 4, 7.0f, th.capture_bg);
+                stroke_rounded_rect(out, pad_x_rel + 2, y + 2, pad_w_px - 4, row_h - 4, 7.0f, th.capture_border, th.capture_border, 1.4f);
+                cap_x_ = out.x + pad_x_rel + 2; cap_y_ = out.y + y + 2; cap_w_ = pad_w_px - 4; cap_h_ = row_h - 4;
+                const std::string prompt = "Press input... (" + std::to_string(capture_.last_shown_sec) + ")";
+                draw_text_px(out, pad_x_rel + 10, y + 7, clip_text(prompt, pad_w_px - 20, 12, true), 12, th.capture_text, true);
+            } else {
+                if (lit_pad) draw_active_pill(out, pad_x_rel + 2, y + 2, pad_w_px - 4, row_h - 4, 7.0f, th);
+                draw_text_px(out, pad_x_rel + 10, y + 7, clip_text(row.pad, pad_w_px - 20, 12), 12, lit_pad ? th.pill_text : th.text);
+            }
+            y += row_h;
+        }
+        y += 4;
     }
 
-    y += 10;
+    y += 8;
     footer_y_ = out.y + y;
-    draw_row(n, defaults_armed_ ? "Really put back the default keys? Enter again" : "Put back the default keys", "", false);
-    draw_row(n + 1, "Back", "", false);
+    if (input_mode_ != 2) {
+        draw_full_row(h_rows + t_rows, "Restore Defaults", "");
+        draw_full_row(h_rows + t_rows + 1, "Back", "");
+    } else {
+        draw_full_row(h_rows + t_rows, "Back", "");
+    }
 
     y += 8;
-    hline(out, pad_x, y, panel_w - pad_x * 2, th.divider);
+    hline(out, pad_x, y, inner_w, th.divider);
     y += 10;
     if (!values.key_note.empty()) {
-        draw_text_px(out, pad_x, y, clip_text(values.key_note, panel_w - pad_x * 2, 12), 12, th.title);
+        draw_text_px(out, pad_x, y, clip_text(values.key_note, inner_w, 12), 12, th.title);
     } else {
-        draw_text_px(out, pad_x, y, "Reserved: F1 F2 F5 F8 F9 F11", 12, th.dim);
+        draw_text_px(out, pad_x, y, "Reserved: F1 F2 F5 F8 F9 F11  |  Left/Right: mode/col", 12, th.dim);
     }
 
     int r1[4] = {}, r2[4] = {};
     draw_footer_pill(out, panel_w / 2, panel_h + 8, "Enter", "Change", "Esc", "Back", th, r1, r2);
     pill1_x_ = out.x + r1[0]; pill1_y_ = out.y + r1[1]; pill1_w_ = r1[2]; pill1_h_ = r1[3];
     pill2_x_ = out.x + r2[0]; pill2_y_ = out.y + r2[1]; pill2_w_ = r2[2]; pill2_h_ = r2[3];
+
+    popup_yes_x_ = popup_yes_y_ = popup_yes_w_ = popup_yes_h_ = 0;
+    popup_cancel_x_ = popup_cancel_y_ = popup_cancel_w_ = popup_cancel_h_ = 0;
+    if (defaults_popup_) {
+        fill_rounded_rect(out, 0, 0, panel_w, panel_h, 14.0f, th.scrim);
+        const int pw = std::min(panel_w - 60, 440);
+        const int ph = 148;
+        const int px = (panel_w - pw) / 2;
+        const int py = (panel_h - ph) / 2;
+        fill_rounded_rect(out, px, py, pw, ph, 12.0f, th.popup_top);
+        stroke_rounded_rect(out, px, py, pw, ph, 12.0f, th.popup_border, th.popup_border, 1.5f);
+
+        draw_text_px(out, px + 22, py + 20, "Restore Defaults", 16, th.title, true);
+        draw_text_px(out, px + 22, py + 52, "Restore default bindings for the current mode?", 13, th.text);
+
+        const int btn_w = 110, btn_h = 32, btn_gap = 18;
+        const int btn_y = py + ph - btn_h - 20;
+        const int yes_x = px + (pw - (2 * btn_w + btn_gap)) / 2;
+        const int cancel_x = yes_x + btn_w + btn_gap;
+        const bool yes_lit = defaults_popup_choice_ == 0;
+        const bool cancel_lit = defaults_popup_choice_ == 1;
+
+        if (yes_lit) draw_active_pill(out, yes_x, btn_y, btn_w, btn_h, 8.0f, th);
+        else { fill_rounded_rect(out, yes_x, btn_y, btn_w, btn_h, 8.0f, th.card_bg); stroke_rounded_rect(out, yes_x, btn_y, btn_w, btn_h, 8.0f, th.card_border, th.card_border, 1.0f); }
+        draw_text_px(out, yes_x + (btn_w - text_width_px("Yes", 13, yes_lit)) / 2, btn_y + 7, "Yes", 13, yes_lit ? th.pill_text : th.text, yes_lit);
+
+        if (cancel_lit) draw_active_pill(out, cancel_x, btn_y, btn_w, btn_h, 8.0f, th);
+        else { fill_rounded_rect(out, cancel_x, btn_y, btn_w, btn_h, 8.0f, th.card_bg); stroke_rounded_rect(out, cancel_x, btn_y, btn_w, btn_h, 8.0f, th.card_border, th.card_border, 1.0f); }
+        draw_text_px(out, cancel_x + (btn_w - text_width_px("Cancel", 13, cancel_lit)) / 2, btn_y + 7, "Cancel", 13, cancel_lit ? th.pill_text : th.text, cancel_lit);
+
+        popup_yes_x_ = out.x + yes_x; popup_yes_y_ = out.y + btn_y; popup_yes_w_ = btn_w; popup_yes_h_ = btn_h;
+        popup_cancel_x_ = out.x + cancel_x; popup_cancel_y_ = out.y + btn_y; popup_cancel_w_ = btn_w; popup_cancel_h_ = btn_h;
+    }
 }
 
 void Menu::draw_show_keys(int window_width, int window_height, const Values &values, Picture &out) {
@@ -735,9 +947,13 @@ void Menu::draw_show_keys(int window_width, int window_height, const Values &val
     draw_text_px(out, (panel_w - text_width_px(title, 20, true)) / 2, 14, title, 20, th.title, true);
     hline(out, pad_x, 48, panel_w - pad_x * 2, th.divider);
 
+    const bool use_pad = (values.input_mode == 1);
     auto find_bind = [&](const std::string &needle, const char *fallback) -> std::string {
         for (const auto &r : values.key_rows) {
-            if (r.label.find(needle) != std::string::npos) return r.keys.empty() ? std::string("None") : r.keys;
+            if (r.label.find(needle) != std::string::npos) {
+                const std::string &src = use_pad ? r.pad : r.keys;
+                return src.empty() ? std::string("None") : src;
+            }
         }
         return fallback;
     };

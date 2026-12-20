@@ -2184,7 +2184,7 @@ function Get-ExtraLabels($game) {
     if ($game) {
         foreach ($section in @($game.sections)) { $labels += (Get-ExtraKind $section '' $false).Short }
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
-        $hasPack = if ($game.name) { [bool](Get-GameTexturePack $game.name) } else { [bool]$game.tex_pack }
+        $hasPack = if ($game.tex_pack) { $true } elseif ($game.name) { [bool](Get-GameTexturePack $game.name) } else { $false }
         if ($hasPack) { $labels += 'HD textures' }
     }
     @($labels | Select-Object -Unique)
@@ -2366,7 +2366,7 @@ function Update-Welcome {
         $line = Add-Label $row "GameBuilt-$gameName" $caption 64 33 120 20 (New-Font 9.5) $C.Muted
         if ($built) { $Tip.SetToolTip($line, "Built $built") }
         $labels = @(Get-ExtraLabels $g)
-        if ($labels.Count -gt 0) { Add-ExtraChips $row $labels (S 184) 31 326 "GameExtra-$gameName" }
+        if ($labels.Count -gt 0) { Add-ExtraChips $row $labels (S 184) 31 298 "GameExtra-$gameName" }
         else { [void](Add-Label $row "GameNoExtras-$gameName" 'no extras' 186 33 100 20 (New-Font 9.5) $C.Muted) }
         # In the order Tab goes: the switch, Make one file, Extras, Play.
         $focusables = @()
@@ -2377,8 +2377,8 @@ function Update-Welcome {
             $n.AccessibleName = "New renderer for $gameName"
             $n.Stacked = $true
             $n.Font = New-Font 9.5
-            $n.Location = New-Point 328 4
-            $n.Size = New-Size 94 52
+            $n.Location = New-Point 302 4
+            $n.Size = New-Size 90 52
             $n.Cursor = [Windows.Forms.Cursors]::Hand
             $n.Checked = Get-NewGraphics $gameName
             $Tip.SetToolTip($n, $RendererHint)
@@ -2387,10 +2387,10 @@ function Update-Welcome {
             $U.graphicsToggles[$gameName] = $n
             $focusables += $n
         } else {
-            $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 328 4 94 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
-            $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Extras...) to get it.')
+            $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 302 4 90 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
+            $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Customize...) to get it.')
         }
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 396 8 110 44 'secondary' 10
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 396 8 108 44 'secondary' 10
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())

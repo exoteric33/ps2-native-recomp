@@ -311,6 +311,13 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else bad("widescreen is on or off, ignored");
             continue;
         }
+        if (name == "achievementssavemode") {
+            const std::string v = squash(value);
+            if (v == "merge") config.achievements_save_mode = 0;
+            else if (v == "strictsave") config.achievements_save_mode = 1;
+            else bad("achievements_save_mode is merge or strict_save, ignored");
+            continue;
+        }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
             else bad("pace is 30, 20, 15, 60 or off (30 copy for a game with one shown buffer), ignored");

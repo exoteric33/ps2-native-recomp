@@ -140,8 +140,32 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
     return toggles;
 }
 
+// One trophy hook per line: ADDRESS EXPECTED_WORD, both hex; '#' starts a comment.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> read_hooks(const std::string &path) {
+    std::ifstream in(ps2::os::path(path));
+    if (!in) throw std::runtime_error("cannot read " + path);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> hooks;
+    std::size_t line_no = 0;
+    for (std::string text; std::getline(in, text);) {
+        ++line_no;
+        text = text.substr(0, text.find('#'));
+        std::istringstream fields(text);
+        std::uint64_t address = 0, word = 0;
+        if (!(fields >> std::hex >> address)) {
+            if (text.find_first_not_of(" \t\r\n") != std::string::npos)
+                throw std::runtime_error(path + ":" + std::to_string(line_no) + ": malformed hook entry");
+            continue;
+        }
+        std::string extra;
+        if (!(fields >> std::hex >> word) || (fields >> extra) || address > UINT32_MAX || word > UINT32_MAX)
+            throw std::runtime_error(path + ":" + std::to_string(line_no) + ": expected '<hex_addr> <hex_expected_word>'");
+        hooks.emplace_back(static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(word));
+    }
+    return hooks;
+}
+
 int usage() {
-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--programs dir] [--probes file] [--toggles file] [--out dir] [--stats]\n");
+    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--programs dir] [--probes file] [--hooks file] [--toggles file] [--out dir] [--stats]\n");
     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
@@ -219,7 +243,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir, programs_dir;
+    std::string elf_path = argv[1], entries_path, out, probes_path, hooks_path, toggles_path, modules_dir, overlays_dir, programs_dir;
     bool stats = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -227,6 +251,7 @@ int main(int argc, char **argv) {
         else if (arg == "--stats") stats = true;
         else if (arg == "--out" && i + 1 < argc) out = argv[++i];
         else if (arg == "--probes" && i + 1 < argc) probes_path = argv[++i];
+        else if (arg == "--hooks" && i + 1 < argc) hooks_path = argv[++i];
         else if (arg == "--toggles" && i + 1 < argc) toggles_path = argv[++i];
         else if (arg == "--modules" && i + 1 < argc) modules_dir = argv[++i];
         else if (arg == "--overlays" && i + 1 < argc) overlays_dir = argv[++i];
@@ -396,6 +421,20 @@ int main(int argc, char **argv) {
             options.output = out;
             if (!probes_path.empty())
                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
+            if (!hooks_path.empty()) {
+                for (const auto &[addr, expected] : read_hooks(hooks_path)) {
+                    if ((addr & 3u) != 0)
+                        throw std::runtime_error(std::format("hook anchor mismatch at 0x{:08X}: expected 0x{:08X}, unaligned", addr, expected));
+                    const auto got = image.word(addr);
+                    if (!got.has_value())
+                        throw std::runtime_error(std::format("hook anchor mismatch at 0x{:08X}: expected 0x{:08X}, unmapped", addr, expected));
+                    if (*got != expected)
+                        throw std::runtime_error(std::format("hook anchor mismatch at 0x{:08X}: expected 0x{:08X}, got 0x{:08X}", addr, expected, *got));
+                    if (!program.is_code(addr))
+                        throw std::runtime_error(std::format("hook anchor mismatch at 0x{:08X}: expected 0x{:08X}, not decoded as code", addr, expected));
+                    options.hooks.insert(addr);
+                }
+            }
             if (!toggles_path.empty()) options.toggles = read_toggles(toggles_path);
             generate(translations, options);
         }

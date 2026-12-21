@@ -47,6 +47,8 @@
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
+#include "trophy_toast.hpp"
+#include "ps2/achievements.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
@@ -545,6 +547,8 @@ void load_keys() {
     }
     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
     g_keys = config;
+    ps2::achievements::set_save_mode(config.achievements_save_mode == 1 ? ps2::achievements::SaveMode::StrictSave
+                                                                        : ps2::achievements::SaveMode::Merge);
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
     apply_video_options();
@@ -949,7 +953,7 @@ void show_panel(const quickmenu::Picture *p) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || !g_note_text.empty() || trophy_toast::is_active();
     if (!g_overlay_on) {
         if (g_gpu_present) show_panel(nullptr);
         return;
@@ -975,9 +979,18 @@ void menu_paint(bool show_again = true) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
         }
+        v.trophies_available = ps2::achievements::has_module();
+        if (v.trophies_available) {
+            const auto rows = trophy_toast::build_menu_rows(v.trophies_unlocked, v.trophies_total);
+            v.trophy_rows.reserve(rows.size());
+            for (const auto &r : rows) v.trophy_rows.push_back({r.id, r.badge, r.title, r.desc, r.unlocked, r.hidden});
+            g_menu.set_trophy_rows(static_cast<int>(v.trophy_rows.size()));
+        }
         g_menu.draw(w, h, v, g_menu_picture);
-    } else {
+    } else if (!g_note_text.empty()) {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+    } else {
+        trophy_toast::draw(w, h, g_menu_picture);
     }
     const quickmenu::Picture &p = g_menu_picture;
     if (g_gpu_present) {
@@ -1195,6 +1208,7 @@ void menu_command(quickmenu::Command c, int step) {
     }
     case Command::fullscreen: toggle_fullscreen(); break;
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
+    case Command::trophies: break;  // (the menu has switched to its trophies page)
     case Command::key_edit: g_key_note.clear(); break;     // (the highlighted line waits for a key now)
     case Command::key_defaults: {
         std::vector<int> changed;
@@ -1411,6 +1425,7 @@ void poll() {
         window_stage("handling a window event");
         const EventTimer event_timer{e.type};
         if (e.type == SDL_QUIT) {
+            ps2::achievements::flush_profile(true);
             ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
@@ -1459,6 +1474,17 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
+    {
+        const std::uint32_t now_ms = SDL_GetTicks();
+        trophy_toast::tick(now_ms, g_menu.is_open() || !g_note_text.empty());
+        if (g_beep_on && trophy_toast::consume_sound_trigger()) g_beep_request = 5;
+        static std::uint32_t s_last_achv_flush = 0;
+        if (now_ms - s_last_achv_flush >= 2000u) {
+            s_last_achv_flush = now_ms;
+            ps2::achievements::flush_profile();
+        }
+        if (trophy_toast::needs_redraw()) menu_paint(true);
+    }
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
         std::fprintf(stderr, "[hitch] reading the controllers and the notice took %.1f ms%s", ps2::hitch::ms_since(after_events), "\n");
@@ -1824,6 +1850,7 @@ constexpr Tone kBeepSaved[] = {{1047, 90}};
 constexpr Tone kBeepLoaded[] = {{784, 80}, {0, 40}, {1047, 80}};
 constexpr Tone kBeepReport[] = {{1047, 70}, {0, 40}, {784, 70}, {0, 40}, {523, 110}};
 constexpr Tone kBeepTrouble[] = {{196, 300}};
+constexpr Tone kBeepTrophy[] = {{880, 75}, {0, 25}, {1175, 75}, {0, 25}, {1568, 130}};
 bool g_beep_running = false;
 
 // Adds the tone that was asked for to the game's sound (48000 Hz stereo), in place. Runs on the sound device's thread.
@@ -1833,8 +1860,8 @@ void mix_beep(std::int16_t *samples, std::size_t frames) {
     static int left = 0, total = 0;
     static double phase = 0.0;
     if (const int kind = g_beep_request.exchange(0)) {
-        seq = kind == 1 ? kBeepSaved : kind == 2 ? kBeepLoaded : kind == 3 ? kBeepReport : kBeepTrouble;
-        count = kind == 1 ? std::size(kBeepSaved) : kind == 2 ? std::size(kBeepLoaded) : kind == 3 ? std::size(kBeepReport) : std::size(kBeepTrouble);
+        seq = kind == 1 ? kBeepSaved : kind == 2 ? kBeepLoaded : kind == 3 ? kBeepReport : kind == 5 ? kBeepTrophy : kBeepTrouble;
+        count = kind == 1 ? std::size(kBeepSaved) : kind == 2 ? std::size(kBeepLoaded) : kind == 3 ? std::size(kBeepReport) : kind == 5 ? std::size(kBeepTrophy) : std::size(kBeepTrouble);
         index = 0;
         total = left = seq[0].ms * 48;
         phase = 0.0;
@@ -1978,6 +2005,7 @@ bool open_window(bool fullscreen) {
         if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
     }
     load_keys();
+    trophy_toast::init();
     // Widescreen: the 'widescreen' line of keys.ini (the quick menu writes it) wins over --widescreen, so the player's last choice stays.
     if (g_keys.widescreen >= 0 && ps2::g_options.widescreen_built) {
         std::fprintf(stderr, "[video] widescreen = %s in %s is ignored: this game's 16:9 patch is built in\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());

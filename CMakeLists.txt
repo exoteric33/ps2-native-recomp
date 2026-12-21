@@ -1059,5 +1059,13 @@ if(PS2_GENERATED)
         add_executable(ps2keymapwidescreentest EXCLUDE_FROM_ALL tests/keymap_widescreen.cpp host/keymap.cpp)
         target_include_directories(ps2keymapwidescreentest PRIVATE runtime/src host)
         target_link_libraries(ps2keymapwidescreentest PRIVATE ps2runtime SDL2::SDL2)
+        # the keys.ini input_mode, controller_port1_* and pad_* bindings, no game and no window needed: ninja -C build/native-<game> ps2keymaptest
+        add_executable(ps2keymaptest EXCLUDE_FROM_ALL tests/keymap_input_mode.cpp host/keymap.cpp)
+        target_include_directories(ps2keymaptest PRIVATE runtime/src host)
+        target_link_libraries(ps2keymaptest PRIVATE ps2runtime SDL2::SDL2)
+        # the quick menu controls page, 3s countdown capture, defaults popup, and K+M vs controller isolation
+        add_executable(ps2quickmenuinputtest EXCLUDE_FROM_ALL tests/quickmenu_input_test.cpp host/quickmenu.cpp host/keymap.cpp)
+        target_include_directories(ps2quickmenuinputtest PRIVATE runtime/src host)
+        target_link_libraries(ps2quickmenuinputtest PRIVATE ps2runtime SDL2::SDL2)
     endif()
 endif()

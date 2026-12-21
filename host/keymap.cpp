@@ -174,6 +174,188 @@ std::string with_sharp_2d(const std::string &file_text, int sharp) { return with
 
 std::string with_widescreen(const std::string &file_text, bool on) { return with_line(file_text, "widescreen", std::string("widescreen = ") + (on ? "on" : "off")); }
 
+const char *menu_theme_word(int theme) {
+    static constexpr const char *kWords[kMenuThemeCount] = {
+        "dark", "light", "blue", "green", "red", "purple",
+        "ps2", "ps3", "ps4", "xbox", "steam"
+    };
+    return kWords[std::clamp(theme, 0, kMenuThemeCount - 1)];
+}
+
+const char *menu_theme_name(int theme) {
+    static constexpr const char *kNames[kMenuThemeCount] = {
+        "Dark", "Light", "Blue", "Green", "Red", "Purple",
+        "PS2", "PS3", "PS4", "Xbox", "Steam"
+    };
+    return kNames[std::clamp(theme, 0, kMenuThemeCount - 1)];
+}
+
+std::string with_menu_theme(const std::string &file_text, int theme) {
+    return with_line(file_text, "menu_theme", std::string("menu_theme = ") + menu_theme_word(theme));
+}
+
+const char *input_mode_word(InputMode mode) {
+    switch (mode) {
+    case InputMode::Controller: return "controller";
+    case InputMode::KmPassthrough: return "km_passthrough";
+    case InputMode::KeyboardMouse:
+    default: return "keyboard_mouse";
+    }
+}
+
+const char *input_mode_name(InputMode mode) {
+    switch (mode) {
+    case InputMode::Controller: return "Controller";
+    case InputMode::KmPassthrough: return "K+M Passthrough";
+    case InputMode::KeyboardMouse:
+    default: return "Keyboard + Mouse";
+    }
+}
+
+bool parse_input_mode(const std::string &text, InputMode &out) {
+    const std::string v = squash(text);
+    if (v == "keyboardmouse" || v == "kbm" || v == "kb" || v == "0") {
+        out = InputMode::KeyboardMouse;
+        return true;
+    }
+    if (v == "controller" || v == "pad" || v == "gamepad" || v == "1") {
+        out = InputMode::Controller;
+        return true;
+    }
+    if (v == "kmpassthrough" || v == "passthrough" || v == "usb" || v == "2") {
+        out = InputMode::KmPassthrough;
+        return true;
+    }
+    return false;
+}
+
+std::string with_input_mode(const std::string &file_text, InputMode mode) {
+    return with_line(file_text, "inputmode", std::string("input_mode = ") + input_mode_word(mode));
+}
+
+std::string with_controller_port1(const std::string &file_text, const std::string &guid, const std::string &name) {
+    std::string out = with_line(file_text, "controllerport1guid", "controller_port1_guid = " + guid);
+    out = with_line(out, "controllerport1name", "controller_port1_name = " + name);
+    return out;
+}
+
+std::string pad_bind_word(PadBind bind) {
+    if (bind.kind == PadBindKind::Button) {
+        const char *s = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(bind.code));
+        if (s && *s) return s;
+    } else if (bind.kind == PadBindKind::AxisPos || bind.kind == PadBindKind::AxisNeg) {
+        const char *s = SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(bind.code));
+        if (s && *s) return std::string("axis:") + s + (bind.kind == PadBindKind::AxisPos ? "+" : "-");
+    }
+    return "none";
+}
+
+std::string pad_bind_name(PadBind bind) {
+    if (bind.kind == PadBindKind::Button) {
+        switch (bind.code) {
+        case SDL_CONTROLLER_BUTTON_A: return "A";
+        case SDL_CONTROLLER_BUTTON_B: return "B";
+        case SDL_CONTROLLER_BUTTON_X: return "X";
+        case SDL_CONTROLLER_BUTTON_Y: return "Y";
+        case SDL_CONTROLLER_BUTTON_BACK: return "Back";
+        case SDL_CONTROLLER_BUTTON_GUIDE: return "Guide";
+        case SDL_CONTROLLER_BUTTON_START: return "Start";
+        case SDL_CONTROLLER_BUTTON_LEFTSTICK: return "L3";
+        case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return "R3";
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "LB";
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB";
+        case SDL_CONTROLLER_BUTTON_DPAD_UP: return "D-Pad Up";
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return "D-Pad Down";
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return "D-Pad Left";
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return "D-Pad Right";
+        default: {
+            const char *s = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(bind.code));
+            if (s && *s) return s;
+            break;
+        }
+        }
+    } else if (bind.kind == PadBindKind::AxisPos || bind.kind == PadBindKind::AxisNeg) {
+        if (bind.kind == PadBindKind::AxisPos && bind.code == SDL_CONTROLLER_AXIS_TRIGGERLEFT) return "LT";
+        if (bind.kind == PadBindKind::AxisPos && bind.code == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) return "RT";
+        const char *s = SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(bind.code));
+        if (s && *s) return std::string(s) + (bind.kind == PadBindKind::AxisPos ? "+" : "-");
+    }
+    return "None";
+}
+
+bool parse_pad_bind(const std::string &text, PadBind &out) {
+    const std::string t = trim(text);
+    std::string lower;
+    lower.reserve(t.size());
+    for (unsigned char c : t) lower += static_cast<char>(std::tolower(c));
+    if (lower.empty() || lower == "none") {
+        out = PadBind{};
+        return true;
+    }
+    if (lower.size() > 6 && lower.compare(0, 5, "axis:") == 0) {
+        const char sign = lower.back();
+        if (sign != '+' && sign != '-') return false;
+        const std::string axis_str = lower.substr(5, lower.size() - 6);
+        const SDL_GameControllerAxis axis = SDL_GameControllerGetAxisFromString(axis_str.c_str());
+        if (axis == SDL_CONTROLLER_AXIS_INVALID) return false;
+        out.kind = (sign == '+') ? PadBindKind::AxisPos : PadBindKind::AxisNeg;
+        out.code = static_cast<int>(axis);
+        return true;
+    }
+    const SDL_GameControllerButton btn = SDL_GameControllerGetButtonFromString(lower.c_str());
+    if (btn != SDL_CONTROLLER_BUTTON_INVALID) {
+        out.kind = PadBindKind::Button;
+        out.code = static_cast<int>(btn);
+        return true;
+    }
+    return false;
+}
+
+std::string with_pad_input(const std::string &file_text, int action, PadBind bind) {
+    if (action < 0 || action >= ActionCount) return file_text;
+    const std::string key = std::string("pad_") + kInfo[action].name;
+    return with_line(file_text, squash(key), key + " = " + pad_bind_word(bind));
+}
+
+bool assign_pad_input(Config &config, int action, PadBind bind, std::vector<int> &changed, std::string &message) {
+    changed.clear();
+    if (action < 0 || action >= kChangeableCount) return false;
+    if ((action >= LeftUp && action <= RightRight) || action == Roll) {
+        message = std::string(action_label(action)) + " uses the analog stick directly and cannot be assigned a controller button.";
+        return false;
+    }
+    if (config.pad_inputs[action] == bind) {
+        message = std::string(action_label(action)) + " already has " + pad_bind_name(bind) + ".";
+        return true;
+    }
+    const PadBind old = config.pad_inputs[action];
+    config.pad_inputs[action] = bind;
+    changed.push_back(action);
+    std::string swapped;
+    if (bind.kind != PadBindKind::None) {
+        for (int other = 0; other < ActionCount; ++other) {
+            if (other == action) continue;
+            if (config.pad_inputs[other] != bind) continue;
+            config.pad_inputs[other] = (other < kChangeableCount) ? old : PadBind{};
+            changed.push_back(other);
+            swapped += std::string(" ") + action_label(other) +
+                (config.pad_inputs[other].kind == PadBindKind::None ? " lost it." : " got " + pad_bind_name(config.pad_inputs[other]) + ".");
+        }
+    }
+    message = std::string(action_label(action)) + " now has " + pad_bind_name(bind) + "." + swapped;
+    return true;
+}
+
+void restore_default_pad_inputs(Config &config, std::vector<int> &changed) {
+    changed.clear();
+    const Config d = defaults();
+    for (int a = 0; a < kChangeableCount; ++a) {
+        if (config.pad_inputs[a] == d.pad_inputs[a]) continue;
+        config.pad_inputs[a] = d.pad_inputs[a];
+        changed.push_back(a);
+    }
+}
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -200,6 +382,28 @@ Config defaults() {
     set(Rage, {SDL_SCANCODE_V});
     set(Help, {});  // H used to be the key card; it was easy to hit by mistake, F1 opens the quick menu now
     set(Menu, {});
+    const auto set_pad_btn = [&](Action a, SDL_GameControllerButton b) {
+        c.pad_inputs[a] = PadBind{PadBindKind::Button, static_cast<int>(b)};
+    };
+    const auto set_pad_axis = [&](Action a, SDL_GameControllerAxis ax, PadBindKind kind) {
+        c.pad_inputs[a] = PadBind{kind, static_cast<int>(ax)};
+    };
+    set_pad_btn(Cross, SDL_CONTROLLER_BUTTON_A);
+    set_pad_btn(Circle, SDL_CONTROLLER_BUTTON_B);
+    set_pad_btn(Square, SDL_CONTROLLER_BUTTON_X);
+    set_pad_btn(Triangle, SDL_CONTROLLER_BUTTON_Y);
+    set_pad_btn(L1, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    set_pad_btn(R1, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    set_pad_axis(L2, SDL_CONTROLLER_AXIS_TRIGGERLEFT, PadBindKind::AxisPos);
+    set_pad_axis(R2, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, PadBindKind::AxisPos);
+    set_pad_btn(L3, SDL_CONTROLLER_BUTTON_LEFTSTICK);
+    set_pad_btn(R3, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+    set_pad_btn(Start, SDL_CONTROLLER_BUTTON_START);
+    set_pad_btn(Select, SDL_CONTROLLER_BUTTON_BACK);
+    set_pad_btn(DpadUp, SDL_CONTROLLER_BUTTON_DPAD_UP);
+    set_pad_btn(DpadDown, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    set_pad_btn(DpadLeft, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    set_pad_btn(DpadRight, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
     return c;
 }
 
@@ -310,6 +514,42 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else if (v == "off" || v == "0" || v == "43") config.widescreen = 0;
             else bad("widescreen is on or off, ignored");
             continue;
+        }
+        if (name == "menutheme") {
+            const std::string w = squash(value);
+            int found = -1;
+            for (int t = 0; t < kMenuThemeCount; ++t) {
+                if (w == menu_theme_word(t)) { found = t; break; }
+            }
+            if (found >= 0) config.menu_theme = found;
+            else bad("menu_theme is dark, light, blue, green, red, purple, ps2, ps3, ps4, xbox or steam, ignored");
+            continue;
+        }
+        if (name == "inputmode") {
+            InputMode mode = InputMode::KeyboardMouse;
+            if (parse_input_mode(value, mode)) config.input_mode = mode;
+            else bad("input_mode is keyboard_mouse, controller or km_passthrough, ignored");
+            continue;
+        }
+        if (name == "controllerport1guid") {
+            config.controller_port1_guid = value;
+            continue;
+        }
+        if (name == "controllerport1name") {
+            config.controller_port1_name = value;
+            continue;
+        }
+        if (name.size() > 3 && name.compare(0, 3, "pad") == 0) {
+            std::string sub_under = name_with_underscore.compare(0, 4, "pad_") == 0 ? name_with_underscore.substr(4) : name.substr(3);
+            std::string sub_squash = name.substr(3);
+            auto pit = actions.find(sub_under);
+            if (pit == actions.end()) pit = actions.find(sub_squash);
+            if (pit != actions.end()) {
+                PadBind bind;
+                if (parse_pad_bind(value, bind)) config.pad_inputs[pit->second] = bind;
+                else bad("'" + value + "' is not a controller button or axis, ignored");
+                continue;
+            }
         }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;

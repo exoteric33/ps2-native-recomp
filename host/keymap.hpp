@@ -3,6 +3,7 @@
 // The keyboard and mouse layout of a window run (docs/keys.md): which key or mouse button works which button of the console's
 // controller, the key file the player can edit (keys.ini), and the key card (the quick menu's Keys entry) made from what is in force.
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -27,8 +28,31 @@ enum Action {
 constexpr int kMouseLeft = 1000, kMouseMiddle = 1001, kMouseRight = 1002, kMouseX1 = 1003, kMouseX2 = 1004;
 constexpr int kWheelUp = 1010, kWheelDown = 1011;
 
+enum class InputMode : int {
+    KeyboardMouse = 0,  // Keyboard + Mouse mapped to DualShock 2
+    Controller    = 1,  // Selected SDL_GameController mapped to DualShock 2
+    KmPassthrough = 2,  // Raw host Keyboard + Mouse forwarded to PS2 USB HID
+};
+
+enum class PadBindKind : std::uint8_t {
+    None    = 0,
+    Button  = 1,
+    AxisPos = 2,
+    AxisNeg = 3,
+};
+
+struct PadBind {
+    PadBindKind kind = PadBindKind::None;
+    int code = -1;  // SDL_GameControllerButton or SDL_GameControllerAxis
+    bool operator==(const PadBind &) const = default;
+};
+
 struct Config {
     std::vector<int> inputs[ActionCount];
+    InputMode input_mode = InputMode::KeyboardMouse;
+    std::string controller_port1_guid;
+    std::string controller_port1_name;
+    PadBind pad_inputs[ActionCount];
     int mouse_stick = 0;       // 0 the mouse moves no stick, 1 it pushes the left stick, 2 the right stick
     double mouse_speed = 1.0;  // 0.1 to 10
     int mouse_invert = 0;      // 0 none, 1 left-right, 2 up-down, 3 both
@@ -39,6 +63,7 @@ struct Config {
     int sharp_2d = -1;         // how upscaled 2D art is filtered (0 soft, 1 sharp, 2 sharpest) at the next start, -1 when the file has no line
     std::string pace;          // the picture pace ('30', '60', 'off', ...; ps2/pace.hpp) used at the next start, "" when the file has no 'pace' line
     int widescreen = -1;       // the quick menu's widescreen switch: 1 on (16:9), 0 off (4:3), -1 when the file has no 'widescreen' line
+    int menu_theme = 0;        // 0 = Dark (default) .. 10 = Steam
 };
 
 // The picture looks the F2 key goes through. The number is also the video option bits (ps2/video.hpp): bit 0 smooth edges, bit 1 soft, bit 2 sharp (look 4: cubic enlargement + light sharpening; look 5 = sharp + smooth edges).
@@ -60,6 +85,24 @@ std::string with_sharp_2d(const std::string &file_text, int sharp);
 const char *sharp_2d_word(int sharp);  // "soft", "sharp", "sharpest"
 // the same for the 'widescreen' line (on / off; the quick menu writes it the moment it switches)
 std::string with_widescreen(const std::string &file_text, bool on);
+// the quick menu's colour theme (dark, light, blue, green, red, purple, ps2, ps3, ps4, xbox, steam)
+constexpr int kMenuThemeCount = 11;
+const char *menu_theme_word(int theme);
+const char *menu_theme_name(int theme);
+std::string with_menu_theme(const std::string &file_text, int theme);
+
+const char *input_mode_word(InputMode mode);  // "keyboard_mouse", "controller", "km_passthrough"
+const char *input_mode_name(InputMode mode);  // "Keyboard + Mouse", "Controller", "K+M Passthrough"
+bool parse_input_mode(const std::string &text, InputMode &out);
+std::string with_input_mode(const std::string &file_text, InputMode mode);
+std::string with_controller_port1(const std::string &file_text, const std::string &guid, const std::string &name);
+
+std::string pad_bind_word(PadBind bind);      // "a", "axis:lefttrigger+", "none" (for keys.ini)
+std::string pad_bind_name(PadBind bind);      // "A", "LT", "None" (for UI)
+bool parse_pad_bind(const std::string &text, PadBind &out);
+std::string with_pad_input(const std::string &file_text, int action, PadBind bind);
+bool assign_pad_input(Config &config, int action, PadBind bind, std::vector<int> &changed, std::string &message);
+void restore_default_pad_inputs(Config &config, std::vector<int> &changed);
 
 const char *action_name(int action);  // the word used in keys.ini
 

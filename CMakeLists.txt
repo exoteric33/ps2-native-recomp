@@ -330,8 +330,9 @@ if(NOT EMSCRIPTEN)
     add_executable(ps2triangletexeltest EXCLUDE_FROM_ALL tests/triangle_texel_bounds.cpp)
     target_include_directories(ps2triangletexeltest PRIVATE runtime/src)
     # PCSX2 texture pack naming, DDS/BC/PNG decoders, and bounds (runtime/src/gs/gpu/pcsx2tex.*): ninja ps2pcsx2textest
-    add_executable(ps2pcsx2textest EXCLUDE_FROM_ALL tests/pcsx2tex.cpp runtime/src/gs/gpu/pcsx2tex.cpp host/quickmenu.cpp)
+    add_executable(ps2pcsx2textest EXCLUDE_FROM_ALL tests/pcsx2tex.cpp host/quickmenu.cpp)
     target_include_directories(ps2pcsx2textest PRIVATE runtime/src runtime/include host)
+    target_link_libraries(ps2pcsx2textest PRIVATE ps2runtime)
     # free-list override arena allocation, coalescing, and eviction (runtime/src/gs/gpu/override_arena.hpp): ninja ps2overridearenatest
     add_executable(ps2overridearenatest EXCLUDE_FROM_ALL tests/override_arena.cpp)
     target_include_directories(ps2overridearenatest PRIVATE runtime/src runtime/include)

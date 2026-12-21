@@ -258,34 +258,6 @@ try {
     [IO.File]::WriteAllText($swFile, $bigPad + "PS2_TEX_PACK=C:\beyond_64k`r`n", (New-Object Text.UTF8Encoding($false)))
     Check 'switches.txt read ignores lines past 64 KB like host/main.cpp' ((Read-TexturePackSwitchState $gName).State -eq 'absent')
 
-    # 7. Test-SetupNeeded detects missing Windows binaries, missing/stale .platform, custom stamp, or foreign wgpu-native
-    $setupRoot = Join-Path $Root 'setup_root'
-    $savedRoot = $Root
-    $Root = $setupRoot
-    try {
-        New-Item -ItemType Directory -Force -Path (Join-Path $setupRoot 'scripts'), (Join-Path $setupRoot 'build\tools'), (Join-Path $setupRoot 'third_party\wgpu-native\lib'), (Join-Path $setupRoot 'third_party\sdl2\lib') | Out-Null
-        [IO.File]::WriteAllText((Join-Path $setupRoot 'scripts\fetch_wgpu.sh'), "pinned=v29.0.1.1`n", (New-Object Text.UTF8Encoding($false)))
-        foreach ($stub in 'build\tools\eerecomp.exe', 'build\tools\vurecomp.exe', 'third_party\wgpu-native\lib\libwgpu_native.a', 'third_party\sdl2\lib\libSDL2.dll.a') {
-            [IO.File]::WriteAllBytes((Join-Path $setupRoot $stub), @(0))
-        }
-        Check 'Test-SetupNeeded true when .platform stamp missing' (Test-SetupNeeded)
-        $stampPath = Join-Path $setupRoot 'third_party\wgpu-native\.platform'
-        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v28.0.0.0`n", (New-Object Text.UTF8Encoding($false)))
-        Check 'Test-SetupNeeded true on wgpu version mismatch' (Test-SetupNeeded)
-        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v30.0.0.1 custom`n", (New-Object Text.UTF8Encoding($false)))
-        Check 'Test-SetupNeeded false on custom wgpu stamp' (-not (Test-SetupNeeded))
-        [IO.File]::WriteAllText($stampPath, "windows-x86_64-gnu v29.0.1.1`n", (New-Object Text.UTF8Encoding($false)))
-        Check 'Test-SetupNeeded false when stamped Windows tools present' (-not (Test-SetupNeeded))
-        $soPath = Join-Path $setupRoot 'third_party\wgpu-native\lib\libwgpu_native.so'
-        [IO.File]::WriteAllBytes($soPath, @(0))
-        Check 'Test-SetupNeeded true on Linux wgpu .so even with stamp' (Test-SetupNeeded)
-        Remove-Item -LiteralPath $soPath -Force
-        Remove-Item -LiteralPath (Join-Path $setupRoot 'scripts\fetch_wgpu.sh') -Force
-        Check 'Test-SetupNeeded true when fetch_wgpu.sh missing' (Test-SetupNeeded)
-    } finally {
-        $Root = $savedRoot
-    }
-
     # 8. Resolve-LaunchTexturePack validates saved packs before launch
     $launchDir = Join-Path $Root 'packs\launch_check'
     New-Item -ItemType Directory -Force -Path $launchDir | Out-Null

@@ -5785,7 +5785,12 @@ static void make_memory() {
     const std::uint64_t decoded_words = static_cast<std::uint64_t>(kCachedWords) + kDecodedWords + (overrides_on ? g_override_capacity : 0);
     const WGPUBufferUsage decoded_usage = WGPUBufferUsage_Storage | (overrides_on ? WGPUBufferUsage_CopyDst : 0);
     g_decoded = make_buffer(decoded_words * 4, decoded_usage);
-    g_decoded_words = decoded_words;  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
+    g_decoded_words = decoded_words;
+    g_override_arena.reset();
+    g_pack_decoded.clear();
+    g_pack_hash_memo.clear();
+    g_pack_failed.clear();
+    g_pack_failed_keys.clear();  // the kept textures, then this submit's pictures (plus override space only when PS2_TEX_OVERRIDES is on)
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 }
 

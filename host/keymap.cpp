@@ -300,6 +300,10 @@ std::string with_pad_input(const std::string &file_text, int action, PadBind bin
 bool assign_pad_input(Config &config, int action, PadBind bind, std::vector<int> &changed, std::string &message) {
     changed.clear();
     if (action < 0 || action >= kChangeableCount) return false;
+    if ((action >= LeftUp && action <= RightRight) || action == Roll) {
+        message = std::string(action_label(action)) + " uses the analog stick directly and cannot be assigned a controller button.";
+        return false;
+    }
     if (config.pad_inputs[action] == bind) {
         message = std::string(action_label(action)) + " already has " + pad_bind_name(bind) + ".";
         return true;

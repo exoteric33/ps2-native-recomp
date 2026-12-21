@@ -4,7 +4,7 @@
 
 1. **Keyboard + Mouse** (`keyboard_mouse`) — Maps host keyboard and mouse inputs to the DualShock 2 controller on Port 1.
 2. **Controller** (`controller`) — Maps a selected `SDL_GameController` device (DualSense, DualShock 4, Xbox, Switch Pro, etc.) to DualShock 2 Port 1 with full button and analog axis/trigger rebinding.
-3. **K+M Passthrough** (`km_passthrough`) — Captures the host mouse (`SDL_SetRelativeMouseMode`) and forwards raw keyboard and mouse events directly to the emulated PS2 USB HID subsystem (`USBD.IRX`) for games with native PS2 USB keyboard/mouse support (e.g., *Deus Ex: The Conspiracy*, *Half-Life*, *Unreal Tournament*, *Dirge of Cerberus*).
+3. **K+M Passthrough** (`km_passthrough`) — Reserved for the dedicated USB HID passthrough add-on branch.
 
 ---
 
@@ -85,22 +85,9 @@ pad_select = back
 
 ---
 
-## PS2 USB HID K+M Passthrough
-
-When `input_mode = km_passthrough` is active and the Quick Menu is closed:
-
-- The host window enables relative mouse capture (`SDL_SetRelativeMouseMode(SDL_TRUE)`) and activates `ps2::usb_hid::set_passthrough(true)`.
-- **`F1`** is always intercepted by the host to release the cursor, disable passthrough (clearing any held keys/buttons/deltas so no inputs stick), and open the Quick Menu.
-- The IOP `USBD.IRX` bridge (`runtime/include/ps2/usb_hid.hpp`, `runtime/src/iop/usbd.cpp`) exposes standard USB HID Boot Protocol devices:
-  - **Keyboard (Port 1, Protocol `0x01`)**: 8-byte boot-protocol report (`[modifiers, 0x00, key0..key5]`) mapping SDL scancodes to USB HID Usage Page `0x07` (`0x04..0x65`, modifiers `0xE0..0xE7`).
-  - **Mouse (Port 2, Protocol `0x02`)**: 4-byte boot-protocol report (`[buttons, dx, dy, wheel]`) with relative motion and wheel deltas accumulated thread-safely and clamped to `int8_t` (`-127..127`) on each poll.
-
----
-
 ## Testing
 
-The branch adds three unit test targets in `CMakeLists.txt`:
+The branch adds two unit test targets in `CMakeLists.txt`:
 
-- `ps2usbhidtest` (`tests/usb_hid_test.cpp`) — Standalone USB HID K+M passthrough state, scancode mapping, and boot-protocol report tests (no game or window required).
 - `ps2keymaptest` (`tests/keymap_input_mode.cpp`) — `keys.ini` `input_mode`, `controller_port1_*`, and `pad_*` binding tests (requires `PS2_GENERATED` and SDL2).
 - `ps2quickmenuinputtest` (`tests/quickmenu_input_test.cpp`) — Quick Menu controls page, 3-second countdown capture, Restore Defaults popup, and K+M vs controller isolation tests (requires `PS2_GENERATED` and SDL2).

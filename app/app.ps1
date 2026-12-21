@@ -1808,9 +1808,14 @@ $U.custRebuild.Add_Click({
     $img = if ($g -and $g.source) { [string]$g.source } else { '' }
     if (-not $img -or -not (Test-Path -LiteralPath $img)) { Open-ExtrasFor $gn; return }
     $State.TexPack = Get-GameTexturePack $gn
-    $patch = if ($g -and ($g.pnach -or @($g.sections).Count -gt 0 -or $g.patches -or $g.widescreen)) {
-        @{ Pnach = [string]$g.pnach; Sections = @($g.sections); Patches = [string]$g.patches; Widescreen = [bool]$g.widescreen }
-    } else { $null }
+    $patch = New-PatchState
+    if ($g) {
+        if ($g.pnach) {
+            $pf = [string]$g.pnach
+            $patch.File = if ([IO.Path]::IsPathRooted($pf)) { $pf } else { Join-Path $Root $pf }
+        }
+        if ($g.sections) { $patch.Chosen = @($g.sections) }
+    }
     Start-Build $gn $img $false $patch $null
 })
 

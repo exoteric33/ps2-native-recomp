@@ -1823,6 +1823,7 @@ $U.custRebuild.Add_Click({
     }
     if ($State.Patch -and $State.Patch.File) { $patch.File = $State.Patch.File }
     if ($State.Patch -and @($State.Patch.Chosen).Count -gt 0) { $patch.Chosen = @($State.Patch.Chosen) }
+    $State.Patch = $patch
     Start-Build $gn $img $false $patch $null
 })
 

@@ -50,7 +50,6 @@
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
-#include "ps2/usb_hid.hpp"
 #include "ps2/video.hpp"
 #include "stretch.hpp"
 #include "../runtime/src/gs/backend.hpp"
@@ -395,6 +394,12 @@ void match_port1_controller() {
     refresh_controllers();
     if (g_controllers.empty()) return;
     if (!g_keys.controller_port1_guid.empty()) {
+        if (g_pads[0]) {
+            const SDL_JoystickID cur_id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[0]));
+            for (const auto &dev : g_controllers) {
+                if (dev.instance_id == cur_id && dev.guid == g_keys.controller_port1_guid) return;
+            }
+        }
         for (int i = 0; i < static_cast<int>(g_controllers.size()); ++i) {
             if (g_controllers[i].guid == g_keys.controller_port1_guid) {
                 bind_port1_controller(i, false);
@@ -628,8 +633,8 @@ void play_pad_script() {
 
 void apply_mouse_mode() {
     // a mouse that pushes a stick, or K+M passthrough mode, needs the pointer locked in the window
-    const bool passthrough = g_keys.input_mode == keymap::InputMode::KmPassthrough && !g_menu.is_open();
-    ps2::usb_hid::set_passthrough(passthrough);
+    const bool passthrough = false;
+    (void)passthrough;
     const bool want = g_window && (g_keys.mouse_stick != 0 || passthrough) && !g_menu.is_open() && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
     if ((SDL_GetRelativeMouseMode() == SDL_TRUE) != want) SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
     g_mouse_sum_x = g_mouse_sum_y = 0;
@@ -952,10 +957,7 @@ void poll_port(int port) {
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
     const bool use_kb = (port == 0 && g_keys.input_mode == keymap::InputMode::KeyboardMouse);
-    const bool is_virtual = pad && SDL_GameControllerGetType(pad) == SDL_CONTROLLER_TYPE_VIRTUAL;
-    const bool use_pad = pad != nullptr &&
-                         (port > 0 || g_keys.input_mode == keymap::InputMode::Controller ||
-                          (g_keys.input_mode == keymap::InputMode::KeyboardMouse && is_virtual));
+    const bool use_pad = pad != nullptr && (port > 0 || g_keys.input_mode != keymap::InputMode::KmPassthrough);
     if (use_kb) read_keyboard(pressed, lx, ly, rx, ry);
     if (use_pad) {
         static const struct {
@@ -1214,7 +1216,6 @@ void open_menu(const char *why) {
     refresh_controllers();
     g_menu_hold.store(true, std::memory_order_release);
     g_menu_opened_ticks = SDL_GetTicks();
-    ps2::usb_hid::set_passthrough(false);
     SDL_SetRelativeMouseMode(SDL_FALSE);  // the pointer can click the entries
     SDL_ShowCursor(SDL_ENABLE);
     if (g_notice_text == kStartNotice) {
@@ -1527,8 +1528,8 @@ bool menu_event(const SDL_Event &e) {
         if (e.type == SDL_CONTROLLERBUTTONDOWN) {
             SDL_GameController *pad = SDL_GameControllerFromInstanceID(e.cbutton.which);
             const int b = e.cbutton.button;
-            const bool both = pad && ((b == SDL_CONTROLLER_BUTTON_START && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK)) ||
-                                      (b == SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START)));
+            const bool both = pad && pad_bind_pressed(pad, g_keys.pad_inputs[keymap::Select]) &&
+                              pad_bind_pressed(pad, g_keys.pad_inputs[keymap::Start]);
             if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
                 open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
                 return true;
@@ -1759,18 +1760,6 @@ void poll() {
         if (e.type == SDL_MOUSEWHEEL && g_keys.input_mode == keymap::InputMode::KeyboardMouse) {
             // a turn of the wheel is a press of about a tenth of a second, which the game sees for a few frames
             (e.wheel.y > 0 ? g_wheel_up_until : g_wheel_down_until) = SDL_GetTicks() + 100;
-        }
-        if (g_keys.input_mode == keymap::InputMode::KmPassthrough && !g_menu.is_open()) {
-            if ((e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) && !e.key.repeat &&
-                !keymap::is_reserved(static_cast<int>(e.key.keysym.scancode))) {
-                ps2::usb_hid::push_key(static_cast<int>(e.key.keysym.scancode), e.type == SDL_KEYDOWN);
-            } else if (e.type == SDL_MOUSEMOTION) {
-                ps2::usb_hid::push_mouse_motion(e.motion.xrel, e.motion.yrel);
-            } else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
-                ps2::usb_hid::push_mouse_button(static_cast<int>(e.button.button), e.type == SDL_MOUSEBUTTONDOWN);
-            } else if (e.type == SDL_MOUSEWHEEL) {
-                ps2::usb_hid::push_mouse_wheel(e.wheel.y);
-            }
         }
         if (e.type == SDL_CONTROLLERDEVICEADDED) {
             open_pad(e.cdevice.which);

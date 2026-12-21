@@ -1799,7 +1799,7 @@ $U.custTexBtn = Add-Button $card 'CustTexBtn' 'Choose pack...' 496 21 204 44 'se
 $U.custTexBtn.Add_Click({ if ($State.CustomizeGame) { Open-TexPackScreen 'customize' $State.CustomizeGame } })
 [void](Add-Label $w 'custNote' 'Texture replacements take effect immediately without rebuilding.' 42 326 700 22 (New-Font 10) $C.Muted)
 $U.custBack = Add-Button $w 'CustBack' 'Back' 40 512 150 52 'secondary' 13
-$U.custBack.Add_Click({ Update-Welcome; Show-Screen 'welcome' })
+$U.custBack.Add_Click({ $State.CustomizeGame = ''; Update-Welcome; Show-Screen 'welcome' })
 $U.custRebuild = Add-Button $w 'CustRebuild' 'Rebuild' 440 508 320 60 'primary' 17
 $U.custRebuild.Add_Click({
     $gn = $State.CustomizeGame
@@ -1808,13 +1808,16 @@ $U.custRebuild.Add_Click({
     $img = if ($g -and $g.source) { [string]$g.source } else { '' }
     if (-not $img -or -not (Test-Path -LiteralPath $img)) { Open-ExtrasFor $gn; return }
     $State.TexPack = Get-GameTexturePack $gn
-    $patch = New-PatchState
-    if ($g) {
-        if ($g.pnach) {
-            $pf = [string]$g.pnach
-            $patch.File = if ([IO.Path]::IsPathRooted($pf)) { $pf } else { Join-Path $Root $pf }
+    $patch = $State.Patch
+    if (-not $patch -or (-not $patch.File -and @($patch.Chosen).Count -eq 0)) {
+        $patch = New-PatchState
+        if ($g) {
+            if ($g.pnach) {
+                $pf = [string]$g.pnach
+                $patch.File = if ([IO.Path]::IsPathRooted($pf)) { $pf } else { Join-Path $Root $pf }
+            }
+            if ($g.sections) { $patch.Chosen = @($g.sections) }
         }
-        if ($g.sections) { $patch.Chosen = @($g.sections) }
     }
     Start-Build $gn $img $false $patch $null
 })
@@ -2544,6 +2547,7 @@ function Set-Image([string]$path) {
 }
 
 $U.start.Add_Click({
+    $State.CustomizeGame = ''
     $State.TexPack = ''
     $State.TexPackTouched = $false
     $State.TexPackScan = $null
@@ -3073,7 +3077,16 @@ $patchTimer.Interval = 200
 $patchTimer.Add_Tick({ try { Update-PatchRun } catch { $patchTimer.Stop(); Write-AppLog $_.Exception.ToString(); Stop-PatchRun; Set-PatchError 'The app hit a problem.' $_.Exception.Message; Show-PatchState } })
 
 $U.lookup.Add_Click({ Start-PatchLookup })
-$U.patchesDone.Add_Click({ Stop-PatchRun; Show-Screen 'choose' })
+$U.patchesDone.Add_Click({
+    Stop-PatchRun
+    if ($State.CustomizeGame) {
+        $chosen = @($State.Patch.Chosen)
+        $U.custExtrasSummary.Text = if ($chosen.Count -gt 0) { 'Current: ' + ($chosen -join ', ') } else { 'No extras enabled yet.' }
+        Show-Screen 'customize'
+    } else {
+        Show-Screen 'choose'
+    }
+})
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Build

@@ -395,15 +395,6 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
         $tmp = "$file.tmp.$([Guid]::NewGuid().ToString('N'))"
         try {
             New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
-    if ($b.Trophies -and $b.Trophies.Ra -and (Test-Path -LiteralPath $b.Trophies.Ra)) {
-        $raSrcDir = Split-Path -Parent $b.Trophies.Ra
-        $raDstDir = Join-Path (Join-Path $GamesDir $name) 'trophy-assets'
-        if ([IO.Path]::GetFullPath($raSrcDir).TrimEnd('\') -ine [IO.Path]::GetFullPath($raDstDir).TrimEnd('\')) {
-            New-Item -ItemType Directory -Force -Path $raDstDir | Out-Null
-            Get-ChildItem -LiteralPath $raSrcDir | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $raDstDir -Recurse -Force }
-            $b.Trophies.Ra = Join-Path $raDstDir 'ra_set.json'
-        }
-    }
             $text = ($kept -join "`r`n") + "`r`n"
             [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
             if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, $null) }
@@ -1817,7 +1808,10 @@ $U.custRebuild.Add_Click({
     $img = if ($g -and $g.source) { [string]$g.source } else { '' }
     if (-not $img -or -not (Test-Path -LiteralPath $img)) { Open-ExtrasFor $gn; return }
     $State.TexPack = Get-GameTexturePack $gn
-    Start-Build $gn $img $false $null $null
+    $patch = if ($g -and ($g.pnach -or @($g.sections).Count -gt 0 -or $g.patches -or $g.widescreen)) {
+        @{ Pnach = [string]$g.pnach; Sections = @($g.sections); Patches = [string]$g.patches; Widescreen = [bool]$g.widescreen }
+    } else { $null }
+    Start-Build $gn $img $false $patch $null
 })
 
 # --- texpack (optional): choose a PCSX2 texture replacement pack folder (no rebuild required)
@@ -2544,7 +2538,15 @@ function Set-Image([string]$path) {
     Update-ChooseState
 }
 
-$U.start.Add_Click({ Show-Screen 'choose' })
+$U.start.Add_Click({
+    $State.TexPack = ''
+    $State.TexPackTouched = $false
+    $State.TexPackScan = $null
+    $State.TexPackGame = ''
+    $U.chooseTexSummary.Text = Get-TexPackSummary ''
+    $U.chooseTexSummary.ForeColor = $C.Muted
+    Show-Screen 'choose'
+})
 $U.chooseBack.Add_Click({ Show-Screen 'welcome' })
 $U.choose.Add_Click({
     $dialog = New-Object Windows.Forms.OpenFileDialog

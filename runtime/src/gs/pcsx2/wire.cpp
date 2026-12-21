@@ -4,6 +4,7 @@
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
+#include "ps2/os.hpp"
 #include "ps2/video.hpp"
 
 #include "Config.h"
@@ -434,23 +435,23 @@ bool open(const BackendOptions& options)
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
 	EmuConfig.GS.FXAA = false;
-	if (const char* pack = std::getenv("PS2_TEX_PACK"); pack && *pack)
+	if (const std::string pack = ps2::os::env("PS2_TEX_PACK"); !pack.empty() && pack != "0")
 	{
 		// PCSX2's GSTextureReplacements appends <serial>/replacements to EmuFolders::Textures.
 		auto lower = [](std::string s) {
 			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 			return s;
 		};
-		std::filesystem::path root(pack);
-		if (lower(root.filename().string()) == "replacements")
+		std::filesystem::path root = ps2::os::path(pack);
+		if (lower(ps2::os::utf8(root.filename())) == "replacements")
 			root = root.parent_path();
 		const std::string serial = lower(VMManager::GetDiscSerial());
-		if (!serial.empty() && lower(root.filename().string()) == serial)
+		if (!serial.empty() && lower(ps2::os::utf8(root.filename())) == serial)
 			root = root.parent_path();
-		EmuFolders::Textures = root.string();
+		EmuFolders::Textures = ps2::os::utf8(root);
 		EmuConfig.GS.LoadTextureReplacements = true;
 		ps2::set_tex_pack_loaded(true);
-		std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack, EmuFolders::Textures.c_str());
+		std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack.c_str(), EmuFolders::Textures.c_str());
 	}
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");
@@ -596,6 +597,7 @@ void present_again()
 			Pcsx2Config::GSOptions next = g_plain;
 			set_fixes(next);
 			next.Renderer = GSConfig.Renderer;
+			next.UpscaleMultiplier = GSConfig.UpscaleMultiplier;
 			next.DisableShaderCache = GSConfig.DisableShaderCache;
 			next.TexturePreloading = std::min(next.TexturePreloading, GSConfig.TexturePreloading);
 			EmuConfig.GS = next;

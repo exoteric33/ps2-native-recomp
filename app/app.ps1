@@ -4392,6 +4392,8 @@ $U.shortcut.Add_Click({
 })
 $U.another.Add_Click({
     Reset-Patches; $State.Image = ''
+    $State.TexPack = ''; $State.TexPackTouched = $false; $State.TexPackScan = $null; $State.TexPackGame = ''
+    $U.chooseTexSummary.Text = Get-TexPackSummary ''; $U.chooseTexSummary.ForeColor = $C.Muted
     $U.fileName.Text = 'No disc image chosen yet.'; $U.fileName.ForeColor = $C.Muted
     $U.filePath.Text = 'An .iso from a PS2 disc you own (or .bin + .cue, or .chd), or a .zip or .7z file that holds one.'
     $U.imageError.Text = ''; $U.name.Text = ''

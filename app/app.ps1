@@ -2143,7 +2143,16 @@ function Set-Image([string]$path) {
     Update-ChooseState
 }
 
-$U.start.Add_Click({ Show-Screen 'choose' })
+$U.start.Add_Click({
+    $State.CustomizeGame = ''; $State.TrophiesFrom = 'choose'
+    $State.TrophyLua = ''; $State.TrophyTrp = ''; $State.TrophyRa = ''
+    $State.RaToken = ''; $State.RaMatchId = ''; $State.RaMatchTitle = ''
+    $State.RaMatchCount = 0; $State.RaMatchPoints = 0; $State.RaSetTitle = ''; $State.RaSetCount = 0
+    $U.trophiesLuaPath.Text = 'No Lua file selected.'; $U.trophiesLuaPath.ForeColor = $C.Muted
+    $U.trophiesTrpPath.Text = 'Optional.'; $U.trophiesTrpPath.ForeColor = $C.Muted
+    $U.raConfirmCard.Visible = $false
+    Show-Screen 'choose'
+})
 $U.chooseBack.Add_Click({ Show-Screen 'welcome' })
 $U.choose.Add_Click({
     $dialog = New-Object Windows.Forms.OpenFileDialog

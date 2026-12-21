@@ -30,6 +30,7 @@ namespace GSTextureReplacements
 	};
 
 	void Initialize();
+	void SetExplicitDirectory(std::string dir);
 	void GameChanged();
 	void ReloadReplacementMap();
 	void UpdateConfig(Pcsx2Config::GSOptions& old_config);

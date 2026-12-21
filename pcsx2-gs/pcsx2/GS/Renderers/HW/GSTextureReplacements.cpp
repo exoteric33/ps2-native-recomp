@@ -143,6 +143,9 @@ namespace GSTextureReplacements
 	/// Second element is whether the texture should be created with mipmaps.
 	static std::vector<std::pair<TextureName, bool>> s_async_loaded_textures;
 
+	/// Optional explicit replacement directory overriding <EmuFolders::Textures>/<serial>/replacements.
+	static std::string s_explicit_dir;
+
 	/// Loader/dumper thread.
 	static std::thread s_worker_thread;
 	static std::mutex s_worker_thread_mutex;
@@ -340,6 +343,11 @@ void GSTextureReplacements::Initialize()
 	ReloadReplacementMap();
 }
 
+void GSTextureReplacements::SetExplicitDirectory(std::string dir)
+{
+	s_explicit_dir = std::move(dir);
+}
+
 void GSTextureReplacements::GameChanged()
 {
 	std::string new_serial = VMManager::GetDiscSerial();
@@ -393,7 +401,7 @@ void GSTextureReplacements::ReloadReplacementMap()
 		return;
 
 	const std::string texture_dir = GetGameTextureDirectory();
-	const std::string replacement_dir(Path::Combine(texture_dir, TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME));
+	const std::string replacement_dir = !s_explicit_dir.empty() ? s_explicit_dir : Path::Combine(texture_dir, TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME);
 
 	FileSystem::FindResultsArray files;
 

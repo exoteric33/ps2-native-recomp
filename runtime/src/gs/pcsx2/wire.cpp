@@ -13,6 +13,7 @@
 #include "GS/Renderers/Common/GSDevice.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/HW/GSTextureCache.h"
+#include "GS/Renderers/HW/GSTextureReplacements.h"
 #include "PerformanceMetrics.h"
 #include "SaveState.h"
 #include "VMManager.h"
@@ -487,6 +488,7 @@ bool open(const BackendOptions& options)
 				root = root.substr(0, root.find_last_of("/\\"));
 			trim_sep(root);
 			EmuFolders::Textures = root;
+			GSTextureReplacements::SetExplicitDirectory(pack);
 			EmuConfig.GS.LoadTextureReplacements = true;
 			ps2::set_tex_pack_loaded(true);
 			std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack.c_str(), EmuFolders::Textures.c_str());

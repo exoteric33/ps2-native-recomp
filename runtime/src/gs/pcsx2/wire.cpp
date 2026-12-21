@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 // The depth round trip's copy of a depth target, the size of the target's texture, so that it is read at the same samples.
 struct TripCopy

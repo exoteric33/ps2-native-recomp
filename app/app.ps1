@@ -397,7 +397,7 @@ function Sync-TexturePackSwitch([string]$name, [string]$folder) {
             New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
             $text = ($kept -join "`r`n") + "`r`n"
             [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
-            if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, $null) }
+            if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, [NullString]::Value) }
             else { [IO.File]::Move($tmp, $file) }
             return $true
         } catch {
@@ -649,7 +649,12 @@ function Resolve-LaunchTexturePack([string]$name, [int]$MaxFiles = 65536, [int]$
 
 function Get-TexPackSummary([string]$folder) {
     if (-not $folder) { return 'No pack chosen. You can also add or change one after building (no rebuild needed).' }
-    $leaf = Split-Path -Leaf ($folder.TrimEnd('\', '/'))
+    $trimmed = $folder.TrimEnd('\', '/')
+    $leaf = Split-Path -Leaf $trimmed
+    if ($leaf -ieq 'replacements') {
+        $parent = Split-Path -Leaf (Split-Path -Parent $trimmed)
+        if ($parent) { $leaf = "$parent\$leaf" }
+    }
     if (-not $leaf) { $leaf = $folder }
     "Chosen folder: $leaf (saved into switches.txt when built)."
 }

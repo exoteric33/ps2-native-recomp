@@ -4,7 +4,6 @@
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
-#include "ps2/os.hpp"
 #include "ps2/video.hpp"
 
 #include "Config.h"
@@ -435,23 +434,60 @@ bool open(const BackendOptions& options)
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
 	EmuConfig.GS.FXAA = false;
-	if (const std::string pack = ps2::os::env("PS2_TEX_PACK"); !pack.empty() && pack != "0")
 	{
-		// PCSX2's GSTextureReplacements appends <serial>/replacements to EmuFolders::Textures.
-		auto lower = [](std::string s) {
-			std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			return s;
-		};
-		std::filesystem::path root = ps2::os::path(pack);
-		if (lower(ps2::os::utf8(root.filename())) == "replacements")
-			root = root.parent_path();
-		const std::string serial = lower(VMManager::GetDiscSerial());
-		if (!serial.empty() && lower(ps2::os::utf8(root.filename())) == serial)
-			root = root.parent_path();
-		EmuFolders::Textures = ps2::os::utf8(root);
-		EmuConfig.GS.LoadTextureReplacements = true;
-		ps2::set_tex_pack_loaded(true);
-		std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack.c_str(), EmuFolders::Textures.c_str());
+		// Read PS2_TEX_PACK as UTF-8 without C++ exceptions (-fno-exceptions).
+		std::string pack;
+#ifdef _WIN32
+		if (const wchar_t* wp = _wgetenv(L"PS2_TEX_PACK"); wp && *wp)
+		{
+			const int need = WideCharToMultiByte(CP_UTF8, 0, wp, -1, nullptr, 0, nullptr, nullptr);
+			if (need > 1)
+			{
+				pack.resize(static_cast<std::size_t>(need - 1));
+				WideCharToMultiByte(CP_UTF8, 0, wp, -1, pack.data(), need, nullptr, nullptr);
+			}
+		}
+#else
+		if (const char* p = std::getenv("PS2_TEX_PACK"); p && *p)
+			pack = p;
+#endif
+		if (!pack.empty() && pack != "0")
+		{
+			// PCSX2's GSTextureReplacements appends <serial>/replacements to EmuFolders::Textures.
+			auto lower = [](std::string s) {
+				std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+				return s;
+			};
+			auto trim_sep = [](std::string& s) {
+				while (!s.empty() && (s.back() == '/' || s.back() == '\\'))
+					s.pop_back();
+			};
+			auto pop_component = [&](std::string& s, std::string& out_name) {
+				trim_sep(s);
+				const std::size_t pos = s.find_last_of("/\\");
+				if (pos == std::string::npos)
+				{
+					out_name = s;
+					return false;
+				}
+				out_name = s.substr(pos + 1);
+				return true;
+			};
+			std::string root = pack;
+			trim_sep(root);
+			std::string tail;
+			if (pop_component(root, tail) && lower(tail) == "replacements")
+				root = root.substr(0, root.find_last_of("/\\"));
+			trim_sep(root);
+			const std::string serial = lower(VMManager::GetDiscSerial());
+			if (!serial.empty() && pop_component(root, tail) && lower(tail) == serial)
+				root = root.substr(0, root.find_last_of("/\\"));
+			trim_sep(root);
+			EmuFolders::Textures = root;
+			EmuConfig.GS.LoadTextureReplacements = true;
+			ps2::set_tex_pack_loaded(true);
+			std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack.c_str(), EmuFolders::Textures.c_str());
+		}
 	}
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");

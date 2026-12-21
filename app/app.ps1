@@ -2198,7 +2198,7 @@ function Get-ExtraLabels($game) {
     if ($game) {
         foreach ($section in @($game.sections)) { $labels += (Get-ExtraKind $section '' $false).Short }
         if ($game.widescreen -and ($labels -notcontains 'Widescreen')) { $labels = @('Widescreen') + $labels }
-        $hasPack = if ($game.tex_pack) { $true } elseif ($game.name) { [bool](Get-GameTexturePack $game.name) } else { $false }
+        $hasPack = if ($game.name) { [bool](Get-GameTexturePack $game.name) } else { [bool]$game.tex_pack }
         if ($hasPack) { $labels += 'HD textures' }
     }
     @($labels | Select-Object -Unique)

@@ -2058,7 +2058,6 @@ void init_tex_overrides() {
                 std::fprintf(stderr, "[gpu] texture pack folder cannot be read: %s\n", pcsx2tex::pack_log_name(pack_opt).c_str());
             else if (g_tex_pack.load(pack_opt, &reported_error, &skipped, g_pack_debug)) {
                 ps2::set_tex_pack_loaded(true);
-                ps2::set_tex_pack_on(true);
                 g_state_vram_1x.assign(kMemorySize, 0);
                 g_dump_clut.assign(kClutSlots, {});
                 if (skipped > 0)

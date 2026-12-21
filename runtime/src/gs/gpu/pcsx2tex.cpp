@@ -876,8 +876,8 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
         for (std::uint32_t x = 0; x < width; ++x) {
             const std::uint32_t pixel = (bpp == 4u) ? read_le32(row + x * 4u) : read_le24(row + x * 3u);
             const std::uint32_t r = channel(pixel, 0), g = channel(pixel, 1), b = channel(pixel, 2);
-            // Pack alpha is 0..255 like every pack format; formats without alpha default to the GS opaque 0x80.
-            const std::uint32_t a = has_alpha ? pack_alpha_to_gs(channel(pixel, 3)) : 0x80u;
+            // PCSX2 stores GS alpha directly in pack files (0x80 is opaque); formats without alpha default to 0x80.
+            const std::uint32_t a = has_alpha ? channel(pixel, 3) : 0x80u;
             dst_row[x] = r | (g << 8) | (b << 16) | (a << 24);
         }
     }
@@ -1176,7 +1176,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
             r = g = b = recon[i];
             if (trns.size() >= 2 && r == ((static_cast<std::uint32_t>(trns[0]) << 8) | trns[1])) a = 0;
         }
-        const std::uint32_t ps2_a = fold_alpha ? pack_alpha_to_gs(a) : static_cast<std::uint32_t>(a);
+        const std::uint32_t ps2_a = static_cast<std::uint32_t>(a);
         out_words[i] = static_cast<std::uint32_t>(r) | (static_cast<std::uint32_t>(g) << 8) |
                        (static_cast<std::uint32_t>(b) << 16) | (ps2_a << 24);
     }

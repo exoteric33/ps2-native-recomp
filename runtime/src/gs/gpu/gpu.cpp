@@ -2030,7 +2030,6 @@ void init_tex_overrides() {
     g_dumped_tex_keys.clear();
     g_tex_pack = pcsx2tex::Pack();
     ps2::set_tex_pack_loaded(false);
-    ps2::set_tex_pack_on(true);
     g_pack_decoded.clear();
     g_pack_failed.clear();
     g_pack_lookups = 0;

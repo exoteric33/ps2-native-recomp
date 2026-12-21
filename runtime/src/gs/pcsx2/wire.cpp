@@ -455,7 +455,18 @@ bool open(const BackendOptions& options)
 		if (const char* p = std::getenv("PS2_TEX_PACK"); p && *p)
 			pack = p;
 #endif
+		bool pack_exists = false;
+#ifdef _WIN32
+		if (const wchar_t* wp = _wgetenv(L"PS2_TEX_PACK"); wp && *wp)
+		{
+			const DWORD attr = GetFileAttributesW(wp);
+			pack_exists = (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+		}
+#else
 		if (!pack.empty() && pack != "0")
+			pack_exists = std::filesystem::is_directory(pack);
+#endif
+		if (!pack.empty() && pack != "0" && pack_exists)
 		{
 			// PCSX2's GSTextureReplacements appends <serial>/replacements to EmuFolders::Textures.
 			auto lower = [](std::string s) {

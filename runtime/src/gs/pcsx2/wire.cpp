@@ -489,7 +489,7 @@ bool open(const BackendOptions& options)
 			trim_sep(root);
 			EmuFolders::Textures = root;
 			GSTextureReplacements::SetExplicitDirectory(pack);
-			EmuConfig.GS.LoadTextureReplacements = true;
+			EmuConfig.GS.LoadTextureReplacements = ps2::tex_pack_on();
 			ps2::set_tex_pack_loaded(true);
 			std::fprintf(stderr, "[gs] texture pack: %s (EmuFolders::Textures=%s)\n", pack.c_str(), EmuFolders::Textures.c_str());
 		}

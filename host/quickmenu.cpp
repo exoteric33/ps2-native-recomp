@@ -161,7 +161,7 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
     }
     case Command::tex_pack:
         if (!v.tex_pack_loaded) return "Texture pack: none in use";
-        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run";
+        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run" + (v.renderer == 1 ? " (DDS only)" : "");
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
         const auto name = [](int n) { return kNames[n >= 0 && n <= 2 ? n : 1]; };

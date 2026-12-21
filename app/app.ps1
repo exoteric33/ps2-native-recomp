@@ -1830,7 +1830,7 @@ $U.custRebuild.Add_Click({
 # --- texpack (optional): choose a PCSX2 texture replacement pack folder (no rebuild required)
 $w = $P['texpack']
 [void](Add-Label $w 'texTitle' 'HD texture pack' 38 16 720 54 (New-Font 28 $false $TitleFont) $C.Ink)
-[void](Add-Label $w 'texSub' 'Use a PCSX2 HD texture replacement pack folder (DDS or PNG).' 41 72 720 26 (New-Font 12) $C.Muted)
+[void](Add-Label $w 'texSub' 'New renderer supports .dds only; Classic renderer supports .dds and .png.' 41 72 720 26 (New-Font 12) $C.Muted)
 
 $card = New-Glass $w 'TexPackSelectCard' 40 112 720 156
 $U.texPathLabel = Add-Label $card 'TexPathLabel' 'No pack folder selected.' 18 16 684 42 (New-Font 10.5 $true) $C.Ink
@@ -1842,7 +1842,7 @@ $U.texOpenBtn = Add-Button $card 'TexOpenFolder' 'Open folder' 336 98 140 42 'se
 
 $infoCard = New-Glass $w 'TexPackInfoCard' 40 284 720 132
 [void](Add-Label $infoCard 'TexInfoTitle' 'Good to know' 18 14 400 24 (New-Font 12 $true) $C.Ink)
-[void](Add-Label $infoCard 'TexInfoBody' "Texture packs take effect immediately without rebuilding the game.`nPick the folder containing the .dds or .png replacement files (or a 'replacements' subfolder).`nThe path is saved into app.json and switches.txt (PS2_TEX_PACK). Toggle live in-game with F1." 18 44 684 76 (New-Font 10) $C.Muted)
+[void](Add-Label $infoCard 'TexInfoBody' "Texture packs take effect immediately without rebuilding the game.`nPick the folder containing the .dds or .png replacement files (or a 'replacements' subfolder).`nNew renderer supports .dds only; Classic renderer supports both .dds and .png.`nThe path is saved into app.json and switches.txt (PS2_TEX_PACK). Toggle live in-game with F1." 18 44 684 82 (New-Font 10) $C.Muted)
 
 $U.texDone = Add-Button $w 'TexDone' 'Done' 560 508 200 56 'primary' 15
 

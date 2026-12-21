@@ -1029,7 +1029,7 @@ fn mip_levels(s: Setup) -> bool {
     }
     let mxl = (s.mip >> 1u) & 7u;
     let mmin = (s.mip >> 5u) & 7u;
-    if (mxl == 0u || mmin < 2u || mmin > 5u) {
+    if (mxl == 0u || mmin < 2u) {
         return false;
     }
     if ((s.mip & 1u) != 0u) {

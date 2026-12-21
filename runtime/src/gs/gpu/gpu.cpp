@@ -5134,7 +5134,7 @@ void bench_run() {
 std::uint32_t mip_top_of(const std::uint32_t *mip) {
     if (!mip[0]) return 0;
     const std::uint32_t mxl = (mip[0] >> 1) & 7u, mmin = (mip[0] >> 5) & 7u;
-    if (mxl == 0 || mmin < 2 || mmin > 5) return 0;
+    if (mxl == 0 || mmin < 2) return 0;
     if (mip[0] & 1u) {
         const float lod = static_cast<float>(static_cast<std::int32_t>(((mip[0] >> 16) & 0xFFFu) << 20) >> 20) / 16.0f;
         if (lod <= 0.0f) return 0;
@@ -5234,8 +5234,7 @@ std::uint32_t make_mip(const State &st, std::uint64_t attr, std::uint32_t *m) {
     const Context &c = st.ctx[(attr >> 9) & 1u];
     const std::uint32_t lcm = c.tex1 & 1u, mxl = std::min<std::uint32_t>(static_cast<std::uint32_t>(c.tex1 >> 2) & 7u, 6u), mmag = static_cast<std::uint32_t>(c.tex1 >> 5) & 1u;
     const std::uint32_t mmin = static_cast<std::uint32_t>(c.tex1 >> 6) & 7u, l = static_cast<std::uint32_t>(c.tex1 >> 19) & 3u, kraw = static_cast<std::uint32_t>(c.tex1 >> 32) & 0xFFFu;
-    const bool levels = mxl > 0 && mmin >= 2 && mmin <= 5;
-    const bool min_linear = mmin == 1u || mmin >= 4u;  // matches PCSX2 GSRegs.h IsMinLinear(): (MMIN == 1) || (MMIN & 4)
+    const bool min_linear = mmin == 1 || mmin >= 4, levels = mxl > 0 && mmin >= 2;
     if (mmag == (min_linear ? 1u : 0u) && !levels) return 0;
     m[0] = 0x80000000u | lcm | (mxl << 1) | (mmag << 4) | (mmin << 5) | (l << 8) | (kraw << 16);
     std::uint32_t bp[7], bw[7];
@@ -5630,11 +5629,6 @@ static std::string find_dxc() {
     const std::filesystem::path dir = std::filesystem::path(std::wstring(buf, n)).parent_path();
     std::error_code ec;
     if (std::filesystem::exists(dir / "dxcompiler.dll", ec) && std::filesystem::exists(dir / "dxil.dll", ec)) return os::utf8(dir / "dxcompiler.dll");
-    const std::string bundled = ps2::disc::ensure_bundle_live_cache("dxc");
-    if (!bundled.empty()) {
-        const std::filesystem::path bdir = os::path(bundled);
-        if (std::filesystem::exists(bdir / "dxcompiler.dll", ec) && std::filesystem::exists(bdir / "dxil.dll", ec)) return os::utf8(bdir / "dxcompiler.dll");
-    }
     if (want == "dxc") std::fprintf(stderr, "[gpu] PS2_DX12_COMPILER=dxc: dxcompiler.dll and dxil.dll are not next to the program (scripts/fetch_dxc.sh): DXC unavailable\n");
 #endif
     return {};

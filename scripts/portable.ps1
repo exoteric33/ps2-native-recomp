@@ -10,7 +10,8 @@
 # -Dir        where to put it (default: <repo>\tools\portable, which git ignores)
 # -Force      download and unpack everything again
 # -KeepArchives  keep the downloaded zips in <Dir>\downloads (default: delete each after unpacking)
-# -NoTar      unpack with .NET instead of tar.exe (slower; for a Windows 10 that has no tar.exe)
+# -NoTar      unpack with .NET instead of tar.exe (slower; for a Windows 10 that has no tar.exe). The script also falls back to .NET
+#             by itself when tar.exe leaves a zip half unpacked
 # -ForApp     also print "@app download <bytes done> <bytes total>" about twice a second while a file downloads, which
 #             the Windows app (app\app.ps1) reads for its progress bar. Without it the output is unchanged.
 #
@@ -248,22 +249,82 @@ function Test-AnsiSafe([string]$text) {
     $ansi.GetString($ansi.GetBytes($text)) -ceq $text
 }
 
+# Test hook: PS2_PORTABLE_TAR names another program for tar.exe (tests\portable_unpack.ps1 uses stand-ins that fail the way a drive does).
+function Get-TarExe {
+    if ($env:PS2_PORTABLE_TAR) { return $env:PS2_PORTABLE_TAR }
+    Join-Path $env:SystemRoot 'System32\tar.exe'
+}
+
+# Unpacks with .NET, copying the bytes of every file by hand. ZipFile.ExtractToDirectory also sets each file's time, and a drive
+# that refuses that (an SD card or exFAT volume in a handheld, a player's report) stops it as it stopped tar.exe. The times of
+# a toolchain's files do not matter, so none are set.
+function Unpack-ZipNet([string]$zip, [string]$into) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $root = [IO.Path]::GetFullPath($into).TrimEnd('\') + '\'
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $path = [IO.Path]::GetFullPath((Join-Path $root ($entry.FullName -replace '/', '\')))
+            if (-not $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { Fail "$zip holds a file outside its folder ($($entry.FullName)); not unpacked." }
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                New-Item -ItemType Directory -Force -Path $path | Out-Null
+                continue
+            }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+            $in = $entry.Open()
+            try {
+                $out = [IO.File]::Create($path)
+                try { $in.CopyTo($out) } finally { $out.Dispose() }
+            }
+            finally { $in.Dispose() }
+        }
+    }
+    finally { $archive.Dispose() }
+}
+
+# True when every file of the zip is in the folder with the size the zip gives it.
+function Test-Unpacked([string]$zip, [string]$into) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { continue }
+            $item = Get-Item -LiteralPath (Join-Path $into ($entry.FullName -replace '/', '\')) -Force -ErrorAction SilentlyContinue
+            if (-not $item -or $item.PSIsContainer -or $item.Length -ne $entry.Length) { return $false }
+        }
+    }
+    finally { $archive.Dispose() }
+    return $true
+}
+
 function Unpack-Zip([string]$zip, [string]$into) {
-    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    $tar = Get-TarExe
     $dir = Split-Path -Parent $zip
     $name = Split-Path -Leaf $zip
     $relative = Get-RelativePath $dir $into
     if ((Test-Path -LiteralPath $tar) -and -not $NoTar -and $relative -and (Test-AnsiSafe $name) -and (Test-AnsiSafe $relative)) {
+        # -m: do not set the files' times. A drive that cannot take a time (a player's report: "ninja.exe: Can't restore
+        # time: Invalid argument" on an SD card) makes tar.exe end with exit code 1 after it has written every file.
         Push-Location -LiteralPath $dir
         try {
-            & $tar -xf $name -C $relative
-            if ($LASTEXITCODE -ne 0) { Fail "tar.exe could not unpack $zip (exit code $LASTEXITCODE)." }
+            & $tar -xmf $name -C $relative
+            $code = $LASTEXITCODE
         }
         finally { Pop-Location }
+        if ($code -ne 0) {
+            # The zip's checksum was checked before. If all its files are here, the exit code was about something small.
+            if (Test-Unpacked $zip $into) {
+                Say "  tar.exe ended with exit code $code, but every file of the archive is there: going on"
+            }
+            else {
+                Say "  tar.exe could not unpack it (exit code $code): trying again with .NET"
+                Get-ChildItem -LiteralPath $into -Force | Remove-Item -Recurse -Force
+                Unpack-ZipNet $zip $into
+            }
+        }
     }
     else {
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $into)
+        Unpack-ZipNet $zip $into
     }
 }
 

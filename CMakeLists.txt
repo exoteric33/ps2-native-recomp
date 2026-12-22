@@ -447,6 +447,15 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2gscopytest PRIVATE synchronization)
     endif()
+    # the CLUT decode under TEX0.CPSM=PSMCT24 (the Hitz 2002 gray-silhouette fix, port of e3a5acc): an indexed draw whose
+    # alpha test sees the palette's uploaded 0x7f alpha only when the decode keeps it, on the software renderer and on wgpu
+    # alike (ninja ps2clutcpsmtest && ./ps2clutcpsmtest; red before the fix, green after)
+    add_executable(ps2clutcpsmtest EXCLUDE_FROM_ALL tests/clut_cpsm.cpp)
+    target_include_directories(ps2clutcpsmtest PRIVATE runtime/src)
+    target_link_libraries(ps2clutcpsmtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2clutcpsmtest PRIVATE synchronization)
+    endif()
     # the four-lane VU0 macro helpers the recompiler calls against the one-lane ones, and the flag liveness that goes with
     # them (headers and the decoder only, no game needed): ninja ps2vu0inlinetest && ./ps2vu0inlinetest [rounds]
     add_executable(ps2vu0inlinetest EXCLUDE_FROM_ALL tests/vu0_inline.cpp recomp/r5900.cpp)

@@ -78,7 +78,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest chdunpack
-          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2eeliveflattest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test ps2bilinearcuttest
+          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest ps2eeliveflattest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test ps2bilinearcuttest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -90,6 +90,7 @@ jobs:
           build/ci/ps2vifreadbacktest
           build/ci/ps2vuregtest
           PS2_GS=cpu build/ci/ps2gscopytest
+          PS2_GS=cpu build/ci/ps2clutcpsmtest
           build/ci/ps2bilinearcuttest
           build/ci/ps2savetest "$RUNNER_TEMP/savetest"
           build/ci/ps2discinputtest

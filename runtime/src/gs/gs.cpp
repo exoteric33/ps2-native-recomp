@@ -447,7 +447,13 @@ void local_copy() {
 void read_clut(std::uint64_t tex0) {
     const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu;
     const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
-    const std::uint32_t cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    // The CLUT is a 32-bit container even when TEX0.CPSM says 24-bit: the
+    // hardware reads palette entries as 32-bit words (PCSX2 GSClut.cpp reads
+    // CPSM 24/32 identically as 32-bit). Masking to 24 bits here strips the
+    // alpha byte the game uploads (0x7f), so every indexed CPSM=1 draw blends
+    // against alpha 0 — the Hitz 2002 gray-silhouette failure.
+    const std::uint32_t cpsm_raw = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    const std::uint32_t cpsm = (cpsm_raw == 0 || cpsm_raw == PSMCT24) ? PSMCT32 : cpsm_raw;
     const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
     const std::uint32_t csa = static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu;
     const bool eight = psm == PSMT8 || psm == PSMT8H;

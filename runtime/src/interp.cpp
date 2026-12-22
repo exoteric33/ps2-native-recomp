@@ -558,7 +558,7 @@ enum class Go { Continue, Return, Dispatch };
 
 // A branch or jump with its delay slot has run, and the code goes on at `pc`. A backward one is where translated code may be preempted.
 inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &pc) {
-    if (target <= from && c.budget < 0 && preempt(c)) {
+    if (target <= from && c.budget < 0 && preempt_at(c, target)) {
         c.pc = target | kUnwind;
         return Go::Return;
     }

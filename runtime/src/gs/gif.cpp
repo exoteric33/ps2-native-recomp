@@ -6,6 +6,7 @@
 #include "../vif.hpp"
 #include "../vu_micro.hpp"
 
+#include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
@@ -144,7 +145,7 @@ bool exists(std::uint32_t reg) { return reg < 64 ? ((kRegsLow >> reg) & 1u) : re
 
 // The first of each is also printed at once: a run that freezes later never reaches stats().
 void note(Odd &o, int path, std::uint32_t reg, char how, std::uint32_t address) {
-    if (o.count++) return;
+    if (snapshot::speculating() || o.count++) return;
     o.frame = gs::present_frame();
     o.reg = reg;
     o.how = how;
@@ -586,7 +587,7 @@ bool hand_on(bool all, std::uint32_t before) {
             continue;
         }
         ++signals;
-        if (trace_path1())
+        if (trace_path1() && !snapshot::speculating())
             std::fprintf(stderr, "[gif] PATH1 %s 0x%016llX handed to the GS at cycle %llu (frame %llu)\n", f.reg == 0x60 ? "SIGNAL" : f.reg == 0x61 ? "FINISH" : "LABEL",
                          static_cast<unsigned long long>(f.value), static_cast<unsigned long long>(now()), static_cast<unsigned long long>(frame_count()));
         gs::signal(f.reg, f.value);
@@ -687,7 +688,7 @@ void vif1_idle() {
 void set_path3_masked(bool masked) {
     if (gs::queue::role() != gs::queue::Role::Vu) g_stat = (g_stat & ~2u) | (masked ? 2u : 0u);
     static const bool trace = std::getenv("PS2_TRACE_PATH3") != nullptr;
-    if (trace) std::fprintf(stderr, "[gif] path3 %s\n", masked ? "masked" : "unmasked");
+    if (trace && !snapshot::speculating()) std::fprintf(stderr, "[gif] path3 %s\n", masked ? "masked" : "unmasked");
     if (!hold_here()) return;
     Held &h = g_held;
     const bool was = h.masked;
@@ -727,6 +728,28 @@ void state(ps2::state::Stream &s) {
     s.pod(g_stat);
     s.pod(g_tags);
     s.pod(g_scan);
+    if (s.transient()) {
+        // Run-ahead is single threaded. Leave undelivered PATH1 writes at their original fences and
+        // preserve PATH3's partial packet, even when the mask is currently down and more data is flowing.
+        s.vec(g_path1);
+        auto fences = g_path1_fences.load(std::memory_order_relaxed);
+        s.pod(fences);
+        if (s.loading()) {
+            g_path1_fences.store(fences, std::memory_order_relaxed);
+            g_path1_count.store(static_cast<std::uint32_t>(g_path1.size()), std::memory_order_relaxed);
+        }
+        s.pod(g_path1_live);
+        s.pod(g_path1_delivered);
+        s.pod(g_path3_busy_until);
+        s.pod(g_held.masked);
+        s.pod(g_held.mid_packet);
+        s.pod(g_held.flowing);
+        s.pod(g_held.left);
+        s.pod(g_held.eop);
+        s.vec(g_held.data);
+        s.pod(g_last_tag);
+        return;
+    }
     if (s.loading()) g_path3_busy_until = 0;
     if (s.loading() && gs::backend_on()) paths_to_backend();
 }

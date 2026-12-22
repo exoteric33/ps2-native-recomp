@@ -13,6 +13,7 @@
 #include "ps2/hitch.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
@@ -49,7 +50,7 @@ void serve_state(const void *payload);
 
 namespace {
 
-alignas(64) std::uint8_t g_memory[kMemorySize];
+alignas(4096) std::uint8_t g_memory[kMemorySize];  // whole pages for the snapshot write guard
 
 std::uint64_t g_pmode, g_smode1, g_smode2, g_srfsh, g_synch1, g_synch2, g_syncv;
 std::uint64_t g_dispfb[2], g_display[2], g_extbuf, g_extdata, g_extwrite, g_bgcolor;
@@ -70,7 +71,7 @@ constexpr bool cpu_raster() { return true; }
 
 bool trace_display() {
     static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
-    return enabled;
+    return enabled && !snapshot::speculating();
 }
 // The lines of the picture the video mode displays: DH+1 lines at most, no more than the mode has (PAL 288 a field, NTSC 240; twice
 // that interlaced), and fewer when the game moves the display rectangle down. DY counts lines from the top of the frame and the mode's
@@ -791,6 +792,8 @@ void init() {
     if (built) return;
     build_tables();
     built = true;
+    // Run-ahead rewinds the CPU painter's own VRAM. A card's commands and private memory cannot be rolled back with it.
+    if (g_options.run_ahead) return;
     const std::string chosen = os::env("PS2_GS");
     if (const int scale = std::atoi(os::env("PS2_SCALE").c_str()); scale > 4) g_scale_beyond = static_cast<std::uint32_t>(scale);
     if (g_offered && chosen == g_offered->name) {
@@ -922,14 +925,14 @@ void flush() {
 // An XYOFFSET write (A+D or REGLIST) in a traced frame: in order with the draws, so a sprite drawn with the offset before or after
 // the one meant for it shows (issue #128).
 void offset_set(int ctx, std::uint64_t value) {
-    if (!traced(g_frame)) return;
+    if (!traced(g_frame) || snapshot::speculating()) return;
     flush();
     std::fprintf(stderr, "[gs-ofs] f%llu after #%llu ctx%d path %d ofs %.4g,%.4g\n", static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(g_number), ctx,
                  g_path, static_cast<double>(value & 0xFFFFu) / 16.0, static_cast<double>((value >> 32) & 0xFFFFu) / 16.0);
 }
 
 void frame_start(std::uint64_t frame) {
-    if (spec()) flush();
+    if (spec() && !snapshot::speculating()) flush();
     g_frame = frame;
     g_number = 0;
     raster::g_probe.on = false;
@@ -997,6 +1000,11 @@ bool draw(const State &s, int needed) {
     static const std::uint64_t skip_first = skip ? std::strtoull(skip, nullptr, 10) : 1;
     static const std::uint64_t skip_last = skip && std::strchr(skip, ',') ? std::strtoull(std::strchr(skip, ',') + 1, nullptr, 10) : skip_first;
     const std::uint64_t n = g_number++;
+    const bool show = n >= first && n <= last && !(skip && n >= skip_first && n <= skip_last);
+    if (snapshot::speculating()) {  // keep draw-range selection, leave trace files and the current line alone
+        raster::g_probe.on = false;
+        return show;
+    }
     if (static const char *vd = std::getenv("PS2_DUMP_VU1AT"); vd && std::strchr(vd, ',') && n == std::strtoull(vd, nullptr, 10)) ps2::vu::trace_dump(std::strchr(vd, ',') + 1);
     static const char *dump_at = std::getenv("PS2_DUMP_TEXAT");
     if (dump_at && n == std::strtoull(dump_at, nullptr, 10)) dump_texture(s, s.prmodecont & 1u ? s.prim : (s.prim & 7u) | (s.prmode & ~7ull), dump_at);
@@ -1041,11 +1049,11 @@ bool draw(const State &s, int needed) {
             g_vertices += text;
         }
     }
-    return n >= first && n <= last && !(skip && n >= skip_first && n <= skip_last);
+    return show;
 }
 
 void transfer(const State &s, std::uint64_t dir) {
-    if (!traced(g_frame)) [[likely]] return;
+    if (!traced(g_frame) || snapshot::speculating()) [[likely]] return;
     flush();
     const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
     const std::uint64_t b = s.bitbltbuf;
@@ -1124,7 +1132,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
     ++g_writes[reg & 127u];
     constexpr std::uint64_t kVertexRegs = (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
     if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
-    if (gsseq()) [[unlikely]] {
+    if (gsseq() && !snapshot::speculating()) [[unlikely]] {
         static std::uint64_t n = 0, start = std::strtoull(gsseq(), nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(value));
     }
@@ -1231,7 +1239,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
 // bit (follows upstream 75ccb0b, where the FINISH is raised at the write itself).
 static bool trace_finish() {
     static const bool on = !ps2::os::env("PS2_TRACE_FINISH").empty();   // debugging: one line for every FINISH event and every write to CSR
-    return on;
+    return on && !snapshot::speculating();
 }
 
 void raise_finish() {
@@ -1257,7 +1265,7 @@ void signal(std::uint32_t reg, std::uint64_t value) {
         raise(1);
         break;
     case 0x61:
-        queue::note_finish();   // PS2_WAIT_STATS only
+        if (!snapshot::speculating()) queue::note_finish();   // PS2_WAIT_STATS only
         // The GS only gets to FINISH after it has drawn what came before, so it must not be visible the
         // moment the DMA starts: ps2sdk's graph_wait_vsync writes CSR back right after starting the DMA,
         // and a FINISH that is already set would be wiped before draw_wait_finish ever sees it.
@@ -1484,7 +1492,7 @@ void write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint64
 static void write_packed_generic(std::uint32_t reg, const Reg128 &q) {
     State &s = g_state;
     static const char *const seq = std::getenv("PS2_TRACE_GSSEQ");
-    if (seq) [[unlikely]] {
+    if (seq && !snapshot::speculating()) [[unlikely]] {
         static std::uint64_t n = 0, start = std::strtoull(seq, nullptr, 10);
         if (++n >= start && n < start + 100000) std::fprintf(stderr, "[gs] w %02X %016llX\n", reg, static_cast<unsigned long long>(q.d[0]));
     }
@@ -1549,6 +1557,7 @@ namespace trip {
 constexpr std::uint32_t kSlots = gpu::kTripSlots;
 
 bool enabled() {
+    if (g_options.run_ahead) return false;  // the snapshot already owns the RAM page protections
     static const bool on = [] {
         const char *v = std::getenv("PS2_DEPTH_TRIP");
         if (!v || !*v) {  // the default: on on Windows, off on Linux for now (read on first use, so switches.txt is seen)
@@ -2024,7 +2033,7 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
     case 0x52: g_shadow.reg = value; break;
     default: {
         ShadowDownload &d = g_shadow_download;
-        if (static const bool trace = std::getenv("PS2_TRACE_DOWNLOADS") != nullptr; trace && d.active)
+        if (static const bool trace = std::getenv("PS2_TRACE_DOWNLOADS") != nullptr; trace && d.active && !snapshot::speculating())
             // One line per download, written when the next transfer starts: the rectangle and how much of it the game read
             std::fprintf(stderr, "[gs] download %ux%u psm %02X: %llu qwords, read %u in %u reads (frame %llu)\n", d.w, d.h, d.psm,
                          static_cast<unsigned long long>(d.qwords), g_shadow.offset / 16, d.reads,
@@ -2681,8 +2690,9 @@ void extras_to_painter(const Extras &e) {
 }
 
 void render_state(ps2::state::Stream &s) {
-    flush_and_wait();
-    if (s.loading()) {
+    // The single-threaded CPU painter reads directly from VRAM. It has no pending draws, download cache or renderer extras.
+    if (!s.transient()) flush_and_wait();
+    if (!s.transient() && s.loading()) {
         // What was read back from the picture memory of the program that has run on is not the picture memory that is loaded now: the
         // copies kept to answer the next read (and the ranges that are read a frame late) start again, as in a program that was
         // started to load the state.
@@ -2699,7 +2709,7 @@ void render_state(ps2::state::Stream &s) {
     std::vector<std::uint32_t> vram, clut;
     std::uint32_t scale = 1;
     Extras extras;
-    if (s.saving()) {
+    if (!s.transient() && s.saving()) {
         if (const Backend *b = backend()) {
             if (!b->save(g_state, g_memory, extras)) throw std::runtime_error("the renderer gave no state");
             extras_to_painter(extras);
@@ -2717,7 +2727,7 @@ void render_state(ps2::state::Stream &s) {
         g_transfer.cbp = ((g_clut_cbp[0] + 1) & 0x7FFFu) | ((g_clut_cbp[1] + 1) & 0x7FFFu) << 16;
     }
     s.pod(g_state);
-    ++g_setup_generation;
+    if (!s.transient()) ++g_setup_generation;
     s.pod(g_pmode);
     s.pod(g_smode1);
     s.pod(g_smode2);
@@ -2735,15 +2745,33 @@ void render_state(ps2::state::Stream &s) {
     s.pod(g_imr);
     s.pod(g_busdir);
     s.pod(g_siglblid);
-    if (s.version() >= 9) s.pod(g_finish_pending);
+    if (s.transient() || s.version() >= 9) s.pod(g_finish_pending);
     else g_finish_pending = 0;
-    if (s.loading()) g_finish_queued = 0;   // a state keeps the event that is on its way, not the ones queued behind it
+    if (!s.transient() && s.loading()) g_finish_queued = 0;   // a file keeps only the event that is on its way
     s.pod(g_primitives);
     s.pod(g_odd_field);
     s.pod(g_transfer);
     s.pod(g_carry);
     s.size(g_carried);
-    s.bytes(g_memory, kMemorySize);
+    s.pages(g_memory, kMemorySize);
+    if (s.transient()) {
+        // Keep the exact transfer (including partial reads), field timing and interrupt queue. The file format
+        // reconstructs some of these from renderer-independent metadata and discards the rest.
+        s.pod(g_finish_queued);
+        s.pod(g_path1_drawing);
+        s.pod(g_field_read_early);
+        s.pod(g_vblank_at);
+        s.pod(g_clut_cbp);
+        s.pod(g_shadow);
+        s.pod(g_shadow_download);
+        s.pod(g_setup_generation);
+        s.pod(g_writes);
+        s.pod(trace::g_frame);
+        s.pod(trace::g_number);
+        s.pod(trace::g_path);
+        s.pod(raster::g_probe);
+        return;
+    }
     s.pod(scale);
     s.vec(vram);
     s.vec(clut);
@@ -2823,6 +2851,10 @@ bool change_renderer(bool other, std::string &why) {
         return false;
     }
     if (other == backend_on()) return true;
+    if (g_options.run_ahead) {
+        why = "run-ahead uses the software renderer";
+        return false;
+    }
     const auto start = std::chrono::steady_clock::now();
     Extras extras;
     flush_and_wait();
@@ -2944,6 +2976,8 @@ void serve_state(const void *payload) {
 
 void state(ps2::state::Stream &s) {
     s.tag("gs");
+    if (s.transient() && (queue::active() || queue::vu_active() || gpu_on() || backend_on()))
+        throw std::runtime_error("snapshots require single-threaded software rendering");
     if (!queue::active()) {
         render_state(s);
         return;

@@ -1674,7 +1674,17 @@ void state(ps2::state::Stream &s) {
         g_pace_until = 0;
         g_pace_thread = 0;
     }
-    if (s.loading()) {
+    if (s.transient()) {
+        s.pod(g_pace.film_until);
+        s.pod(g_pace_busy);
+        s.pod(g_pace_count);
+        s.pod(g_copy_count);
+        s.pod(g_copy_where);
+        s.pod(g_pace_asked);
+        s.pod(g_pace_vblank);
+        s.pod(g_pace_held);
+        s.pod(g_pace_decoded);
+    } else if (s.loading()) {
         g_pace_busy = {};  // not saved (pace.hpp, Busy): the first copy hold after a load goes to the thread that runs next
         g_pace_vblank = frame_count();
         g_pace_held = 0;

@@ -81,6 +81,14 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(Cpu &c, std::uint32_t unit_base);
 bool preempt(Cpu &c);
+inline bool preempt_at(Cpu &c, std::uint32_t target) {
+    // Leave c.pc alone: replay hashes it and generated calls can keep their
+    // actual continuation in the host stack across many time slices.
+    c.resume_pc = target;
+    const bool stop = preempt(c);
+    c.resume_pc = 0;
+    return stop;
+}
 
 void syscall(Cpu &c, std::uint32_t pc);
 void breakpoint(Cpu &c, std::uint32_t pc);

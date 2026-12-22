@@ -18,12 +18,12 @@
 
 namespace ps2 {
 
-alignas(64) std::uint8_t g_ram[kRamSize + 64];
-alignas(64) std::uint8_t g_spr[kScratchpadSize];
-alignas(64) std::uint8_t g_vu0_code[4096];
-alignas(64) std::uint8_t g_vu0_mem[4096];
-alignas(64) std::uint8_t g_vu1_code[16384];
-alignas(64) std::uint8_t g_vu1_mem[16384];
+alignas(4096) std::uint8_t g_ram[kRamSize + 64];
+alignas(4096) std::uint8_t g_spr[kScratchpadSize];
+alignas(4096) std::uint8_t g_vu0_code[4096];
+alignas(4096) std::uint8_t g_vu0_mem[4096];
+alignas(4096) std::uint8_t g_vu1_code[16384];
+alignas(4096) std::uint8_t g_vu1_mem[16384];
 
 namespace {
 

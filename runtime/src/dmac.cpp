@@ -889,8 +889,15 @@ void write(std::uint32_t a, std::uint32_t v) {
 namespace ps2::dmac {
 
 void state(ps2::state::Stream &s) {
-    if (!s.loading() && g_vif1_deferred) flush_vif1();
-    if (s.loading()) g_vif1_deferred = false;
+    if (s.transient()) {
+        s.pod(g_vif1_deferred);
+        s.pod(g_mfifo_waiting);
+        s.pod(g_start_pending);
+        s.pod(g_starts);
+    } else {
+        if (s.saving() && g_vif1_deferred) flush_vif1();
+        if (s.loading()) g_vif1_deferred = false;
+    }
     s.tag("dmac");
     s.pod(g_ch);
     s.pod(g_ctrl);
@@ -900,7 +907,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_rbor);
     s.pod(g_stadr);
     s.pod(g_enable);
-    if (s.loading()) {
+    if (s.loading() && !s.transient()) {
         const int mch = mfifo_channel();
         g_mfifo_waiting = mch >= 0 && (g_ch[mch].chcr & 0x100u) && !g_ch[mch].paused && !g_ch[mch].qwc
             && ring(g_ch[mch].tadr) == ring(g_ch[8].madr);

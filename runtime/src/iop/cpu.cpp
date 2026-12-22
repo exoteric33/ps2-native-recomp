@@ -1,6 +1,7 @@
 #include "iop.hpp"
 #include "kernel.hpp"
 #include "ps2/iop_live.hpp"
+#include "ps2/snapshot.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +13,7 @@
 
 namespace ps2::iop {
 
-alignas(64) std::uint8_t g_ram[kRamSize + 16];
+alignas(4096) std::uint8_t g_ram[kRamSize + 16];
 Cpu g_cpu;
 
 namespace {
@@ -35,6 +36,7 @@ bool load_probes() {
 }
 
 void probe(const Cpu &c, std::uint32_t pc) {
+    if (snapshot::speculating()) return;
     const kernel::Thread *t = kernel::current();
     std::fprintf(stderr, "[iop-probe] 0x%08X a0 %08X a1 %08X a2 %08X a3 %08X v0 %08X v1 %08X s0 %08X s1 %08X ra %08X thread %d time %llu\n", pc, c.r[4], c.r[5], c.r[6],
                  c.r[7], c.r[2], c.r[3], c.r[16], c.r[17], c.r[31], t ? t->id : 0, static_cast<unsigned long long>(kernel::now()));
@@ -327,8 +329,8 @@ void execute(Cpu &c, std::int64_t &budget_out) {
         return off;
     }();
     const char *const block_code = static_cast<const char *>(kBlockCode[0]);
-    if (live::g_ready.load(std::memory_order_acquire)) [[unlikely]] drain_native();
-    const bool live_on = live::active();
+    if (live::g_ready.load(std::memory_order_acquire) && !snapshot::speculating()) [[unlikely]] drain_native();
+    const bool live_on = live::active() && !snapshot::speculating();
     const std::uint32_t hot_limit = live_on ? live::hot_threshold() : 0u;
     ++g_epoch;  // anything may have written RAM since the last call
     std::int64_t budget = budget_out;

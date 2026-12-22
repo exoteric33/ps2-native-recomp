@@ -118,7 +118,7 @@ std::string disc_serial(const std::string &path) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: ps2run [elf] [--arg text]... [--frames n] [--ntsc] [--misses file]\n"
+                 "usage: ps2run [elf] [--arg text]... [--frames n] [--run-ahead 0|1|2] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
@@ -881,6 +881,14 @@ int main(int argc, char **argv) {
     for (int i = from_disc ? 1 : 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--arg" && i + 1 < argc) args.push_back(argv[++i]);
+        else if (a == "--run-ahead" && i + 1 < argc) {
+            const std::string depth = argv[++i];
+            if (depth != "0" && depth != "1" && depth != "2") {
+                std::fprintf(stderr, "--run-ahead expects 0, 1 or 2 frames\n");
+                return 1;
+            }
+            ps2::g_options.run_ahead = depth[0] - '0';
+        }
         else if (a == "--frames" && i + 1 < argc) ps2::g_options.max_frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--ntsc" || a == "--pal") {
             ps2::g_options.pal = a == "--pal";
@@ -1136,7 +1144,7 @@ int main(int argc, char **argv) {
 #endif
     // PS2_THREADS=1: a headless run with the three threads of a window run (emulation, vector units, drawing) so that replays and
     // tests can cover the path a player's window takes (docs/sh2.md).
-    if (ps2::os::env("PS2_THREADS") == "1") {
+    if (!ps2::g_options.run_ahead && ps2::os::env("PS2_THREADS") == "1") {
         log_machine();
         return run_threads_headless(emulate);
     }

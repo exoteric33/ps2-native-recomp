@@ -611,6 +611,12 @@ void state(ps2::state::Stream &s) {
     s.map(g_regs);
     s.pod(g_crt);
     s.pod(g_timers);
+    if (s.transient()) {
+        s.pod(g_intc_latched);
+        s.pod(g_spin);
+        s.pod(g_timer_spin);
+        s.pod(g_slow_seq);
+    }
 }
 
 }

@@ -2,6 +2,7 @@
 
 #include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "dispatch_cache.hpp"
@@ -321,6 +322,31 @@ void invalidate_window_instances() {
     ++g_soft_epoch;
 }
 
+// A speculative FlushCache can evict overlays or hide boot units. Restore
+// the matching epoch too, since the calling unit may still be on the stack.
+void checkpoint_dispatch(bool saving) {
+    static decltype(g_instances) instances;
+    static decltype(g_index) index;
+    static std::uint64_t epoch;
+    static std::uint32_t cursor;
+    // Generated units remember successful soft checks in local statics.
+    // Never let a predicted check validate a different real overlay later.
+    static std::uint64_t predicted = 1ull << 63;
+    if (saving) {
+        instances = g_instances;
+        index = g_index;
+        epoch = g_soft_epoch;
+        cursor = g_spot_cursor;
+        g_soft_epoch = predicted;
+    } else {
+        g_instances.swap(instances);
+        g_index.swap(index);
+        predicted = g_soft_epoch + 1;
+        g_soft_epoch = epoch;
+        g_spot_cursor = cursor;
+    }
+}
+
 const std::uint64_t *soft_epoch_ptr() { return &g_soft_epoch; }
 
 void bump_soft_epoch() { ++g_soft_epoch; }
@@ -628,6 +654,9 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
                 // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp).
                 [[clang::musttail]] return r.unit->function(c, r.entry, depth);
             }
+#ifndef __EMSCRIPTEN__
+            if (snapshot::speculating()) [[clang::musttail]] return interpret(c, 0u, depth);
+#endif
             // Code the build does not have: translate it now, while the game waits, and look again (ee_live.cpp, docs/ee-live.md).
             if (translated || !ee::live::translate_missing(pc)) break;
         }

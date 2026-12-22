@@ -3,7 +3,8 @@
 
 #include "ps2/disc.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
+#include "ps2/snapshot.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -232,7 +233,8 @@ void install_io() {
         c.r[2] = static_cast<std::uint32_t>(n);
     });
     def("ioman", 7, "write", [](Cpu &c) {
-        if (arg(c, 0) == 1 || arg(c, 0) == 2) std::fprintf(stderr, "[iop-tty] %s", ram_string(arg(c, 1), arg(c, 2)).c_str());
+        if (!snapshot::speculating() && (arg(c, 0) == 1 || arg(c, 0) == 2))
+            std::fprintf(stderr, "[iop-tty] %s", ram_string(arg(c, 1), arg(c, 2)).c_str());
         c.r[2] = static_cast<std::uint32_t>(io::write(static_cast<int>(arg(c, 0)), nullptr, arg(c, 2)));
     });
     def("ioman", 8, "lseek", [](Cpu &c) {
@@ -282,7 +284,7 @@ void install_io() {
     for (const Missing &m : kMissing)
         def("ioman", m.index, m.name, [&m](Cpu &c) {
             static bool said[64] = {};
-            if (!said[m.index]) {
+            if (!said[m.index] && !snapshot::speculating()) {
                 said[m.index] = true;
                 if (m.path) std::fprintf(stderr, "[io] ioman %s(%s) is not supported, answered -1 (shown once, ra 0x%08X)\n", m.name, ram_string(arg(c, 0)).c_str(), c.r[31]);
                 else std::fprintf(stderr, "[io] ioman %s(%d) is not supported, answered -1 (shown once, ra 0x%08X)\n", m.name, static_cast<int>(arg(c, 0)), c.r[31]);
@@ -334,6 +336,15 @@ namespace ps2::iop::io {
 
 void state(ps2::state::Stream &s) {
     s.tag("iopio");
+    if (s.transient()) {
+        checkpoint_object<g_files>(s);
+        checkpoint_object<g_devices>(s);
+        s.pod(kernel::g_added_back);
+        s.pod(kernel::g_deleted_back);
+        s.pod(kernel::g_added_boot);
+        s.pod(kernel::g_deleted_boot);
+        return;
+    }
     s.map(g_files, [&s](File &f) {
         s.pod(f.sector);
         s.pod(f.size);

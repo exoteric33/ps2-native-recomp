@@ -3,7 +3,8 @@
 #include "hw.hpp"
 #include "sif.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
@@ -22,6 +23,7 @@ namespace ps2::iop {
 
 // The first few are said with what was done about them, so a game that does it in a loop does not flood the log.
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome) {
+    if (snapshot::speculating()) return;
     static std::atomic<unsigned> said{0};
     const unsigned n = said.fetch_add(1, std::memory_order_relaxed);
     if (n < 8)
@@ -115,6 +117,7 @@ std::string format(Cpu &c, std::uint32_t fmt_address, int first) {
 
 // PS2_TTY_FRAME=1 writes the frame number in front of every line the IOP modules print, to find out when in the game they speak.
 void print(const std::string &text) {
+    if (snapshot::speculating()) return;
     static std::string line;
     static const bool with_frame = std::getenv("PS2_TTY_FRAME") != nullptr;
     for (char ch : text) {
@@ -1632,8 +1635,7 @@ void install_libraries() {
     install_misc();
 }
 
-void libs_state(ps2::state::Stream &s) {
-    s.tag("ioplibs");
+static void disk_pools(ps2::state::Stream &s) {
     s.map(g_semas, [&s](Sema &v) {
         s.pod(v.count);
         s.pod(v.max);
@@ -1672,6 +1674,21 @@ void libs_state(ps2::state::Stream &s) {
             s.deque(v.waiters);
         });
     s.map(g_heaps, [&s](std::set<std::uint32_t> &v) { s.set(v); });
+}
+
+void libs_state(ps2::state::Stream &s) {
+    s.tag("ioplibs");
+    if (s.transient()) {
+        // Avoid allocating a fresh waiter queue per kernel object per frame.
+        checkpoint_object<g_semas>(s);
+        checkpoint_object<g_events>(s);
+        checkpoint_object<g_mbxs>(s);
+        checkpoint_object<g_fpls>(s);
+        checkpoint_object<g_vpls>(s);
+        checkpoint_object<g_heaps>(s);
+    } else {
+        disk_pools(s);
+    }
     s.vec(g_vblank_handlers);
     s.vec(g_vblank_start_waiters);
     s.vec(g_vblank_end_waiters);
@@ -1680,7 +1697,8 @@ void libs_state(ps2::state::Stream &s) {
     // The times the hardware timers were started at are not part of a state (the layout stays as it is), and they count from the
     // IOP's clock, which a load sets back. A load into a program that has run on leaves the old ones behind: the counter would
     // read wrong. Cleared, they start again at the first read, as in a program that was started to load the state.
-    if (s.loading()) g_hard_timer_start.clear();
+    if (s.transient()) checkpoint_object<g_hard_timer_start>(s);
+    else if (s.loading()) g_hard_timer_start.clear();
     s.pod(g_next_alarm);
     s.pod(g_next_object);
     s.pod(g_rotate_order);
@@ -1690,7 +1708,8 @@ void libs_state(ps2::state::Stream &s) {
     // The low-level hardware timers (state version 8). The job that raises their interrupt is part of the IOP's event queue and names
     // the timer and its generation, so the generation is kept too. A state older than 8 has no such timers: the game that loads it
     // sets them up again when it asks for them; a timer already armed in the running program is dropped.
-    if (s.loading()) g_irq_timer_reached.clear();  // the flag is not part of a state
+    if (s.transient()) checkpoint_object<g_irq_timer_reached>(s);
+    else if (s.loading()) g_irq_timer_reached.clear();  // the flag is not part of a state
     if (s.version() >= 8) {
         s.map(g_irq_timers);
         s.pod(g_irq_timers_16);

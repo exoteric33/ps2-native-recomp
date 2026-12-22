@@ -5,10 +5,12 @@
 #include "kernel.hpp"
 #include "../load_stats.hpp"
 #include "ps2/os.hpp"
+#include "ps2/snapshot.hpp"
 
 #include "ps2/state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -16,8 +18,8 @@
 #include <cstring>
 #include <deque>
 #include <new>
+#include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace ps2::iop {
 // libs.cpp: a guest address that reaches past the end of memory is said there (rate-limited).
@@ -93,9 +95,10 @@ struct Core {
     std::uint32_t statx_settling = 0;
 };
 
-std::vector<std::uint16_t> g_ram(kRamWords);
+alignas(4096) std::array<std::uint16_t, kRamWords> g_ram;
 Core g_cores[2];
 bool g_block_end[2][24][2];
+std::int32_t g_last_echo[2][2] = {};
 
 bool *block_end(const Voice &v) {
     const int c = &v >= g_cores[1].voices ? 1 : 0;
@@ -516,7 +519,7 @@ void feed_input(int core) {
                          static_cast<double>(kernel::now()) / 36864000.0, core, t.madr, chunk, t.bytes, k.input_count);
         // PS2_DUMP_ADMA=file (porting work): the sound exactly as the chip takes it in, piece by piece, at the moment it takes it
         static const char *const dump_adma = std::getenv("PS2_DUMP_ADMA");
-        if (dump_adma) {
+        if (dump_adma && !snapshot::speculating()) {
             if (std::FILE *f = std::fopen(dump_adma, "ab")) {
                 std::fwrite(src, 1, chunk, f);
                 std::fclose(f);
@@ -533,9 +536,11 @@ void feed_input(int core) {
             g_ram[kInputBase[core] + 0x200 + slot] = static_cast<std::uint16_t>(r);
         }
         k.input_count += frames;
-        bump(bucket().adma_bytes[core], chunk);
-        bump(g_totals.adma_bytes[core], chunk);
-        stamp(g_totals.last_adma[core]);
+        if (!snapshot::speculating()) {
+            bump(bucket().adma_bytes[core], chunk);
+            bump(g_totals.adma_bytes[core], chunk);
+            stamp(g_totals.last_adma[core]);
+        }
         t.madr += chunk;
         t.bytes -= chunk;
         // The channel's address register moves on with each piece the chip takes in, as on the console, where the chip asks for the
@@ -721,8 +726,9 @@ void tick() {
     std::int16_t out[kBatch * 2];
     std::int32_t sum[2][kBatch][2] = {}, wet[2][kBatch][2] = {}, echo[2][kBatch][2] = {};
     std::int16_t rings[2][8][kBatch] = {};
-    static std::int32_t last_echo[2][2] = {};
-    static const bool count = std::getenv("PS2_SPU2_COUNT") != nullptr;
+    static const bool count_enabled = std::getenv("PS2_SPU2_COUNT") != nullptr;
+    const bool output = !snapshot::speculating();
+    const bool count = count_enabled && output;
     static std::uint64_t ticks = 0, active = 0, phases[5] = {};
     for (int c = 0; c < 2; ++c) {
         const Routing route = routing(g_cores[c]);
@@ -748,7 +754,7 @@ void tick() {
         for (unsigned n = 0; n < kBatch; ++n)
             render_input(c, route, sum[c][n], wet[c][n], c ? unused[0] : rings[0][0][n], c ? unused[1] : rings[0][1][n]);
         if (route.reverb) {
-            run_reverb(g_cores[c], g_next_tick / (2 * kCyclesPerSample), wet[c], echo[c], last_echo[c]);
+            run_reverb(g_cores[c], g_next_tick / (2 * kCyclesPerSample), wet[c], echo[c], g_last_echo[c]);
             for (unsigned n = 0; n < kBatch; ++n) {
                 rings[c][6][n] = clamp16(wet[c][n][0]);
                 rings[c][7][n] = clamp16(wet[c][n][1]);
@@ -778,17 +784,19 @@ void tick() {
         out[n * 2 + 1] = clamp16(mix[1]);
         peak_out = std::max({peak_out, std::abs(static_cast<std::int32_t>(out[n * 2])), std::abs(static_cast<std::int32_t>(out[n * 2 + 1]))});
     }
-    note_batch(peak_pre, peak_out);
+    if (output) note_batch(peak_pre, peak_out);
     write_rings(0, rings[0]);
     write_rings(1, rings[1]);
     if (count && ++ticks % 15000 == 0)
         std::fprintf(stderr, "[spu2] %.1f voices per batch (attack %.1f decay %.1f sustain %.1f release %.1f)\n", static_cast<double>(active) / ticks,
                      static_cast<double>(phases[1]) / ticks, static_cast<double>(phases[2]) / ticks, static_cast<double>(phases[3]) / ticks, static_cast<double>(phases[4]) / ticks);
-    if (!g_first_tick) g_first_tick = kernel::now();
-    g_last_tick = kernel::now();
-    g_chip_wav.write(out, kBatch);
-    g_out_wav.write(out, kBatch);
-    if (g_sink) g_sink(out, kBatch);
+    if (output) {
+        if (!g_first_tick) g_first_tick = kernel::now();
+        g_last_tick = kernel::now();
+        g_chip_wav.write(out, kBatch);
+        g_out_wav.write(out, kBatch);
+        if (g_sink) g_sink(out, kBatch);
+    }
     feed_input(0);
     feed_input(1);
     g_next_tick += kBatch * kCyclesPerSample;
@@ -854,7 +862,7 @@ std::uint32_t read_voice(Core &k, std::uint32_t off) {
 bool trace_sweep(std::uint32_t value) {
     static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
     static int reported = 0;
-    return trace && (value & 0x8000u) && reported++ < 40;
+    return trace && (value & 0x8000u) && !snapshot::speculating() && reported++ < 40;
 }
 
 void write_voice(Core &k, std::uint32_t off, std::uint32_t value) {
@@ -920,6 +928,7 @@ void key(Core &k, std::uint32_t mask, bool on) {
         } else if (v.key_on) v.key_on = false;
         else if (v.phase != kOff) v.phase = kRelease;
         // for the problem report
+        if (snapshot::speculating()) continue;
         Bucket &b = bucket();
         const int c = static_cast<int>(&k - g_cores);
         if (on) {
@@ -1002,8 +1011,10 @@ void write_core(int core, std::uint32_t off, std::uint32_t value) {
         check_irq(k.tsa, 1);
         g_ram[k.tsa] = static_cast<std::uint16_t>(value);
         k.tsa = (k.tsa + 1) & kRamMask;
-        bump(g_totals.upload_bytes[core], 2);
-        stamp(g_totals.last_upload[core]);
+        if (!snapshot::speculating()) {
+            bump(g_totals.upload_bytes[core], 2);
+            stamp(g_totals.last_upload[core]);
+        }
         break;
     case 0x1B0:
         k.admas = static_cast<std::uint16_t>(value);
@@ -1062,10 +1073,12 @@ void reset() {
     std::fill(g_ram.begin(), g_ram.end(), 0);
     for (Core &k : g_cores) k = Core{};
     std::memset(g_block_end, 0, sizeof g_block_end);
+    std::memset(g_last_echo, 0, sizeof g_last_echo);
     g_spdif_out = g_spdif_mode = g_spdif_media = 0;
     g_next_tick = 0;
-    g_reverb_off = os::env("PS2_SPU2_REVERB") == "0";
     g_tick_pending = false;
+    if (snapshot::speculating()) return;
+    g_reverb_off = os::env("PS2_SPU2_REVERB") == "0";
     g_first_tick = g_last_tick = 0;
     clear_summary();
     const std::string chip = os::env("PS2_DUMP_AUDIO"), out = os::env("PS2_AUDIO_DUMP");
@@ -1153,7 +1166,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
         else std::memcpy(iop, spu, 2);
     }
     k.tsa = (k.tsa + halfwords) & kRamMask;
-    if (to_spu) {
+    if (to_spu && !snapshot::speculating()) {
         bump(bucket().upload_bytes[core], words * 4);
         bump(g_totals.upload_bytes[core], words * 4);
         bump(g_totals.uploads[core]);
@@ -1178,8 +1191,10 @@ void dma_stop(int core) {
                      g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0, k.transfers.size(), k.input_count);
     k.transfers.clear();
     kernel::cancel(kernel::kJobDmaDone, core == 0 ? 4u : 7u);  // its end must not end the transfer the driver starts next
-    bump(g_totals.adma_stops[core]);
-    stamp(g_totals.last_stop[core]);
+    if (!snapshot::speculating()) {
+        bump(g_totals.adma_stops[core]);
+        stamp(g_totals.last_stop[core]);
+    }
 }
 
 void set_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { g_sink = std::move(sink); }
@@ -1217,10 +1232,18 @@ namespace ps2::iop::spu2 {
 
 void state(ps2::state::Stream &s) {
     s.tag("spu2");
-    s.vec(g_ram);
+    // Keep the vector length in the disk format. The chip has a fixed amount
+    // of RAM and its tracked pages must never move during a checkpoint.
+    if (s.count(g_ram.size()) != g_ram.size()) throw std::runtime_error("invalid SPU2 RAM size");
+    s.pages(g_ram.data(), g_ram.size() * sizeof(g_ram[0]));
+    if (s.transient()) {
+        s.pod(g_block_end);
+        s.pod(g_last_echo);
+    }
     for (Core &k : g_cores) {
         s.pod(k.voices);
-        if (s.loading())
+        if (s.transient()) s.pod(k.statx_settling);
+        else if (s.loading())
             for (const Voice &v : k.voices)
                 for (int i = 0; i < 2; ++i) block_end(v)[i] = (g_ram[v.block[i] & kRamMask] >> 8) & 1u;
         s.pod(k.attr);

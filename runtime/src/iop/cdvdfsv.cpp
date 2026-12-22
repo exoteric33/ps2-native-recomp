@@ -245,6 +245,10 @@ void cdvdfsv_state(ps2::state::Stream &s) {
     s.tag("cdvdfsv");
     s.pod(g_streaming);
     s.pod(g_stream_pos);
+    if (s.transient()) {
+        s.pod(g_stream_buffer);
+        s.pod(g_stream_banks);
+    }
 }
 
 }

@@ -869,7 +869,8 @@ void state(ps2::state::Stream &s) {
     // loaded into a run with the thread, VIF1 would restart with cycle, mask, base and offset at zero, UNPACK would write
     // nonsense into the vector unit's memory, and the program would loop on it forever (Robotech: Battlecry, issue #10). Both
     // copies describe the same unit, so the one that is always right (g_units[1]) is also the vector thread's start.
-    if (s.loading()) g_vu_side = g_units[1];
+    if (s.transient()) s.pod(g_hist);
+    else if (s.loading()) g_vu_side = g_units[1];
 }
 
 }

@@ -9,7 +9,8 @@
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
+#include "ps2/snapshot.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1010,7 +1011,7 @@ void install_iop_side() {
                 // The data is in EE memory now (as before); the EE's channel 5 interrupt follows in order behind the command packets
                 // already on their way, when the EE's channel runs (pump).
                 static bool said = false;
-                if (!said) {
+                if (!said && !snapshot::speculating()) {
                     said = true;
                     std::fprintf(stderr, "[sif] an IOP sceSifSetDma asks for the EE's SIF0 interrupt (attr 0x%X, to EE 0x%08X, ra 0x%08X), shown once\n",
                                  attr, dst, c.r[31]);
@@ -1100,7 +1101,7 @@ void install_iop_side() {
             }
             if (!destination) {
                 static std::set<std::uint32_t> told;  // once per client: the log says it happened without repeating it
-                if (told.insert(client).second)
+                if (!snapshot::speculating() && told.insert(client).second)
                     std::fprintf(stderr, "[sif:iop-rpc] fn %u client 0x%08X: its EE server 0x%08X has no receive buffer; the %u bytes go to EE address 0, "
                                          "as on the console\n", fn, client, iop::read32(client + 36), send_size);
             }
@@ -1264,6 +1265,7 @@ void install_iop_side() {
 
 // printf in ps2sdk ends in fioWrite(1, ...): echo stdout and stderr to the log.
 void fileio_echo(std::uint32_t fd, std::uint32_t ptr, std::uint32_t size) {
+    if (snapshot::speculating()) return;
     if (fd != 1 && fd != 2) return;
     ptr &= kRamSize - 1;
     std::fwrite(g_ram + ptr, 1, std::min(size, kRamSize - ptr), stderr);
@@ -1578,7 +1580,10 @@ void install_servers() {
         if (g_fileio_async) {
             if (!fileio_old_layout(method, args, size)) return fileio_async(method, args, size, ret, ret_size);
             static bool told = false;
-            if (!told) { told = true; std::fprintf(stderr, "[fileio] a call in the old packet layout under the asynchronous protocol: answered the old way\n"); }
+            if (!told && !snapshot::speculating()) {
+                told = true;
+                std::fprintf(stderr, "[fileio] a call in the old packet layout under the asynchronous protocol: answered the old way\n");
+            }
         }
         const auto word = [args](int i) { return ee_read<std::uint32_t>(args + 4u * static_cast<std::uint32_t>(i)); };
         const auto text = [args](int i) { return ee_text(args + 4u * static_cast<std::uint32_t>(i)); };
@@ -1965,16 +1970,7 @@ void install_sif() {
 
 namespace ps2::sif {
 
-void state(ps2::state::Stream &s) {
-    s.tag("sif");
-    s.pod(g_mainaddr);
-    s.pod(g_msflag);
-    s.pod(g_smflag);
-    if (s.loading()) g_boot_end = 0;
-    s.pod(g_ee_recv);
-    s.pod(g_data_addr);
-    s.pod(g_processed);
-    s.deque(g_outgoing, [&s](std::vector<std::uint8_t> &packet) { s.vec(packet); });
+static void disk_servers(ps2::state::Stream &s) {
     const auto state_server = [&s](Server &server) {
         s.pod(server.hle);
         s.pod(server.sd);
@@ -2019,8 +2015,52 @@ void state(ps2::state::Stream &s) {
             g_server_order[sid].push_back(server.sd);
         }
     }
+}
+
+void state(ps2::state::Stream &s) {
+    s.tag("sif");
+    s.pod(g_mainaddr);
+    s.pod(g_msflag);
+    s.pod(g_smflag);
+    s.pod(g_ee_recv);
+    s.pod(g_data_addr);
+    s.pod(g_processed);
+    if (s.transient()) {
+        // The disk loader reconstructs callbacks and discards short-lived
+        // binds, replies and DMA deadlines. Rollback must preserve all of them.
+        iop::checkpoint_object<g_outgoing>(s);
+        iop::checkpoint_object<g_servers>(s);
+        iop::checkpoint_object<g_guest_servers>(s);
+        iop::checkpoint_object<g_server_order>(s);
+        iop::checkpoint_object<g_absent_servers>(s);
+        iop::checkpoint_object<g_iop_binds>(s);
+        iop::checkpoint_object<g_taken>(s);
+        iop::checkpoint_object<g_exec_return>(s);
+        iop::checkpoint_object<g_call_fields>(s);
+        iop::checkpoint_object<g_open_calls>(s);
+        iop::checkpoint_object<g_ee_commands>(s);
+        iop::checkpoint_object<g_unhandled_commands>(s);
+        iop::checkpoint_object<g_ee_binds>(s);
+        iop::checkpoint_object<g_ee_calls>(s);
+        s.pod(g_boot_end);
+        s.pod(g_ee_dma_done);
+        s.pod(g_end_packet);
+        s.pod(g_end_client);
+        s.pod(g_overlap_count);
+        s.pod(g_next_handle);
+        s.pod(g_hle_waited);
+        s.pod(g_in_hle_call);
+        s.pod(g_exec_stub);
+        s.pod(g_boot_loop_stub);
+        s.pod(g_stubs_shifted);
+        s.pod(g_loadfile_version);
+    } else {
+        if (s.loading()) g_boot_end = 0;
+        s.deque(g_outgoing, [&s](std::vector<std::uint8_t> &packet) { s.vec(packet); });
+        disk_servers(s);
+        if (s.loading()) g_absent_servers.clear();
+    }
     s.map(g_binds);
-    if (s.loading()) g_absent_servers.clear();
     s.map(g_held_calls);
     // Version 13: the HLE calls that wait for their server's thread. An older state has none: its runner kept one held call per server and
     // a second call took the first one's place, so what such a state holds is exactly g_held_calls above.
@@ -2034,7 +2074,7 @@ void state(ps2::state::Stream &s) {
     } else if (s.loading()) {
         g_hle_waiting.clear();
     }
-    if (s.loading()) {
+    if (s.loading() && !s.transient()) {
         g_in_hle_call = false;
         // Said once per load: a state saved in the middle of a disc read goes on with that read.
         for (const auto &[id, c] : g_held_calls)
@@ -2074,7 +2114,7 @@ void state(ps2::state::Stream &s) {
     const std::uint32_t booted = g_boot_loop_stub;
     s.pod(g_loop_stub);
     s.pod(g_finish_stub);
-    if (s.loading() && booted) {
+    if (s.loading() && !s.transient() && booted) {
         const bool shifted = g_loop_stub == booted + 32 && g_finish_stub == g_loop_stub + 16;
         if (shifted != g_stubs_shifted) {
             // Boot: loop, finish, exec at booted + 0, 16, 32 and the ioman stubs behind them; shifted: the ioman stubs first, then the
@@ -2094,7 +2134,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_fileio_result);
     // Not part of a state: when the last DMA to the EE is over, in IOP time. A load sets the clock back, so a value from the program
     // that has run on would say "busy" for as long as the clock needs to catch up. A program started to load the state has 0.
-    if (s.loading()) g_ee_dma_done = 0;
+    if (s.loading() && !s.transient()) g_ee_dma_done = 0;
     // HLE RPC replies that wait out an IOP call's latency: in the state since version 5 (upstream's 4). An older state had none
     // waiting, and a load into a running program must not keep the replies of the time before the load.
     if (s.version() >= 5) s.deque(g_hle_replies, [&s](Call &c) { s.pod(c); });

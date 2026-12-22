@@ -3,7 +3,7 @@
 
 #include "ps2/disc.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
@@ -491,6 +491,12 @@ namespace ps2::iop::kernel {
 
 void cdvd_state(ps2::state::Stream &s) {
     s.tag("cdvd");
+    if (s.transient()) {
+        // Include tray checks, the seek cursor, read progress and sceCdSC settings.
+        checkpoint_object<g_cd>(s);
+        s.pod(g_st);
+        return;
+    }
     s.pod(g_cd.busy);
     s.pod(g_cd.callback);
     s.pod(g_cd.error);

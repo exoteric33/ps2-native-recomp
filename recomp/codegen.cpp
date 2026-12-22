@@ -529,11 +529,11 @@ private:
         if (t <= from) {
             if (check_hard_ret(t))
                 check = std::format("if (c.budget < 0) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
-                                    "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                                    "if (preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} "
                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
                                     pc(t));
             else
-                check = std::format("if (c.budget < 0 && preempt(c)) {{ c.pc = {} | kUnwind; return; }} ", pc(t));
+                check = std::format("if (c.budget < 0 && preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} ", pc(t));
         }
         if (in_unit(t) && p_.is_code(t)) {
             // A single straight-line block can repeat without checking its head again.
@@ -764,14 +764,14 @@ private:
         std::string pre;
         if (!back_cond.empty()) {
             const std::string cond = back_cond == "true" ? "c.budget < 0" : std::format("c.budget < 0 && {}", back_cond);
-            pre += std::format("if ({0} && preempt(c)) {{ c.pc = ({1}) | kUnwind; return; }} ", cond, dst);
+            pre += std::format("if ({0} && preempt_at(c, {1})) {{ c.pc = ({1}) | kUnwind; return; }} ", cond, dst);
         }
         return std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pre, dst);
     }
 
     std::string live_jr_check(const std::string &var, std::uint32_t from) const {
         return std::format("if (c.budget < 0 && {0} <= {1}) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
-                           "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                           "if (preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} "
                            "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
                            var, pc(from));
     }

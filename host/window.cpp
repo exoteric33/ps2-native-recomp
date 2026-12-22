@@ -1953,7 +1953,7 @@ FrameLog &frame_log() {  // made on first use, so switches.txt can set PS2_FRAME
 
 void on_vblank() {
     show_speed();
-    poll();
+    if (!ps2::g_options.before_latch) poll();
     present();
     pace();
     if (frame_log().file) frame_log().frame(0.0, 0.0, queued_ms());
@@ -2457,9 +2457,10 @@ int run_window(const std::function<int()> &emulate) {
         refresh_title();
     }
     if (!g_gpu_present && !create_renderer()) return 1;
-    const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
+    const bool threads = !ps2::g_options.run_ahead && !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;
+        if (ps2::g_options.run_ahead) ps2::g_options.before_latch = poll;
         // The game runs on this thread, so while it waits for a live translation (15 to 35 s) it must still take the window's messages, or
         // Windows marks the window "not responding" and ends the program when it is clicked (ee_live.cpp, while_pumping).
         ps2::g_options.keep_alive = [] { poll(); };

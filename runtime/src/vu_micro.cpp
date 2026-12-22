@@ -1,3 +1,4 @@
+#include "ps2/snapshot.hpp"
 #include "vu_micro.hpp"
 
 #include "gs/gif.hpp"
@@ -973,20 +974,22 @@ ProgramFn lookup_vu0(std::uint32_t address) {
     } else {
         std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, address);
         e.key = program_key(g_vu0_code, pcs, address);
-        Candidate c = make_candidate(std::move(pcs), g_vu0_code);
-        c.key = e.key;
-        if (e.candidates.size() < 4) e.candidates.push_back(std::move(c));
-        else e.candidates[e.next++ % 4] = std::move(c);
+        if (!snapshot::speculating()) {
+            Candidate c = make_candidate(std::move(pcs), g_vu0_code);
+            c.key = e.key;
+            if (e.candidates.size() < 4) e.candidates.push_back(std::move(c));
+            else e.candidates[e.next++ % 4] = std::move(c);
+        }
     }
     const auto it = g_vu0_programs.find(e.key);
     e.function = it == g_vu0_programs.end() || g_vu0_rejected.count(e.key) ? nullptr : it->second;
-    if (!e.function) live::unknown_vu0(e.key, address, g_vu0_code);
+    if (!e.function && !snapshot::speculating()) live::unknown_vu0(e.key, address, g_vu0_code);
     static const std::string record = ps2::os::env("PS2_VU0_RECORD");
     // Each program is looked for on disk once per run: a window run records by default, and a game that uploads its VU0 code often
     // (Silent Hill 2) asked the file system on every upload, about 14 % of the emulation thread on Windows. A known
     // program (same key, same entry) was handled when it was first seen.
     static std::unordered_set<std::string> recorded;
-    if (!known && !e.function && !record.empty()) {
+    if (!known && !e.function && !record.empty() && !snapshot::speculating()) {
         char name[64];
         std::snprintf(name, sizeof name, "%016llX_%04X.bin", static_cast<unsigned long long>(e.key), address);
         if (recorded.insert(name).second) {
@@ -1037,10 +1040,10 @@ void install_live_vu0() {
 
 bool run_compiled_vu0(std::uint32_t address) {
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
-    if (!interpret_only && live::ready_vu0()) install_live_vu0();
+    if (!interpret_only && live::ready_vu0() && !snapshot::speculating()) install_live_vu0();
     const ProgramFn fn = lookup_vu0(address);
     if (!fn || interpret_only) {
-        if (!fn && !interpret_only && live::active()) live::note_call(g_vu0_entries[(address & 4095u) >> 3].key, 0);
+        if (!fn && !interpret_only && live::active() && !snapshot::speculating()) live::note_call(g_vu0_entries[(address & 4095u) >> 3].key, 0);
         return false;
     }
     static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
@@ -1391,9 +1394,11 @@ void time_report() {
 }
 
 void time_note(std::uint64_t key, std::uint64_t ticks) {
+    // Construct the map before registering time_report so the report runs before its destructor.
+    auto &rows = time_rows();
     static const bool registered = (ps2::os::at_exit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
     (void)registered;
-    TimeRow &row = time_rows()[key];
+    TimeRow &row = rows[key];
     ++row.calls;
     row.ticks += ticks;
 }
@@ -1408,7 +1413,7 @@ void run_entry(int unit, std::uint32_t pc) {
     static std::uint64_t compiled = 0, interpreted = 0;
     static std::unordered_map<std::uint32_t, std::uint64_t> misses;
     if (unit == 1 && !interpret_only) {
-        if (live::ready()) install_live();
+        if (live::ready() && !snapshot::speculating()) install_live();
         const ProgramFn fn = lookup(pc);
         if (fn) {
             g_vu1_entry = pc & 16383u;
@@ -1515,7 +1520,7 @@ void run_entry(int unit, std::uint32_t pc) {
         }
     }
     if (unit == 1) g_interpreted_calls.fetch_add(1, std::memory_order_relaxed);
-    if (unit == 1 && !interpret_only && live::active()) live::note_call(g_entries[(pc & 16383u) >> 3].key);
+    if (unit == 1 && !interpret_only && live::active() && !snapshot::speculating()) live::note_call(g_entries[(pc & 16383u) >> 3].key);
     if (count && unit == 1) {
         ++misses[pc];
         if (++interpreted % 5000 == 0) {
@@ -1546,6 +1551,9 @@ ProgramFn lookup(std::uint32_t address) {
     const auto it = g_programs.find(key);
     e.function = it == g_programs.end() ? nullptr : it->second;
     e.jit = nullptr;
+    // Let the first committed encounter trigger compilation and recording.
+    // A cached speculative miss would short-circuit both on the next lookup.
+    if (snapshot::speculating()) return e.function;
     const int jit_mode = jit::mode();
     if (jit_mode == 2 || (jit_mode >= 1 && !e.function)) e.function = jit_program(key, address);
     else if (jit_mode == 3) e.jit = jit_program(key, address);
@@ -1983,10 +1991,11 @@ void state(ps2::state::Stream &s) {
     s.pod(g_vu1);
     s.pod(g_top);
     s.pod(g_itop);
-    s.bytes(g_vu0_code, sizeof g_vu0_code);
-    s.bytes(g_vu0_mem, sizeof g_vu0_mem);
-    s.bytes(g_vu1_code, sizeof g_vu1_code);
-    s.bytes(g_vu1_mem, sizeof g_vu1_mem);
+    if (s.transient()) s.pod(g_unended);
+    s.pages(g_vu0_code, sizeof g_vu0_code);
+    s.pages(g_vu0_mem, sizeof g_vu0_mem);
+    s.pages(g_vu1_code, sizeof g_vu1_code);
+    s.pages(g_vu1_mem, sizeof g_vu1_mem);
     if (s.loading()) {
         code_changed(0);
         code_changed(1);

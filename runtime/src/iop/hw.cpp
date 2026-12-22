@@ -5,6 +5,7 @@
 #include "sio2.hpp"
 #include "spu2.hpp"
 
+#include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
 
 #include <cstdio>
@@ -123,7 +124,7 @@ int dma_channel(std::uint32_t a, std::uint32_t &reg) {
 }
 
 void report(const char *what, std::uint32_t a, std::uint32_t v) {
-    if (g_reported.insert(a).second)
+    if (!snapshot::speculating() && g_reported.insert(a).second)
         std::fprintf(stderr, "[iop-io] %s 0x%08X = 0x%X (pc 0x%08X)\n", what, a, v, g_cpu.pc);
 }
 
@@ -356,7 +357,7 @@ std::uint32_t read_register(std::uint32_t a, unsigned size) {
         const Dma &d = g_dma[ch];
         static const bool trace_regs = std::getenv("PS2_TRACE_DMA_REGS") != nullptr;  // porting work: reads of the sound DMA channels' registers
         static std::uint32_t last_madr = 0, last_bcr = 0;
-        if (trace_regs && (ch == 4 || ch == 7) && (d.madr != last_madr || d.bcr != last_bcr)) {  // only when the value changed since the last read
+        if (trace_regs && !snapshot::speculating() && (ch == 4 || ch == 7) && (d.madr != last_madr || d.bcr != last_bcr)) {  // only when the value changed since the last read
             last_madr = d.madr;
             last_bcr = d.bcr;
             std::fprintf(stderr, "[dma-reg] %.5f s ch %d reg %u read at pc 0x%08X ra 0x%08X: madr %08X bcr %08X chcr %08X\n", static_cast<double>(kernel::now()) / 36864000.0, ch, reg,
@@ -439,6 +440,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_dma);
     s.pod(g_ohci);
     s.pod(g_scratchpad);
+    if (s.transient()) s.pod(g_recent_reads);
 }
 
 }

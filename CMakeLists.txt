@@ -131,6 +131,8 @@ else()
         runtime/src/interp.cpp
         recomp/r5900.cpp
         runtime/src/system.cpp
+        runtime/src/snapshot_pages.cpp
+        runtime/src/snapshot.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
@@ -228,8 +230,12 @@ if(NOT EMSCRIPTEN)
     # million times on the emulation thread's 64 MB stack, no game needed: ninja ps2dispatchstacktest
     add_executable(ps2dispatchstacktest EXCLUDE_FROM_ALL tests/dispatch_stack.cpp)
     target_link_libraries(ps2dispatchstacktest PRIVATE ps2runtime Threads::Threads)
+    add_executable(ps2snapshottest EXCLUDE_FROM_ALL tests/snapshot.cpp tests/snapshot_gs.cpp tests/snapshot_iop.cpp)
+    target_include_directories(ps2snapshottest PRIVATE runtime/src)
+    target_link_libraries(ps2snapshottest PRIVATE ps2runtime Threads::Threads)
     if(WIN32)
         target_link_libraries(ps2dispatchstacktest PRIVATE synchronization)
+        target_link_libraries(ps2snapshottest PRIVATE synchronization)
     endif()
     # The optimised library after a quick one serves what the quick one did, a made-up program and code image, needs a C++ compiler on
     # the PATH and takes a minute or two: ninja ps2eeliveupgradetest

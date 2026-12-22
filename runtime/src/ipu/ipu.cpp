@@ -1005,7 +1005,12 @@ void state(ps2::state::Stream &s) {
     s.pod(g_th0);
     s.pod(g_th1);
     s.pod(g_dc);
-    if (s.loading()) {
+    if (s.transient()) {
+        s.pod(g_out_held);
+        s.pod(g_commands);
+        s.pod(g_stalls);
+        s.pod(g_out_qwords);
+    } else if (s.loading()) {
         // The machine's events are loaded before this, without the action of the one for a held fromIPU end (hold_output_end): it is
         // pending exactly while an end is held, so it gives the flag back and gets its action.
         const std::uint64_t at = scheduled_at(kOutEvent);

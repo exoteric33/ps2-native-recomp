@@ -63,6 +63,9 @@ struct Cpu {
     std::uint32_t facc{};
     std::uint32_t fcr31{};
 
+    // Where a predicted frame can resume while the real branch is still
+    // on the host stack. Uses the alignment gap before vu0 (file ABI).
+    std::uint32_t resume_pc{};
     Vu0Regs vu0;
     std::uint32_t cop0[32];
     std::uint32_t pcr[2];

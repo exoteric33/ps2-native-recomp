@@ -6,16 +6,19 @@
 #include "spu2.hpp"
 #include "../load_stats.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
+#include "ps2/snapshot.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace ps2::iop {
 
@@ -101,6 +104,16 @@ std::uint32_t g_return_stub = 0;
 std::uint32_t g_exit_stub = 0;
 std::set<std::pair<std::string, std::uint32_t>> g_missing_reported;
 
+// Most frames leave these hundreds of library functions untouched. A reboot
+// or a newly linked module can replace them during prediction.
+using Registry = std::tuple<decltype(g_hle), decltype(g_hle_ids), decltype(g_hle_stubs), decltype(g_hle_versions), decltype(g_hle_modules)>;
+std::optional<Registry> g_saved_registry;
+
+void before_registry_write() {
+    if (snapshot::speculating() && !g_saved_registry)
+        g_saved_registry.emplace(g_hle, g_hle_ids, g_hle_stubs, g_hle_versions, g_hle_modules);
+}
+
 void set_current(int id) {
     g_current = id;
     const auto it = g_threads.find(id);
@@ -142,7 +155,7 @@ std::uint32_t hle_id_for(const std::string &library, std::uint32_t index) {
     auto it = g_hle_ids.find({library, index});
     if (it != g_hle_ids.end()) return it->second;
     return register_hle(library, index, [library, index](Cpu &c) {
-        if (g_missing_reported.insert({library, index}).second)
+        if (!snapshot::speculating() && g_missing_reported.insert({library, index}).second)
             std::fprintf(stderr, "[iop] missing %s #%u called from 0x%08X\n", library.c_str(), index, c.r[31]);
         c.r[2] = 0;
     });
@@ -575,13 +588,19 @@ void release_library(const std::string &name, std::uint32_t table) {
     }
 }
 
-void register_hle_library(const std::string &name, std::uint32_t version) { g_hle_versions[name] = version; }
+void register_hle_library(const std::string &name, std::uint32_t version) {
+    before_registry_write();
+    g_hle_versions[name] = version;
+}
 
 bool library_exists(const std::string &name) { return g_libraries.count(name) || g_hle_versions.count(name); }
 
 const std::map<int, Module> &modules() { return g_modules; }
 
-void register_hle_module(const std::string &name, HleModuleStart start) { g_hle_modules[name] = std::move(start); }
+void register_hle_module(const std::string &name, HleModuleStart start) {
+    before_registry_write();
+    g_hle_modules[name] = std::move(start);
+}
 
 void register_interrupt(unsigned line, std::uint32_t handler, std::uint32_t arg, std::uint32_t mode) {
     if (g_trace_modules) std::fprintf(stderr, "[iop] interrupt %u -> 0x%08X (arg 0x%X)\n", line, handler, arg);
@@ -617,6 +636,7 @@ void trace_hle(const char *library, const char *function, const Cpu &c) {
 }
 
 void boot() {
+    before_registry_write();
     g_hle.clear();
     for (RecentCall &r : g_recent_calls) r = RecentCall{};
     g_hle_ids.clear();
@@ -658,6 +678,7 @@ void boot() {
 }
 
 std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleFunction function) {
+    kernel::before_registry_write();
     auto key = std::make_pair(library, index);
     auto it = kernel::g_hle_ids.find(key);
     if (it != kernel::g_hle_ids.end()) {
@@ -986,13 +1007,11 @@ void set_trace(bool modules_on, bool hle_on) {
 
 namespace ps2::iop::kernel {
 
-void state(ps2::state::Stream &s) {
-    s.tag("iopkern");
+static void disk_objects(ps2::state::Stream &s) {
     if (!s.saving()) {  // what ran before the load is not this machine's past
         for (RecentCall &r : g_recent_calls) r = RecentCall{};
         for (hw::RecentRead &r : hw::g_recent_reads) r = hw::RecentRead{};
     }
-    if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
     const auto thread_fields = [&s](Thread &t) {
         if (s.saving() && t.on_exit) throw std::runtime_error("an IOP module is still starting");
         s.pod(t.id);
@@ -1060,6 +1079,30 @@ void state(ps2::state::Stream &s) {
         while (!g_events.empty()) g_events.pop();
         for (const Event &e : events) g_events.push(e);
     }
+}
+
+void state(ps2::state::Stream &s) {
+    s.tag("iopkern");
+    if (s.saving() && g_nesting) throw std::runtime_error("the IOP is inside a guest call");
+    if (s.transient()) {
+        // Keep on_exit and scheduled actions alive, even mid-module-start.
+        checkpoint_object<g_threads>(s);
+        checkpoint_object<g_modules>(s);
+        checkpoint_object<g_module_paths>(s);
+        checkpoint_object<g_libraries>(s);
+        checkpoint_object<g_used>(s);
+        checkpoint_object<g_interrupts>(s);
+        checkpoint_object<g_events>(s);
+        s.pod(g_recent_calls);
+        s.pod(g_switch_count);
+        s.pod(g_jobs);
+        s.pod(g_nesting);
+        if (s.loading() && g_saved_registry)
+            std::tie(g_hle, g_hle_ids, g_hle_stubs, g_hle_versions, g_hle_modules) = std::move(*g_saved_registry);
+        g_saved_registry.reset();
+    } else {
+        disk_objects(s);
+    }
     int current_id = g_current;
     s.pod(current_id);
     if (s.loading()) set_current(current_id);
@@ -1076,7 +1119,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_nested_done);
     s.pod(g_return_stub);
     s.pod(g_exit_stub);
-    if (s.loading()) relink_hle_imports();
+    if (s.loading() && !s.transient()) relink_hle_imports();
 }
 
 }
@@ -1086,7 +1129,8 @@ namespace ps2::iop {
 void state(ps2::state::Stream &s) {
     s.tag("iop");
     s.pod(g_cpu);
-    s.bytes(g_ram, kRamSize);
+    s.pages(g_ram, kRamSize);
+    if (s.transient()) s.bytes(g_ram + kRamSize, 16);  // unaligned accesses can reach the guard
     kernel::state(s);
     kernel::libs_state(s);
     kernel::cdvd_state(s);

@@ -1266,6 +1266,7 @@ void check_jit(ProgramFn compiled, ProgramFn jit) {
 void run_entry(int unit, std::uint32_t pc);
 
 bool g_chaining = false;
+constexpr std::uint32_t kStepLimit = 1'000'000;  // see step_limit
 std::int64_t g_chained = -1;
 std::uint64_t g_last_key = 0;
 
@@ -1288,8 +1289,15 @@ void interpret(int unit, std::uint32_t pc) {
     // that is not compiled) takes the long way.
     static const bool plain = std::getenv("PS2_VU_INTERPRET") == nullptr && std::getenv("PS2_VU_COUNT") == nullptr && std::getenv("PS2_VU_CHECK") == nullptr &&
                               std::getenv("PS2_VU_TIME") == nullptr && std::getenv("PS2_TRACE_VU1RUN") == nullptr && jit::mode() == 0;
-    for (;;) {
-        if (plain && !live::ready()) {
+    // A compiled program that jumps to a register comes back here with the next one, so a chain of them (one that jumps to itself is enough)
+    // could go on for ever: no program in it is long, and only the interpreter counts across the jumps. It gets the same limit here.
+    for (std::uint32_t links = 1;; ++links) {
+        if (vif::lost_stream(1)) {
+            // Data read as commands starts programs nobody asked for (step_limit): in the interpreter, whose lower limit holds for all of it.
+            g_trace_vu1_pc = pc;
+            g_vu1_entry = pc & 16383u;
+            run_fast(1, pc);
+        } else if (plain && !live::ready()) {
             const EntryCache &e = g_entries[(pc & 16383u) >> 3];
             if (e.generation == g_generation[1] && e.function) {
                 g_trace_vu1_pc = pc;
@@ -1304,6 +1312,11 @@ void interpret(int unit, std::uint32_t pc) {
         if (g_chained < 0) break;
         pc = static_cast<std::uint32_t>(g_chained);
         g_chained = -1;
+        if (!(links & 0xFFu) && halted()) break;
+        if (links >= kStepLimit) {
+            std::fprintf(stderr, "[vu1] programs that jump from one to the next did not end (at 0x%04X)\n", pc & 16383u);
+            break;
+        }
     }
     g_chaining = false;
 }
@@ -1580,7 +1593,7 @@ ProgramFn lookup(std::uint32_t address) {
 // every few words (the MIPS branch bne has the same top byte): thousands of starts at random addresses, and at the full limit every one
 // that does not end takes milliseconds, so the game stood still for a long time (SingStar, #276). After four such programs the
 // limit is lower until the VIF is reset, still several times what a real program needs.
-constexpr std::uint32_t kStepLimit = 1'000'000, kLostStepLimit = 32'768, kLostFullRuns = 4;
+constexpr std::uint32_t kLostStepLimit = 32'768, kLostFullRuns = 4;
 std::uint32_t g_unended[2] = {};  // programs that did not end since the unit's VIF lost its place
 
 std::uint32_t step_limit(int n) {

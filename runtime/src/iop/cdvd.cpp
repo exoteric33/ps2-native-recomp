@@ -109,7 +109,7 @@ std::uint64_t read_cycles(std::uint32_t sectors) {
     return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(250);
 }
 
-// PS2_CD_SEEK_MS=<n> (a test switch, off by default): a read of an IOP module (sceCdRead) that does not go on where the last one ended takes
+// PS2_CD_SEEK_MS=<n> (a test switch, off by default): a read of an IOP module (sceCdRead) or of the EE (cdvdfsv) that does not go on where the last one ended takes
 // n milliseconds longer, as a drive that has to move its head does (tens of ms on the console, where a read here is done in under 1 ms).
 // A game's own driver that starts a read and only then sets up what the read's end uses works with the console's drive and loses the race
 // here; with the switch a tester's run shows whether that is what is wrong (issue #258).
@@ -117,7 +117,7 @@ std::uint64_t seek_cycles(std::uint32_t lsn) {
     static const int ms = [] {
         const char *s = std::getenv("PS2_CD_SEEK_MS");
         const int n = s ? std::clamp(std::atoi(s), 0, 1000) : 0;
-        if (n) std::fprintf(stderr, "[cd] PS2_CD_SEEK_MS: a disc read of an IOP module that starts somewhere else takes %d ms longer\n", n);
+        if (n) std::fprintf(stderr, "[cd] PS2_CD_SEEK_MS: a disc read that does not go on where the last one ended takes %d ms longer\n", n);
         return n;
     }();
     return ms && lsn != g_cd.read_next ? usec_to_cycles(static_cast<std::uint64_t>(ms) * 1000) : 0;
@@ -451,6 +451,12 @@ std::uint32_t cd_status() {
     const auto method = sif::held_method(0x80000595u);
     const bool reading = g_cd.busy || method == 0x01 || method == 0x09 || method == 0x0D;
     return reading ? 0x06u : 0x0Au;  // SCECdStatRead / SCECdStatPause
+}
+
+std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors) {
+    const std::uint64_t far = seek_cycles(lsn);
+    g_cd.read_next = lsn + sectors;
+    return far;
 }
 
 std::uint32_t cd_tray_req(std::uint32_t mode) {

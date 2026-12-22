@@ -70,6 +70,7 @@ struct History {
     std::uint32_t head = 0;
     std::uint64_t received = 0, unknown = 0;
     bool lost = false;  // an unknown command since the unit's last reset
+    std::uint64_t lost_at = 0;  // `received` at the last unknown command
 };
 History g_hist[3];
 constexpr const char *kLabel[3] = {"vif0", "vif1", "vif1/vu"};
@@ -111,6 +112,7 @@ void note_unknown(int unit, std::uint32_t cmd) {
     const char *who = kLabel[idx];
     const std::uint64_t n = ++h.unknown;
     h.lost = true;
+    h.lost_at = h.received;
     const Seen &now = h.last[(h.head - 1) & 7u];
     if (n == 1) {
         float as_float;
@@ -670,7 +672,12 @@ void reset_vu_side() {
 
 std::uint32_t itop(int unit) { return g_units[unit].itop; }
 
-bool lost_stream(int unit) { return g_hist[hist_index(unit)].lost; }
+// A game that never resets the unit goes on with its next list, which is in step again: after 4 MB without another unknown command it counts so.
+bool lost_stream(int unit) {
+    History &h = g_hist[hist_index(unit)];
+    if (h.lost && h.received - h.lost_at > (1u << 20)) h.lost = false;
+    return h.lost;
+}
 
 void stats() {
     for (int u = 0; u < 2; ++u) {

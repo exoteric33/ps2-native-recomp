@@ -131,6 +131,7 @@ void install_sif();
 void install_cdvdfsv();
 void install_cdvd();
 std::uint32_t cd_status();
+std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors);  // PS2_CD_SEEK_MS for a read of the EE (cdvdfsv.cpp), 0 without it
 std::uint32_t cd_tray_req(std::uint32_t mode);
 void install_io();
 void install_io_stubs();  // after every other install_*: see io.cpp

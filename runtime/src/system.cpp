@@ -113,7 +113,7 @@ struct Event {
 std::uint64_t g_base = 0;
 std::int64_t g_given = 0;
 std::uint64_t g_slices = 0;  // slices begun (slice_number)
-// The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 100 to 400; 100 = the console). The budget counts
+// The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 50 to 400; 100 = the console). The budget counts
 // guest cycles; now() moves on by (cycles given - budget left) * 100 / speed, so at 200 the EE does twice the work per
 // vblank (a game that drops frames because its frame takes longer than the console allows, e.g. a 60 fps patch, keeps up).
 // Everything else (vblank, timers, DMA, IOP, sound) keeps the console's timing. 100 is the console exactly.
@@ -547,6 +547,7 @@ void set_budget(Cpu &c, std::int64_t cycles) {
     ++g_slices;
     g_base = now();
     g_given = cycles * g_ee_speed / 100;
+    if (cycles > 0 && g_given < 1) g_given = 1;  // below 100 % a slice of one cycle must still run something
     c.budget = static_cast<std::int32_t>(g_given);
 }
 
@@ -914,8 +915,8 @@ static void setup_ee_speed() {
     if (setting.empty()) return;
     char *end = nullptr;
     const long v = std::strtol(setting.c_str(), &end, 10);
-    if (!end || *end || v < 100 || v > 400) {
-        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 100 to 400: ignored\n", setting.c_str());
+    if (!end || *end || v < 50 || v > 400) {
+        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 50 to 400: ignored\n", setting.c_str());
         return;
     }
     g_ee_speed = v;

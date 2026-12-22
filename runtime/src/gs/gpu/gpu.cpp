@@ -6248,8 +6248,8 @@ void draw(const State &st, const Vertex *v, int count) {
 
 // Batched triangle-strip submission: hoists strip-invariant state, setup-cache, hazard, and capacity checks
 // out of the per-triangle loop and writes triangle records directly into g_batch.prims. Falls back to
-// per-triangle draw() whenever mipmaps, upscaled texture checks (kUpscaledSource, the centred 1:1 copies), fb/z texture
-// overlap, a shared fb/z page, or live/trace modes are active so output is bit-for-bit identical (tests/draw_strip.cpp).
+// per-triangle draw() whenever mipmaps, the centred 1:1 copies of an upscaled picture, a smooth texture above 1x that may lie on pages
+// the GS drew (kUpscaledSource; asked once per strip, for all its pages), fb/z texture overlap, a shared fb/z page, or live/trace modes are active so output is bit-for-bit identical (tests/draw_strip.cpp).
 void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_mask) {
     if (verts < 3 || !draw_mask) return;
     const auto fallback = [&](int start) {

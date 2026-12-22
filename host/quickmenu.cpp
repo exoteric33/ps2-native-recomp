@@ -107,12 +107,12 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 13;
-constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::renderer, Command::scale,
-                                         Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
-                                         Command::change_keys, Command::quit};
+constexpr int kEntries = 15;
+constexpr Command kCommands[kEntries] = {Command::resume,      Command::save,     Command::load,       Command::look,       Command::renderer,
+                                         Command::scale,       Command::sharp_2d, Command::deinterlace, Command::bilinear,   Command::overscan,
+                                         Command::widescreen,  Command::fullscreen, Command::keys,    Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "", "F11", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -142,6 +142,7 @@ struct Canvas {
 };
 
 bool of_the_picture(Command c) { return c == Command::look || c == Command::sharp_2d || c == Command::overscan; }
+bool classic_only(Command c) { return c == Command::deinterlace || c == Command::bilinear; }
 
 std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
     if (kCommands[i] == Command::renderer) return usable ? "Renderer:  < " + v.renderer + " >" : "Renderer: only one in this program";
@@ -165,6 +166,14 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         if (v.sharp_locked) return std::string("Text and menus: ") + name(v.sharp_now) + " (set by PS2_SHARP_2D)";
         return std::string("Text and menus:  < ") + name(v.sharp_next) + " >" + (v.sharp_next != v.sharp_now ? "  at the next start" : "");
     }
+    case Command::deinterlace: {
+        static const char *const kNames[] = {"auto", "off", "blend"};
+        return std::string("Deinterlace:  < ") + kNames[std::clamp(v.deinterlace, 0, 2)] + " >";
+    }
+    case Command::bilinear: {
+        static const char *const kNames[] = {"off", "smooth", "sharp"};
+        return std::string("Bilinear filter:  < ") + kNames[std::clamp(v.bilinear, 0, 2)] + " >";
+    }
     case Command::overscan: {
         static const char *const kCrop[] = {"off", "3%", "5%", "7%", "10%"};
         return std::string("Overscan crop:  < ") + kCrop[v.overscan >= 0 && v.overscan <= 4 ? v.overscan : 0] + " >";
@@ -182,7 +191,17 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
 
 }  // namespace
 
-bool Menu::usable(int entry) const { return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]); }
+void Menu::set_picture_entries(bool usable) {
+    picture_entries_ = usable;
+    if (page_ == Page::main && !visible(selected_)) selected_ = 0;
+}
+
+bool Menu::visible(int entry) const { return picture_entries_ || !classic_only(kCommands[entry]); }
+
+bool Menu::usable(int entry) const {
+    if (!visible(entry)) return false;
+    return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]);
+}
 
 int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
 
@@ -259,8 +278,8 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::overscan ||
-                   c == Command::widescreen || c == Command::fullscreen
+    return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::deinterlace ||
+                   c == Command::bilinear || c == Command::overscan || c == Command::widescreen || c == Command::fullscreen
                ? c
                : Command::none;
 }
@@ -276,9 +295,18 @@ bool Menu::select_at(int x, int y) {
         selected_ = now;
         return true;
     }
-    if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_ || y < entry_y_ || y >= entry_y_ + kEntries * entry_h_) return false;
-    const int now = (y - entry_y_) / entry_h_;
-    if (!usable(now)) return false;
+    int shown_entries = 0;
+    for (int i = 0; i < kEntries; ++i)
+        if (visible(i)) ++shown_entries;
+    if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_ || y < entry_y_ || y >= entry_y_ + shown_entries * entry_h_) return false;
+    const int row = (y - entry_y_) / entry_h_;
+    int now = -1, seen = 0;
+    for (int i = 0; i < kEntries; ++i) {
+        if (!visible(i)) continue;
+        if (seen == row) { now = i; break; }
+        ++seen;
+    }
+    if (now < 0 || !usable(now)) return false;
     if (now != selected_) quit_armed_ = false;
     selected_ = now;
     return true;
@@ -357,15 +385,18 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     static const std::string kTitleText = "Quick menu - the game waits", kHint = "Enter / Cross: OK     F1 / Esc / Circle: back",
                              kLicense[] = {"Free software, GPL-3.0-or-later, no warranty", "Source: github.com/exoteric33/ps2-native-recomp"};
     std::string lines[kEntries];
+    int shown_entries = 0;
     std::size_t chars = std::max({kTitleText.size(), kHint.size(), kLicense[0].size(), kLicense[1].size()});
     for (int i = 0; i < kEntries; ++i) {
+        if (!visible(i)) continue;
         lines[i] = entry_text(i, values, quit_armed_, usable(i));
         chars = std::max(chars, lines[i].size() + 5);  // room for the dim key at the right end
+        ++shown_entries;
     }
     // everything in font pixels first; one font pixel is `s` window pixels, as big as fits in about 80 % of the window
     const int pad = 8, bar_h = 14, bar_pad = 5;
     const int units_w = 2 * pad + 2 * bar_pad + static_cast<int>(chars) * 6;
-    const int units_h = pad + 8 + 12 + kEntries * bar_h + 11 + 8 + 2 * 11 + pad;
+    const int units_h = pad + 8 + 12 + shown_entries * bar_h + 11 + 8 + 2 * 11 + pad;
     const int s = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);
     out.width = units_w * s;
     out.height = units_h * s;
@@ -388,6 +419,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     entry_w_ = out.width - 2 * pad * s;
     entry_h_ = bar_h * s;
     for (int i = 0; i < kEntries; ++i) {
+        if (!visible(i)) continue;
         const bool lit = i == selected_;
         if (lit) c.fill(pad * s, y, out.width - 2 * pad * s, bar_h * s, kBar);
         c.text((pad + bar_pad) * s, y + 3 * s, s, lines[i], lit ? kBarText : usable(i) ? kText : kDim);

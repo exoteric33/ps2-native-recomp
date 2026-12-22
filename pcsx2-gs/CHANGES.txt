@@ -80,6 +80,9 @@ Mistakes in the original that only show in a build like ours
 
   pcsx2/GS/Renderers/DX11/GSDevice11.h
                                     m_null_texture starts as null: a device that could not open crashed on it when it was thrown away
+  pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+                                    PrepareDownloadTexture checks the texture it made, not the pointer to its place (never null): a readback
+                                    texture that could not be made crashed on its first use
 
 Memory the original loses each time the renderer is opened and closed (changing the renderer while a game runs does that)
   pcsx2/GS/GS.cpp                   GSFreeWrappedMemory (Windows) closes the mapping's handle and gives the address space back: 4 MB

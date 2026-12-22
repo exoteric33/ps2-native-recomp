@@ -56,10 +56,30 @@ For a depth buffer the game reads and sends back unchanged
   pcsx2/GS/Renderers/HW/GSTextureCache.h
                                     one friend declaration (PS2GSStateAccess): finds the depth target to copy it on the card
 
+For a graphics device that is lost (the calls are in runtime/src/gs/pcsx2/include/ps2_loss.h)
+  common/Assertions.cpp             a failed check is written to the log first; while our own renderer is about to take over it does not end the
+                                    program
+  pcsx2/GS/Renderers/Common/GSRenderer.cpp
+                                    a lost device is told to our runner, which goes over to its own renderer; the rule of 15 seconds ("Host GPU
+                                    lost too many times") ends the program only when that is not possible. A test can ask for a loss
+  pcsx2/GS/Renderers/DX12/GSDevice12.cpp, GSDevice12.h
+                                    a command list that Direct3D 12 refuses is left out and replaced, instead of being used on and the whole
+                                    device being thrown away; a failed Signal is a lost device, not a failed check, and a removed device (its
+                                    fence shows every value at once) is noticed, and what still waits to be freed goes with it: it kept the
+                                    removed device alive, so that no new one could be opened
+  pcsx2/GS/Renderers/DX11/GSDevice11.cpp
+                                    a removed device is noticed at the next present
+  pcsx2/GS/Renderers/DX12/GSDevice12.cpp, GSTexture12.cpp
+                                    copies, uploads and readbacks past a texture's edge are cut to fit (Direct3D 12 refuses the whole command
+                                    list for one of them) and named in the log
+
 Mistakes in the original that only show in a build like ours
   pcsx2/GS/Renderers/DX11/D3D.cpp   includes the Vulkan header only when Vulkan is built
   pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
                                     includes CocoaTools.h only on a Mac
+
+  pcsx2/GS/Renderers/DX11/GSDevice11.h
+                                    m_null_texture starts as null: a device that could not open crashed on it when it was thrown away
 
 Memory the original loses each time the renderer is opened and closed (changing the renderer while a game runs does that)
   pcsx2/GS/GS.cpp                   GSFreeWrappedMemory (Windows) closes the mapping's handle and gives the address space back: 4 MB

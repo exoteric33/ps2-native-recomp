@@ -8,6 +8,10 @@
 
 #include <mutex>
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see pxOnAssertFail
+#include "ps2_loss.h"
+#endif
+
 #ifdef _WIN32
 #include "RedtapeWindows.h"
 #include <intrin.h>
@@ -79,6 +83,11 @@ static inline void ResumeThreads(void* handle)
 
 void pxOnAssertFail(const char* file, int line, const char* func, const char* msg)
 {
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: into the run's log before the dialog and before other threads stand still (one could hold stderr)
+	if (ps2_gs_check_failed(file, line, func, msg))
+		return;
+#endif
+
 	std::unique_lock guard(s_assertion_failed_mutex);
 
 	void* handle;

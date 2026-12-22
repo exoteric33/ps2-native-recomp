@@ -648,6 +648,26 @@ const char *offered_backend() { return g_offered ? g_offered->name : nullptr; }
 static std::string g_automatic_api;
 bool backend_automatic() { return !g_automatic_api.empty(); }  // host/window.cpp: the note in the title bar
 
+// The other renderer lost its graphics device. It says so on the drawing thread, in the middle of its work, so this only
+// notes it; the emulation thread asks at every vertical blank and changes to the classic renderer at the next safe point (quick_keys.inc).
+static std::atomic<bool> g_backend_lost{false};
+static std::atomic<void (*)(const char *)> g_backend_stays{nullptr};
+
+static void backend_lost(const char *why, void (*stays)(const char *why)) {
+    std::fprintf(stderr, "[gs] the classic renderer takes over: %s\n", why);
+    g_backend_stays.store(stays);
+    g_backend_lost.store(true);
+}
+
+bool backend_is_lost() { return g_backend_lost.load(std::memory_order_relaxed); }
+
+bool leave_lost_backend(std::string &why) {
+    if (!g_backend_lost.exchange(false) || !backend_on()) return true;  // the player changed it in the meantime
+    if (use_backend(false, why)) return true;
+    if (void (*stays)(const char *) = g_backend_stays.load()) stays(("The graphics device is lost and the classic renderer could not take over: " + why).c_str());
+    return false;
+}
+
 static bool backend_stats() {
     static const bool on = !os::env("PS2_GS_STATS").empty();
     return on;
@@ -672,6 +692,7 @@ static bool open_offered(std::uint32_t scale) {
     if (const std::string blend = os::env("PS2_GS_BLEND"); !blend.empty()) options.blending = std::clamp(std::atoi(blend.c_str()), 0, 5);
     options.fixes = os::env("PS2_GS_FIXES");
     options.stats = backend_stats();
+    options.lost = backend_lost;
     const auto start = std::chrono::steady_clock::now();
     if (b->open(options)) {
         g_backend_open = true;

@@ -11,6 +11,9 @@
 #include "GS/Renderers/DX12/D3D12ShaderCache.h"
 #include "Host.h"
 #include "ShaderCacheVersion.h"
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see DropCommandList and CopyRect
+#include "ps2_loss.h"
+#endif
 
 #include "common/Console.h"
 #include "common/BitUtils.h"
@@ -575,10 +578,93 @@ const D3D12CommandList& GSDevice12::GetInitCommandList()
 	return res.command_lists[0];
 }
 
+#ifdef PCSX2_GS_LIBRARY
+// ps2-native-recomp: Direct3D refuses a list with a wrong call in it when it is closed, and such a list cannot be closed or reset ever again.
+// PCSX2 records into it until the next present and then throws the device away with all pictures on it. Here only that list is lost: a new one takes
+// its place and the device goes on, so that our own renderer can take the pictures over.
+bool GSDevice12::RenewCommandList(CommandListResources& res, u32 which)
+{
+	auto& list = res.command_lists[which];
+	list.list7.reset();
+	list.list4.reset();
+	res.command_allocators[which].reset();
+	if (FAILED(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(res.command_allocators[which].put()))))
+		return false;
+	HRESULT hr;
+	if (m_enhanced_barriers)
+	{
+		hr = m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, res.command_allocators[which].get(), nullptr, IID_PPV_ARGS(list.list7.put()));
+		list.list4 = list.list7;
+	}
+	else
+	{
+		hr = m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, res.command_allocators[which].get(), nullptr, IID_PPV_ARGS(list.list4.put()));
+	}
+	return SUCCEEDED(hr) && SUCCEEDED(list.list4->Close());
+}
+
+bool GSDevice12::DropCommandList(HRESULT init, HRESULT main, WaitType wait_for_completion)
+{
+	CommandListResources& res = m_command_lists[m_current_command_list];
+	const HRESULT removed = m_device->GetDeviceRemovedReason();
+	bool usable = SUCCEEDED(removed);
+	if (usable)
+		Console.Error("D3D12: the device itself still works, the list is left out (window %ux%u)", m_window_info.surface_width, m_window_info.surface_height);
+	else
+		Console.Error("D3D12: the device was removed, reason %08X", removed);
+	const bool host_takes_over = ps2_gs_lost(usable ? "Direct3D 12 refused a list of commands" : "Direct3D 12's device was removed");
+	if (!usable && host_takes_over)
+		ps2_gs_dead(true);
+
+	if (usable)
+	{
+		// the uploads of the init list stand on their own
+		if (res.init_command_list_used && SUCCEEDED(init))
+		{
+			ID3D12CommandList* const list = res.command_lists[0].list4.get();
+			m_command_queue->ExecuteCommandLists(1, &list);
+		}
+		usable = (SUCCEEDED(init) || RenewCommandList(res, 0)) && (SUCCEEDED(main) || RenewCommandList(res, 1));
+	}
+	res.has_timestamp_query = false;
+	res.pipeline_statistics_query = QueryState::None;
+
+	const u64 fence = res.ready_fence_value;
+	const bool signaled = SUCCEEDED(m_command_queue->Signal(m_fence.get(), fence)); // on a removed device every fence counts as reached
+	if (!usable || !signaled || !host_takes_over)
+		m_device_lost = true; // the next present opens a new device
+	if (usable && !signaled)
+		return false;
+
+	MoveToNextCommandList();
+	if (usable && wait_for_completion != WaitType::None)
+		WaitForFence(fence, wait_for_completion == WaitType::Spin);
+	m_dirty_flags |= DIRTY_FLAG_VS_PUSH_CONSTANTS;
+	return false;
+}
+#endif
+
 bool GSDevice12::ExecuteCommandList(WaitType wait_for_completion)
 {
 	CommandListResources& res = m_command_lists[m_current_command_list];
 	HRESULT hr;
+
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: tests lose the device for real: a copy past a texture's edge, or Windows' own way to remove it
+	if (m_null_texture && (ps2_gs_test_loss("list") || ps2_gs_test_loss("lists")))
+	{
+		D3D12_TEXTURE_COPY_LOCATION at = {};
+		at.pResource = m_null_texture->GetResource();
+		at.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		const D3D12_BOX box{0, 0, 0, 9999, 9999, 1};
+		res.command_lists[1].list4->CopyTextureRegion(&at, 0, 0, 0, &at, &box);
+	}
+	if (ps2_gs_test_loss("removed"))
+	{
+		ComPtr<ID3D12Device5> device;
+		if (SUCCEEDED(m_device->QueryInterface(IID_PPV_ARGS(device.put()))))
+			device->RemoveDevice();
+	}
+#endif
 
 	// Flush stream buffers to GPU memory
 	m_vertex_stream_buffer.FlushMemory();
@@ -609,6 +695,16 @@ bool GSDevice12::ExecuteCommandList(WaitType wait_for_completion)
 			m_current_command_list, 1, m_pipeline_statistics_query_buffer.get(), m_current_command_list * sizeof(D3D11_QUERY_DATA_PIPELINE_STATISTICS));
 	}
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: both lists are closed, so that one of them can be kept (DropCommandList)
+	const HRESULT init_closed = res.init_command_list_used ? res.command_lists[0].list4->Close() : S_OK;
+	hr = res.command_lists[1].list4->Close();
+	if (FAILED(init_closed))
+		Console.Error("D3D12: Closing init command list failed with HRESULT %08X", init_closed);
+	if (FAILED(hr))
+		Console.Error("D3D12: Closing main command list failed with HRESULT %08X", hr);
+	if (FAILED(init_closed) || FAILED(hr))
+		return DropCommandList(init_closed, hr, wait_for_completion);
+#else
 	if (res.init_command_list_used)
 	{
 		hr = res.command_lists[0].list4->Close();
@@ -626,6 +722,7 @@ bool GSDevice12::ExecuteCommandList(WaitType wait_for_completion)
 		Console.Error("D3D12: Closing main command list failed with HRESULT %08X", hr);
 		return false;
 	}
+#endif
 
 	if (res.init_command_list_used)
 	{
@@ -644,11 +741,29 @@ bool GSDevice12::ExecuteCommandList(WaitType wait_for_completion)
 
 	// Update fence when GPU has completed.
 	hr = m_command_queue->Signal(m_fence.get(), res.ready_fence_value);
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: this is where a device that the driver took away shows first
+	if (FAILED(hr))
+	{
+		Console.Error("D3D12: Signal failed with HRESULT %08X", hr);
+		return DropCommandList(E_FAIL, S_OK, WaitType::None);
+	}
+#else
 	pxAssertRel(SUCCEEDED(hr), "Signal fence");
+#endif
 
 	MoveToNextCommandList();
 	if (wait_for_completion != WaitType::None)
 		WaitForFence(res.ready_fence_value, wait_for_completion == WaitType::Spin);
+
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: Close and Signal still succeed on a device that Windows took away; its fence says it, all values at once
+	if (m_completed_fence_value == UINT64_MAX && !m_device_lost)
+	{
+		Console.Error("D3D12: the device was removed, reason %08X", m_device->GetDeviceRemovedReason());
+		if (ps2_gs_lost("Direct3D 12's device was removed"))
+			ps2_gs_dead(true); // reading pictures back from it would crash
+		m_device_lost = true;
+	}
+#endif
 
 	// Push constants need to be refreshed each command list.
 	m_dirty_flags |= DIRTY_FLAG_VS_PUSH_CONSTANTS;
@@ -1392,13 +1507,20 @@ void GSDevice12::EndPresent()
 {
 	RenderImGui();
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp
+	const u32 this_swap_chain_buffer = m_current_swap_chain_buffer;
+#endif
 	GSTexture12* swap_chain_buf = m_swap_chain_buffers[m_current_swap_chain_buffer].get();
 	m_current_swap_chain_buffer = ((m_current_swap_chain_buffer + 1) % static_cast<u32>(m_swap_chain_buffers.size()));
 
 	swap_chain_buf->TransitionToState(GSTexture12::ResourceState::Present);
 	if (!ExecuteCommandList(WaitType::None))
 	{
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: DropCommandList said whether the device is lost; this picture is not shown, so its buffer is the next one's
+		m_current_swap_chain_buffer = this_swap_chain_buffer;
+#else
 		m_device_lost = true;
+#endif
 		InvalidateCachedState();
 		return;
 	}
@@ -1688,6 +1810,20 @@ void GSDevice12::CopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r,
 		GL_INS("D3D12: CopyRect rect empty.");
 		return;
 	}
+
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: Direct3D 12 refuses the whole list for a copy past an edge (Direct3D 11 leaves out what does not fit)
+	const s64 shift_x = static_cast<s64>(destX) - r.x, shift_y = static_cast<s64>(destY) - r.y;
+	const GSVector4i fits(std::max(r.x, 0), std::max(r.y, 0),
+		static_cast<int>(std::max<s64>(std::min({static_cast<s64>(r.z), static_cast<s64>(sTex->GetWidth()), dTex->GetWidth() - shift_x}), 0)),
+		static_cast<int>(std::max<s64>(std::min({static_cast<s64>(r.w), static_cast<s64>(sTex->GetHeight()), dTex->GetHeight() - shift_y}), 0)));
+	if (!fits.eq(r))
+	{
+		ps2_gs_copy_cut("copy", r.x, r.y, r.z, r.w, sTex->GetWidth(), sTex->GetHeight(), destX, destY, dTex->GetWidth(), dTex->GetHeight());
+		if (!fits.rempty())
+			CopyRect(sTex, dTex, fits, static_cast<u32>(fits.x + shift_x), static_cast<u32>(fits.y + shift_y));
+		return;
+	}
+#endif
 
 	GSTexture12* const sTex12 = static_cast<GSTexture12*>(sTex);
 	GSTexture12* const dTex12 = static_cast<GSTexture12*>(dTex);
@@ -3137,6 +3273,12 @@ bool GSDevice12::CompilePostProcessingPipelines()
 
 void GSDevice12::DestroyResources()
 {
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: WaitForFence frees nothing more once a device is removed (every fence counts as reached). What still waits would
+	// keep the removed device alive, and Direct3D 12 gives that one to everybody who opens the adapter again
+	for (CommandListResources& res : m_command_lists)
+		DestroyPendingResources(res);
+#endif
+
 	m_convert_vs.reset();
 
 	m_cas_sharpen_pipeline.reset();

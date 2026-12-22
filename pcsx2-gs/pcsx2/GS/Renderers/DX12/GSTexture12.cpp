@@ -14,6 +14,22 @@
 
 #include "D3D12MemAlloc.h"
 
+#ifdef PCSX2_GS_LIBRARY
+// ps2-native-recomp: Direct3D 12 refuses the whole list of commands for one copy past a texture's edge, so what does not fit is left out.
+#include "ps2_loss.h"
+#include <algorithm>
+static void CutBox(const char* what, D3D12_BOX& box, int to_x, int to_y, int to_width, int to_height, int from_width, int from_height)
+{
+	const int right = std::max(static_cast<int>(box.left), std::min({static_cast<int>(box.right), from_width, static_cast<int>(box.left) + to_width - to_x}));
+	const int bottom = std::max(static_cast<int>(box.top), std::min({static_cast<int>(box.bottom), from_height, static_cast<int>(box.top) + to_height - to_y}));
+	if (right == static_cast<int>(box.right) && bottom == static_cast<int>(box.bottom))
+		return;
+	ps2_gs_copy_cut(what, box.left, box.top, box.right, box.bottom, from_width, from_height, to_x, to_y, to_width, to_height);
+	box.right = right;
+	box.bottom = bottom;
+}
+#endif
+
 GSTexture12::GSTexture12(Usage usage, Format format, int width, int height, int levels, DXGI_FORMAT dxgi_format,
 	wil::com_ptr_nothrow<ID3D12Resource> resource, wil::com_ptr_nothrow<ID3D12Resource> resource_fbl,
 	wil::com_ptr_nothrow<D3D12MA::Allocation> allocation, const D3D12DescriptorHandle& srv_descriptor,
@@ -653,7 +669,13 @@ bool GSTexture12::Update(const GSVector4i& r, const void* data, int pitch, int l
 	dstloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	dstloc.SubresourceIndex = layer;
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp
+	D3D12_BOX srcbox{0u, 0u, 0u, width, height, 1u};
+	CutBox("upload", srcbox, r.x, r.y, Common::AlignUpPow2(std::max(m_size.x >> layer, 1), block_size), Common::AlignUpPow2(std::max(m_size.y >> layer, 1), block_size),
+		width, height);
+#else
 	const D3D12_BOX srcbox{0u, 0u, 0u, width, height, 1u};
+#endif
 	cmdlist.list4->CopyTextureRegion(&dstloc, Common::AlignDownPow2((u32)r.x, block_size),
 		Common::AlignDownPow2((u32)r.y, block_size), 0, &srcloc, &srcbox);
 
@@ -742,7 +764,12 @@ void GSTexture12::Unmap()
 	dstloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	dstloc.SubresourceIndex = m_map_level;
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp
+	D3D12_BOX srcbox{0u, 0u, 0u, width, height, 1};
+	CutBox("upload", srcbox, m_map_area.x, m_map_area.y, std::max(m_size.x >> m_map_level, 1), std::max(m_size.y >> m_map_level, 1), width, height);
+#else
 	const D3D12_BOX srcbox{0u, 0u, 0u, width, height, 1};
+#endif
 	cmdlist.list4->CopyTextureRegion(&dstloc, m_map_area.x, m_map_area.y, 0, &srcloc, &srcbox);
 
 	if (m_resource_state != ResourceState::CopyDst)
@@ -1256,8 +1283,14 @@ void GSDownloadTexture12::CopyFromTexture(
 		tex12->TransitionSubresourceToState(cmdlist, src_level, old_layout, GSTexture12::ResourceState::CopySrc);
 
 	// TODO: Rules for depth buffers here?
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp
+	D3D12_BOX srcbox{static_cast<UINT>(src.left), static_cast<UINT>(src.top), 0u, static_cast<UINT>(src.right),
+		static_cast<UINT>(src.bottom), 1u};
+	CutBox("readback", srcbox, 0, 0, drc.width(), drc.height(), tex12->GetWidth(), tex12->GetHeight());
+#else
 	const D3D12_BOX srcbox{static_cast<UINT>(src.left), static_cast<UINT>(src.top), 0u, static_cast<UINT>(src.right),
 		static_cast<UINT>(src.bottom), 1u};
+#endif
 	cmdlist.list4->CopyTextureRegion(&dstloc, 0, 0, 0, &srcloc, &srcbox);
 
 	if (old_layout != GSTexture12::ResourceState::CopySrc)

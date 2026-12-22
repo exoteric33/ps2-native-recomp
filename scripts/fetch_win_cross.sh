@@ -50,7 +50,8 @@ if [ ! -x "$mingw_dir/bin/x86_64-w64-mingw32-clang++" ]; then
     exit 1
   fi
   rm -rf "$mingw_dir" "$here/third_party/llvm-mingw-$mingw_ver-ucrt-ubuntu-22.04-x86_64"
-  tar -xf "$archive" -C "$here/third_party"
+  # -m: some drives (exFAT, SD cards) cannot set a file's time, and tar then ends with an error. GNU's and BSD's tar both know it.
+  tar -xmf "$archive" -C "$here/third_party"
   mv "$here/third_party/llvm-mingw-$mingw_ver-ucrt-ubuntu-22.04-x86_64" "$mingw_dir"
   rm -f "$archive"
   echo "llvm-mingw $mingw_ver in $mingw_dir"

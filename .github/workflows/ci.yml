@@ -187,11 +187,12 @@ jobs:
           ROOT="$PWD"
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_GS_PCSX2=ON "${cxx_flags[@]}"
-          ninja -C build/ci ps2pcsx2gstest ps2pcsx2listtest
+          ninja -C build/ci ps2pcsx2gstest ps2pcsx2listtest ps2pcsx2losslogtest
 
       - name: Tests without a graphics card
         run: |
           build/ci/ps2pcsx2listtest
+          build/ci/ps2pcsx2losslogtest
           python3 tests/pcsx2_list.py
           python3 tests/pcsx2_gs_isa.py build/ci/ps2pcsx2gstest
           bash tests/shared_renderer.sh

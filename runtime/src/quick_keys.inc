@@ -1002,7 +1002,19 @@ bool vblank_tick() {
             }
             if (g_requests.fetch_or(k.bits) == 0) g_asked_at.store(now_ms());
         }
-    return g_requests.load(std::memory_order_relaxed) != 0;
+    return g_requests.load(std::memory_order_relaxed) != 0 || gs::backend_is_lost();
+}
+
+// PCSX2's renderer lost the graphics device: the same change, not asked for by the player, so keys.ini keeps the choice
+void leave_lost_renderer() {
+    sync_vu_thread();
+    const bool was_on = gs::backend_on();
+    std::string why;
+    if (!gs::leave_lost_backend(why)) notice(4, "The graphics driver lost the device, and the classic renderer could not start: " + why);
+    else if (was_on) {
+        std::fprintf(stderr, "[keys] the graphics driver lost the device: the classic renderer draws now\n");
+        notice(4, "The graphics driver lost the device: the classic renderer draws now. F1 = menu");
+    }
 }
 
 // the game goes on with the other renderer
@@ -1016,9 +1028,14 @@ void change_renderer() {
 
 // on the emulation thread, at the safe point
 void service() {
-    const unsigned want = g_requests.exchange(0);
-    if (!want) return;
+    const bool lost = gs::backend_is_lost();
+    unsigned want = g_requests.exchange(0);
+    if (!want && !lost) return;
     const auto start = Clock::now();
+    if (lost) {  // before a save reads the renderer's state
+        leave_lost_renderer();
+        want &= ~kRenderer;  // a player who pressed it as well wanted to leave, too
+    }
     if (want & kReport) report(false);
     if (want & kSave) save();
     if (want & kLoad) load();

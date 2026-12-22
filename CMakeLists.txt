@@ -77,6 +77,12 @@ endif()
 
 if(PS2_GS_PCSX2 AND NOT EMSCRIPTEN)
     include(cmake/pcsx2-gs.cmake)
+    # its failed checks when the graphics device is lost, no graphics card needed: ninja ps2pcsx2losslogtest
+    add_executable(ps2pcsx2losslogtest EXCLUDE_FROM_ALL tests/pcsx2_loss_log.cpp)
+    target_include_directories(ps2pcsx2losslogtest PRIVATE runtime/src)
+    target_link_libraries(ps2pcsx2losslogtest PRIVATE ps2pcsx2gs_flags)
+    ps2_link_pcsx2_gs(ps2pcsx2losslogtest)
+    target_compile_options(ps2pcsx2losslogtest PRIVATE ${GSP_TEST_FLAGS})
 endif()
 
 if(NOT EMSCRIPTEN)
@@ -937,6 +943,10 @@ if(NOT EMSCRIPTEN)
         add_executable(ps2pcsx2wiretest EXCLUDE_FROM_ALL tests/pcsx2_wire.cpp)
         target_link_libraries(ps2pcsx2wiretest PRIVATE ps2runtime)
         ps2_link_pcsx2_gs(ps2pcsx2wiretest)
+        # it loses the graphics device, the classic renderer goes on: ninja ps2pcsx2losstest, then ps2pcsx2losstest list d3d12
+        add_executable(ps2pcsx2losstest EXCLUDE_FROM_ALL tests/pcsx2_loss.cpp)
+        target_link_libraries(ps2pcsx2losstest PRIVATE ps2runtime)
+        ps2_link_pcsx2_gs(ps2pcsx2losstest)
         # the quick menu over its picture, the live resolution: ninja ps2pcsx2menutest, then ps2pcsx2menutest d3d11|d3d12|vulkan
         # (Linux: vulkan only, with a hidden SDL window: SDL_VIDEODRIVER=x11 or wayland)
         if(NOT WIN32 AND NOT APPLE)

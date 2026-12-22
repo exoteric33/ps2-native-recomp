@@ -1063,6 +1063,14 @@ bool GSDevice11::SupportsExclusiveFullscreen() const
 
 GSDevice::PresentResult GSDevice11::BeginPresent(bool frame_skip)
 {
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: PCSX2 never looks here, so the picture stayed black when the driver took the device away
+	if (const HRESULT removed = m_dev->GetDeviceRemovedReason(); FAILED(removed))
+	{
+		Console.Error("D3D11: the device was removed, reason %08X", removed);
+		return PresentResult::DeviceLost;
+	}
+#endif
+
 	if (frame_skip || !m_swap_chain)
 		return PresentResult::FrameSkipped;
 

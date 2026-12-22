@@ -30,6 +30,15 @@ void set_game(std::string serial, std::uint32_t crc, std::string title);
 // pixels. nullptr takes it away.
 void set_panel(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y);
 
+// lost: the graphics device is lost, `why` says how; called once, on the drawing thread, in the middle of PCSX2's work: it only
+// notes it. closing: a device is about to go, with every texture on it. The runner's answer to `lost` when it stays with this renderer: refuse_loss.
+void set_loss_calls(void (*lost)(const char* why), void (*closing)());
+void refuse_loss(const char* why);
+void device_closing();  // panel.cpp tells it
+bool dead();  // the device is beyond help: only save and close may still be called
+void next_loss_run();  // a renderer is opened: what the last one lost counts no more
+void count_vsync();  // for PS2_GS_LOSE
+
 // The library's messages go to stderr as "[gs] ...": 0 none, 1 errors, 2 warnings, 3 information (the default), 4 more.
 void set_log_level(int level);
 

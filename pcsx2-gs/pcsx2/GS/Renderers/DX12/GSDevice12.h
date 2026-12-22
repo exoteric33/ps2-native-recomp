@@ -221,6 +221,10 @@ private:
 	bool CreateTimestampQuery();
 	bool CreatePipelineStatisticsQuery();
 	void MoveToNextCommandList();
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: a refused command list is replaced instead of the whole device
+	bool RenewCommandList(CommandListResources& res, u32 which);
+	bool DropCommandList(HRESULT init, HRESULT main, WaitType wait_for_completion);
+#endif
 	void DestroyPendingResources(CommandListResources& cmdlist);
 
 	ComPtr<IDXGIAdapter1> m_adapter;

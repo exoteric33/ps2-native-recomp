@@ -228,6 +228,13 @@ struct PS2GSStateAccess
 		return true;
 	}
 
+	// The shape and the image pieces that still wait would go to the graphics card.
+	static void forget_waiting(GSState& g)
+	{
+		g.m_index->tail = 0;
+		g.m_tr.start = g.m_tr.end;
+	}
+
 	static void trip_free(TripCopy& c)
 	{
 		if (c.texture)
@@ -425,8 +432,25 @@ void set_fixes(Pcsx2Config::GSOptions& gs)
 	}
 }
 
+// The graphics device is lost: the runner changes to its own renderer, at the place where the F1 menu's switch would.
+void (*g_tell_lost)(const char* why, void (*stays)(const char* why)) = nullptr;
+
+void on_loss(const char* why)
+{
+	const GSVector2i size(g_gs_device ? g_gs_device->GetWindowWidth() : 0, g_gs_device ? g_gs_device->GetWindowHeight() : 0);
+	std::fprintf(stderr, "[gs] %s's renderer lost the graphics device (%s) after %llu draws, window %dx%d, %gx\n", "pcsx2", why,
+		static_cast<unsigned long long>(GSState::s_n), size.x, size.y, static_cast<double>(GSConfig.UpscaleMultiplier));
+	g_tell_lost(why, refuse_loss);
+}
+
+// The depth copies belong to the device that goes; kept, they would be drawn with on the next one.
+void on_closing();
+
 bool open(const BackendOptions& options)
 {
+	next_loss_run();
+	g_tell_lost = options.lost;
+	set_loss_calls(options.lost ? on_loss : nullptr, on_closing);
 	EmuConfig.GS.UpscaleMultiplier = options.scale;
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
@@ -456,6 +480,8 @@ constexpr int kReader[4] = {3, 3, 1, 2};
 
 void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 {
+	if (dead())
+		return;
 	// PCSX2 reads quadwords with aligned loads; VIF1's DIRECT data can start in the middle of one
 	if (reinterpret_cast<std::uintptr_t>(data) & 15)
 	{
@@ -473,17 +499,25 @@ void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 	}
 }
 
-void end_packet(int path) { g_gs_renderer->m_path[kReader[path & 3]].nloop = 0; }
+void end_packet(int path)
+{
+	if (!dead())
+		g_gs_renderer->m_path[kReader[path & 3]].nloop = 0;
+}
 
 // The GIF forgets its packets; the GS and an image transfer it has under way are not touched (GSgifSoftReset would end the transfer too).
 void gif_reset()
 {
+	if (dead())
+		return;
 	for (GIFPath& path : g_gs_renderer->m_path)
 		path = {};
 }
 
 void reset(bool power_on)
 {
+	if (dead())
+		return;
 	GSreset(power_on);
 	if (power_on)
 		std::memset(g_gs_renderer->m_mem.m_vm8, 0, GSLocalMemory::m_vmsize);
@@ -491,6 +525,8 @@ void reset(bool power_on)
 
 void vsync(const PrivRegs& regs)
 {
+	if (dead())
+		return;
 	// 15 registers, 16 bytes apart from 0x12000000, in the struct's order
 	const std::uint64_t* from = &regs.pmode;
 	for (int i = 0; i < 15; i++)
@@ -498,30 +534,45 @@ void vsync(const PrivRegs& regs)
 	// CSR as PCSX2's core has it at this call: FIELD still the old one, the other of the field handed over (its MTGS.cpp)
 	const std::uint64_t csr = regs.field ? 0 : 0x2000;
 	std::memcpy(g_registers + 0x1000, &csr, 8);
+	count_vsync();
 	GSvsync(static_cast<u32>(regs.field), true);
 }
 
 void read_image(std::uint8_t* data, std::uint32_t qwords)
 {
 	std::memset(data, 0, static_cast<std::size_t>(qwords) * 16);
+	if (dead())
+		return;
 	GSInitAndReadFIFO(data, qwords);
 	g_reads++;
 }
 
 TripCopy g_trips[4];
 
+void on_closing()
+{
+	for (TripCopy& c : g_trips)
+		PS2GSStateAccess::trip_free(c);
+}
+
 bool trip_save(std::uint32_t slot, std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_t bytes)
 {
+	if (dead())
+		return false;
 	return PS2GSStateAccess::trip_save(*g_gs_renderer, g_trips[slot & 3], GIFRegBITBLTBUF{buf}, GIFRegTRXPOS{pos}, GIFRegTRXREG{reg}, bytes);
 }
 
 bool trip_restore(std::uint32_t slot, int path, std::uint32_t qwc)
 {
+	if (dead())
+		return false;
 	return PS2GSStateAccess::trip_restore(*g_gs_renderer, g_trips[slot & 3], g_gs_renderer->m_path[kReader[path & 3]], qwc);
 }
 
 bool trip_read(std::uint32_t slot, std::uint8_t* data, std::uint32_t bytes)
 {
+	if (dead())
+		return false;
 	g_reads++;
 	return PS2GSStateAccess::trip_read(g_trips[slot & 3], data, bytes);
 }
@@ -535,7 +586,7 @@ void transfer_registers(std::uint64_t& buf, std::uint64_t& pos, std::uint64_t& r
 
 bool picture(std::vector<std::uint32_t>& rgba, std::uint32_t& width, std::uint32_t& height)
 {
-	if (!(g_registers[0] & 3)) // both display circuits are off
+	if (dead() || !(g_registers[0] & 3)) // both display circuits are off
 		return false;
 	std::vector<u32> pixels;
 	u32 w = 0, h = 0;
@@ -562,14 +613,24 @@ bool attach(int kind, void* display, std::uint64_t window, void* surface, std::u
 	}
 }
 
-void resize_window(std::uint32_t width, std::uint32_t height) { GSResizeDisplayWindow(width, height, 1.0f); }
+void resize_window(std::uint32_t width, std::uint32_t height) 
+{
+	if (!dead())
+		GSResizeDisplayWindow(width, height, 1.0f);
+}
 
-void present_again() { GSPresentCurrentFrame(); }
+void present_again()
+{
+	if (!dead())
+		GSPresentCurrentFrame();
+}
 
 constexpr std::uint32_t kMaxScale = 8;
 
 std::uint32_t set_scale(std::uint32_t scale)
 {
+	if (dead())
+		return static_cast<std::uint32_t>(GSConfig.UpscaleMultiplier);
 	Pcsx2Config::GSOptions next = g_plain;
 	next.UpscaleMultiplier = static_cast<float>(scale);
 	set_fixes(next);
@@ -594,6 +655,8 @@ void set_widescreen(bool wide)
 // Reading a small copy of the shown picture waits for all the chip was given before it.
 void wait_idle()
 {
+	if (dead())
+		return;
 	g_gs_renderer->Flush(GSState::VSYNC);
 	std::vector<u32> pixels;
 	u32 w = 0, h = 0;
@@ -745,7 +808,9 @@ bool save(State& state, std::uint8_t* memory, Extras& extras)
 	data.data = bytes.data();
 	// what it has drawn lies in the graphics card: into local memory first
 	const bool read_back = GSConfig.UserHacks_ReadTCOnClose;
-	GSConfig.UserHacks_ReadTCOnClose = true;
+	GSConfig.UserHacks_ReadTCOnClose = !dead();
+	if (dead())
+		PS2GSStateAccess::forget_waiting(*g_gs_renderer);
 	const bool ok = GSfreeze(FreezeAction::Save, &data) == 0;
 	GSConfig.UserHacks_ReadTCOnClose = read_back;
 	if (!ok)
@@ -774,6 +839,8 @@ void load_paths(const PathState (&paths)[4])
 
 double busy_ms()
 {
+	if (dead())
+		return g_chip_ms;
 	g_chip_ms += g_gs_device->GetAndResetAccumulatedGPUTime() + PerformanceMetrics::g_presented_gpu_ms;
 	PerformanceMetrics::g_presented_gpu_ms = 0.0;
 	return g_chip_ms;
@@ -791,9 +858,7 @@ BackendStats stats()
 
 void close()
 {
-	for (TripCopy& c : g_trips)
-		PS2GSStateAccess::trip_free(c);
-	GSclose();
+	GSclose(); // on_closing first
 }
 
 } // namespace

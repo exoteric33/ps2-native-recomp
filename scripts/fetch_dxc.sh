@@ -18,7 +18,8 @@ if [ "$got" != "$sha256" ]; then rm -f "$target/dxc.zip"; echo "dxc: wrong SHA-2
 # curl from Git for Windows and tar.exe read their command line in the ANSI code page, so tar runs inside the folder with a plain
 # file name (see fetch_wgpu.sh). MinGit has no unzip.
 # The zip stores its paths with backslashes; unzip turns them into folders, bsdtar keeps them, so the DLLs are looked up by name.
-if command -v unzip > /dev/null; then unzip -o -q "$target/dxc.zip" -d "$target/unpacked" || true; else (mkdir -p "$target/unpacked" && cd "$target/unpacked" && tar -xf ../dxc.zip); fi
+# -m: some drives (exFAT, SD cards) cannot set a file's time, and tar then ends with an error. GNU's and BSD's tar both know it.
+if command -v unzip > /dev/null; then unzip -o -q "$target/dxc.zip" -d "$target/unpacked" || true; else (mkdir -p "$target/unpacked" && cd "$target/unpacked" && tar -xmf ../dxc.zip); fi
 for f in dxcompiler.dll dxil.dll; do
   src=$(find "$target/unpacked" -path '*x64*' -name "$f" | head -n 1)
   [ -n "$src" ] || { echo "dxc: $f not found in the download" >&2; exit 1; }

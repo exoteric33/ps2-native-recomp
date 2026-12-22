@@ -12,6 +12,7 @@
 #include "GS/MultiISA.h"
 #include "Host.h"
 #include "VMManager.h"
+#include "common/Assertions.h"
 #include "common/Console.h"
 #include "common/CrashHandler.h"
 #include "common/HostSys.h"
@@ -19,7 +20,9 @@
 #include "common/Threading.h"
 #include "common/WindowInfo.h"
 #include "placeholder_memory.h"
+#include "ps2_loss.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
@@ -72,7 +75,126 @@ void set_game(std::string serial, std::uint32_t crc, std::string title)
 	g_crc = crc;
 }
 
+// The lost device. All of it runs on the drawing thread, except refuse_loss (the emulation thread, while the drawing thread goes on).
+static void (*g_on_loss)(const char* why) = nullptr;
+static void (*g_on_closing)() = nullptr;
+static std::atomic<bool> g_lost{false}, g_refused{false}, g_dead{false}, g_can_reopen{false};
+
+void set_loss_calls(void (*lost)(const char* why), void (*closing)())
+{
+	g_on_loss = lost;
+	g_on_closing = closing;
+}
+
+void device_closing()
+{
+	if (g_on_closing)
+		g_on_closing();
+}
+
+bool dead() { return g_dead.load(std::memory_order_relaxed); }
+
+void next_loss_run()
+{
+	g_lost = false;
+	g_refused = false;
+	g_dead = false;
+	g_can_reopen = false;
+}
+
+void refuse_loss(const char* why)
+{
+	g_refused = true;
+	if (dead() && g_can_reopen)
+		g_dead = false; // its next present opens a new device
+	else if (dead())
+		pxFailRel(why); // as without us: the message, then the end
+}
+
+// PS2_GS_LOSE=<n>:<way>: at the n-th vertical blank with this renderer the device is lost. For tests only. The ways:
+//   report  BeginPresent says so once (PCSX2 opens a new device)
+//   twice   and every time after that (its rule of 15 seconds)
+//   gone    once, and no new device opens
+//   list    Direct3D 12: a wrong command makes it refuse one list
+//   lists   every list from then on
+//   removed Direct3D 12: the device is really removed (ID3D12Device5::RemoveDevice)
+struct TestLoss
+{
+	u64 at = 0, now = 0;
+	std::string way;
+	bool done = false;
+};
+
+static TestLoss& test_loss()
+{
+	static TestLoss test = [] {
+		TestLoss t;
+		const char* spec = std::getenv("PS2_GS_LOSE");
+		const char* colon = spec ? std::strchr(spec, ':') : nullptr;
+		if (colon)
+		{
+			t.at = std::strtoull(spec, nullptr, 10);
+			t.way = colon + 1;
+		}
+		return t;
+	}();
+	return test;
+}
+
+void count_vsync() { test_loss().now++; }
+
 }  // namespace ps2::gs::pcsx2
+
+bool ps2_gs_test_loss(const char* way)
+{
+	using namespace ps2::gs::pcsx2;
+	TestLoss& t = test_loss();
+	if (t.way.empty() || t.now < t.at || t.way != way)
+		return false;
+	if (t.done)
+		return t.way == "twice" || t.way == "lists";
+	t.done = true;
+	std::fprintf(stderr, "[gs] test: the device is lost at vertical blank %llu (%s)\n", static_cast<unsigned long long>(t.now), way);
+	return true;
+}
+
+bool ps2_gs_lost(const char* why)
+{
+	using namespace ps2::gs::pcsx2;
+	if (g_refused || !g_on_loss)
+		return false;
+	if (!g_lost.exchange(true))
+		g_on_loss(why);
+	return true;
+}
+
+void ps2_gs_dead(bool can_reopen)
+{
+	using namespace ps2::gs::pcsx2;
+	g_can_reopen = can_reopen;
+	g_dead = true;
+	if (g_refused)
+		pxFailRel("The graphics device is lost and the classic renderer could not take over.");
+}
+
+bool ps2_gs_check_failed(const char* file, int line, const char* func, const char* msg)
+{
+	using namespace ps2::gs::pcsx2;
+	const bool go_on = g_lost && !g_refused;
+	std::fprintf(stderr, "[gs] PCSX2's check failed: %s:%d: %s: %s%s\n", file, line, func, msg, go_on ? " (the graphics device is lost: going on until the classic renderer draws)" : "");
+	std::fflush(stderr);
+	return go_on;
+}
+
+void ps2_gs_copy_cut(const char* what, int left, int top, int right, int bottom, int width, int height, std::uint32_t to_x, std::uint32_t to_y, int to_width, int to_height)
+{
+	static int told = 0;
+	if (told >= 8)
+		return;
+	told++;
+	std::fprintf(stderr, "[gs] D3D12: a %s of %d,%d to %d,%d from %dx%d to %d,%d in %dx%d reaches past an edge, cut to fit%s\n", what, left, top, right, bottom, width, height,
+		static_cast<int>(to_x), static_cast<int>(to_y), to_width, to_height, told == 8 ? " (not told again)" : "");
+}
 
 using namespace ps2::gs::pcsx2;
 
@@ -230,7 +352,12 @@ namespace Host
 	std::string GetStringSettingValue(const char*, const char*, const char* default_value) { return default_value; }
 	bool GetBaseBoolSettingValue(const char*, const char*, bool default_value) { return default_value; }
 
-	std::optional<WindowInfo> AcquireRenderWindow(bool) { return g_window; }
+	std::optional<WindowInfo> AcquireRenderWindow(bool)
+	{
+		if (test_loss().way == "gone" && test_loss().done && g_lost)
+			return std::nullopt;
+		return g_window;
+	}
 	void ReleaseRenderWindow() {}
 	void BeginPresentFrame() {}
 	bool IsFullscreen() { return false; }

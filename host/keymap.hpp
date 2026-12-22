@@ -39,8 +39,8 @@ struct Config {
     int sharp_2d = -1;         // how upscaled 2D art is filtered (0 soft, 1 sharp, 2 sharpest) at the next start, -1 when the file has no line
     std::string pace;          // the picture pace ('30', '60', 'off', ...; ps2/pace.hpp) used at the next start, "" when the file has no 'pace' line
     int widescreen = -1;       // the quick menu's widescreen switch: 1 on (16:9), 0 off (4:3), -1 when the file has no 'widescreen' line
-    int deinterlace = 0;       // 0 = auto (weave), 1 = off (raw field), 2 = blend (vertical 3-tap scanline blend)
-    int bilinear = 1;          // 0 = off (nearest), 1 = smooth (bilinear), 2 = sharp (sharp bilinear)
+    int deinterlace = 0;       // 0 auto (an interlaced picture's two fields blended), 1 off (the field alone), 2 blend (three lines of each picture)
+    int bilinear = -1;         // the soft and crisp looks' filter: -1 auto (as the look says), 0 off (nearest), 1 smooth, 2 sharp
 };
 
 // The picture looks the F2 key goes through. The number is also the video option bits (ps2/video.hpp): bit 0 smooth edges, bit 1 soft, bit 2 sharp (look 4: cubic enlargement + light sharpening; look 5 = sharp + smooth edges).
@@ -65,7 +65,7 @@ std::string with_widescreen(const std::string &file_text, bool on);
 // the same for the 'deinterlace' line (auto / off / blend)
 const char *deinterlace_word(int mode);
 std::string with_deinterlace(const std::string &file_text, int mode);
-// the same for the 'bilinear' line (off / smooth / sharp)
+// the same for the 'bilinear' line (auto / off / smooth / sharp; -1 to 2)
 const char *bilinear_word(int mode);
 std::string with_bilinear(const std::string &file_text, int mode);
 

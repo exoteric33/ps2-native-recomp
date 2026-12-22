@@ -181,8 +181,8 @@ const char *deinterlace_word(int mode) {
 std::string with_deinterlace(const std::string &file_text, int mode) { return with_line(file_text, "deinterlace", std::string("deinterlace = ") + deinterlace_word(mode)); }
 
 const char *bilinear_word(int mode) {
-    static const char *const kNames[] = {"off", "smooth", "sharp"};
-    return kNames[mode < 0 ? 0 : (mode > 2 ? 2 : mode)];
+    static const char *const kNames[] = {"auto", "off", "smooth", "sharp"};
+    return kNames[mode < -1 ? 0 : (mode > 2 ? 3 : mode + 1)];
 }
 std::string with_bilinear(const std::string &file_text, int mode) { return with_line(file_text, "bilinear", std::string("bilinear = ") + bilinear_word(mode)); }
 
@@ -333,10 +333,11 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         }
         if (name == "bilinear") {
             const std::string v = squash(value);
-            if (v == "off" || v == "nearest" || v == "0") config.bilinear = 0;
+            if (v == "auto" || v == "look") config.bilinear = -1;
+            else if (v == "off" || v == "nearest" || v == "0") config.bilinear = 0;
             else if (v == "smooth" || v == "on" || v == "1") config.bilinear = 1;
             else if (v == "sharp" || v == "2") config.bilinear = 2;
-            else bad("bilinear is off, smooth or sharp, ignored");
+            else bad("bilinear is auto, off, smooth or sharp, ignored");
             continue;
         }
         if (name == "pace") {
@@ -434,6 +435,11 @@ std::string default_file_text() {
         "#   soft          a smooth blend, like an old TV\n"
         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
         "look = " + std::string(look_word(kDefaultLook)) + "\n"
+        "\n# Two more switches for the classic renderer's picture; the quick menu (F1) writes them here. deinterlace: auto (the two\n"
+        "# halves of an interlaced picture are blended), off, or blend (also blends neighbouring lines, against combs in films).\n"
+        "# bilinear, for the crisp and soft looks only: auto (as the look says), off (hard pixels), smooth or sharp.\n"
+        "# deinterlace = auto\n"
+        "# bilinear = auto\n"
         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip), up to 8 with the pcsx2\n"
         "# renderer. Used when the game starts; the quick menu (F1) writes it here. PS2_SCALE, when it is set, wins over this line.\n"
         "# scale = 1\n"

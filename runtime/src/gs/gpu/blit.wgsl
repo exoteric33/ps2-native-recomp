@@ -34,6 +34,8 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
 // Three ways to enlarge the picture to the window (bit 2 below). Sharp (the default of bit 1 = 0): every PS2 pixel stays a hard square and only
 // its border blends, the way an emulator shows it. Soft (bit 1): a plain smooth blend between neighbouring pixels everywhere,
 // which is closest to what a TV did to the picture. Sharp (bit 2): see sharp_scene.
+// Bits 12-13 are the quick menu's Bilinear filter for the soft and crisp looks: 0 as the look says, 1 off (the nearest pixel),
+// 2 smooth, 3 sharp. blit.blend: 0 the picture alone, 1 averaged with the previous field, 2 the picture blended over three lines of itself.
 fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let t = uv * size;
@@ -247,7 +249,7 @@ fn edge_aa(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
     var csw = unpack4x8unorm(pixels[cur + yp + xm]).rgb;
     var cse = unpack4x8unorm(pixels[cur + yp + xp]).rgb;
     var cm = unpack4x8unorm(pixels[cur + y0 + x0]).rgb;
-    if (blit.blend != 0u) {
+    if (blit.blend == 1u) {
         let prev = blit.previous;
         cnw = (cnw + unpack4x8unorm(pixels[prev + ym + xm]).rgb) * 0.5;
         cne = (cne + unpack4x8unorm(pixels[prev + ym + xp]).rgb) * 0.5;
@@ -307,7 +309,7 @@ fn smooth_at(p: vec2<f32>) -> vec3<f32> {
     var s01 = unpack4x8unorm(pixels[cur + y0 + x1]).rgb;
     var s10 = unpack4x8unorm(pixels[cur + y1 + x0]).rgb;
     var s11 = unpack4x8unorm(pixels[cur + y1 + x1]).rgb;
-    if (blit.blend != 0u) {
+    if (blit.blend == 1u) {
         let prev = blit.previous;
         s00 = (s00 + unpack4x8unorm(pixels[prev + y0 + x0]).rgb) * 0.5;
         s01 = (s01 + unpack4x8unorm(pixels[prev + y0 + x1]).rgb) * 0.5;

@@ -171,8 +171,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         return std::string("Deinterlace:  < ") + kNames[std::clamp(v.deinterlace, 0, 2)] + " >";
     }
     case Command::bilinear: {
-        static const char *const kNames[] = {"off", "smooth", "sharp"};
-        return std::string("Bilinear filter:  < ") + kNames[std::clamp(v.bilinear, 0, 2)] + " >";
+        if (!usable) return "Bilinear filter: for Soft and Crisp looks";
+        static const char *const kNames[] = {"auto", "off", "smooth", "sharp"};
+        return std::string("Bilinear filter:  < ") + kNames[std::clamp(v.bilinear, -1, 2) + 1] + " >";
     }
     case Command::overscan: {
         static const char *const kCrop[] = {"off", "3%", "5%", "7%", "10%"};
@@ -196,10 +197,16 @@ void Menu::set_picture_entries(bool usable) {
     if (page_ == Page::main && !visible(selected_)) selected_ = 0;
 }
 
+void Menu::set_bilinear_entry(bool usable) {
+    bilinear_entry_ = usable;
+    if (page_ == Page::main && !this->usable(selected_)) selected_ = 0;
+}
+
 bool Menu::visible(int entry) const { return picture_entries_ || !classic_only(kCommands[entry]); }
 
 bool Menu::usable(int entry) const {
     if (!visible(entry)) return false;
+    if (kCommands[entry] == Command::bilinear) return bilinear_entry_;
     return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]);
 }
 

@@ -1,43 +1,49 @@
-# Deinterlacing & Bilinear Filtering (Classic Renderer Only)
+# Deinterlacing and bilinear filter (classic renderer only)
 
-The in-game **`F1` Quick Menu** provides live **Deinterlace** and **Bilinear filter** controls for the **Classic GPU renderer** (`runtime/src/gs/gpu/blit.wgsl`). Changes apply immediately on the Classic renderer's present pass and are saved automatically to `games/<name>/keys.ini`.
-
-> **PCSX2 renderer (`pcsx2-gs` / `PS2_GPU_HW`)**: Deinterlace and Bilinear options apply only to the Classic renderer. When the new PCSX2 renderer is active, both rows are **hidden** (not visible) in the `F1` Quick Menu.
+The quick menu (`F1`) has two rows for the picture of the **classic renderer** (`runtime/src/gs/gpu/blit.wgsl`): **Deinterlace** and
+**Bilinear filter**. A change shows at once and is written to `games/<name>/keys.ini`. With both on `auto`, the default, the picture is
+exactly what it was before these rows existed. While **PCSX2's renderer** draws (`renderer = pcsx2`), both rows are hidden and the two
+lines in `keys.ini` are kept but not used.
 
 ## Deinterlace
 
-| Option | Behavior |
+| Option | What it does |
 |---|---|
-| `auto` (default) | Weaves consecutive fields when `SMODE2.INT` halves the field height (`halved`). |
-| `off` | Displays the raw field with no weave or vertical blend. |
-| `blend` | Applies a 3-tap vertical scanline blend (`0.25 / 0.5 / 0.25`) in both the soft and sharp blit paths to smooth horizontal combing lines on 480i `.PSS` FMVs and interlaced text screens. |
+| `auto` (default) | An interlaced game that sends half pictures: each is averaged with the one before it. Other pictures are left alone. |
+| `off` | The half picture alone. |
+| `blend` | Every picture is blended over three of its own lines (0.25 / 0.5 / 0.25), against comb lines in films and on interlaced text screens. It softens the picture. |
 
-Setting the environment variable `PS2_NO_DEINTERLACE` defaults the runtime mode to `off`.
+`blend` never mixes in the picture before. A picture bigger than the window (a high inner resolution in a small window) is averaged down to
+the window's size anyway; there `blend` adds nothing. With the environment variable `PS2_NO_DEINTERLACE` set, `auto` does the same as `off`.
 
 ## Bilinear filter
 
-| Option | Behavior |
+For the **Soft** and **Crisp** looks (`F2`). The Sharp looks enlarge the picture in their own way, so with them the row is dim.
+
+| Option | What it does |
 |---|---|
-| `off` | Nearest-neighbor sampling (`floor(t)`), crisp raw pixels with no blending. |
-| `smooth` (default) | Plain bilinear filtering (`t - 0.5`), matching PCSX2's **Bilinear (Smooth)**. |
-| `sharp` | Pixel-region clamped sharp bilinear scaled by the integer output factor, matching PCSX2's **Bilinear (Sharp)**. |
+| `auto` (default) | As the look says: Soft looks smooth, Crisp looks sharp. |
+| `off` | The nearest pixel, nothing blended. |
+| `smooth` | A plain blend between neighbouring pixels. |
+| `sharp` | Every pixel stays a square, only its border blends. |
 
-The bilinear mode is encoded in bits `12-13` of `blit.options` (`1` = `off`, `2` = `smooth`, `3` = `sharp`).
+A picture bigger than the window does not use the filter (see above).
 
-## `keys.ini` Persistence
+## `keys.ini`
 
 ```ini
-deinterlace = blend     ; auto | off | blend
-bilinear = smooth       ; off | smooth | sharp
+deinterlace = blend
+bilinear = smooth
 ```
 
-Both settings can be edited directly in `games/<name>/keys.ini` or cycled live from the **`F1` Quick Menu** with `Left` / `Right` / `Enter` when running the Classic renderer.
+A line that is missing means `auto`.
 
 ## Tests
 
-Build and run the unit test suite (`ps2videofiltertest`):
-
-```powershell
-cmake --build build/native-<game> --target ps2videofiltertest
-./build/native-<game>/ps2videofiltertest
 ```
+cmake --build build/native-<game> --target ps2videofiltertest ps2blitlookstest
+```
+
+`ps2videofiltertest` checks the menu rows and the `keys.ini` lines. `ps2blitlookstest runtime/src/gs/gpu/blit.wgsl [<older blit.wgsl>]` draws a
+made-up picture with every look and option into a texture (it needs a graphics chip, but no window and no game) and, with a second shader file,
+compares the pixels of the default settings with it.

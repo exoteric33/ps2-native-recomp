@@ -29,8 +29,8 @@ struct Values {
     int sharp_now = 1, sharp_next = 1;  // the 2D art filter (0 soft, 1 sharp, 2 sharpest): this run's, and keys.ini's for the next start
     bool sharp_locked = false;  // PS2_SHARP_2D is set
     int overscan = 0;           // overscan crop preset (0 off, 1 3%, 2 5%, 3 7%, 4 10%)
-    int deinterlace = 0;        // 0 auto (weave), 1 off, 2 blend (Classic renderer only; hidden with PCSX2 renderer)
-    int bilinear = 1;           // 0 off (nearest), 1 smooth (bilinear), 2 sharp (sharp bilinear) (Classic renderer only; hidden with PCSX2 renderer)
+    int deinterlace = 0;        // 0 auto, 1 off, 2 blend (classic renderer only; hidden with PCSX2's)
+    int bilinear = -1;          // -1 auto (as the look says), 0 off (nearest), 1 smooth, 2 sharp (classic renderer only; hidden with PCSX2's)
     bool widescreen = false;    // 16:9 picture (and the game's widescreen patch words, when the run has them)
     bool widescreen_built = false;  // the 16:9 picture is built into the game (its patch): the row cannot switch it
     bool fullscreen = false;
@@ -63,6 +63,7 @@ public:
     // the renderer that draws does not know the picture look, the 2D filter and the overscan crop (PCSX2's): they are dim and passed over.
     // Deinterlace and Bilinear are Classic-renderer-only and are hidden completely when PCSX2's renderer is active.
     void set_picture_entries(bool usable);
+    void set_bilinear_entry(bool usable);  // the look uses the filter (soft and crisp; the sharp looks enlarge in another way); else the entry is dim
     void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim
     void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)
     bool capturing() const { return capturing_; }        // a line waits for the next key or mouse button
@@ -76,7 +77,7 @@ public:
 private:
     bool open_ = false;
     int selected_ = 0;
-    bool picture_entries_ = true, renderer_entry_ = false;
+    bool picture_entries_ = true, renderer_entry_ = false, bilinear_entry_ = true;
     bool usable(int entry) const;
     bool visible(int entry) const;
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back

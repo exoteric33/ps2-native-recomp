@@ -25,7 +25,11 @@ void check(bool cond, const char *msg) {
 void test_keymap_deinterlace_and_bilinear() {
     const auto def = keymap::defaults();
     check(def.deinterlace == 0, "default deinterlace is 0 (auto)");
-    check(def.bilinear == 1, "default bilinear is 1 (smooth)");
+    check(def.bilinear == -1, "default bilinear is -1 (auto: as the look says)");
+    auto fresh = keymap::defaults();
+    std::vector<std::string> fresh_problems;
+    keymap::parse(keymap::default_file_text(), fresh, fresh_problems);
+    check(fresh_problems.empty() && fresh.deinterlace == 0 && fresh.bilinear == -1, "a new keys.ini switches nothing on");
 
     const std::string base = "# keys.ini\n";
     for (int mode = 0; mode < 3; ++mode) {
@@ -36,6 +40,9 @@ void test_keymap_deinterlace_and_bilinear() {
         check(problems.empty(), "round-trip produces no problems");
         check(cfg.deinterlace == mode, "deinterlace round-trips");
         check(cfg.bilinear == mode, "bilinear round-trips");
+        cfg.bilinear = 1;
+        keymap::parse(keymap::with_bilinear(text, -1), cfg, problems);
+        check(problems.empty() && cfg.bilinear == -1, "bilinear goes back to auto");
     }
 
     auto bad = keymap::defaults();
@@ -43,7 +50,7 @@ void test_keymap_deinterlace_and_bilinear() {
     keymap::parse("deinterlace = bogus\nbilinear = bogus\n", bad, problems);
     check(problems.size() == 2, "invalid deinterlace and bilinear report problems");
     check(bad.deinterlace == 0, "invalid deinterlace keeps default");
-    check(bad.bilinear == 1, "invalid bilinear keeps default");
+    check(bad.bilinear == -1, "invalid bilinear keeps default");
 }
 
 void test_runtime_deinterlace_clamping() {
@@ -88,7 +95,23 @@ void test_quickmenu_rows() {
     m.draw(960, 720, v, pic_classic);
     check(pic_classic.width > 0 && pic_classic.height > 0, "Classic renderer: Quick Menu draws with deinterlace and bilinear rows");
 
-    // New PCSX2 renderer: Deinterlace and Bilinear MUST be hidden / not visible.
+    // The sharp looks do not use the filter: the row is there but passed over, and the highlight leaves it.
+    m.open();
+    while (m.side() != quickmenu::Command::bilinear) m.move(1);
+    m.set_bilinear_entry(false);
+    check(m.side() != quickmenu::Command::bilinear, "sharp look: the highlight leaves the bilinear row");
+    bool saw_bilinear_sharp = false, saw_deinterlace_sharp = false;
+    for (int i = 0; i < 20; ++i, m.move(1)) {
+        saw_bilinear_sharp = saw_bilinear_sharp || m.side() == quickmenu::Command::bilinear;
+        saw_deinterlace_sharp = saw_deinterlace_sharp || m.side() == quickmenu::Command::deinterlace;
+    }
+    check(!saw_bilinear_sharp && saw_deinterlace_sharp, "sharp look: bilinear is passed over, deinterlace is not");
+    quickmenu::Picture pic_sharp;
+    m.draw(960, 720, v, pic_sharp);
+    check(pic_sharp.height == pic_classic.height && pic_sharp.width == pic_classic.width, "sharp look: the menu keeps its size");
+    m.set_bilinear_entry(true);
+
+    // PCSX2's renderer: Deinterlace and Bilinear MUST be hidden / not visible.
     m.set_picture_entries(false);
     m.open();
     v.renderer = "new (PCSX2)";

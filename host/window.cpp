@@ -133,10 +133,13 @@ bool g_look_forced = false;
 constexpr int kOverscanCount = 5;  // 0=off, 1=3%, 2=5%, 3=7%, 4=10%
 int g_overscan = 0;
 
+// the Bilinear filter works on the soft and crisp looks only: the sharp ones (bit 2) enlarge with their own cubic
+bool look_filters() { return !(g_look & 4); }
+
 void apply_video_options() {
     ps2::set_video_options(static_cast<std::uint32_t>(g_look) |
                            (static_cast<std::uint32_t>(g_overscan) << 8) |
-                           (static_cast<std::uint32_t>(g_keys.bilinear + 1) << 12));
+                           (static_cast<std::uint32_t>(look_filters() ? g_keys.bilinear + 1 : 0) << 12));
 }
 
 // The title shows the speed; for a few seconds after F5, F8 or F9 a message is put in front of it.
@@ -902,6 +905,7 @@ void cycle_look(int step = 1) {
     g_look = (g_look + step + keymap::kLookCount) % keymap::kLookCount;
     g_keys.look = g_look;
     apply_video_options();
+    g_menu.set_bilinear_entry(look_filters());
     g_notice_text = std::string("Picture look (F2): ") + keymap::look_name(g_look);
     g_notice_until = SDL_GetTicks() + 4000;
     refresh_title();
@@ -1036,6 +1040,7 @@ void open_menu(const char *why) {
     g_key_note.clear();
     g_menu.open();
     g_menu.set_picture_entries(!ps2::gs::backend_on());
+    g_menu.set_bilinear_entry(look_filters());
     g_menu.set_renderer_entry(ps2::gs::offered_backend() && g_gpu_present);
     g_menu.set_key_rows(keymap::kChangeableCount);
     g_menu_hold.store(true, std::memory_order_release);
@@ -1183,7 +1188,7 @@ void menu_command(quickmenu::Command c, int step) {
         std::fprintf(stderr, "[menu] deinterlace %s\n", keymap::deinterlace_word(g_keys.deinterlace));
         break;
     case Command::bilinear:
-        g_keys.bilinear = (g_keys.bilinear + step + 3) % 3;
+        g_keys.bilinear = (g_keys.bilinear + 1 + step + 4) % 4 - 1;  // -1 (auto) to 2
         apply_video_options();
         rewrite_keys_file([](const std::string &t) { return keymap::with_bilinear(t, g_keys.bilinear); }, "bilinear filter");
         set_notice(std::string("Bilinear filter: ") + keymap::bilinear_word(g_keys.bilinear));

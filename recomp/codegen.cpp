@@ -853,6 +853,12 @@ private:
         collecting_ = false;
     }
 
+    // Compare with the jr itself. In a chain of branches its delay slot can be anywhere.
+    std::string jr_check(const std::string &target, std::uint32_t from) const {
+        if (options_.live_stamp) return "";
+        return std::format("if (c.budget < 0 && {0} <= {1} && preempt(c)) {{ c.pc = {0} | kUnwind; return; }} ", target, pc(from));
+    }
+
     void transfer(const Next &n, std::uint32_t from) {
         if (collecting_) {
             if (n.known()) reached_.insert(n.pc);
@@ -877,8 +883,8 @@ private:
             line(std::format("c.pc = {}; return;", n.var));
             break;
         case Next::Indirect:
-            line(std::format("c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth);",
-                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_))));
+            line(std::format("{4}c.pc = {0}; if ({0} - {1} < {2}u) {{ entry = {3}[({0} - {1}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth);",
+                             n.var, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), jr_check(n.var, n.pc)));
             break;
         case Next::IndirectCall:
             if (check_hard_ret(n.ret))
@@ -1166,7 +1172,7 @@ private:
                     slot += live_jr_check("t", a);
                 }
                 line(std::format("{{ const std::uint32_t t = {}; {} c.pc = t; if (t - {} < {}u) {{ entry = {}[(t - {}) >> 2]; if (entry) goto dispatch_entry; }} [[clang::musttail]] return dispatch(c, 0u, depth); }}",
-                                 w(i.rs()), slot, pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
+                                 w(i.rs()), slot + jr_check("t", a), pc(base_), layout_.size(), table_name(layout_.unit_of(base_)), pc(base_)));
             }
             break;
         case Flow::CallRegister: {

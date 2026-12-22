@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 91 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 93 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -168,7 +168,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Call of Duty 3 (USA) | plays, not played through yet: the first mission at 60 fps; the letters on the typewriter keys and the graphics in the game look right since the fix of 2026-12-05 (Windows 11, a Radeon RX 9070 XT, a game controller; [#128](https://github.com/exoteric33/ps2-native-recomp/issues/128)) | dankensk |
 | Grand Theft Auto: San Andreas (USA) | plays, not played through yet: to the third mission at 60 fps; on the first start the logos run at 1 to 5 fps until the game has loaded, and the films stutter (Windows 10, an RTX 5050, keyboard and mouse; [#136](https://github.com/exoteric33/ps2-native-recomp/issues/136)) | udiorusfm-tech |
 | ATV Offroad Fury 3 (USA) | runs, not played through yet: the menus; loading a map stopped at 30 to 50 % in every mode, and since a fix training and a single event load and play ([#132](https://github.com/exoteric33/ps2-native-recomp/issues/132)) | sergiohodarf, me |
-| Tom Clancy's Ghost Recon 2 (USA) | runs, not played through yet: the menus, the films and gameplay; in gameplay the game runs too fast (PCSX2 holds it to 30 fps) (Windows 10, an RTX 4070 Ti Super; [#141](https://github.com/exoteric33/ps2-native-recomp/issues/141)) | 2r1zt-byte |
+| Tom Clancy's Ghost Recon 2 (USA) | runs, not played through yet: the menus, the films and gameplay; gameplay is drawn at 30 fps as in PCSX2, but it still feels too fast to the tester (Windows 10, an RTX 4070 Ti Super; [#141](https://github.com/exoteric33/ps2-native-recomp/issues/141)) | 2r1zt-byte |
 | Cowboy Bebop: Tsuioku no Serenade (Japan) | runs, not played through yet: first a black screen; since a fix of its sound driver "working flawlessly" (Windows 10, an RTX 4070 Ti Super; [#143](https://github.com/exoteric33/ps2-native-recomp/issues/143)) | 2r1zt-byte |
 | The Simpsons: Road Rage (USA) | runs, not played through yet: smooth in the menus; in the game the speed dips into the 30s (Windows 11, a laptop with AMD Radeon graphics, keyboard and mouse; [#153](https://github.com/exoteric33/ps2-native-recomp/issues/153)) | Sonic200430 |
 | Silent Hill 3 (USA) | runs, not played through yet: the first area at 30 fps; dark shapes come off Heather and objects where the shadows should be (Windows 11, an RTX 5070, a game controller; [#154](https://github.com/exoteric33/ps2-native-recomp/issues/154)) | cmw9ers |
@@ -186,6 +186,8 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | NHL Hitz 20-03 (Europe) | plays, not played through yet: menus, team and arena select, two periods with goals and replays, sound fine; the loading screen before a game hangs if X is pressed in the first seconds on the stadium select screen, so wait about 10 seconds there (Windows 11, a Radeon RX 7900 XTX; [#283](https://github.com/exoteric33/ps2-native-recomp/issues/283)) | Tatarflava |
 | ESPN NHL 2K5 (Europe) | plays well, not played through yet: menus, profile and memory card, a quick game of about 8 minutes with goals, penalties, replays and the pause menu at full speed (Windows 11, a Radeon RX 7900 XTX; [#285](https://github.com/exoteric33/ps2-native-recomp/issues/285)) | Tatarflava |
 | Forbidden Siren (Europe) | plays well, not played through yet: from power-on through the intro and the first stages; memory card saves, films with sound and subtitles, Sightjack and analog movement work; 3x with the 16:9 patch, PAL 50 Hz (Windows 11, a GeForce RTX 5080, a DualSense; [#290](https://github.com/exoteric33/ps2-native-recomp/issues/290)) | NictendoPro |
+| WRC 4 (Europe) | plays well, not played through yet: races with the right picture at a stable 50 fps; in the first minutes after a build it can drop to about 35 while the game's code is still being translated (Windows 11, a Radeon RX 9070 XT, a game controller; [#127](https://github.com/exoteric33/ps2-native-recomp/issues/127)) | dankensk |
+| Crash Tag Team Racing (USA) | plays, not played through yet: the first world and some side missions, between 30 and 60 fps with many slow moments, because the game keeps making new vector programs while it runs (Windows 11, an RTX 5060 Ti, a game controller; [#310](https://github.com/exoteric33/ps2-native-recomp/issues/310)) | BleedWeed |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

@@ -625,6 +625,7 @@ struct SetupCache {
     std::uint32_t flags = 0;
     std::uint64_t key = 0;
     Range tex;
+    Range tex_pages;  // full page range covering all texels reachable by REPEAT/CLAMP/REGION_CLAMP
     Range mip_levels[7] = {};  // per-level byte ranges (0 = base, 1..mip_top = mip levels) so disjoint mip levels do not falsely span across fb/z
     int route = 0;  // hw::live_route of this setup: 0 painter, 1 card, 2 either
     int look = -1;  // hw::live_look of this setup
@@ -5794,6 +5795,9 @@ void draw(const State &st, const Vertex *v, int count) {
             const int tex_w = tex_axis_extent((w[7] >> 24) & 3u, w[15] & 0xFFu, w[18]);
             const int tex_h = tex_axis_extent((w[7] >> 26) & 3u, w[15] >> 8, w[19]);
             cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
+            const int full_w = std::max(tex_w, static_cast<int>(w[18] & 0x3FFu) + 1);
+            const int full_h = std::max(tex_h, static_cast<int>(w[19] & 0x3FFu) + 1);
+            cache.tex_pages = pages(w[12], w[13], w[14], 0, 0, full_w - 1, full_h - 1);
             cache.mip_levels[0] = cache.tex;
             // Store each mip level's range separately so disjoint levels (e.g. base below fb/z and mip
             // levels above fb/z in Ratchet: Deadlocked) do not form a convex hull spanning fb/z.
@@ -6282,7 +6286,7 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
     }
     const std::uint32_t *setup = cache.setup;
     const std::uint32_t flags = cache.flags;
-    if (cache.mip_top || (g_scale > 1 && (flags & 2u) && ((flags & 16384u) || !cache.mip[0]))) {
+    if (cache.mip_top || (g_scale > 1 && (flags & 2u) && !(flags & 16384u) && !cache.mip[0])) {
         fallback(i);
         return;
     }
@@ -6305,6 +6309,17 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
         // Verify once that cache.tex cannot overlap either the batch's existing fb/z ranges or any
         // pixel within the strip's scissor box; otherwise fall back to per-triangle hazard checks.
         batch_ranges();
+        const Range fb_max = (sx0 <= sx1 && sy0 <= sy1) ? region(b.fbp, b.fbw, b.fpsm, sx0, sy0, sx1, sy1) : Range{};
+        // At scale > 1, bilinear textures only need kUpscaledSource if any reachable texel page was
+        // rendered by the GS or overlaps the current batch's fb_range (including pixels this strip may
+        // add within the scissor box). Most 3D geometry uses CPU-uploaded textures where neither holds,
+        // so checking the full texture once lets the entire strip stay batched at 2x/3x/4x.
+        if (g_scale > 1 && (flags & 16384u) &&
+            (rendered(cache.tex_pages) || cache.tex_pages.overlaps(b.fb_range.lo, b.fb_range.hi) ||
+             cache.tex_pages.overlaps(fb_max.lo, fb_max.hi))) {
+            fallback(i);
+            return;
+        }
         const std::uint32_t tpsm = setup[14];
         const bool upper_byte = tpsm == PSMT8H || tpsm == PSMT4HL || tpsm == PSMT4HH;
         const bool z_untouched = upper_byte && b.zpsm == PSMZ24;
@@ -6312,7 +6327,6 @@ void draw_strip(const State &st, const Vertex *v, int verts, std::uint64_t draw_
         const Range &tex = cache.tex;
         if (sx0 <= sx1 && sy0 <= sy1) {
             if (!fb_untouched) {
-                const Range fb_max = region(b.fbp, b.fbw, b.fpsm, sx0, sy0, sx1, sy1);
                 if (tex.overlaps(b.fb_range.lo, b.fb_range.hi) || tex.overlaps(fb_max.lo, fb_max.hi)) {
                     fallback(i);
                     return;

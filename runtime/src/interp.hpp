@@ -37,7 +37,11 @@ void read_dispatch_switches();          // PS2_INTERP_RANGE, from ps2::read_swit
 bool interp_forced_any();               // is the switch on at all
 bool interp_forced(std::uint32_t pc);   // is pc in the range
 
-// Instructions interpreted so far (cycles charged).
+// x86-64 live execution and PS2_EE_INTERP=1 use a worker for Clang. A headless
+// exploration without live translation still stops at the first missing entry.
+bool async_for_misses();
+
+// Cycles charged by the shared interpreter and tier 1 loop, for PS2_EE_LIVE_VERBOSE.
 std::uint64_t interp_instructions();
 
 // Counts every module added while the game runs (dispatch.cpp): the interpreter looks for translated code again only after it changed.
@@ -45,5 +49,12 @@ std::uint32_t modules_epoch();
 
 // Would dispatch() find translated code at pc, and not send it to the interpreter anyway.
 bool code_translated(std::uint32_t pc);
+
+// Stops the game with the "no translated code" lines: the program went to an address where there is no code.
+void missing_code(Cpu &c, std::uint32_t pc);
+
+// A jump through a register lands where no unit serves the target. In asynchronous mode the
+// translation of it is started, as for a miss that dispatch() sees.
+void interp_note_miss(std::uint32_t pc);
 
 }  // namespace ps2

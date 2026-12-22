@@ -1073,8 +1073,8 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
-    // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
-    // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
+    // Live EE translation runs new x86-64 blocks while a worker compiles the library.
+    // On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
     // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.
     // The libraries go next to the game like the vector programs'; entries.txt and overlays\ of the game folder get what was found.
     {
@@ -1148,11 +1148,11 @@ int main(int argc, char **argv) {
         log_machine();
         return run_threads_headless(emulate);
     }
-#ifdef PS2_GS_PCSX2
     const int result = emulate();
+#ifdef PS2_GS_PCSX2
     ps2::gs::close_backend();  // PCSX2's renderer lets go of its device before the live translations are stopped
-    return ps2::os::end_of_run(result);
-#else
-    return ps2::os::end_of_run(emulate());  // the live translations' threads stop before the program's globals go
 #endif
+    // Short, headless cache tests need the completed library on disk after gameplay ends.
+    if (ps2::os::env("PS2_EE_LIVE_DRAIN") == "1") ps2::ee::live::drain_misses();
+    return ps2::os::end_of_run(result);
 }

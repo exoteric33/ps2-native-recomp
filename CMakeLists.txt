@@ -129,6 +129,7 @@ else()
         runtime/src/os.cpp
         runtime/src/dispatch.cpp
         runtime/src/interp.cpp
+        runtime/src/ee_tier1.cpp
         recomp/r5900.cpp
         runtime/src/system.cpp
         runtime/src/snapshot_pages.cpp
@@ -206,6 +207,16 @@ if(NOT EMSCRIPTEN)
     endif()
 endif()
 if(NOT EMSCRIPTEN)
+    # Random EE blocks against the interpreter and Clang, and a cold miss with the compiler held back.
+    add_executable(ps2eetier1test EXCLUDE_FROM_ALL tests/ee_tier1.cpp host/crash.cpp)
+    add_executable(ps2eetier1livetest EXCLUDE_FROM_ALL tests/ee_tier1_live.cpp)
+    foreach(target ps2eetier1test ps2eetier1livetest)
+        target_include_directories(${target} PRIVATE runtime/src recomp)
+        target_link_libraries(${target} PRIVATE ps2runtime Threads::Threads)
+        if(WIN32)
+            target_link_libraries(${target} PRIVATE synchronization)
+        endif()
+    endforeach()
     # the live translator's check of pointers into a loaded program: its verdicts, and that it is quick (no game needed): ninja ps2liveguesstest
     add_executable(ps2liveguesstest EXCLUDE_FROM_ALL tests/live_guess.cpp)
     target_include_directories(ps2liveguesstest PRIVATE ${CMAKE_SOURCE_DIR})

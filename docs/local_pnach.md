@@ -1,4 +1,4 @@
-# Local Pnatch Support
+# Your own .pnach file in the app
 
 This feature lets you load a local PCSX2 `.pnach` patch file directly from the launcher's Extras screen without needing a network lookup or a plain `.iso` image for the initial section scan.
 
@@ -9,6 +9,10 @@ This feature lets you load a local PCSX2 `.pnach` patch file directly from the l
 3. Click **Choose .pnach file...** (or **Choose file...** when a patch list is already displayed).
 4. Pick a local `.pnach` file in the file dialog.
 5. Toggle the patch sections you want to include, then proceed to build.
+
+The app copies the file into `isos\patches\own\` and uses that copy, so building the game again later (also after an app update) still finds it
+when the original has been moved or deleted. A different file of the same name gets a number in front (`2_<name>`). A file bigger than 4 MB is
+refused: a patch file is a small text file.
 
 The file dialog starts in the first available directory from:
 - The directory of the currently loaded patch file.
@@ -22,11 +26,11 @@ The file dialog starts in the first available directory from:
 | `$U.browsePatch` | `ChoosePatchFile` / `Choose a local .pnach file` (`Choose .pnach file...`, or `Choose file...` in list mode) | Opens a Windows Forms `OpenFileDialog` filtered to `*.pnach` and loads the selected file via `Start-PatchFile`. Disabled while a patch run is active. |
 | `$U.lookup` | `LookForPatches` (`Look for extras for this game`, or `Look online` in list mode) | Queries the online PCSX2 patch collection as before. Switching back to online lookup clears the `Local` flag. |
 | `$U.patchStatus` | `PatchStatus` | Displays `Loaded <count> from <filename>.` for local files. |
-| `$U.patchDetail` | `PatchDetail` | Shows patch warnings (using `$C.Warn` color) and notes when disc-fit validation will be deferred until build time (for non-`.iso` inputs). |
+| `$U.patchDetail` | `PatchDetail` | Shows patch warnings (using `$C.Warn` color) and, when the disc image is not a plain `.iso`, says that how well the patches fit shows in the build log. |
 
 ## How It Invokes `scripts\pnach.py`
 
-When a local `.pnach` file is selected, `Select-LocalPatchFile` calls `Start-PatchFile`, which checks that the file exists and delegates to `Start-PatchRun`:
+When a local `.pnach` file is selected, `Select-LocalPatchFile` calls `Start-PatchFile`, which checks that the file exists, copies it (`Copy-LocalPatchFile`) and delegates to `Start-PatchRun`:
 
 - If the bundled/app Python (`$ToolsDir\python\python.exe`) is present, it runs:
   - With a plain `.iso` image:

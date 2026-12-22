@@ -2045,11 +2045,37 @@ function Start-PatchLookup {
     if (Test-AppPython) { Start-PatchRun 'fetch' } else { Start-PatchRun 'python' 'fetch' }
 }
 
+# The player's own patch file, copied into isos\patches\own, so that building the game again later still finds it when the original has been
+# moved or deleted. A file already in isos\patches is used where it is, and one with the same content is not copied twice. Another file of
+# the same name gets a number in front (the CRC of the game stays at the end of the name, where pnach.py looks for it). Throws a plain sentence.
+$MaxPatchFile = 4MB
+function Copy-LocalPatchFile([string]$path) {
+    $source = Get-Item -LiteralPath $path -Force
+    if ($source.Length -gt $MaxPatchFile) { throw 'This does not look like a patch file: it is too big. A .pnach file is a small text file.' }
+    $patches = Join-Path $Root 'isos\patches'
+    if ($source.FullName.StartsWith($patches + '\', [StringComparison]::OrdinalIgnoreCase)) { return $source.FullName }
+    $own = Join-Path $patches 'own'
+    New-Item -ItemType Directory -Force -Path $own | Out-Null
+    $bytes = [IO.File]::ReadAllBytes($source.FullName)
+    $text = [Convert]::ToBase64String($bytes)
+    for ($n = 1; ; $n++) {
+        $target = Join-Path $own $(if ($n -eq 1) { $source.Name } else { '{0}_{1}' -f $n, $source.Name })
+        if (-not (Test-Path -LiteralPath $target)) { [IO.File]::WriteAllBytes($target, $bytes); return $target }
+        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) -ceq $text) { return $target }
+    }
+}
+
 function Start-PatchFile([string]$path) {
     $p = $State.Patch
     if ($p.Run) { return }
     if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
         Set-PatchError 'The patch file could not be found.' $path
+        Show-PatchState
+        return
+    }
+    try { $path = Copy-LocalPatchFile $path }
+    catch {
+        Set-PatchError 'The patch file cannot be used.' $_.Exception.Message
         Show-PatchState
         return
     }
@@ -2402,7 +2428,7 @@ function Show-PatchState {
                 if ($p.Warning) { $detailParts += ($p.Warning -replace '^warning:\s*', 'Warning: ') + '.' }
                 if ($p.Local) {
                     $detailParts += 'Switch on what you want. If the game acts up, build it again without them.'
-                    if (-not (Get-PatchImage)) { $detailParts += 'Fit against the disc will be checked when you build.' }
+                    if (-not (Get-PatchImage)) { $detailParts += 'How well they fit this game shows in the build log.' }
                 } else {
                     $detailParts += 'Switch on what you want. They come from the PCSX2 community: most work here, none is guaranteed. If the game acts up, build it again without them.'
                 }

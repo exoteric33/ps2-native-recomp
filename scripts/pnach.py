@@ -604,6 +604,8 @@ def resolve(patches, guarded, notes):
         if simple and len(set(words)) > 1:
             last, first = group[-1][0], next(e for e, u in group if e[4] != group[-1][0][4])
             toggles.append((address, first[4], group[0][1][0][0], next(u[0][2] for e, u in group if e is first)))
+            if len(set(words)) > 2:
+                notes.append('%08X has %d different words for different values of the variable: only two can be switched, the others are not used' % (address, len(set(words))))
             group = [(last, None)]
             applied += 1
             notes.append('toggled %08X: %08X while the variable at %08X is %d, otherwise %08X' % (address, toggles[-1][1], toggles[-1][2], toggles[-1][3], last[4]))

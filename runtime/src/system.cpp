@@ -732,6 +732,9 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
         // The state's memory may come from a build with other patches (a cave's data words, a table): put the patches that hold
         // every frame back now, before the first frame runs, not at its end.
         apply_patches(false);
+        // The memory was set from the state before the patches went back, and the program's units were looked at then (machine_state):
+        // a state from a build with other code patches had other words at the units' sample points, and those units stayed off.
+        check_program_units();
         g_resumed = true;
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
         return true;

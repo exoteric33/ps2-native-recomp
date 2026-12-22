@@ -57,10 +57,18 @@ void upload(std::uint32_t dbp, std::uint32_t rrw, std::uint32_t rrh, const std::
     write(0x53, 0);                                 // TRXDIR: image -> VRAM
     write_image(payload.data(), payload.size() / 16);
 }
+
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
 } // namespace
 
 int main() {
-    setenv("PS2_SCALE", "1", 1); // one pixel per texel whatever the ambient scale setting, so the picture is the same everywhere
+    set_env("PS2_SCALE", "1"); // one pixel per texel whatever the ambient scale setting, so the picture is the same everywhere
     init();
 #ifdef PS2_GPU
     const bool using_gpu = gpu::mode() == gpu::Mode::primary;

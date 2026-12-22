@@ -64,12 +64,15 @@ struct Voice {
     Envelope vol[2];
     std::uint32_t ssa = 0, lsax = 0, next = 0, block[2] = {};
     bool lsax_written = false, key_on = false, end = false;
+    std::uint8_t kon_sample = 0;  // how many samples into the batch the key on came (envx() below); in a byte that was padding, so a saved state keeps its layout
     Phase phase = kOff;
     Envelope env;
     std::int16_t buffer[56] = {};
     std::int32_t s1 = 0, s2 = 0;
     std::uint32_t position = 0;
 };
+
+static_assert(sizeof(Voice) == 188, "a voice is written into save states as it lies in memory");
 
 struct Transfer {
     std::uint32_t madr = 0, bytes = 0;
@@ -802,6 +805,25 @@ void keep_ticking() {
 std::uint32_t set_hi(std::uint32_t address, std::uint32_t v) { return ((v & 0xFu) << 16) | (address & 0xFFFFu); }
 std::uint32_t set_lo(std::uint32_t address, std::uint32_t v) { return (address & 0xF0000u) | (v & 0xFFFFu); }
 
+// How many samples the chip has made since the last batch of ours (0 to kBatch): it makes one every 768 cycles, we make 32 at once.
+unsigned samples_into_batch() {
+    const std::uint64_t now = kernel::now(), batch = g_next_tick - kBatch * kCyclesPerSample;
+    return now <= batch ? 0u : static_cast<unsigned>(std::min<std::uint64_t>((now - batch) / kCyclesPerSample, kBatch));
+}
+
+// The envelope register (ENVX). A voice keyed on since the last batch still has the level 0 it starts from here, for up to 0.67 ms, while
+// on the chip its envelope rises from the first sample on. A driver takes a level of 0 for "this sound is over": Sony's MultiStream
+// starts a stream's voice, sleeps 40 us (two samples) and then looks, and it closed the stream again whenever no batch had come in
+// between. NHL Hitz 20-03 waited for ever for such a stream (issue #283). So such a voice's level is worked out up to now.
+std::uint32_t envx(const Voice &v) {
+    if (v.phase != kAttack || v.env.level || v.env.counter) return static_cast<std::uint32_t>(v.env.level);
+    Phase phase = v.phase;
+    Envelope env = v.env;
+    const EnvRate rate = phase_rate(v, phase);
+    for (unsigned n = v.kon_sample, end = samples_into_batch(); n < end && phase == kAttack; ++n) step_envelope(phase, env, v.adsr1, rate);
+    return static_cast<std::uint32_t>(env.level);
+}
+
 std::uint32_t read_voice(Core &k, std::uint32_t off) {
     if (off < 0x180u) {
         const Voice &v = k.voices[off >> 4];
@@ -811,7 +833,7 @@ std::uint32_t read_voice(Core &k, std::uint32_t off) {
         case 0x4: return v.pitch;
         case 0x6: return v.adsr1;
         case 0x8: return v.adsr2;
-        case 0xA: return static_cast<std::uint32_t>(v.env.level);
+        case 0xA: return envx(v);
         case 0xC: return static_cast<std::uint32_t>(v.vol[0].level);
         default: return static_cast<std::uint32_t>(v.vol[1].level);
         }
@@ -893,6 +915,7 @@ void key(Core &k, std::uint32_t mask, bool on) {
                          on ? "on" : "off", v.key_on ? 1 : 0, static_cast<int>(v.phase), v.env.level, v.end ? 1 : 0, v.ssa);
         if (on) {
             v.key_on = true;
+            v.kon_sample = static_cast<std::uint8_t>(samples_into_batch());
             if (!kon_late()) key_on(v);
         } else if (v.key_on) v.key_on = false;
         else if (v.phase != kOff) v.phase = kRelease;

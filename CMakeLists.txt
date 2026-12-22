@@ -711,6 +711,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2spu2mixsaturatetest PRIVATE synchronization)
     endif()
+    # the envelope of a voice just keyed on, as a sound driver reads it two samples later (issue #283, no game needed): ninja ps2spu2envxtest
+    add_executable(ps2spu2envxtest EXCLUDE_FROM_ALL tests/spu2_envx_key_on.cpp)
+    target_include_directories(ps2spu2envxtest PRIVATE runtime/src)
+    target_link_libraries(ps2spu2envxtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2spu2envxtest PRIVATE synchronization)
+    endif()
     # a write that stops a running DMA channel clears only STR, so libmpeg's suspend and restart of a toIPU chain keeps it a chain (Baldur's Gate: Dark Alliance, Suikoden IV, no game needed): ninja ps2dmachcrstoptest
     add_executable(ps2iosubwordw1ctest EXCLUDE_FROM_ALL tests/io_subword_w1c.cpp)
     target_include_directories(ps2iosubwordw1ctest PRIVATE runtime/src)

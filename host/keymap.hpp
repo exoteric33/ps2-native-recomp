@@ -41,6 +41,12 @@ struct Config {
     int widescreen = -1;       // the quick menu's widescreen switch: 1 on (16:9), 0 off (4:3), -1 when the file has no 'widescreen' line
     int deinterlace = 0;       // 0 auto (an interlaced picture's two fields blended), 1 off (the field alone), 2 blend (three lines of each picture)
     int bilinear = -1;         // the soft and crisp looks' filter: -1 auto (as the look says), 0 off (nearest), 1 smooth, 2 sharp
+    // the quick menu's Sound page (host/sound_out.hpp)
+    int volume = 100;               // percent; 100 is the game's own loudness
+    bool mute = false;
+    bool mute_background = false;   // silent while the window is not in front
+    std::string sound_device;       // the output device's name, "" for the system's default
+    bool sound_as_it_comes = false; // a game that runs slow: false its sound is stretched, true it plays as it comes, with gaps
 };
 
 // The picture looks the F2 key goes through. The number is also the video option bits (ps2/video.hpp): bit 0 smooth edges, bit 1 soft, bit 2 sharp (look 4: cubic enlargement + light sharpening; look 5 = sharp + smooth edges).
@@ -68,6 +74,13 @@ std::string with_deinterlace(const std::string &file_text, int mode);
 // the same for the 'bilinear' line (auto / off / smooth / sharp; -1 to 2)
 const char *bilinear_word(int mode);
 std::string with_bilinear(const std::string &file_text, int mode);
+
+// the same for the lines of the quick menu's Sound page
+std::string with_volume(const std::string &file_text, int percent);
+std::string with_mute(const std::string &file_text, bool on);
+std::string with_mute_background(const std::string &file_text, bool on);
+std::string with_sound_device(const std::string &file_text, const std::string &name);  // "" is written as "default"
+std::string with_sound_when_slow(const std::string &file_text, bool as_it_comes);
 
 const char *action_name(int action);  // the word used in keys.ini
 

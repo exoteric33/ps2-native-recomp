@@ -16,7 +16,9 @@ enum class Command {
     none, resume, save, load, look, renderer, scale, sharp_2d, deinterlace, bilinear, overscan, widescreen, fullscreen, keys, quit,
     change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
     key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
-    key_defaults   // keys page: put back the default keys (asked once, like Quit)
+    key_defaults,  // keys page: put back the default keys (asked once, like Quit)
+    sound,         // the main menu's entry that opens the Sound page (the menu switches page by itself)
+    volume, mute, mute_background, sound_device, sound_slow  // the Sound page's rows
 };
 
 // What the entries show; the window fills it in before each drawing.
@@ -40,6 +42,14 @@ struct Values {
     };
     std::vector<KeyRow> key_rows;
     std::string key_note;
+    // the Sound page
+    int volume = 100;              // percent
+    bool mute = false, mute_background = false;
+    std::string sound_device;      // what plays now: "System default", "Speakers (USB Audio)"
+    bool device_locked = false;    // SDL_AUDIO_DEVICE_NAME is set
+    bool sound_as_it_comes = false;
+    bool slow_locked = false;      // PS2_AUDIO_STRETCH is set
+    std::string sound_note;        // a message about the device ("... is not there: ..."), shown instead of the row's help
 };
 
 // The panel: straight (not premultiplied) RGBA, one std::uint32_t per pixel with red in the low byte, placed at x, y in window pixels.
@@ -65,11 +75,16 @@ public:
     void set_picture_entries(bool usable);
     void set_bilinear_entry(bool usable);  // the look uses the filter (soft and crisp; the sharp looks enlarge in another way); else the entry is dim
     void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim
+    // --- the Sound page: the same panel, one line per setting ---
+    bool on_sound_page() const { return page_ == Page::sound; }
+    // The mouse on the volume's bar, as the last drawing put it: the percent under the pointer, -1 when it is not on the bar. While the
+    // button is held (`dragging`) only the x counts and the ends stop it.
+    int volume_at(int x, int y, bool dragging) const;
     void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)
     bool capturing() const { return capturing_; }        // a line waits for the next key or mouse button
     int key_row() const { return selected_; }            // the highlighted line (a button of the controller, in the order of keys.ini)
     void stop_capture() { capturing_ = false; }
-    bool back();                                         // from the keys page to the main page; false when already there              // the mouse: highlight the entry under the pointer (window pixels); false when none is
+    bool back();                                         // from the keys or the Sound page to the main page; false when already there              // the mouse: highlight the entry under the pointer (window pixels); false when none is
     void draw(int window_width, int window_height, const Values &values, Picture &out);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
@@ -81,8 +96,8 @@ private:
     bool usable(int entry) const;
     bool visible(int entry) const;
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back
-    enum class Page { main, keys } page_ = Page::main;
-    int main_selected_ = 0;    // the main page's highlight while the keys page is shown
+    enum class Page { main, keys, sound } page_ = Page::main;
+    int main_selected_ = 0;    // the main page's highlight while another page is shown
     int key_rows_ = 0, top_ = 0;  // keys page: number of lines, first line shown
     int keys_shown_ = 0;       // lines the last drawing showed
     bool capturing_ = false;
@@ -90,7 +105,9 @@ private:
     void fit();                // scrolls the keys page so that the highlighted line is shown
     int count() const;         // lines that can be highlighted on the current page
     void draw_keys(int window_width, int window_height, const Values &values, Picture &out);
+    void draw_sound(int window_width, int window_height, const Values &values, Picture &out);
     int rows_y_ = 0, footer_y_ = 0;
+    int bar_x_ = 0, bar_y_ = 0, bar_w_ = 0, bar_h_ = 0;  // the volume's bar, in window pixels
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
 };

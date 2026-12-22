@@ -107,14 +107,17 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 15;
+constexpr int kEntries = 16;
 constexpr Command kCommands[kEntries] = {Command::resume,      Command::save,     Command::load,       Command::look,       Command::renderer,
                                          Command::scale,       Command::sharp_2d, Command::deinterlace, Command::bilinear,   Command::overscan,
-                                         Command::widescreen,  Command::fullscreen, Command::keys,    Command::change_keys, Command::quit};
+                                         Command::widescreen,  Command::fullscreen, Command::sound,   Command::keys,       Command::change_keys,
+                                         Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "", "F11", "", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
+constexpr Command kSoundRows[] = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow};
+constexpr int kSoundRowCount = 5;  // and "Back" below them
 
 constexpr std::uint32_t rgba(int r, int g, int b, int a) {
     return static_cast<std::uint32_t>(r) | static_cast<std::uint32_t>(g) << 8 | static_cast<std::uint32_t>(b) << 16 | static_cast<std::uint32_t>(a) << 24;
@@ -183,6 +186,7 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         if (v.widescreen_built) return "Widescreen: 16:9 (built into this game)";
         return std::string("Widescreen:  < ") + (v.widescreen ? "16:9" : "4:3") + " >";
     case Command::fullscreen: return std::string("Full screen: ") + (v.fullscreen ? "on" : "off");
+    case Command::sound: return v.mute ? "Sound: muted" : "Sound: volume " + std::to_string(v.volume) + "%";
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
     case Command::quit: return quit_armed ? "Really quit?  Enter / Cross again" : "Quit the game";
@@ -210,7 +214,7 @@ bool Menu::usable(int entry) const {
     return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]);
 }
 
-int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
+int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : page_ == Page::sound ? kSoundRowCount + 1 : kEntries; }
 
 void Menu::fit() {
     const int shown = std::min(key_rows_, kVisibleRows);
@@ -222,7 +226,7 @@ void Menu::fit() {
 }
 
 bool Menu::back() {
-    if (page_ != Page::keys) return false;
+    if (page_ == Page::main) return false;
     page_ = Page::main;
     selected_ = main_selected_;
     capturing_ = false;
@@ -266,10 +270,15 @@ Command Menu::choose() {
         back();
         return Command::none;
     }
+    if (page_ == Page::sound) {
+        if (selected_ < kSoundRowCount) return kSoundRows[selected_];
+        back();
+        return Command::none;
+    }
     const Command c = kCommands[selected_];
-    if (c == Command::change_keys) {
+    if (c == Command::change_keys || c == Command::sound) {
         main_selected_ = selected_;
-        page_ = Page::keys;
+        page_ = c == Command::sound ? Page::sound : Page::keys;
         selected_ = 0;
         top_ = 0;
         capturing_ = false;
@@ -284,6 +293,7 @@ Command Menu::choose() {
 
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
+    if (page_ == Page::sound) return selected_ < kSoundRowCount ? kSoundRows[selected_] : Command::none;
     const Command c = kCommands[selected_];
     return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::deinterlace ||
                    c == Command::bilinear || c == Command::overscan || c == Command::widescreen || c == Command::fullscreen
@@ -300,6 +310,13 @@ bool Menu::select_at(int x, int y) {
         if (now < 0) return false;
         if (now != selected_) defaults_armed_ = false;
         selected_ = now;
+        return true;
+    }
+    if (page_ == Page::sound) {
+        if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_) return false;
+        if (y >= rows_y_ && y < rows_y_ + kSoundRowCount * entry_h_) selected_ = (y - rows_y_) / entry_h_;
+        else if (y >= footer_y_ && y < footer_y_ + entry_h_) selected_ = kSoundRowCount;
+        else return false;
         return true;
     }
     int shown_entries = 0;
@@ -384,7 +401,98 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
     c.text(text_x, y, s, kFixed, kDim);
 }
 
+int Menu::volume_at(int x, int y, bool dragging) const {
+    if (page_ != Page::sound || bar_w_ <= 0) return -1;
+    if (!dragging && (x < bar_x_ || x >= bar_x_ + bar_w_ || y < bar_y_ || y >= bar_y_ + bar_h_)) return -1;
+    return static_cast<int>(static_cast<double>(std::clamp(x - bar_x_, 0, bar_w_)) * 20.0 / bar_w_ + 0.5) * 5;
+}
+
+void Menu::draw_sound(int window_width, int window_height, const Values &values, Picture &out) {
+    static const std::string kTitleText = "Sound - the game waits", kHint = "Left / right: change     Esc / Circle: back";
+    static const char *const kLabels[kSoundRowCount] = {"Volume", "Mute", "Mute in the background", "Output device", "When the game is slow"};
+    // what the highlighted row does, at most kKeysPageChars letters
+    static const char *const kHelp[kSoundRowCount + 1] = {"A short tone lets you hear the new volume.",
+                                                          "No sound at all. The game itself runs on as before.",
+                                                          "Silent while another window is in front.",
+                                                          "Where the sound comes out. It changes at once.",
+                                                          "Stretched: slower, no gaps. As it comes: with gaps.", ""};
+    const int pad = 8, bar_h = 14, bar_pad = 5, value_col = 28, value_chars = kKeysPageChars - value_col;
+    const int units_w = 2 * pad + 2 * bar_pad + kKeysPageChars * 6;
+    const int units_h = pad + 8 + 12 + kSoundRowCount * bar_h + 3 + bar_h + 11 + 12 + 8 + pad;
+    const int like = 238;  // the keys page's height: both pages come out in the same size of letters
+    const int s = std::clamp(std::min(window_height * 4 / 5 / like, window_width * 23 / 25 / units_w), 1, 6);
+    out.width = units_w * s;
+    out.height = units_h * s;
+    out.x = std::max(0, (window_width - out.width) / 2);
+    out.y = std::max(0, (window_height - out.height) / 2);
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
+    Canvas c{out};
+    const int frame = std::max(1, s / 2);
+    c.fill(0, 0, out.width, frame, kFrame);
+    c.fill(0, out.height - frame, out.width, frame, kFrame);
+    c.fill(0, 0, frame, out.height, kFrame);
+    c.fill(out.width - frame, 0, frame, out.height, kFrame);
+    const auto fit_text = [](const std::string &t, int max) { return static_cast<int>(t.size()) <= max ? t : t.substr(0, static_cast<std::size_t>(max - 3)) + "..."; };
+    const auto choice = [&](const std::string &t) { return "< " + fit_text(t, value_chars - 4) + " >"; };
+    const std::string shown[kSoundRowCount] = {
+        "", choice(values.mute ? "on" : "off"), choice(values.mute_background ? "on" : "off"),
+        values.device_locked ? "set outside the menu" : choice(values.sound_device),
+        values.slow_locked ? std::string(values.sound_as_it_comes ? "as it comes" : "stretched") + " (set outside)" : choice(values.sound_as_it_comes ? "as it comes" : "stretched")};
+    const int text_x = (pad + bar_pad) * s, inner_w = out.width - 2 * pad * s, value_x = text_x + value_col * 6 * s;
+    int y = pad * s;
+    c.text(text_x, y, s, kTitleText, kTitle);
+    y += 8 * s + 6 * s;
+    c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
+    y += 6 * s;
+    entry_x_ = out.x + pad * s;
+    entry_w_ = inner_w;
+    entry_h_ = bar_h * s;
+    rows_y_ = out.y + y;
+    for (int i = 0; i < kSoundRowCount; ++i, y += bar_h * s) {
+        const bool lit = i == selected_;
+        const std::uint32_t color = lit ? kBarText : kText;
+        if (lit) c.fill(pad * s, y, inner_w, bar_h * s, kBar);
+        c.text(text_x, y + 3 * s, s, kLabels[i], color);
+        c.text(value_x, y + 3 * s, s, shown[i], color);
+        if (kSoundRows[i] != Command::volume) continue;
+        // the bar: 20 blocks, one for every 5 percent
+        const int block = 6 * s;
+        bar_x_ = out.x + value_x;
+        bar_y_ = out.y + y;
+        bar_w_ = 20 * block;
+        bar_h_ = bar_h * s;
+        for (int b = 0; b < 20; ++b) {
+            const bool on = values.volume >= (b + 1) * 5;
+            if (on) c.fill(value_x + b * block, y + 3 * s, block - s, 8 * s, color);
+            else c.fill(value_x + b * block, y + 6 * s, block - s, 2 * s, lit ? kBarDim : kDim);
+        }
+        const std::string percent = std::to_string(values.volume) + "%";
+        c.text(value_x + bar_w_ + 6 * s, y + 3 * s, s, percent, color);
+    }
+    y += 3 * s;
+    footer_y_ = out.y + y;
+    if (selected_ == kSoundRowCount) c.fill(pad * s, y, inner_w, bar_h * s, kBar);
+    c.text(text_x, y + 3 * s, s, "Back", selected_ == kSoundRowCount ? kBarText : kText);
+    y += bar_h * s + 5 * s;
+    c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
+    y += 6 * s;
+    // the line below the rows: the highlighted row's help, or what is special about it now
+    const Command at = selected_ < kSoundRowCount ? kSoundRows[selected_] : Command::none;
+    std::string help = kHelp[selected_];
+    if (at == Command::sound_device && values.device_locked) help = "Set by SDL_AUDIO_DEVICE_NAME; remove it to choose here.";
+    else if (at == Command::sound_device && static_cast<int>(values.sound_device.size()) > value_chars - 4) help = values.sound_device;  // too long for its row
+    if (at == Command::sound_slow && values.slow_locked) help = "Set by PS2_AUDIO_STRETCH; remove it to choose here.";
+    if (!values.sound_note.empty() && (at == Command::sound_device || at == Command::volume || at == Command::none)) help = values.sound_note;
+    c.text(text_x, y, s, fit_text(help, kKeysPageChars), kTitle);
+    y += 12 * s;
+    c.text(text_x, y, s, kHint, kDim);
+}
+
 void Menu::draw(int window_width, int window_height, const Values &values, Picture &out) {
+    if (page_ == Page::sound) {
+        draw_sound(window_width, window_height, values, out);
+        return;
+    }
     if (page_ == Page::keys) {
         draw_keys(window_width, window_height, values, out);
         return;
@@ -401,7 +509,8 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
         ++shown_entries;
     }
     // everything in font pixels first; one font pixel is `s` window pixels, as big as fits in about 80 % of the window
-    const int pad = 8, bar_h = 14, bar_pad = 5;
+    // (with all 16 entries the lines are a little closer, so that the panel still comes out in 2x letters in a window 720 high)
+    const int pad = 8, bar_h = shown_entries > 15 ? 13 : 14, bar_pad = 5;
     const int units_w = 2 * pad + 2 * bar_pad + static_cast<int>(chars) * 6;
     const int units_h = pad + 8 + 12 + shown_entries * bar_h + 11 + 8 + 2 * 11 + pad;
     const int s = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);

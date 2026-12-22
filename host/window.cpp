@@ -51,6 +51,7 @@
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
 #include "ps2/video.hpp"
+#include "sound_out.hpp"
 #include "stretch.hpp"
 #include "../runtime/src/gs/backend.hpp"
 namespace ps2::gs {
@@ -90,8 +91,9 @@ SDL_MetalView g_metal_view = nullptr;
 #endif
 SDL_Renderer *g_renderer = nullptr;
 SDL_Texture *g_texture = nullptr;
-SDL_AudioDeviceID g_audio = 0;
+std::atomic<SDL_AudioDeviceID> g_audio{0};  // opened and closed on the window's thread, looked at by the emulation's (pace)
 ps2sound::SoundPipe *g_pipe = nullptr;  // the game's sound: pushed by the emulation thread, played (and stretched) by the device thread, host/stretch.hpp
+ps2sound::Gain g_gain;  // the player's volume and mute, the last step before the device (host/sound_out.hpp)
 // the keyboard drives the first controller port along with the first game controller, a second one is player 2; with
 // PS2_MULTITAP=1 the first four controllers fill the first port's four multitap slots
 SDL_GameController *g_pads[4] = {};
@@ -152,6 +154,7 @@ Uint32 g_notice_until = 0;
 // the message (1 saved, 2 loaded, 3 report written, 4 trouble). PS2_NO_BEEP=1 turns it off.
 std::atomic<int> g_beep_request{0};
 bool g_beep_on = true;
+constexpr int kBeepVolumeKind = 5;  // the Sound page: how loud it is now
 
 // The quick menu (F1, the extra menu key of keys.ini (none by default), hold Select then press Start or the Guide button on a controller;
 // host/quickmenu.cpp). While it is open the
@@ -161,6 +164,14 @@ bool g_beep_on = true;
 quickmenu::Menu g_menu;
 std::atomic<bool> g_menu_hold{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
+// The quick menu's Sound page. The settings themselves are g_keys' (keys.ini).
+std::vector<std::string> g_sound_devices;  // the PC's output devices, as SDL names them
+std::string g_sound_open;     // the device that plays, as keys.ini writes it; "" is the system's default
+std::string g_sound_wanted;   // the one that was asked for when it was opened
+std::string g_sound_note;     // the page's message about the device
+bool g_device_locked = false, g_slow_locked = false;  // SDL_AUDIO_DEVICE_NAME / PS2_AUDIO_STRETCH is set: keys.ini does not count
+bool g_sound_played = false;  // a device was open at some time in this run
+bool g_volume_drag = false;   // the left button went down on the volume's bar and is still held
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
@@ -519,6 +530,8 @@ void remember_keys_time() {
     if (!error) g_keys_time = t;
 }
 
+void sound_settings_changed();
+
 // Reads keys.ini; writes it with the defaults when it is missing. A line that cannot be read is logged and ignored.
 void load_keys() {
     std::string text;
@@ -558,6 +571,7 @@ void load_keys() {
     std::fprintf(stderr, "[keys] %s: %s%zu problem%s; mouse stick %s\n", g_keys_path.c_str(), have ? "read, " : "defaults, ", problems.size(),
                  problems.size() == 1 ? "" : "s", g_keys.mouse_stick == 0 ? "off" : g_keys.mouse_stick == 1 ? "left" : "right");
     apply_mouse_mode();
+    sound_settings_changed();
 }
 
 // when the window gets the focus back, and when the key card opens: pick up changes the player made to keys.ini
@@ -984,6 +998,14 @@ void menu_paint(bool show_again = true) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
         }
+        v.volume = g_keys.volume;
+        v.mute = g_keys.mute;
+        v.mute_background = g_keys.mute_background;
+        v.sound_device = g_sound_open.empty() ? "System default" : ps2sound::shown_device(g_sound_open, ps2sound::find_device(g_sound_devices, g_sound_open) + 1);
+        v.device_locked = g_device_locked;
+        v.sound_as_it_comes = g_pipe && !g_pipe->stretch();
+        v.slow_locked = g_slow_locked;
+        v.sound_note = g_sound_note;
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
@@ -1038,6 +1060,7 @@ void open_menu(const char *why) {
     reload_keys_if_changed();
     g_note_text.clear();
     g_key_note.clear();
+    g_volume_drag = false;
     g_menu.open();
     g_menu.set_picture_entries(!ps2::gs::backend_on());
     g_menu.set_bilinear_entry(look_filters());
@@ -1139,6 +1162,116 @@ bool capture_event(const SDL_Event &e) {
     return true;
 }
 
+// --- the sound's settings (the quick menu's Sound page); all of this on the window's thread ---
+
+void audio_callback(void *, Uint8 *stream, int length);
+
+// How loud it should be now. Silence is still sound that the device takes, so the game's speed does not notice a mute.
+float wanted_gain() {
+    const bool away = g_keys.mute_background && !(g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS));
+    return g_keys.mute || away ? 0.0f : ps2sound::volume_gain(g_keys.volume);
+}
+
+void list_sound_devices() {
+    g_sound_devices.clear();
+    for (int i = 0, n = SDL_GetNumAudioDevices(0); i < n; ++i)
+        if (const char *name = SDL_GetAudioDeviceName(i, 0)) g_sound_devices.push_back(name);
+}
+
+bool open_sound_device(const char *name) {
+    SDL_AudioSpec want{}, have{};
+    want.freq = 48000;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    want.callback = audio_callback;
+    const SDL_AudioDeviceID id = SDL_OpenAudioDevice(name, 0, &want, &have, 0);  // SDL converts to whatever the device itself runs at
+    g_audio = id;
+    return id != 0;
+}
+
+// Opens the device keys.ini asks for, or the system's default when that one is not there or does not open (keys.ini keeps the name, so it is
+// taken again when it comes back). The device that plays now is closed first.
+void choose_sound_device(bool wanted_is_gone = false) {
+    if (const SDL_AudioDeviceID old = g_audio.exchange(0)) {
+        SDL_CloseAudioDevice(old);  // its thread has ended after this: the pipe has one reader at any time
+        g_pipe->flush();            // what waited is old by the time the next one starts
+    }
+    list_sound_devices();
+    g_sound_wanted = g_keys.sound_device;
+    const std::string wanted = g_device_locked ? std::string() : g_keys.sound_device;
+    int at = ps2sound::find_device(g_sound_devices, wanted);
+    if (wanted_is_gone && at >= 0) {
+        g_sound_devices.erase(g_sound_devices.begin() + at);
+        at = -1;
+    }
+    bool failed = false;
+    g_sound_open.clear();
+    g_sound_note.clear();
+    if (at >= 0) {
+        if (open_sound_device(g_sound_devices[static_cast<std::size_t>(at)].c_str())) g_sound_open = wanted;
+        else failed = true;
+        if (failed) std::fprintf(stderr, "[audio] %s does not open: %s\n", wanted.c_str(), SDL_GetError());
+    }
+    if (!g_audio) open_sound_device(nullptr);
+    if (!g_audio) {
+        std::fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
+        g_sound_note = "No sound device was found.";
+        return;
+    }
+    if (!wanted.empty() && g_sound_open.empty()) {
+        g_sound_note = std::string(failed ? "Your device does not open" : "Your device is not there") + ": the default one plays.";
+        std::fprintf(stderr, "[audio] the sound device of keys.ini (%s) %s: the system's default plays\n", wanted.c_str(), failed ? "does not open" : "is not there");
+    }
+    g_sound_played = true;
+}
+
+// While the game runs or waits: another device, playing from here on.
+void switch_sound_device(bool wanted_is_gone = false) {
+    choose_sound_device(wanted_is_gone);
+    if (!g_audio) return;
+    SDL_PauseAudioDevice(g_audio, 0);
+    std::fprintf(stderr, "[audio] the sound now plays on %s\n", g_sound_open.empty() ? "the system's default device" : g_sound_open.c_str());
+}
+
+// keys.ini was read (again)
+void sound_settings_changed() {
+    if (!g_pipe) return;  // open_window has not got there yet
+    if (!g_slow_locked) g_pipe->set_stretch(!g_keys.sound_as_it_comes);
+    if (!g_device_locked && g_keys.sound_device != g_sound_wanted) switch_sound_device();
+}
+
+// A device was plugged in or out. The one that plays is gone: the default takes over. The chosen one is back: it plays again. (When the
+// system's default changes, SDL follows by itself.)
+void sound_device_event(const SDL_AudioDeviceEvent &e) {
+    if (e.iscapture || !g_pipe) return;
+    if (e.type == SDL_AUDIODEVICEREMOVED) {
+        if (g_audio && e.which == g_audio) {
+            std::fprintf(stderr, "[audio] the sound device is gone (unplugged?)\n");
+            switch_sound_device(true);
+        } else {
+            list_sound_devices();
+        }
+    } else {
+        const bool was_there = ps2sound::find_device(g_sound_devices, g_keys.sound_device) >= 0;  // (then it would not open: not tried again)
+        list_sound_devices();
+        const bool back = !was_there && !g_device_locked && g_sound_open.empty() && ps2sound::find_device(g_sound_devices, g_keys.sound_device) >= 0;
+        if (!g_audio || back) switch_sound_device();
+    }
+    if (g_menu.is_open()) menu_paint();
+}
+
+void set_volume(int percent) {
+    if (percent != g_keys.volume) {
+        g_keys.volume = percent;
+        rewrite_keys_file([percent](const std::string &t) { return keymap::with_volume(t, percent); }, "volume");
+        set_notice("Volume " + std::to_string(percent) + "%");
+        std::fprintf(stderr, "[menu] volume %d%%\n", percent);
+    }
+    g_gain.set(wanted_gain());
+    if (g_beep_on) g_beep_request = kBeepVolumeKind;  // the game waits and is silent: this is how loud it is now
+}
+
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
@@ -1228,6 +1361,45 @@ void menu_command(quickmenu::Command c, int step) {
         std::fprintf(stderr, "[menu] the default keys are back (%zu button%s changed)\n", changed.size(), changed.size() == 1 ? "" : "s");
         break;
     }
+    case Command::sound: list_sound_devices(); break;  // (the menu has switched to its Sound page)
+    case Command::volume: set_volume(ps2sound::volume_step(g_keys.volume, step)); break;
+    case Command::mute:
+        g_keys.mute = !g_keys.mute;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_mute(t, g_keys.mute); }, "mute setting");
+        set_notice(g_keys.mute ? "Sound: muted" : "Sound: on");
+        std::fprintf(stderr, "[menu] mute %s\n", g_keys.mute ? "on" : "off");
+        g_gain.set(wanted_gain());
+        if (g_beep_on && !g_keys.mute) g_beep_request = kBeepVolumeKind;
+        break;
+    case Command::mute_background:
+        g_keys.mute_background = !g_keys.mute_background;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_mute_background(t, g_keys.mute_background); }, "mute setting");
+        set_notice(std::string("Mute in the background: ") + (g_keys.mute_background ? "on" : "off"));
+        std::fprintf(stderr, "[menu] mute in the background %s\n", g_keys.mute_background ? "on" : "off");
+        break;
+    case Command::sound_device:
+        if (g_device_locked) {
+            set_notice("The output device is set by SDL_AUDIO_DEVICE_NAME; remove it to choose here");
+            break;
+        }
+        list_sound_devices();
+        g_keys.sound_device = ps2sound::next_device(g_sound_devices, g_keys.sound_device, step);
+        rewrite_keys_file([](const std::string &t) { return keymap::with_sound_device(t, g_keys.sound_device); }, "output device");
+        std::fprintf(stderr, "[menu] output device: %s\n", g_keys.sound_device.empty() ? "the system's default" : g_keys.sound_device.c_str());
+        switch_sound_device();
+        if (g_beep_on) g_beep_request = kBeepVolumeKind;
+        break;
+    case Command::sound_slow:
+        if (g_slow_locked || !g_pipe) {
+            set_notice("Sound when the game is slow is set by PS2_AUDIO_STRETCH; remove it to choose here");
+            break;
+        }
+        g_keys.sound_as_it_comes = !g_keys.sound_as_it_comes;
+        g_pipe->set_stretch(!g_keys.sound_as_it_comes);
+        rewrite_keys_file([](const std::string &t) { return keymap::with_sound_when_slow(t, g_keys.sound_as_it_comes); }, "setting for a slow game");
+        set_notice(std::string("Sound when the game is slow: ") + (g_keys.sound_as_it_comes ? "as it comes" : "stretched"));
+        std::fprintf(stderr, "[menu] sound when the game is slow: %s\n", g_keys.sound_as_it_comes ? "as it comes" : "stretched");
+        break;
     case Command::keys:
         // the menu stays open behind the card (the game keeps holding); the card's own buttons close it when they save or load
         show_key_card("Keys in the quick menu");
@@ -1253,12 +1425,32 @@ bool is_menu_key(SDL_Scancode k) {
 }
 
 // the pointer in window pixels (events can be in the SDL renderer's logical units; the mouse state is not)
-bool menu_pointer_select() {
-    int x = 0, y = 0, ww = 1, wh = 1, pw = 0, ph = 0;
+void menu_pointer(int &x, int &y) {
+    int ww = 1, wh = 1, pw = 0, ph = 0;
     SDL_GetMouseState(&x, &y);
     SDL_GetWindowSize(g_window, &ww, &wh);
     window_pixels(pw, ph);
-    return g_menu.select_at(x * pw / std::max(ww, 1), y * ph / std::max(wh, 1));
+    x = x * pw / std::max(ww, 1);
+    y = y * ph / std::max(wh, 1);
+}
+
+bool menu_pointer_select() {
+    int x = 0, y = 0;
+    menu_pointer(x, y);
+    return g_menu.select_at(x, y);
+}
+
+// The volume's bar under the pointer: a click or a drag sets the volume. False when the pointer is not on it.
+bool menu_pointer_volume(bool dragging) {
+    int x = 0, y = 0;
+    menu_pointer(x, y);
+    const int percent = g_menu.volume_at(x, y, dragging);
+    if (percent < 0) return false;
+    if (!dragging || percent != g_keys.volume) {
+        set_volume(percent);
+        menu_paint();
+    }
+    return true;
 }
 
 // Keys, buttons and the mouse for the menu. True when the event was the menu's (while it is open every key and button is).
@@ -1286,7 +1478,7 @@ bool menu_event(const SDL_Event &e) {
         g_menu.move(step);
         menu_paint();
     };
-    // Esc, Circle, the right mouse button: one page back on the keys page, else the menu closes
+    // Esc, Circle, the right mouse button: one page back on the keys and the Sound page, else the menu closes
     const auto back = [](const char *why) {
         if (g_menu.back()) menu_paint();
         else close_menu(why);
@@ -1302,8 +1494,10 @@ bool menu_event(const SDL_Event &e) {
         switch (k) {
         case SDL_SCANCODE_UP: case SDL_SCANCODE_W: move(-1); break;
         case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S: move(1); break;
-        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: side(-1); break;
-        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: side(1); break;
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D:
+            if (e.key.repeat && g_menu.on_sound_page() && g_menu.side() != Command::volume) break;  // a held key runs through the volume, not through devices
+            side(k == SDL_SCANCODE_LEFT || k == SDL_SCANCODE_A ? -1 : 1);
+            break;
         case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
             if (!e.key.repeat) menu_command(g_menu.choose(), 1);
             break;
@@ -1355,13 +1549,22 @@ bool menu_event(const SDL_Event &e) {
         }
         return true;
     case SDL_MOUSEMOTION:
+        if (g_volume_drag && (e.motion.state & SDL_BUTTON_LMASK)) {
+            menu_pointer_volume(true);
+            return true;
+        }
+        g_volume_drag = false;
         if ((e.motion.xrel || e.motion.yrel) && menu_pointer_select()) menu_paint();  // only a pointer that moved (not one that the window moved under)
         return true;
     case SDL_MOUSEBUTTONDOWN:
-        if (e.button.button == SDL_BUTTON_LEFT && menu_pointer_select()) menu_command(g_menu.choose(), 1);
+        if (e.button.button == SDL_BUTTON_LEFT && menu_pointer_select()) {
+            const bool volume = g_menu.on_sound_page() && g_menu.side() == Command::volume;
+            if (volume) g_volume_drag = menu_pointer_volume(false);  // (beside the bar a click only highlights the row)
+            else menu_command(g_menu.choose(), 1);
+        }
         else if (e.button.button == SDL_BUTTON_RIGHT) back("the right mouse button");
         return true;
-    case SDL_MOUSEBUTTONUP: return true;
+    case SDL_MOUSEBUTTONUP: g_volume_drag = false; return true;
     case SDL_MOUSEWHEEL:
         if (e.wheel.y) move(e.wheel.y > 0 ? -1 : 1);
         return true;
@@ -1439,6 +1642,10 @@ void poll() {
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
+        if (e.type == SDL_AUDIODEVICEADDED || e.type == SDL_AUDIODEVICEREMOVED) {
+            sound_device_event(e.adevice);
+            continue;
+        }
         if (menu_event(e)) continue;
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
         // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
@@ -1483,6 +1690,7 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
+    g_gain.set(wanted_gain());  // (the window may have come to the front or left it)
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
         std::fprintf(stderr, "[hitch] reading the controllers and the notice took %.1f ms%s", ps2::hitch::ms_since(after_events), "\n");
@@ -1848,6 +2056,7 @@ constexpr Tone kBeepSaved[] = {{1047, 90}};
 constexpr Tone kBeepLoaded[] = {{784, 80}, {0, 40}, {1047, 80}};
 constexpr Tone kBeepReport[] = {{1047, 70}, {0, 40}, {784, 70}, {0, 40}, {523, 110}};
 constexpr Tone kBeepTrouble[] = {{196, 300}};
+constexpr Tone kBeepVolume[] = {{0, 15}, {660, 150}};  // (first the volume's own ramp, so that the tone begins as loud as it stays)
 bool g_beep_running = false;
 
 // Adds the tone that was asked for to the game's sound (48000 Hz stereo), in place. Runs on the sound device's thread.
@@ -1856,9 +2065,13 @@ void mix_beep(std::int16_t *samples, std::size_t frames) {
     static std::size_t count = 0, index = 0;
     static int left = 0, total = 0;
     static double phase = 0.0;
-    if (const int kind = g_beep_request.exchange(0)) {
-        seq = kind == 1 ? kBeepSaved : kind == 2 ? kBeepLoaded : kind == 3 ? kBeepReport : kBeepTrouble;
-        count = kind == 1 ? std::size(kBeepSaved) : kind == 2 ? std::size(kBeepLoaded) : kind == 3 ? std::size(kBeepReport) : std::size(kBeepTrouble);
+    const int kind = g_beep_request.exchange(0);
+    if (kind == kBeepVolumeKind && seq == kBeepVolume) {
+        // the volume again while its tone still sounds (a held key, the bar dragged): the tone goes on at the loudness its own ramp has now
+        if (const int position = total - left; seq[index].hz && position > 240) left = total - std::min(240, left);
+    } else if (kind) {
+        seq = kind == kBeepVolumeKind ? kBeepVolume : kind == 1 ? kBeepSaved : kind == 2 ? kBeepLoaded : kind == 3 ? kBeepReport : kBeepTrouble;
+        count = kind == kBeepVolumeKind ? std::size(kBeepVolume) : kind == 1 ? std::size(kBeepSaved) : kind == 2 ? std::size(kBeepLoaded) : kind == 3 ? std::size(kBeepReport) : std::size(kBeepTrouble);
         index = 0;
         total = left = seq[0].ms * 48;
         phase = 0.0;
@@ -1890,8 +2103,14 @@ void queue_audio(const std::int16_t *samples, std::size_t frames) {
     g_pipe->push(samples, frames, now);
 }
 
+// The tone, then the player's volume on both: what comes out of here is what the device gets.
+void finish_block(std::int16_t *samples, std::size_t frames) {
+    mix_beep(samples, frames);
+    g_gain.apply(samples, frames);
+}
+
 // The sound device asks for its next block (its own thread): the pipe hands over the game's sound, stretched when the game is slow,
-// and the tone for F5, F8 and F9 is mixed on top.
+// and the tone for F5, F8 and F9 is mixed on top, and the player's volume comes last.
 void audio_callback(void *, Uint8 *stream, int length) {
     static thread_local bool named = false;  // the sound device's own thread
     if (!named) {
@@ -1899,7 +2118,7 @@ void audio_callback(void *, Uint8 *stream, int length) {
         ps2::crash::enter_thread(ps2::crash::Thread::Sound);
     }
     ps2::crash::test_poll(ps2::crash::Thread::Sound);
-    g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), mix_beep);
+    g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), finish_block);
 }
 
 void write_audio_dumps() {
@@ -1925,7 +2144,7 @@ void note_audio() {
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (dry > seen && (!last_report || now - last_report > 5 * SDL_GetPerformanceFrequency())) {
         std::fprintf(stderr, "[audio] the sound ran dry at frame %llu (%llu times so far): the game runs slower than real time%s\n", static_cast<unsigned long long>(ps2::frames_run()),
-                     static_cast<unsigned long long>(dry), g_pipe->config().stretch ? " than the sound can be stretched to" : "");
+                     static_cast<unsigned long long>(dry), g_pipe->stretch() ? " than the sound can be stretched to" : "");
         last_report = now;
     }
     seen = dry;
@@ -1933,21 +2152,20 @@ void note_audio() {
 
 // at the end of a window run: how much sound the game made, how it was played, and how much silence there was
 void finish_audio() {
-    if (g_audio && g_pipe) {
-        SDL_CloseAudioDevice(g_audio);  // the device thread stops here
-        g_audio = 0;
+    if (g_sound_played && g_pipe) {
+        if (const SDL_AudioDeviceID id = g_audio.exchange(0)) SDL_CloseAudioDevice(id);  // the device thread stops here
         write_audio_dumps();
         const ps2sound::PipeStats s = g_pipe->stats();
         const double wall = s.first >= 0.0 ? s.last - s.first : 0.0;
         std::fprintf(stderr, "[audio] the device got %.2f s of sound in %.2f s; the queue ran dry %llu times (about %.2f s of silence in between), %llu samples dropped\n",
                      static_cast<double>(s.pushed) / 48000.0, wall, static_cast<unsigned long long>(s.dry), static_cast<double>(s.silence) / 48000.0,
                      static_cast<unsigned long long>(s.dropped));
-        if (g_pipe->config().stretch)
+        if (g_pipe->stretch())
             std::fprintf(stderr, "[audio] stretching: %.2f s of game sound played as %.2f s, %.2f s of that stretched (slowest tempo x%.2f; %.2f s at the limit of x%.1f, where it runs dry like without stretching)\n",
                          s.consumed / 48000.0, static_cast<double>(s.played) / 48000.0, static_cast<double>(s.stretched) / 48000.0, 1.0 / s.slowest,
                          static_cast<double>(s.at_cap) / 48000.0, g_pipe->config().max_ratio);
         else
-            std::fprintf(stderr, "[audio] stretching is off (PS2_AUDIO_STRETCH=0)\n");
+            std::fprintf(stderr, "[audio] stretching is off (PS2_AUDIO_STRETCH=0, or 'as it comes' in the quick menu)\n");
         pushlog().write();
         g_dump.close();
         g_heard.close();
@@ -2065,25 +2283,27 @@ bool open_window(bool fullscreen) {
     }
 #endif
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-    SDL_AudioSpec want{}, have{};
-    want.freq = 48000;
-    want.format = AUDIO_S16SYS;
-    want.channels = 2;
-    want.samples = 1024;
-    // PS2_AUDIO_STRETCH=0 plays the sound as it comes (silence where it runs short); PS2_AUDIO_STRETCH_MAX=<ratio> changes the limit
+    // PS2_AUDIO_STRETCH=0 plays the sound as it comes (silence where it runs short); PS2_AUDIO_STRETCH_MAX=<ratio> changes the limit.
+    // Without the first of them the 'sound_when_slow' line of keys.ini counts (the quick menu writes it).
     static ps2sound::PipeConfig config;
     const std::string stretch = ps2::os::env("PS2_AUDIO_STRETCH"), stretch_max = ps2::os::env("PS2_AUDIO_STRETCH_MAX");
-    config.stretch = stretch != "0";
+    g_slow_locked = !stretch.empty();
+    config.stretch = g_slow_locked ? stretch != "0" : !g_keys.sound_as_it_comes;
     if (const double limit = std::atof(stretch_max.c_str()); limit >= 1.5 && limit <= 20.0) config.max_ratio = limit;
     static ps2sound::SoundPipe pipe(config);
     g_pipe = &pipe;
-    want.callback = audio_callback;
-    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    const char *named = SDL_getenv("SDL_AUDIO_DEVICE_NAME");  // SDL's own switch: which device "the default" is
+    g_device_locked = named && *named;
+    g_gain.start(wanted_gain());
+    choose_sound_device();
+    if (g_keys.volume != 100 || g_keys.mute || g_keys.mute_background)
+        std::fprintf(stderr, "[audio] volume %d%%%s%s (%s)\n", g_keys.volume, g_keys.mute ? ", muted" : "", g_keys.mute_background ? ", muted in the background" : "", g_keys_path.c_str());
     if (g_audio) {
-        // SDL converts the 48000 Hz stereo queue to whatever the device itself runs at
         SDL_AudioSpec device{};
         char *name = nullptr;
-        if (SDL_GetDefaultAudioInfo(&name, &device, 0) == 0)
+        if (!g_sound_open.empty())
+            std::fprintf(stderr, "[audio] sound device %s (%s), from %s; the game's sound is 48000 Hz stereo\n", g_sound_open.c_str(), SDL_GetCurrentAudioDriver(), g_keys_path.c_str());
+        else if (SDL_GetDefaultAudioInfo(&name, &device, 0) == 0)
             std::fprintf(stderr, "[audio] sound device %s (%s): %d Hz, %d channels; the game's sound is 48000 Hz stereo\n", name ? name : "?",
                          SDL_GetCurrentAudioDriver(), device.freq, device.channels);
         SDL_free(name);
@@ -2100,10 +2320,9 @@ bool open_window(bool fullscreen) {
         std::fprintf(stderr, "[audio] %s\n", config.stretch ? "when the game runs slower than real time its sound is played slower, with the same pitch (PS2_AUDIO_STRETCH=0 switches that off)"
                                                           : "stretching is off: the sound is played as it comes, with silence where the game was too slow");
         SDL_PauseAudioDevice(g_audio, 0);
-        ps2::set_audio_sink(queue_audio);
-    } else {
-        std::fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
     }
+    // Also without a device: one can come later (plugged in, chosen in the menu). Until then the pipe drops what it cannot hold.
+    if (g_audio || ps2::os::env("PS2_DUMP_AUDIO").empty()) ps2::set_audio_sink(queue_audio);
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)

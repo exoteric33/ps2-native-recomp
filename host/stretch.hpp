@@ -114,6 +114,9 @@ public:
     bool full() const { return queued_ms() > pace_limit_ms_; }
     // The tempo now: 1 plays as made, 0.5 twice as slow.
     double tempo() const { return tempo_.load(std::memory_order_relaxed); }
+    // Any thread, also while the sound plays: PipeConfig::stretch from the device's next block on.
+    void set_stretch(bool on) { stretch_.store(on, std::memory_order_relaxed); }
+    bool stretch() const { return stretch_.load(std::memory_order_relaxed); }
     // Drop what is waiting (a state was loaded); the device thread does it before its next block.
     void flush() { flush_.store(true, std::memory_order_relaxed); }
 
@@ -137,6 +140,7 @@ private:
     PipeConfig config_;
     Stretcher stretcher_;
     std::atomic<bool> flush_{false};
+    std::atomic<bool> stretch_{true};  // PipeConfig::stretch, as it is now
     std::atomic<double> position_{0.0}, tempo_{1.0}, last_push_{-1.0};
     std::atomic<double> device_block_ms_{0.0};  // callback granularity, for recovery headroom
     std::atomic<double> rate_{1.0}, frame_gap_{0.0};  // from the emulation thread: speed of the game, longest recent frame (seconds)
@@ -154,6 +158,7 @@ private:
 
     // device thread only
     double level_ms_ = -1.0, last_render_ = -1.0;
+    bool stretch_was_ = true;  // what the last block was made with
     bool starved_ = true, playing_ = false, fade_in_ = false, prev_complete_ = false, last_live_ = false;
     std::int16_t last_[2] = {0, 0};
     double first_ = -1.0;

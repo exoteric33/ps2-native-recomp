@@ -186,6 +186,18 @@ const char *bilinear_word(int mode) {
 }
 std::string with_bilinear(const std::string &file_text, int mode) { return with_line(file_text, "bilinear", std::string("bilinear = ") + bilinear_word(mode)); }
 
+std::string with_volume(const std::string &file_text, int percent) { return with_line(file_text, "volume", "volume = " + std::to_string(percent)); }
+std::string with_mute(const std::string &file_text, bool on) { return with_line(file_text, "mute", std::string("mute = ") + (on ? "on" : "off")); }
+std::string with_mute_background(const std::string &file_text, bool on) {
+    return with_line(file_text, "muteinbackground", std::string("mute_in_background = ") + (on ? "on" : "off"));
+}
+std::string with_sound_device(const std::string &file_text, const std::string &name) {
+    return with_line(file_text, "sounddevice", "sound_device = " + (name.empty() ? "default" : name));
+}
+std::string with_sound_when_slow(const std::string &file_text, bool as_it_comes) {
+    return with_line(file_text, "soundwhenslow", std::string("sound_when_slow = ") + (as_it_comes ? "as_it_comes" : "stretched"));
+}
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -251,6 +263,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         ++number;
         const auto bad = [&](const std::string &why) { problems.push_back("line " + std::to_string(number) + " (" + line + "): " + why); };
         if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+        const std::string whole = line;
         // a comment after the value: " # ..."
         if (const std::size_t hash = line.find(" #"); hash != std::string::npos) line = trim(line.substr(0, hash));
         const std::size_t eq = line.find('=');
@@ -338,6 +351,34 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else if (v == "smooth" || v == "on" || v == "1") config.bilinear = 1;
             else if (v == "sharp" || v == "2") config.bilinear = 2;
             else bad("bilinear is auto, off, smooth or sharp, ignored");
+            continue;
+        }
+        if (name == "volume") {
+            char *tail = nullptr;
+            const long v = std::strtol(value.c_str(), &tail, 10);
+            const std::string rest = trim(tail);
+            if (tail == value.c_str() || !(rest.empty() || rest == "%") || v < 0 || v > 100) bad("volume is a number from 0 to 100 (percent), ignored");
+            else config.volume = static_cast<int>(v);
+            continue;
+        }
+        if (name == "mute" || name == "muteinbackground") {
+            const std::string v = squash(value);
+            bool &on = name == "mute" ? config.mute : config.mute_background;
+            if (v == "on" || v == "yes" || v == "1") on = true;
+            else if (v == "off" || v == "no" || v == "0") on = false;
+            else bad((name == "mute" ? "mute" : "mute_in_background") + std::string(" is on or off, ignored"));
+            continue;
+        }
+        if (name == "sounddevice") {
+            config.sound_device = trim(whole.substr(whole.find('=') + 1));  // the whole line: a device's name may hold " #"
+            if (squash(config.sound_device) == "default" || squash(config.sound_device) == "systemdefault") config.sound_device.clear();
+            continue;
+        }
+        if (name == "soundwhenslow") {
+            const std::string v = squash(value);
+            if (v == "stretched" || v == "stretch") config.sound_as_it_comes = false;
+            else if (v == "asitcomes") config.sound_as_it_comes = true;
+            else bad("sound_when_slow is stretched or as_it_comes, ignored");
             continue;
         }
         if (name == "pace") {
@@ -457,7 +498,16 @@ std::string default_file_text() {
         "# pace = 30\n"
         "\n# Widescreen: on shows a 16:9 picture (with the game's widescreen patch, when it has one), off the console's 4:3. The quick\n"
         "# menu (F1) switches it while the game runs and writes it here. Without this line the game's own setting is used.\n"
-        "# widescreen = on\n";
+        "# widescreen = on\n"
+        "\n# The sound; the quick menu (F1, Sound) changes these while the game runs and writes them here. volume: 0 to 100 percent, 100 is\n"
+        "# the game's own loudness. mute_in_background: silent while another window is in front. sound_device: default, or a device's\n"
+        "# name as the menu wrote it. sound_when_slow: stretched (no gaps when the game runs slow) or as_it_comes (with gaps);\n"
+        "# PS2_AUDIO_STRETCH, when it is set, wins over that line.\n"
+        "# volume = 100\n"
+        "# mute = off\n"
+        "# mute_in_background = off\n"
+        "# sound_device = default\n"
+        "# sound_when_slow = stretched\n";
     return t;
 }
 
@@ -481,7 +531,7 @@ std::string card_text(const Config &c) {
     line("Select", list(c, Select));
     line("D-pad (menus)", list(c, DpadUp) + ", " + list(c, DpadDown) + ", " + list(c, DpadLeft) + ", " + list(c, DpadRight));
     line("L3, R3 (sticks pressed in)", list(c, L3) + ", " + list(c, R3));
-    t += "\nF1: the quick menu (save, load, picture look, resolution, full screen, show or change keys, quit)";
+    t += "\nF1: the quick menu (save, load, picture look, resolution, full screen, sound, show or change keys, quit)";
     if (!c.inputs[Menu].empty()) t += "; also " + list(c, Menu);
     t += "\nOn a controller: hold Select, then press Start (or press the Guide button)\n";
     t += "F5 quick save   F8 quick load   F9 something is wrong   F11 full screen\n";

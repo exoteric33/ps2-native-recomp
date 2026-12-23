@@ -69,15 +69,16 @@ void test_snapshot_iop() {
     const auto word = sound[0xFFFFF];
     std::size_t audio = 0;
     spu2::set_sink([&](const std::int16_t *, std::size_t count) { audio += count; });
-    spu2::write(0x1F90019A, 0x8000, 2);  // enable core 0, ready bit delayed
+    spu2::write(0x1F90019A, 0x8000, 2);  // enable core 0 with no transfer mode: STATX is not ready
+    check(spu2::read(0x1F900344, 2) == 0, "SPU2 STATX before the save");
     const auto now = iop::cycles();
     iop::kernel::schedule(now + 1, [] { iop::g_ram[addr] ^= 0xFF; });
     constexpr auto cycles = 65 * (294912000 / 48000);
 
     check(ps2::snapshot::save(), "save with scheduled callback");
     sound[0xFFFFF] ^= 0xFFFF;
-    for (int i = 0; i < 16; ++i) spu2::read(0x1F900344, 2);
-    check(spu2::read(0x1F900344, 2) == 0x80, "SPU2 ready bit did not advance");
+    spu2::write(0x1F90019A, 0x8020, 2);  // a transfer mode: ready at once
+    check(spu2::read(0x1F900344, 2) == 0x80, "SPU2 ready bit did not come on");
     iop::run(cycles);
     check(iop::g_ram[addr] != byte && audio == 0, "prediction must run jobs silently");
     packet(0, {1, 0x42, 0, 0xAB, 0});
@@ -93,7 +94,7 @@ void test_snapshot_iop() {
     ps2::snapshot::restore();
 
     check(iop::cycles() == now && iop::g_ram[addr] == byte && sound[0xFFFFF] == word, "clock, RAM or sound memory");
-    check(spu2::read(0x1F900344, 2) == 0, "SPU2 ready delay lost");
+    check(spu2::read(0x1F900344, 2) == 0, "SPU2 STATX lost");
     check(sio2::rumble(0) == 0x3401, "restore changed rumble");
     packet(0, {1, 0x42, 0, 0x17, 0});
     check(sio2::rumble(0) == 0x1700, "motor mapping lost");

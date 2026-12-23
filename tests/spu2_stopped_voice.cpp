@@ -33,6 +33,8 @@ void run(unsigned core, bool loop) {
     reg(base + 0x19A, 0x8000);
     reg(master, 0x3FFF);
     reg(master + 2, 0x3FFF);
+    reg(0x788, 0x3FFF);  // core 0 is heard through core 1, at core 1's master volume too
+    reg(0x78A, 0x3FFF);
     reg(base + 0x1A8, kBank >> 16);
     reg(base + 0x1AA, kBank & 0xFFFF);
     for (unsigned block = 0; block < 4; ++block) {

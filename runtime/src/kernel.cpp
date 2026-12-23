@@ -12,6 +12,7 @@
 #include "ps2/pace.hpp"
 #include "ipu/ipu.hpp"
 #include "ps2/crash.hpp"
+#include "r5900.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,7 @@ enum WaitType { kWaitNone, kWaitSleep, kWaitSema, kWaitPace };
 
 constexpr std::uint32_t kKernelStackTop = 0x00080000u;
 constexpr std::uint32_t kSyscallTable = 0x00001800u;
+constexpr std::uint32_t kUserMemory = 0x00100000u;  // the kernel owns the first MiB, a program is loaded above it
 constexpr std::uint32_t kContextReserve = 0x2A0u;
 constexpr int kMaxPriority = 128;
 
@@ -1153,14 +1155,43 @@ std::string thread_report() {
     return out;
 }
 
+// Why the handler a game installed with SetSyscall is not run, or nullptr when it is.
+// Sony's libkernel copies pieces of kernel code below 1 MiB (0x80075000 and up) and installs those too: they work on the tables of the
+// real kernel, which is not there, so the runtime's own calls answer instead. A handler in the game's own memory is plain game code: it
+// runs, translated or not (dispatch() translates or interprets it, or, in a run of port.sh, notes the address for the next build).
+const char *refuse_handler(std::uint32_t handler) {
+    const std::uint32_t at = handler & 0x1FFFFFFFu;
+    if (has_code(at)) return nullptr;
+#ifdef __EMSCRIPTEN__
+    return "it was not translated, and the browser build runs translated code only";
+#else
+    if (handler & 3u) return "the address is not a multiple of 4";
+    const std::uint32_t segment = handler >> 29;
+    if ((segment > 1u && segment != 4u && segment != 5u) || at >= kRamSize) return "the address is not main memory";
+    if (at < kUserMemory) return "it lies in kernel memory, and the kernel is the runtime's own";
+    // Data or empty memory is no handler: the words up to the first jump or branch have to be instructions, and not all of them empty.
+    bool any = false;
+    for (std::uint32_t k = 0; k < 16u && at + 4u * k < kRamSize; ++k) {
+        const std::uint32_t word = ld32(at + 4u * k);
+        const recomp::Insn insn = recomp::decode(word, at + 4u * k);
+        if (insn.op == recomp::Op::Invalid) return "there is no code at the address";
+        any = any || word != 0;
+        if (recomp::flow(insn.op) != recomp::Flow::None) break;
+    }
+    return any ? nullptr : "there is no code at the address";
+#endif
+}
+
 void handle_syscall(Cpu &c, std::uint32_t pc) {
     std::uint32_t n = c.r[3].w[0];
     const bool interrupt_variant = (n & 0x80000000u) != 0;
     if (interrupt_variant) n = 0u - n;
     crash::note_syscall(n, pc);  // a crash report names the game's last system call (one relaxed store)
+    std::uint32_t custom = 0;       // the game's own handler for this number,
+    const char *refused = nullptr;  // and why it is not run
     if (n < 0x100u) {
-        const std::uint32_t custom = ld32(kSyscallTable + n * 4u);
-        if (custom && has_code(custom & 0x1FFFFFFFu)) {
+        custom = ld32(kSyscallTable + n * 4u);
+        if (custom && !(refused = refuse_handler(custom))) {
             const std::uint32_t result = run_guest(c, Routine::kSyscall, n, custom & 0x1FFFFFFFu, arg(c, 0), arg(c, 1), arg(c, 2), c.r[28].w[0], arg(c, 3));
             ret(c, static_cast<std::int32_t>(result));
             return;
@@ -1501,7 +1532,8 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x7E: ret(c, 0); break;
     case 0x7F: ret(c, kRamSize); break;
     default:
-        std::fprintf(stderr, "[sys] unhandled syscall 0x%02X from 0x%08X\n", n, pc);
+        if (refused) std::fprintf(stderr, "[sys] unhandled syscall 0x%02X from 0x%08X: the game's own handler at 0x%08X is not run, %s\n", n, pc, custom, refused);
+        else std::fprintf(stderr, "[sys] unhandled syscall 0x%02X from 0x%08X\n", n, pc);
         ret(c, 0);
         break;
     }

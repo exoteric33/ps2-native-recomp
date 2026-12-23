@@ -734,6 +734,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2stuckroutinetest PRIVATE synchronization)
     endif()
+    # a system call the game installs itself runs its handler from memory when the build has no translation of it; no game needed: ninja ps2ownsyscalltest
+    add_executable(ps2ownsyscalltest EXCLUDE_FROM_ALL tests/own_syscall.cpp)
+    target_include_directories(ps2ownsyscalltest PRIVATE runtime/src)
+    target_link_libraries(ps2ownsyscalltest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2ownsyscalltest PRIVATE synchronization)
+    endif()
     # PS2_WATCH_REGS=2 names what moves in each turn of a loop that keeps writing into the watched range; no game needed: ninja ps2watchlooptest
     add_executable(ps2watchlooptest EXCLUDE_FROM_ALL tests/watch_loop.cpp)
     target_include_directories(ps2watchlooptest PRIVATE runtime/src)

@@ -529,6 +529,12 @@ if(NOT EMSCRIPTEN)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
         target_compile_options(ps2vuroundtest PRIVATE -msse4.1)
     endif()
+    # the PS2's float arithmetic: a slow reference model against the recorded hardware results, and ps2/fpu.hpp against the model
+    #, no game needed: ninja ps2floatfuzz. tests/float_fuzz.py adds both interpreters and the generated code
+    add_executable(ps2floatfuzz EXCLUDE_FROM_ALL tests/float_fuzz.cpp)
+    target_include_directories(ps2floatfuzz PRIVATE runtime/include)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ps2floatfuzz PRIVATE Threads::Threads)
     # the decode cache's blocks (runtime/src/gs/gpu/gpu.cpp, for_cells) against the drawing program's address tables, no game needed: ninja ps2decodecachetest
     add_executable(ps2decodecachetest EXCLUDE_FROM_ALL tests/decode_cache.cpp)
     target_link_libraries(ps2decodecachetest PRIVATE ps2runtime)

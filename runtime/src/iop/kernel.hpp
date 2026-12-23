@@ -80,6 +80,7 @@ using JobHandler = void (*)(const Job &);
 void register_job(std::uint32_t kind, JobHandler handler);
 void schedule(std::uint64_t at, const Job &job);
 void cancel(std::uint32_t kind, std::uint32_t a);  // drops the jobs of this kind with this first argument that have not run yet
+bool cancel(const Job &job);  // drops exactly this job; false when it is not waiting (any more)
 
 Thread *current();
 Thread *thread(int id);
@@ -88,6 +89,7 @@ std::uint64_t switch_count();      // how often the scheduler changed the runnin
 int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, std::uint32_t gp, std::uint32_t attr, std::uint32_t option);
 void start_thread(int id, std::uint32_t a0, std::uint32_t a1 = 0);
 bool delete_thread(int id);
+void drop_current();                // the running thread has ended: nothing of it is kept at the next thread switch
 void ready(Thread &t);
 void block(Cpu &c, WaitKind kind, int id);
 void wake(Thread &t, std::uint32_t result);

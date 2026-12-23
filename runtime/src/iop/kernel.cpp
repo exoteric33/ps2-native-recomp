@@ -382,6 +382,18 @@ void cancel(std::uint32_t kind, std::uint32_t a) {
     for (Event &e : keep) g_events.push(std::move(e));
 }
 
+bool cancel(const Job &job) {
+    const auto same = [&job](const Job &o) { return std::tie(o.kind, o.a, o.b, o.c, o.d) == std::tie(job.kind, job.a, job.b, job.c, job.d); };
+    std::vector<Event> keep;
+    bool found = false;
+    for (; !g_events.empty(); g_events.pop()) {
+        if (same(g_events.top().job)) found = true;
+        else keep.push_back(g_events.top());
+    }
+    for (Event &e : keep) g_events.push(std::move(e));
+    return found;
+}
+
 Thread *current() { return g_current_thread; }
 
 Thread *thread(int id) {
@@ -429,6 +441,11 @@ bool delete_thread(int id) {
     if (it->second.stack) free(it->second.stack);
     g_threads.erase(it);
     return true;
+}
+
+void drop_current() {
+    set_current(0);
+    g_switch = true;
 }
 
 void start_thread(int id, std::uint32_t a0, std::uint32_t a1) {

@@ -314,6 +314,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2thbasetest PRIVATE synchronization)  # the GS queue's WaitOnAddress, which the wgpu line above adds only with wgpu
     endif()
+    # small certain faults of the IOP kernel (waiting lists, timers, alarms, DMA ends), no game needed: ninja ps2iopthreadstest
+    add_executable(ps2iopthreadstest EXCLUDE_FROM_ALL tests/iop_threads.cpp)
+    target_include_directories(ps2iopthreadstest PRIVATE runtime/src)
+    target_link_libraries(ps2iopthreadstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iopthreadstest PRIVATE synchronization)
+    endif()
     # the IOP's clock as a driver reads it: it moves inside a slice and never goes back, no game needed: ninja ps2iopclocktest
     add_executable(ps2iopclocktest EXCLUDE_FROM_ALL tests/iop_clock.cpp)
     target_include_directories(ps2iopclocktest PRIVATE runtime/src)

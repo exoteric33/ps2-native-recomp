@@ -227,8 +227,12 @@ void dma_done(unsigned ch) {
     // a transfer the driver stopped by clearing the start bit never completes (follows upstream 8cb3a92)
     if (!(g_dma[ch].chcr & 0x01000000u)) return;
     g_dma[ch].chcr &= ~0x01000000u;
-    if (ch < 7) g_dicr |= 1u << (24 + ch);
-    else g_dicr2 |= 1u << (24 + ch - 7);
+    // The end is only noted when the channel's interrupt is on, else an old end would fire when it is switched on later. The SIF channels (9
+    // and 10) always note it: their tag interrupts cannot be masked (PCSX2 IopHw.cpp, psxDmaInterrupt and psxDmaInterrupt2).
+    const unsigned bit = ch < 7 ? ch : ch - 7;
+    std::uint32_t &control = ch < 7 ? g_dicr : g_dicr2;
+    if (!(control & (1u << (16 + bit))) && ch != 9 && ch != 10) return;
+    control |= 1u << (24 + bit);
     g_istat |= 8u;
 }
 

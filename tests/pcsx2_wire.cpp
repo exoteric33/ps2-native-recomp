@@ -2,9 +2,12 @@
 // No game data: PCSX2's renderer behind our own GIF and GS registers (runtime/src/gs/backend.hpp). Sends packets through
 // the three paths as the emulation does, reads the pixels back as a DMA would, and checks the shown picture and save states, and goes from one
 // renderer to the other with a shape, a transfer or a colour table under way.
-//     ninja ps2pcsx2wiretest; ps2pcsx2wiretest [auto|d3d11|d3d12|vulkan] [threads]
+//     ninja ps2pcsx2wiretest; ps2pcsx2wiretest [auto|d3d11|d3d12|vulkan] [threads|pack]
+// pack: a texture pack's file that is loaded while its texture is on the screen in every frame.
 #include "gs/backend.hpp"
 #include "gs/gif.hpp"
+#include "gs/gpu/pcsx2tex.hpp"
+#include "gs/gpu/xxh3.hpp"
 #include "gs/gs.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
 #include "gs/queue.hpp"
@@ -14,9 +17,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <thread>
@@ -392,6 +398,80 @@ void shapes() {
     }
 }
 
+// `pack`: the game's texture is blue and opaque, the pack's one red and half transparent, and the game blends it. The file is loaded in the
+// background, so the first frames show the game's; from then on the picture has to be the one a texture has that is loaded at once.
+constexpr std::uint32_t kGameTexel = 0x80FF0000u, kPackTexel = 0x400000FFu;
+
+std::filesystem::path make_pack() {
+    namespace tex = gs::gpu::pcsx2tex;
+    tex::Setup setup;
+    setup.psm = gs::PSMCT32;
+    setup.tw = setup.th = 6;
+    const std::vector<std::uint32_t> texels(kSide * kSide, kGameTexel);  // one colour, so the order in memory does not matter
+    tex::Name name;
+    name.tex0_hash = gs::gpu::xxh3::hash(texels.data(), texels.size() * 4);
+    name.bits = tex::name_bits(setup);
+    const auto folder = std::filesystem::temp_directory_path() / ("ps2-wiretest-pack-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(folder);
+    std::vector<std::uint32_t> dds(32 + kSide * kSide, 0);
+    dds[0] = 0x20534444;  // "DDS "
+    dds[1] = 124;
+    dds[2] = 0x1007;
+    dds[3] = dds[4] = kSide;
+    dds[19] = 32;
+    dds[20] = 0x41;  // RGB with alpha
+    dds[22] = 32;
+    dds[23] = 0xFF;
+    dds[24] = 0xFF00;
+    dds[25] = 0xFF0000;
+    dds[26] = 0xFF000000;
+    dds[27] = 0x1000;
+    std::fill(dds.begin() + 32, dds.end(), kPackTexel);
+    std::ofstream(folder / (tex::filename(name, false) + ".dds"), std::ios::binary).write(reinterpret_cast<const char *>(dds.data()), static_cast<std::streamsize>(dds.size() * 4));
+    return folder;
+}
+
+void pack() {
+    const Data texels(quads(32, kSide, kSide), Quad{{kGameTexel * 0x100000001ull, kGameTexel * 0x100000001ull}});
+    upload(texels, 0x3000, gs::PSMCT32, ~std::size_t{0});
+    const auto xyz = [](int x, int y) { return static_cast<std::uint64_t>(x * 16) | static_cast<std::uint64_t>(y * 16) << 16; };
+    const auto frame = [&](bool textured) {
+        send(3, sprite(0, 0, 640, 448, 0x80000000));
+        Data p;
+        ad(p, 0x06, 0x3000 | 1ull << 14 | 6ull << 26 | 6ull << 30 | 1ull << 34 | 1ull << 35);  // TEX0_1: 64 x 64, decal
+        ad(p, 0x14, 0);                                                                          // TEX1_1: nearest
+        ad(p, 0x08, 5);                                                                          // CLAMP_1
+        ad(p, 0x42, 0x44);                                                                       // ALPHA_1: by the texture's alpha
+        ad(p, 0x00, 6 | 0x10 | 0x40 | 0x100);                                                    // PRIM: sprite, textured, blended, UV
+        ad(p, 0x01, 0x80808080);
+        ad(p, 0x03, 0);
+        ad(p, 0x05, xyz(100, 100));
+        ad(p, 0x03, xyz(64, 64));
+        ad(p, 0x05, xyz(164, 164));
+        if (textured) send(3, packet(p));
+        const std::uint32_t got = pixel(130, 130);
+        gs::vblank(true);
+        return got;
+    };
+    const auto half_red = [](const char *what, std::uint32_t got) {
+        char text[64];
+        std::snprintf(text, sizeof text, "%06x, wanted half red", got);
+        check(what, (got & 0xFFFF00) == 0 && (got & 0xFF) >= 0x7E && (got & 0xFF) <= 0x81, text);
+    };
+    const std::uint32_t game = frame(true);
+    expect("pack: the game's own texture first", game, 0xFF0000);
+    std::uint32_t got = game;
+    for (int i = 0; i < 1000 && got == game; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        got = frame(true);
+    }
+    check("pack: the file is loaded", got != game, "still the game's texture");
+    for (int i = 0; i < 100; ++i) got = frame(true);
+    half_red("pack: 100 frames after it was loaded, on the screen all the time", got);
+    for (int i = 0; i < 10; ++i) frame(false);
+    half_red("pack: after it was off the screen for 10 frames", frame(true));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -399,6 +479,9 @@ int main(int argc, char **argv) {
     const bool threads = argc > 2 && std::string(argv[2]) == "threads";
     os::set_env("PS2_GS", "pcsx2");
     os::set_env("PS2_GS_API", api);
+    const bool with_pack = argc > 2 && std::string(argv[2]) == "pack";
+    std::filesystem::path folder;
+    if (with_pack) os::set_env("PS2_TEX_PACK", (folder = make_pack()).string());
     gs::offer(gs::pcsx2::backend());
     gs::init();
     std::atomic<bool> stop{false};
@@ -414,6 +497,7 @@ int main(int argc, char **argv) {
     }
     gs::reset();
     if (argc > 2 && std::string(argv[2]) == "shapes") shapes();
+    else if (with_pack) pack();
     else run(threads);
     if (threads) {
         stop.store(true);
@@ -422,6 +506,10 @@ int main(int argc, char **argv) {
     } else {
         check("PCSX2's renderer drew", gs::g_backend_open, "it did not open");
         gs::close_backend();
+    }
+    if (with_pack) {
+        std::error_code gone;
+        std::filesystem::remove_all(folder, gone);
     }
     std::printf("%s%s: %s\n", api.c_str(), threads ? ", drawing thread" : "", g_failed ? "FAILED" : "passed");
     std::fflush(stdout);

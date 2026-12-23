@@ -88,6 +88,11 @@ Mistakes in the original that only show in a build like ours
                                     PrepareDownloadTexture checks the texture it made, not the pointer to its place (never null): a readback
                                     texture that could not be made crashed on its first use
 
+A mistake in the original that shows with texture packs
+  pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+                                    InjectHashCacheTexture: a pack's texture that was loaded in the background was drawn with the alpha range of
+                                    the game's own texture for as long as it stayed on the screen
+
 Packets that come in pieces. PCSX2's core hands its renderer whole tags only; ours hands them on as the game's DMA cut them
   pcsx2/GS/GSState.cpp              Transfer: a message that ends inside a loop of a PACKED tag, or that begins inside the tag's last one, made it read
                                     on behind the data until the memory ended

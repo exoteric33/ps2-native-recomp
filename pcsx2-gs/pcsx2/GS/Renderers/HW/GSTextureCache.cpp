@@ -8660,6 +8660,15 @@ void GSTextureCache::InjectHashCacheTexture(const HashCacheKey& key, GSTexture* 
 
 	it->second.is_replacement = true;
 	m_src.SwapTexture(it->second.texture, tex);
+
+	// ps2-native-recomp: a source keeps a copy of the alpha range, and one that is drawn in every frame is never made again: it went on with the
+	// range of the game's texture, by which the renderer leaves out blending and alpha tests. Unknown stays unknown (a palette made on the card).
+	for (Source* s : m_src.m_surfaces)
+	{
+		if (s->m_from_hash_cache == &it->second && s->m_valid_alpha_minmax)
+			s->m_alpha_minmax = alpha_minmax;
+	}
+
 	g_gs_device->Recycle(it->second.texture);
 	it->second.texture = tex;
 }

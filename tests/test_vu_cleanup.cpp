@@ -9,6 +9,8 @@
 //      products and sums aimed at the edges (just below the smallest normal number, exact denormals, overflow) and on random bit patterns.
 //   3. DIV in line (vdivz), run with the body's MXCSR, against vu::div run with the caller's: Q, the status and the quotient as an operand,
 //      on every pair of exponents (0 to 255 each) with signs and mantissas at random and at the edges, and on random bit patterns.
+//   4. MAX and MINI (vmax, vmin) against the order of the bits written out (-0 below +0, denormals as they are), on every pair of the edge values
+//      and on random bit patterns.
 //
 // Build and run: c++ -std=c++20 -O2 -msse4.1 -Iruntime/include tests/test_vu_cleanup.cpp -o t && ./t     (or: ninja ps2vucleanuptest)
 // Without SSE4.1 the helpers are the old ones and the test only shows that; it says which of the two it ran.
@@ -322,6 +324,23 @@ int main() {
         bad += compare("random bit patterns", a, b, c);
     }
     bad += div_in_line();
+    {
+        // 4. MAX and MINI
+        const auto order = [](std::uint32_t x) { return x >> 31 ? -static_cast<std::int64_t>(x & 0x7FFFFFFFu) * 2 - 1 : static_cast<std::int64_t>(x) * 2; };
+        std::uint64_t pairs = 0, wrong = 0;
+        const auto check = [&](v4u a, v4u b) {
+            const v4u high = vmax(a, b), low = vmin(a, b);
+            for (int i = 0; i < 4; ++i, ++pairs) {
+                const bool first = order(a[i]) >= order(b[i]);
+                wrong += high[i] != (first ? a[i] : b[i]) || low[i] != (first ? b[i] : a[i]);
+            }
+        };
+        for (std::uint32_t x : pool)
+            for (std::size_t j = 0; j < pool.size(); ++j) check(vsplat(x), v4u{pool[j], pool[(j + 1) % pool.size()], pool[(j + 2) % pool.size()], x ^ 0x80000000u});
+        for (int n = 0; n < 2000000; ++n) check(v4u{g(), g(), g(), g()}, v4u{g(), g(), g(), g()});
+        std::printf("%-28s %9llu pairs, %llu differ\n", "MAX and MINI by the bits", static_cast<unsigned long long>(pairs), static_cast<unsigned long long>(wrong));
+        bad += wrong != 0;
+    }
     std::puts(bad ? "FAILED" : "the processor gives the bits and flags of the old clean-up");
     return bad ? 1 : 0;
 }

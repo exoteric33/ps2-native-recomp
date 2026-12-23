@@ -177,11 +177,6 @@ inline std::vector<Pair> random_program(unsigned seed) {
     const auto operand = [&]() { const unsigned r = R(7); return constants && R(2) ? 0u : r; };
     const auto wide_upper = [&]() -> Word {
         const unsigned k = R(22), dest = 1 + R(15), fd = R(7), fs = operand(), ft = operand(), bc = R(4);
-        // The interpreter of the micro programs and the compiled code order a -0 against a +0 differently in MAX and MINI (fp::max
-        // against fp::vu_max; older than this test). The programs with an odd number are compared with the
-        // interpreter and only take the forms that cannot show it (a register against itself: the bits are read and come out as
-        // they are); the even ones take every form and are compared between the builds of the compiled code only.
-        if (k < 6 && (seed & 1u)) return fmac(k & 1u ? 0x2F : 0x2B, dest, fd, fs, fs);
         switch (k) {
         case 0: return fmac(0x2B, dest, fd, fs, ft);          // MAX
         case 1: return fmac(0x2F, dest, fd, fs, ft);          // MINI
@@ -1240,9 +1235,6 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
     bad = []
     skipped = 0
     for i in sorted(want):
-        program = i % 100000
-        if program >= CLASSIC and program % 2 == 0:
-            continue  # the wide programs with every form of MAX and MINI: compared between the builds above (see wide_upper)
         if got.get((1, i)) != want[i]:
             bad.append((i, 1))
         if i < CLASSIC and got.get((0, i)) != want[i]:
@@ -1259,14 +1251,12 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
                 if x != y:
                     print(f'  compiled    {x}\n  interpreter {y}')
         sys.exit(f'{len(bad)} random program runs differ')
-    compared = len([i for i in want if i % 100000 < CLASSIC or i % 2])
-    print(f'{compared} runs of the random microprograms (of {len(want)}; the others have MAX and MINI forms the interpreter orders differently) leave the same state compiled and in the interpreters ({skipped} not compared with unit 0: its truncating arithmetic gives other numbers)')
+    print(f'{len(want)} runs of the random microprograms leave the same state compiled and in the interpreters ({skipped} not compared with unit 0: its truncating arithmetic gives other numbers)')
     # The random programs reading no flags (no_flags): the compiled ones must leave the MAC and status the interpreter of unit 1
-    # leaves, with everything else (the wide programs with every form of MAX and MINI left out, as above).
+    # leaves, with everything else.
     end_c = {l.split()[0]: l.split()[1:] for l in subprocess.run([str(tmp / 'native'), 'endflags'], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines() if l.strip()}
     end_i = {l.split()[0]: l.split()[1:] for l in subprocess.run([str(tmp / 'interp'), 'endflags'], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines() if l.strip()}
-    keep = [i for i in end_c if int(i) % 100000 < CLASSIC or int(i) % 2]
-    bad = [i for i in keep if end_c[i] != end_i.get(i)]
+    bad = [i for i in end_c if end_c[i] != end_i.get(i)]
     for i in bad[:5]:
         a = subprocess.run([str(tmp / 'native'), 'endflags', i], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
         b = subprocess.run([str(tmp / 'interp'), 'endflags', i], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
@@ -1276,6 +1266,6 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
                 print(f'  compiled    {x}\n  interpreter {y}')
     if bad:
         sys.exit(f'{len(bad)} runs of the random programs reading no flags differ')
-    print(f'{len(keep)} runs of the random programs reading no flags leave the same flags and state compiled and in the interpreter')
+    print(f'{len(end_c)} runs of the random programs reading no flags leave the same flags and state compiled and in the interpreter')
     (tmp / 'wasm.cjs').write_text(WASM_TEST)
     run('node', str(tmp / 'wasm.cjs'), str(tmp))

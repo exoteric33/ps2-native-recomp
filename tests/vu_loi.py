@@ -93,20 +93,18 @@ inline Case make(unsigned cls, unsigned n) {
         std::memcpy(image.data() + pc + 4, &hi, 4);
         pc += 8;
     };
-    // Half of the float instructions take the I register; the others keep their results going, and read Q. MAX and MINI get a first operand that
-    // is no zero (vf16 to vf19 are never written): of +0 and -0 the interpreter and the compiled code pick different ones (fp::vu_max in
-    // ps2/fpu.hpp), with a constant or without.
+    // Half of the float instructions take the I register; the others keep their results going, and read Q.
     const auto upper = [&]() -> Word {
         const unsigned dest = R(3) ? 15 : 1 + R(15), fd = 1 + R(11), fs = R(12), ft = R(12), k = R(20);
         constexpr unsigned with_i[] = {0x22, 0x26, 0x1E, 0x23, 0x27, 0x1D, 0x1F}, acc_i[] = {34, 38, 30, 35, 39}, plain[] = {0x28, 0x2C, 0x2A, 0x29, 0x2D, 0x2B, 0x2F};
         if (k < 7) {
             const unsigned op = R(7);
-            return fmac(with_i[op], dest, fd, op > 4 ? 16 + R(4) : fs, 0);
+            return fmac(with_i[op], dest, fd, fs, 0);
         }
         if (k < 10) return special(acc_i[R(5)], dest, 0, fs);
         if (k < 14) {
             const unsigned op = R(7);
-            return fmac(plain[op], dest, fd, op > 4 ? 16 + R(4) : fs, ft);
+            return fmac(plain[op], dest, fd, fs, ft);
         }
         if (k < 15) return special(0x1F, 14, ft, fs);  // CLIP
         if (k < 16) return fmac(R(2) ? 0x20 : 0x1C, dest, fd, fs, 0);

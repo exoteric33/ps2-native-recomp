@@ -1118,8 +1118,8 @@ PS2_VU_INLINE std::uint32_t sub(std::uint32_t a, std::uint32_t b) { return fout(
 PS2_VU_INLINE std::uint32_t mul(std::uint32_t a, std::uint32_t b) { return fout(fin(a) * fin(b)); }
 PS2_VU_INLINE std::uint32_t madd(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return fout(fin(acc) + norm(fin(a) * fin(b))); }
 PS2_VU_INLINE std::uint32_t msub(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return fout(fin(acc) - norm(fin(a) * fin(b))); }
-PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::vu_max(a, b); }
-PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::vu_min(a, b); }
+PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::max(a, b); }
+PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::min(a, b); }
 
 typedef std::uint32_t v4u __attribute__((vector_size(16)));
 typedef std::int32_t v4i __attribute__((vector_size(16)));
@@ -1191,19 +1191,18 @@ PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
-// The order of MAX and MINI (fp::order_key): sign and magnitude, -0 equal to +0, denormals not flushed (they must come out as they went in).
-PS2_VU_INLINE v4i vkey(v4u x) {
-    const v4i m = (v4i)(x & 0x7FFFFFFFu);
-    const v4i negative = (v4i)((x & 0x80000000u) != 0u);
-    return (m & ~negative) | (-m & negative);
-}
+// MAX and MINI go by the bits, as MAX.S and MIN.S of the main processor do (hardware test, fp::max): -0 is below +0, and a denormal is not
+// flushed (it must come out as it went in). As signed integers two floats stand in the right order, but for two negative ones, which stand
+// the other way round: those get every bit but the sign turned over for the comparison. With a register against 0 or 1 of vf00, the most common
+// form (a clamp), the compiler sees that this never happens and one instruction is left.
+PS2_VU_INLINE v4u vturn(v4u a, v4u b) { return (v4u)((v4i)(a & b) >> 31) >> 1; }
 PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
-    const v4u ge = (v4u)(vkey(a) >= vkey(b));
-    return (a & ge) | (b & ~ge);
+    const v4u t = vturn(a, b);
+    return (v4u)__builtin_elementwise_max((v4i)(a ^ t), (v4i)(b ^ t)) ^ t;
 }
 PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
-    const v4u le = (v4u)(vkey(a) <= vkey(b));
-    return (a & le) | (b & ~le);
+    const v4u t = vturn(a, b);
+    return (v4u)__builtin_elementwise_min((v4i)(a ^ t), (v4i)(b ^ t)) ^ t;
 }
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {

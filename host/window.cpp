@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "keymap.hpp"
+#include "mic.hpp"
 #include "quickmenu.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
@@ -1909,6 +1910,7 @@ void note_audio() {
 
 // at the end of a window run: how much sound the game made, how it was played, and how much silence there was
 void finish_audio() {
+    ps2host::mic_stop();
     if (g_audio && g_pipe) {
         SDL_CloseAudioDevice(g_audio);  // the device thread stops here
         g_audio = 0;
@@ -2080,6 +2082,7 @@ bool open_window(bool fullscreen) {
     } else {
         std::fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
     }
+    ps2host::mic_start();
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)

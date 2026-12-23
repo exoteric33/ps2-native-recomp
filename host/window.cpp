@@ -13,6 +13,38 @@
 #endif
 #include <SDL.h>
 #include <SDL_syswm.h>
+// On Linux that brings in X11's headers, which define these everyday words as macros. Nothing below uses X11's meaning of them, and
+// our own names must stay free (PadBindKind::None). tests/linux_names.py checks it on every system.
+#undef None
+#undef Always
+#undef Success
+#undef Status
+#undef Bool
+#undef True
+#undef False
+#undef Above
+#undef Below
+#undef Complex
+#undef Convex
+#undef Expose
+#undef Opposite
+#undef Unsorted
+#undef KeyPress
+#undef KeyRelease
+#undef ButtonPress
+#undef ButtonRelease
+#undef Button1
+#undef Button2
+#undef Button3
+#undef Button4
+#undef Button5
+#undef AnyKey
+#undef AnyButton
+#undef FocusIn
+#undef FocusOut
+#undef CurrentTime
+#undef CursorShape
+#undef InputFocus
 #ifdef __APPLE__
 #include <SDL_metal.h>
 #include <mach/mach.h>

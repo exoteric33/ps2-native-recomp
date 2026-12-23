@@ -5,6 +5,7 @@
 #include "../dmac.hpp"
 #include "../hw.hpp"
 
+#include "ps2/fpu.hpp"
 #include "ps2/os.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
@@ -761,6 +762,7 @@ void drain() {
 
 void step() {
     if (g_busy && g_decoding) {
+        const fp::HostFloats host;  // the transform rounds to nearest (ps2/fpu.hpp)
         try {
             g_starved = !run_command();
             if (!g_starved) g_decoding = false;

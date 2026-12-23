@@ -7,6 +7,51 @@
 
 namespace ps2::fp {
 
+// ---- The rounding the game's code runs with ----
+//
+// The console cuts a sum or product to 24 bits, has no denormals and no infinities. An x86-64 processor does the first two by itself
+// when it is told to: rounding toward zero, "flush to zero" for tiny results and "denormals are zero" for tiny operands, three fields
+// of MXCSR. So the thread that runs translated main-processor code switches them on around it (GuestFloats, where the runtime calls
+// dispatch()), and the vector instructions in ps2/vu.hpp are one add or multiply instead of one and its repairs.
+//  - Every function translated code can call and that may reach other float arithmetic (hardware registers, system calls, the
+//    scheduler) puts the normal settings back for its own time: HostFloats. It reads MXCSR first and does nothing on a thread that has
+//    the normal settings, so the same functions can be called from anywhere.
+//  - The functions in this file give the same bits with both settings: they work on integers, or in double precision where the
+//    quotient or root of two floats is never close enough to a float for the last bit of the double to matter (rsqrt looks).
+// Other processors keep the old way (PS2_GUEST_CUTS is 0). PS2_VU4_NEAREST builds the old way on x86-64 too, to compare.
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__clang__) && !defined(PS2_VU4_NEAREST) && !defined(PS2_VU4_CHECK_KNOWN)
+#define PS2_GUEST_CUTS 1
+inline constexpr unsigned kGuestFloats = 0xE040u;  // flush to zero, rounding control 11 (toward zero), denormals are zero
+struct GuestFloats {
+    unsigned was = __builtin_ia32_stmxcsr();
+    GuestFloats() { __builtin_ia32_ldmxcsr(was | kGuestFloats); }
+    ~GuestFloats() { __builtin_ia32_ldmxcsr(was); }
+    GuestFloats(const GuestFloats &) = delete;
+    GuestFloats &operator=(const GuestFloats &) = delete;
+};
+struct HostFloats {
+    unsigned was = __builtin_ia32_stmxcsr();
+    HostFloats() {
+        if (was & kGuestFloats) __builtin_ia32_ldmxcsr(was & ~kGuestFloats);
+    }
+    ~HostFloats() {
+        if (was & kGuestFloats) __builtin_ia32_ldmxcsr(was);
+    }
+    HostFloats(const HostFloats &) = delete;
+    HostFloats &operator=(const HostFloats &) = delete;
+};
+#else
+#define PS2_GUEST_CUTS 0
+struct GuestFloats {
+    GuestFloats() {}
+    ~GuestFloats() {}
+};
+struct HostFloats {
+    HostFloats() {}
+    ~HostFloats() {}
+};
+#endif
+
 inline constexpr std::uint32_t kSign = 0x80000000u;
 inline constexpr std::uint32_t kAbs = 0x7FFFFFFFu;
 inline constexpr std::uint32_t kOne = 0x3F800000u;
@@ -109,7 +154,22 @@ inline Result rsqrt(std::uint32_t a, std::uint32_t b) {
     b = flush(b) & kAbs;
     if (!b) return {(a & kSign) | kAbs, true};
     if (!(a & kAbs)) return {a & kSign, false};
-    return {from_double(to_double(a) / std::sqrt(to_double(b))), false};
+    double q = to_double(a) / std::sqrt(to_double(b));
+#if PS2_GUEST_CUTS
+    // Two roundings: the last bits of q depend on the rounding of the thread. That can only show when q is a few units of a double away
+    // from a float (one time in 2^26); then it is worked out with the normal settings.
+    if (((std::bit_cast<std::uint64_t>(q) + 8u) & 0x1FFFFFFFu) < 16u) [[unlikely]] {
+        const HostFloats host;
+        __asm__ volatile("" : "+x"(q));
+        double x = to_double(a), y = to_double(b);
+        __asm__ volatile("" : "+x"(x), "+x"(y));
+        y = __builtin_sqrt(y);
+        __asm__ volatile("" : "+x"(y));
+        q = x / y;
+        __asm__ volatile("" : "+x"(q));
+    }
+#endif
+    return {from_double(q), false};
 }
 
 inline std::int32_t key(std::uint32_t x) {
@@ -121,6 +181,10 @@ inline std::int32_t key(std::uint32_t x) {
 // max.s and min.s compare the raw bits as signed integers, with the order of two negative numbers reversed. Unlike
 // key(), which makes the two zeros equal, this keeps -0 below +0 (hardware: max(-0, +0) is +0 and min(+0, -0) is
 // -0), and denormals and NaNs order by their bits instead of being flushed.
+// The vector units' MAX and MINI are the same: no hardware test covers their zeros, but everything known points this way
+// (PCSX2, and a clamp MAXx vf, vf, vf00x of a -0 is +0 by the manual too). That denormals are not flushed is needed: Tekken 5
+// builds its GIF tags with `MAXi vf1, vf00, I` after a LOI of a small integer (3, 14: denormals as floats), and a flush to zero
+// there made every tag empty (a fight drawn as colour noise).
 inline std::uint32_t max(std::uint32_t a, std::uint32_t b) {
     const auto x = static_cast<std::int32_t>(a), y = static_cast<std::int32_t>(b);
     return (x < 0 && y < 0) ? (x < y ? a : b) : (x > y ? a : b);
@@ -130,19 +194,6 @@ inline std::uint32_t min(std::uint32_t a, std::uint32_t b) {
     const auto x = static_cast<std::int32_t>(a), y = static_cast<std::int32_t>(b);
     return (x < 0 && y < 0) ? (x > y ? a : b) : (x < y ? a : b);
 }
-
-// The vector units' MAX and MINI keep the key() order for the zeros: emulators disagree on their -0 behaviour and no hardware test
-// covers it, and the games that already run were brought up with this (-0 and +0 are equal, the first operand wins).
-// Denormals are NOT flushed in this order: they compare by their bits like any other number and come out as they went in. Tekken 5
-// builds its GIF tags with `MAXi vf1, vf00, I` after a LOI of a small integer (3, 14: denormals as floats), and a flush to zero
-// there made every tag empty (a fight drawn as colour noise). Order of the result, not of the arithmetic: ADD, MUL and the like
-// still flush their inputs.
-inline std::int32_t order_key(std::uint32_t x) {
-    const auto magnitude = static_cast<std::int32_t>(x & kAbs);
-    return (x & kSign) ? -magnitude : magnitude;
-}
-inline std::uint32_t vu_max(std::uint32_t a, std::uint32_t b) { return order_key(a) >= order_key(b) ? a : b; }
-inline std::uint32_t vu_min(std::uint32_t a, std::uint32_t b) { return order_key(a) <= order_key(b) ? a : b; }
 
 inline std::uint32_t to_fixed(std::uint32_t x, int fraction) {
     const int e = static_cast<int>(exponent(x)) + fraction;
@@ -266,7 +317,39 @@ inline Value mul_value(std::uint32_t a, std::uint32_t b) {
     return {sign, e, static_cast<std::uint32_t>(p)};
 }
 
+#if PS2_GUEST_CUTS && defined(__AVX2__)
+// With the settings of GuestFloats the processor's own add gives this result, a dozen instructions without a branch where the whole-number
+// way above guesses an order, a sign and a carry (7 to 13 ns against 2 for a sum nobody can predict). The multiplier stays in whole numbers:
+// it has nothing to guess, and the lost carry (mul_value) costs the processor's way more than it wins. Only a thread
+// with those settings may call it. What the processor does not do is left to the long way: a result outside the ordinary numbers
+// (too large, too small, an exponent of 255 anywhere), which is also where the flags are, and cause bits to clear.
+inline bool ordinary(std::uint32_t r) { return (r & kAbs) - 0x00800000u < 0x7EFFFFFFu; }  // from the smallest number to just below the largest
+
+inline __attribute__((noinline)) std::uint32_t add_long(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return pack(fcr, add_value(unpack(a), unpack(b))); }
+// The console cuts the smaller operand at the guard bit of the larger one before it adds: ~0 << (difference - 1), made as
+// (-128 << difference) >> 8, which is ~0 for the larger operand itself.
+inline __attribute__((always_inline)) std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+    using u32x4 = std::uint32_t __attribute__((vector_size(16)));
+    using s32x4 = std::int32_t __attribute__((vector_size(16)));
+    using u16x8 = std::uint16_t __attribute__((vector_size(16)));
+    using f32x4 = float __attribute__((vector_size(16)));
+    u32x4 x{a}, y{b};
+    const u16x8 ex = (u16x8)((x >> 23) & 0xFFu), ey = (u16x8)((y >> 23) & 0xFFu);
+    const s32x4 ones{-128, -128, -128, -128};
+    x &= (u32x4)((s32x4)__builtin_ia32_psllv4si(ones, (s32x4)__builtin_elementwise_sub_sat(ey, ex)) >> 8);
+    y &= (u32x4)((s32x4)__builtin_ia32_psllv4si(ones, (s32x4)__builtin_elementwise_sub_sat(ex, ey)) >> 8);
+    __asm__("" : "+x"(x), "+x"(y));  // the compiler assumes the normal rounding, so it must not work anything out itself
+    const std::uint32_t r = std::bit_cast<std::uint32_t>(((f32x4)x)[0] + ((f32x4)y)[0]);
+    if (!(fcr & kCauseArithmetic)) [[likely]] {
+        if (ordinary(r)) [[likely]] return r;
+        if (!(r << 1) && !((a ^ b) << 1)) return r;  // both zero, or a number less itself; any other zero is an underflow
+    }
+    return add_long(fcr, a, b);
+}
+
+#else
 inline std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return pack(fcr, add_value(unpack(a), unpack(b))); }
+#endif
 inline std::uint32_t sub(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return add(fcr, a, b ^ kSign); }
 inline std::uint32_t mul(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return pack(fcr, mul_value(a, b)); }
 // The rare part of madd(): a product out of the range of a float, or cause bits to clear.
@@ -281,7 +364,11 @@ inline std::uint32_t madd(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a
     // Matrices are full of zeros, so a zero product has a short way of its own.
     if (!product.m && !(fcr & kCauseArithmetic)) return exponent(acc) ? acc : acc & product.sign;
     if (static_cast<std::uint32_t>(product.e - 1) >= 255u) [[unlikely]] return madd_flags(fcr, acc, a, b);
+#if PS2_GUEST_CUTS && defined(__AVX2__)
+    return add(fcr, acc, product.sign + (static_cast<std::uint32_t>(product.e - 1) << 23) + product.m);
+#else
     return pack(fcr, add_value(unpack(acc), product));
+#endif
 }
 // acc - a * b is acc + (-a) * b: the sign has no part in the multiplier.
 inline std::uint32_t msub(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return madd(fcr, acc, a ^ kSign, b); }

@@ -336,6 +336,10 @@ void Ring::flush() {
     if (write_ != published_ || wake_owed_) publish();
 }
 
+void Ring::show() {
+    if (write_ != published_ || wake_owed_) publish(true);
+}
+
 void Ring::wake_producer() {
     if (producer_waiting_.exchange(0)) {
         freed_.fetch_add(1);

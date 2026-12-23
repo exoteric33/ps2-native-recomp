@@ -89,6 +89,7 @@ Regs g_regs;
     c.f[1] = d.a[i], c.f[2] = d.b[i], c.f[3] = d.c[i]; pieces_##ns::name(c); sum ^= c.f[4] ^ c.f[5] ^ c.f[6]; } s.value = sum; }
 
 int main(int argc, char **argv) {
+    const ps2::fp::GuestFloats guest;  // as translated code runs (ps2/fpu.hpp)
     if (argc > 1) g_only = argv[1];
     std::uint64_t z = 1;
     const auto random = [&] { z = z * 6364136223846793005ull + 1442695040888963407ull; return static_cast<u32>(z >> 32); };

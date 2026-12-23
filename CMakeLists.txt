@@ -1056,6 +1056,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2vifunpacktest PRIVATE synchronization)
     endif()
+    # random VIF1 lists a word at a time, as DMA chains cut anywhere, and with the vector thread on do the same, no game needed: ninja ps2vifstreamtest
+    add_executable(ps2vifstreamtest EXCLUDE_FROM_ALL tests/vif_stream.cpp)
+    target_include_directories(ps2vifstreamtest PRIVATE runtime/src)
+    target_link_libraries(ps2vifstreamtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2vifstreamtest PRIVATE synchronization)
+    endif()
     # an XGKICK packet without an end does not swallow the next kick's packet (public issue 69), no game needed: ninja ps2gifrunawaytest
     add_executable(ps2gifrunawaytest EXCLUDE_FROM_ALL tests/gif_runaway.cpp)
     target_include_directories(ps2gifrunawaytest PRIVATE runtime/src)

@@ -1,7 +1,7 @@
 #pragma once
 // The reference model of the PlayStation 2's float arithmetic, for tests only: plain integer code, written to be read, not to be fast.
 // tests/float_fuzz.cpp checks it against every recorded result of the hardware (tests/float_hw.inc) and then compares the real
-// implementations with it. has the findings.
+// implementations with it.
 //
 // Where a rule comes from is written beside it:
 //   [H]  a recorded hardware result in tests/float_hw.inc (or cpu/ee_fpu/fcr of the same suite) decides it;
@@ -44,7 +44,6 @@ struct Rules {
     bool overflow_flag = true;   // O and its sticky bit
     bool overflow_by_value = false;  // O is set when the result is the largest number, however it came about
     bool moves_clear = true;     // EE: ABS, NEG, MAX and MIN clear the cause bits O and U (false: they leave FCR31 alone)
-    bool zero_order = true;      // VU MAX/MINI: -0 is below +0 (false: they are equal and the first operand wins)
 };
 
 struct Num {
@@ -358,14 +357,6 @@ inline std::int64_t bit_order(u32 x) {
 }
 inline u32 maximum(u32 a, u32 b) { return bit_order(a) >= bit_order(b) ? a : b; }
 inline u32 minimum(u32 a, u32 b) { return bit_order(a) <= bit_order(b) ? a : b; }
-inline u32 vu_max(u32 a, u32 b, const Rules &r = {}) {
-    if (!r.zero_order && !((a | b) & kMax)) return a;
-    return maximum(a, b);
-}
-inline u32 vu_min(u32 a, u32 b, const Rules &r = {}) {
-    if (!r.zero_order && !((a | b) & kMax)) return a;
-    return minimum(a, b);
-}
 
 // [H] Cut toward zero, too large gives the largest integer of the sign (CVT.W.S; [M] VU 2.2, 2.3 the same with 4, 12 or 15 fraction bits).
 inline u32 to_fixed(u32 x, int fraction) {

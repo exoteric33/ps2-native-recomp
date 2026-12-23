@@ -85,16 +85,16 @@ inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uin
     arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
 inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
+    apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
 inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], t); });
+    apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], t); });
 }
 inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], v.vf[ft].w[i]); });
+    apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
 inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
+    apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], t); });
 }
 
 inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
@@ -325,6 +325,52 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     return flush(r);
 }
 
+#if PS2_GUEST_CUTS
+// The same two with the processor cutting and flushing by itself (GuestFloats, ps2/fpu.hpp): the thread rounds toward zero, reads a denormal
+// as the zero with its sign and writes one as such. What is left of the repairs:
+//   - the add still cuts the smaller operand at the guard bit of the larger one first. ~0 << (difference - 1) is the mask, all of it 0 from a
+//     difference of 25; made as (-128 << difference) >> 8, which is ~0 for the larger operand itself. Both operands take their mask, so
+//     nothing has to be swapped.
+//   - an overflow gives the largest float, and an operand with an exponent of 255 gives an infinity or a NaN. `top` keeps the largest
+//     magnitude an instruction met; put() hands everything from the largest float up to the old helper, which also gives the right answer
+//     when the largest float was right.
+// The compiler assumes the normal rounding, so it must never see a constant operand: it would work the result out itself, or take x + -0 or
+// x * 1 for x and keep a denormal. hide() costs no instruction.
+PS2_VU4 u32x4 hide(u32x4 x) {
+    __asm__("" : "+x"(x));
+    return x;
+}
+PS2_VU4 void met(u32x4 &top, u32x4 r) { top = (u32x4)__builtin_elementwise_max((s32x4)top, (s32x4)(r & 0x7FFFFFFFu)); }
+PS2_VU4 u32x4 add_guest(u32x4 a, u32x4 b, u32x4 &top) {
+    const u32x4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+#if defined(__AVX2__)
+    using u16x8 = std::uint16_t __attribute__((vector_size(16)));
+    const s32x4 over_b = (s32x4)__builtin_elementwise_sub_sat((u16x8)ea, (u16x8)eb), over_a = (s32x4)__builtin_elementwise_sub_sat((u16x8)eb, (u16x8)ea);
+    const s32x4 ones = (s32x4)splat(0xFFFFFF80u);
+    a &= (u32x4)((s32x4)__builtin_ia32_psllv4si(ones, over_a) >> 8);
+    b &= (u32x4)((s32x4)__builtin_ia32_psllv4si(ones, over_b) >> 8);
+#else
+    const u32x4 swap = (u32x4)((s32x4)(b & 0x7FFFFFFFu) > (s32x4)(a & 0x7FFFFFFFu));
+    const u32x4 x = (a ^ b) & swap;
+    a ^= x;
+    b ^= x;
+    const u32x4 diff = ((a >> 23) - (b >> 23)) & 0xFFu;
+    const s32x4 d = (s32x4)__builtin_elementwise_min((s16x8)diff, (s16x8)splat(25u));
+    const u32x4 pow2 = (u32x4)__builtin_convertvector((f32x4)(((u32x4)d + 127u) << 23), s32x4);
+    b &= (u32x4)((s32x4)(0u - pow2) >> 1) & (u32x4)(d < 25);
+    (void)ea, (void)eb;
+#endif
+    const u32x4 r = (u32x4)((f32x4)hide(a) + (f32x4)hide(b));
+    met(top, r);
+    return r;
+}
+PS2_VU4 u32x4 mul_guest(u32x4 a, u32x4 b, u32x4 &top) {
+    const u32x4 r = (u32x4)((f32x4)hide(a) * (f32x4)hide(b));
+    met(top, r);
+    return r;
+}
+#endif
+
 // An operand the recompiler knows to be flushed already (K: a result of the unit's own arithmetic, which never holds a denormal;
 // recomp::vu0_known_flushed in recomp/r5900.hpp) skips flush(). PS2_VU4_CHECK_KNOWN: a build that tests every such claim and reports one
 // that is wrong.
@@ -339,6 +385,26 @@ template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
     return K ? x : flush(x);
 }
 
+#if PS2_GUEST_CUTS
+// The lanes that go to the old helper: the largest float and everything above it.
+PS2_VU4 u32x4 marked(u32x4 top) { return (u32x4)((s32x4)top > 0x7F7FFFFE); }
+PS2_VU4 u32x4 madd_guest(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top) { return add_guest(acc, mul_guest(a, b, top), top); }
+PS2_VU4 u32x4 msub_guest(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top) { return add_guest(acc, mul_guest(a, b, top) ^ 0x80000000u, top); }
+// These five are what compiled VU0 programs call (recomp/vurecomp_gen.cpp): `bad` gets the sign bit of the lanes to do again, as below.
+#define PS2_VU4_MARKS(call) u32x4 top{}; const u32x4 r = call; bad |= marked(top); return r
+PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(add_guest(a, b, top)); }
+PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(add_guest(a, b ^ 0x80000000u, top)); }
+PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(mul_guest(a, b, top)); }
+PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(madd_guest(acc, a, b, top)); }
+PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(msub_guest(acc, a, b, top)); }
+#undef PS2_VU4_MARKS
+// What the macro instructions below call: `top` goes to put(). Whether an operand is flushed already makes no difference here.
+template <bool KS, bool KT> PS2_VU4 u32x4 add_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return add_guest(a, b, top); }
+template <bool KS, bool KT> PS2_VU4 u32x4 sub_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return add_guest(a, b ^ 0x80000000u, top); }
+template <bool KS, bool KT> PS2_VU4 u32x4 mul_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return mul_guest(a, b, top); }
+template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 madd_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top, u32x4) { return madd_guest(acc, a, b, top); }
+template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top, u32x4) { return msub_guest(acc, a, b, top); }
+#else
 PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b), bad); }
 PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b) ^ 0x80000000u, bad); }
 PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { return mul_flushed(flush(a), flush(b), bad); }
@@ -364,18 +430,19 @@ template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u3
     return add_flushed(fl<KA>(acc, m), product ^ 0x80000000u, bad);
 }
 
-// fp::order_key, fp::vu_max and fp::vu_min.
-PS2_VU4 s32x4 order(u32x4 x) {
-    const s32x4 negative = (s32x4)x >> 31;
-    return ((s32x4)(x & 0x7FFFFFFFu) ^ negative) - negative;
-}
+PS2_VU4 u32x4 marked(u32x4 bad) { return bad; }
+#endif
+
+// fp::max and fp::min, as vmax and vmin of the compiled VU1 programs (ps2/vu_ops.hpp): the bits as signed integers, with every bit but the sign
+// turned over where both are negative.
+PS2_VU4 u32x4 turn(u32x4 a, u32x4 b) { return (u32x4)((s32x4)(a & b) >> 31) >> 1; }
 PS2_VU4 u32x4 max(u32x4 a, u32x4 b) {
-    const u32x4 second = (u32x4)(order(a) < order(b));
-    return (b & second) | (a & ~second);
+    const u32x4 t = turn(a, b);
+    return (u32x4)__builtin_elementwise_max((s32x4)(a ^ t), (s32x4)(b ^ t)) ^ t;
 }
 PS2_VU4 u32x4 min(u32x4 a, u32x4 b) {
-    const u32x4 second = (u32x4)(order(a) > order(b));
-    return (b & second) | (a & ~second);
+    const u32x4 t = turn(a, b);
+    return (u32x4)__builtin_elementwise_min((s32x4)(a ^ t), (s32x4)(b ^ t)) ^ t;
 }
 
 // macro_flags for a result of the fast path (zeros and ordinary numbers only, so no overflow bit). With F false only
@@ -398,7 +465,7 @@ PS2_VU4 void flags(Vu0Regs &v, u32x4 r, unsigned dest) {
 template <bool F, typename Slow>
 PS2_VU4 void put(Vu0Regs &v, unsigned dest, Reg128 &to, bool store, u32x4 r, u32x4 bad, Slow slow) {
     const u32x4 m = lanes(dest);
-    if (__builtin_expect(tops(bad & m) != 0u, 0)) {
+    if (__builtin_expect(tops(marked(bad) & m) != 0u, 0)) {
         slow();
         return;
     }

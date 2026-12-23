@@ -454,6 +454,7 @@ void run_chain(int ch) {
         }
     }
     const bool tte = c.chcr & 0x40u, tie = c.chcr & 0x80u;
+    vif::Batch batch(ch);
     for (int guard = 0; guard < 1'000'000; ++guard) {
         if (mfifo && ring(c.tadr) == ring(g_ch[8].madr)) {
             g_mfifo_waiting = true;
@@ -557,6 +558,7 @@ void run_chain(int ch) {
         }
         if (end || (tie && irq)) break;
     }
+    batch.end();
     c.qwc = 0;
     finish(ch);
 }

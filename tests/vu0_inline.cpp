@@ -614,10 +614,68 @@ int ftoi_all() {
 
 }
 
+// The bit-by-bit helpers (the interpreter's, not fp::ee::add, sub, madd and msub, which need the game's settings: tests/float_fuzz.cpp; and the way out of the four-lane ones) give the same bits with the normal float settings and
+// with the ones translated code runs with (fp::GuestFloats). Random operands, half of them picked near the edges.
+int both_settings(std::uint64_t rounds) {
+#if PS2_GUEST_CUTS
+    namespace fp = ps2::fp;
+    std::uint64_t x = 0x9E3779B97F4A7C15ull, different = 0;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return static_cast<std::uint32_t>(x >> 21);
+    };
+    const auto operand = [&next]() {
+        const std::uint32_t r = next(), kind = next() & 7u;
+        if (kind == 0) return r & 0x807FFFFFu;                    // denormals and zeros
+        if (kind == 1) return r | 0x7F800000u;                    // exponent 255
+        if (kind == 2) return (r & 0x807FFFFFu) | 0x00800000u;    // the smallest exponent
+        if (kind == 3) return (r & 0xFF80000Fu);                  // short significands
+        return r;
+    };
+    constexpr int kKinds = 16;
+    const auto all = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t (&out)[kKinds]) {
+        std::uint32_t f = 0;
+        out[0] = fp::add(a, b), out[1] = fp::mul(a, b), out[2] = fp::div(a, b).value, out[3] = fp::sqrt(a), out[4] = fp::rsqrt(a, b).value;
+        out[5] = fp::from_fixed(static_cast<std::int32_t>(a), 0), out[6] = fp::from_fixed(static_cast<std::int32_t>(a), 15), out[7] = fp::to_fixed(a, 4);
+        out[8] = fp::add(a, b ^ fp::kSign), out[9] = fp::ee::mul(f, a, b), out[10] = fp::add(c, fp::mul(a, b)), out[11] = fp::ee::div(f, a, b);
+        out[12] = fp::ee::sqrt(f, a), out[13] = fp::ee::rsqrt(f, a, b), out[14] = f, out[15] = fp::sub(c, fp::mul(a, b));
+    };
+    const std::uint64_t n = 4000000 * (rounds ? rounds : 1);
+    for (std::uint64_t i = 0; i < n; ++i) {
+        std::uint32_t a = operand(), b = operand();
+        const std::uint32_t c = operand();
+        if (!(i & 3)) {  // a / sqrt(b) next to a float: a = m * sqrt(b) for a square b, one unit off now and then
+            const std::uint32_t root = 0x3F800000u | (next() & 0x7FF800u);
+            b = fp::mul(root, root), a = fp::mul(root, 0x3F800000u | (next() & 0x7FF000u)) + (next() & 1u);
+        }
+        std::uint32_t normal[kKinds], guest[kKinds];
+        {
+            const fp::HostFloats h;
+            all(a, b, c, normal);
+        }
+        {
+            const fp::GuestFloats g;
+            all(a, b, c, guest);
+        }
+        for (int k = 0; k < kKinds; ++k)
+            if (normal[k] != guest[k] && ++different <= 10) std::printf("  helper %d of %08X %08X %08X: %08X with the normal settings, %08X with the game's\n", k, a, b, c, normal[k], guest[k]);
+    }
+    std::printf("the helpers with both float settings: %llu operand pairs, %llu results differ\n", static_cast<unsigned long long>(n), static_cast<unsigned long long>(different));
+    return different != 0;
+#else
+    (void)rounds;
+    return 0;
+#endif
+}
+
 int main(int argc, char **argv) {
     const std::uint64_t rounds = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1;
     const std::uint64_t cases = 160000 * (rounds ? rounds : 1);
-    int failures = known();
+    int failures = both_settings(rounds);
+    const ps2::fp::GuestFloats guest;  // from here on as translated code runs
+    failures += known();
     failures += singles(cases);
     std::printf("single instructions: %zu kinds, %llu cases each\n", sizeof kSingles / sizeof *kSingles, static_cast<unsigned long long>(cases));
     failures += lines(cases);

@@ -1,10 +1,13 @@
 // The parts of the runtime that the two interpreters and the compiled instructions of tests/float_fuzz.py are linked to. No float instruction
 // reaches them: whatever does ends the test, except for a few questions that are asked at the start.
+#include "../runtime/src/dispatch_cache.hpp"
+#include "../runtime/src/ee_tier1.hpp"
 #include "../runtime/src/gs/gif.hpp"
 #include "../runtime/src/gs/queue.hpp"
 #include "../runtime/src/hw.hpp"
 #include "../runtime/src/interp.hpp"
 #include "../runtime/src/vif.hpp"
+#include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
@@ -51,11 +54,26 @@ STUB(void, vu0_wait, Cpu &)
 STUB(std::uint8_t *, vu0_data)
 STUB(bool, same_image, std::uint32_t, std::uint32_t)
 STUB(bool, interp_forced_any)
+STUB(bool, interp_forced, std::uint32_t)
+STUB(void, missing_code, Cpu &, std::uint32_t)
+const std::uint64_t *soft_epoch_ptr() {
+    static const std::uint64_t none = 0;
+    return &none;
+}
 STUB(std::uint32_t, modules_epoch)
 STUB(bool, code_translated, std::uint32_t)
 STUB(void, interp_note_miss, std::uint32_t)
 STUB(std::uint32_t, mfperf, Cpu &, std::uint32_t)
 STUB(void, mtperf, Cpu &, std::uint32_t, std::uint32_t)
+
+namespace ee::live {
+STUB(bool, nothing_at, std::uint32_t)
+}
+namespace ee::tier1 {
+bool enabled() { return false; }
+Stats stats() { return {}; }
+STUB(Result, run, Cpu &, std::uint32_t, const std::uint64_t *, std::uint64_t)
+}
 
 Cpu g_cpu;
 Options g_options;

@@ -25,14 +25,17 @@ class Ring {
 public:
     void start(std::size_t capacity);
     bool active() const { return capacity_ != 0; }
-    bool empty() const { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }  // everything published is done (a message is popped after its work)
+    // Only the producer asks: everything it posted is done (a message is popped after its work), what a held batch has not shown yet included.
+    bool empty() const { return write_ == tail_.load(std::memory_order_acquire); }
     void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
     // A batch on the producer side: posts after hold() are written at once but published together, at flush() (or when kBatchBytes
     // have gathered, or before the producer waits for space). Only the producer calls these; a ring nobody holds publishes every post.
     // While holding, a sleeping consumer is woken only once wake_bytes_ (kWakeBytes) have been published since it was found asleep;
-    // flush() and a wait for space always wake it, so the producer must flush before it sleeps or stops.
+    // flush() and a wait for space always wake it, so the producer must flush before it sleeps or stops, or show()
+    // what is written so far when the batch goes on after it.
     void hold() { holding_ = true; }
     void flush();
+    void show();
     bool peek(Header &header, const std::uint8_t *&payload);
     void pop(const Header &header);
     void wait_for_work(int timeout_ms);

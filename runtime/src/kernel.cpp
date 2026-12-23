@@ -286,6 +286,7 @@ std::uint32_t run_guest(Cpu &c, Routine kind, std::uint32_t number, std::uint32_
         c.pc &= ~kUnwind;
         if (c.pc == kHandlerReturn) break;
         if (c.budget <= 0) set_budget(c, 20000);
+        const fp::GuestFloats guest;  // (ps2/fpu.hpp)
         dispatch(c, 0, 0);
     }
     // Broken off by a halt after more than a refresh of game time (a routine entered after the halt stops at once and says nothing):
@@ -787,6 +788,7 @@ void service(Cpu &c) {
 // preemption point, as before.
 void take_pending(Cpu &c) {
     if (g_in_handler || !interrupts_enabled()) return;
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
     for (unsigned guard = 0; guard < 16; ++guard) {
         const std::uint32_t pending = hw::intc_pending();
         const std::uint32_t dmac = hw::dmac_pending();
@@ -1635,6 +1637,7 @@ const char *syscall_name(std::uint32_t n) {
 namespace ps2 {
 
 void syscall(Cpu &c, std::uint32_t pc) {
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
     ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)
     kernel::handle_syscall(c, pc);
     // On the console a system call returns with ERET, and an interrupt that is pending and enabled at that moment is taken at

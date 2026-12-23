@@ -1,5 +1,5 @@
 // Compares every implementation of the console's float arithmetic we have with the reference model of tests/float_model.hpp, and the model with
-// the recorded results of the hardware (tests/float_hw.inc). has the findings.
+// the recorded results of the hardware (tests/float_hw.inc).
 //
 // Built alone (the CMake target ps2floatfuzz, a few seconds) it covers what lives in headers: ps2/fpu.hpp and ps2/vu.hpp. tests/float_fuzz.py
 // builds it with PS2_FUZZ_ALL and adds both interpreters and the C++ the two recompilers write.
@@ -190,17 +190,13 @@ std::vector<Vu> vu_list() {
     std::vector<Vu> list;
 #ifdef PS2_FUZZ_ALL
     const Extra g = extra_generated(), m = extra_vu_micro();
-    Profile same_zero = exact_profile();
-    same_zero.fmac.zero_order = false;
-    list.push_back({"macro, EE interpreter", extra_interp().macro_interpreter, same_zero});
-    list.push_back({"macro, EE recompiler's C++", g.macro_generated, same_zero});
+    list.push_back({"macro, EE interpreter", extra_interp().macro_interpreter, exact_profile()});
+    list.push_back({"macro, EE recompiler's C++", g.macro_generated, exact_profile()});
     list.push_back({"VU interpreter, exact", m.exact_interpreter, exact_profile(), false, false, true});
     list.push_back({"VU interpreter, fast", m.fast_interpreter, float_profile(), false, false, true});
-    Profile compiled = float_profile();
-    compiled.fmac.zero_order = false;
     list.push_back({"compiled VU0 program", g.vu0_generated, exact_profile(), true});
-    list.push_back({"compiled VU1 program", g.vu1_generated, compiled, true});
-    list.push_back({"compiled VU1 program, long", g.vu1_generated_long, compiled, true, true});
+    list.push_back({"compiled VU1 program", g.vu1_generated, float_profile(), true});
+    list.push_back({"compiled VU1 program, long", g.vu1_generated_long, float_profile(), true, true});
 #endif
     return list;
 }
@@ -526,6 +522,7 @@ void rates(std::uint64_t cases, std::uint64_t seed) {
 }
 
 int main(int argc, char **argv) {
+    const ps2::fp::GuestFloats guest;  // the float settings translated code runs with (ps2/fpu.hpp); the model works in whole numbers
     std::uint64_t cases = 1'000'000, seed = 20261222;
     unsigned threads = 3;
     bool table = false, show_rates = false;
@@ -560,6 +557,7 @@ int main(int argc, char **argv) {
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < threads; ++t)
         pool.emplace_back([&] {
+            const ps2::fp::GuestFloats guest;
             for (std::size_t k; (k = next.fetch_add(1)) < work.size();) work[k]();
         });
     for (auto &t : pool) t.join();

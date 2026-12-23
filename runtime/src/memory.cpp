@@ -4,6 +4,7 @@
 #include "ipu/ipu.hpp"
 #include "kernel.hpp"
 #include "vu_micro.hpp"
+#include "ps2/fpu.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 
@@ -499,6 +500,7 @@ T read_slow(std::uint32_t a) {
         return v;
     }
     if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
         if constexpr (sizeof(T) == 8) return hw::read64(t.address);
         else {
             const std::uint32_t word = hw::read32(t.address & ~3u);
@@ -522,6 +524,7 @@ void write_slow(std::uint32_t a, T v) {
         return;
     }
     if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
         if constexpr (sizeof(T) == 8) hw::write64(t.address, v);
         else if constexpr (sizeof(T) == 4) hw::write32(t.address, v);
         else if (const std::uint32_t aligned = t.address & ~3u; !(aligned >= 0x10008000u && aligned < 0x1000E000u)) {
@@ -665,7 +668,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
     }
     const Target t = resolve(a);
     if (t.host) std::memcpy(&out, t.host, 16);
-    else if (t.region == Region::Io) hw::read128(t.address, out);
+    else if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        hw::read128(t.address, out);
+    }
     else std::memset(&out, 0, 16);
 }
 
@@ -689,7 +695,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
     }
     const Target t = resolve(a);
     if (t.host) std::memcpy(t.host, &v, 16);
-    else if (t.region == Region::Io) hw::write128(t.address, v);
+    else if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        hw::write128(t.address, v);
+    }
     else unmapped("write128", a);
 }
 

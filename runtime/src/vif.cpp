@@ -176,6 +176,8 @@ std::uint32_t unpack_words(std::uint32_t cmd, const Unit &u, std::uint32_t num) 
     return (data * bits + 31) / 32;
 }
 
+bool g_batch = false;  // a Batch lives (vif.hpp); the emulation thread's
+
 // What run() works out once per call instead of once per command: which copy of the unit it is (the vector thread keeps its own,
 // g_vu_side) and whether it is the emulation thread only following VIF1 (shadow). Each of the two asks a function in another file.
 struct Ctx {
@@ -477,6 +479,9 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
     u.num = 0;
 }
 
+// An UNPACK behind a held MSCAL (run_vu) that does not start it: it skips quadwords and writes into the double buffer.
+bool unpack_beside(const Unit &u, std::uint32_t cmd) { return (u.cycle & 0xFFu) > write_length(u) && ((cmd >> 15) & 1u) && u.ofst != 0; }
+
 std::uint32_t data_words(std::uint32_t cmd, const Unit &u) {
     const std::uint32_t op = (cmd >> 24) & 0x7Fu;
     const std::uint32_t num = (cmd >> 16) & 0xFFu;
@@ -498,7 +503,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
         const bool skipping = (u.cycle & 0xFFu) > write_length(u);
         const bool keep = op == 0x00 || op == 0x01 ||
                           ((op == 0x05 || op == 0x20 || op == 0x30 || op == 0x31) && skipping) ||
-                          ((op & 0x60u) == 0x60u && skipping && ((cmd >> 15) & 1u) && u.ofst != 0);
+                          ((op & 0x60u) == 0x60u && unpack_beside(u, cmd));
         if (!keep) flush_vu(1);
     }
     u.code = cmd;
@@ -600,9 +605,45 @@ std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::ui
     Unit &u = c.u;
     History &h = g_hist[side ? 2 : unit];
     std::size_t pos = 0;
+    static const bool traced = std::getenv("PS2_TRACE_VIF1") != nullptr;
+    std::uint64_t *const counts = vu_thread ? nullptr : g_commands[unit];
     while (pos < count && !u.stalled) {
         const std::uint32_t cmd = words[pos];
         const std::size_t start = pos + 1;
+        // The three commands a list is made of (God of War II's hall: 28,000 of 32,500 a frame) without the interrupt bit, done here as
+        // execute() would do them. Everything else, and every command while a trace is on, takes the long way.
+        const std::uint32_t code = cmd >> 24;
+        if (code == 0 && !traced) {
+            h.last[h.head++ & 7u] = {cmd, 0, base + pos};
+            u.code = cmd;
+            if (counts) ++counts[0];
+            pos = start;
+            continue;
+        }
+        if (code == 1 && !traced) {
+            h.last[h.head++ & 7u] = {cmd, 0, base + pos};
+            u.code = cmd;
+            if (counts) ++counts[1];
+            u.cycle = cmd & 0xFFFFu;
+            if (unit == 1 && u.vu_pending && (u.cycle & 0xFFu) <= write_length(u)) flush_vu(1);
+            pos = start;
+            continue;
+        }
+        if ((code & 0xE0u) == 0x60u && !traced) {
+            const std::uint32_t num = (cmd >> 16) & 0xFFu, need = unpack_words(cmd, u, num ? num : 256u);
+            if (start + need > count) {
+                decode(unit, cmd);
+                break;
+            }
+            h.last[h.head++ & 7u] = {cmd, need, base + pos};
+            if (unit == 1 && u.vu_pending && !unpack_beside(u, cmd)) flush_vu(1);
+            u.code = cmd;
+            if (counts) ++counts[code];
+            if (c.dry && u.mode < 2) u.num = 0;
+            else unpack(unit, cmd, words + start, c);
+            pos = start + need;
+            continue;
+        }
         const std::uint32_t need = data_words(cmd, u);
         if (start + need > count) {
             decode(unit, cmd);
@@ -658,6 +699,17 @@ void take_ticket(const std::uint32_t *payload, std::uint32_t qwc) {
     finish_direct(1, u, tail, Ctx{u, true, false});
 }
 
+}
+
+Batch::Batch(int unit) : on(unit == 1 && !g_batch && shadow(1)) {
+    if (!on) return;
+    g_batch = true;
+    gs::queue::vu().hold();
+}
+void Batch::end() {
+    if (!on) return;
+    on = g_batch = false;
+    gs::queue::vu().flush();
 }
 
 void reset() {
@@ -724,6 +776,23 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
         const std::size_t pos = run(unit, words, count, g_hist[hist_index(unit)].received - count);
         if (pos < count) u.pending.assign(words + pos, words + count);
         return;
+    }
+    // A command at the end of a DMA tag with its data behind the tag, the usual shape of a list: the data is used where it lies instead of
+    // being gathered behind the command first. `words` stays as it is until this returns (main memory while the emulation thread is here,
+    // dmac.cpp's copy, or the vector thread's message), and the words left over are copied before that.
+    if (u.pending.size() == 1 && !u.stalled) {
+        const std::uint32_t cmd = u.pending[0], need = data_words(cmd, u);
+        if (need && need <= count) {
+            History &h = g_hist[hist_index(unit)];
+            const std::uint64_t base = h.received - count;
+            h.last[h.head++ & 7u] = {cmd, need, base - 1};
+            u.pending.clear();
+            const bool vu_thread = on_vu_thread();
+            execute(unit, cmd, words, Ctx{u, vu_thread, shadow(unit)});
+            const std::size_t pos = need + run(unit, words + need, count - need, base + need);
+            if (pos < count) u.pending.assign(words + pos, words + count);
+            return;
+        }
     }
     const std::size_t old = u.pending.size();
     u.pending.resize(old + static_cast<std::size_t>(count));

@@ -23,6 +23,7 @@ void finish(ps2::Vu0Regs &r, const ps2::vu::UpperOut &o) {
 }
 void exact(unsigned op, ps2::Vu0Regs &r) { finish(r, ps2::vu::upper(r, ops()[op].word)); }
 void fast(unsigned op, ps2::Vu0Regs &r) {
+    const ps2::fp::HostFloats host;  // it runs VU1 on the vector-unit thread, which never has the game's settings (ps2/fpu.hpp)
     ps2::vu::UpperOut o;
     ps2::vu::fast_upper(r, decoded_ops()[op], o);
     finish(r, o);

@@ -159,8 +159,8 @@ inline ps2ref::Out lane_out(const VuOp &op, const LaneIn &x, const Rules &r) {
     case kMul: case kOpmula: return m::mul(x.a, x.b, r);
     case kMadd: return m::madd(x.acc, x.a, x.b, r);
     case kMsub: case kOpmsub: return m::msub(x.acc, x.a, x.b, r);
-    case kMax: return {m::vu_max(x.a, x.b, r), 0};
-    case kMin: return {m::vu_min(x.a, x.b, r), 0};
+    case kMax: return {m::maximum(x.a, x.b), 0};
+    case kMin: return {m::minimum(x.a, x.b), 0};
     case kAbs: return {x.a & m::kMax, 0};
     case kFtoi: return {m::to_fixed(x.a, op.fraction), 0};
     case kItof: return {m::from_fixed(x.a, op.fraction), 0};

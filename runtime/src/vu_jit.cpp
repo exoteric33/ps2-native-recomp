@@ -200,7 +200,7 @@ enum : std::uint8_t {
 
 enum : std::uint32_t {
     kVSplat = 0x11, kVExtract = 0x1B, kI32x4Eq = 0x37, kI32x4LtS = 0x39, kI32x4GtS = 0x3B, kI32x4LeS = 0x3D, kI32x4GeS = 0x3F, kF32x4Lt = 0x43,
-    kF32x4Ge = 0x46, kVAnd = 0x4E, kVAndnot = 0x4F, kVOr = 0x50, kVBitselect = 0x52, kI32x4Neg = 0xA1, kI32x4Add = 0xAE, kI32x4MinS = 0xB6,
+    kF32x4Ge = 0x46, kVNot = 0x4D, kVAnd = 0x4E, kVAndnot = 0x4F, kVOr = 0x50, kVBitselect = 0x52, kI32x4Neg = 0xA1, kI32x4Add = 0xAE, kI32x4MinS = 0xB6,
     kF32x4Add = 0xE4, kF32x4Sub = 0xE5, kF32x4Mul = 0xE6, kI32x4TruncF32x4S = 0xF8, kF32x4ConvertI32x4S = 0xFA,
 };
 
@@ -549,14 +549,15 @@ private:
         c_.simd(kVBitselect);
     }
 
-    // The order key of MAX and MINI (the same as `vkey` in vu_ops.hpp): sign and magnitude, -0 equal to +0, denormals NOT flushed
-    // (Tekken 5 builds its GIF tags with `MAXi vf1, vf00, I` after a LOI of a small integer, which has to come out unchanged).
+    // The order key of MAX and MINI (the order of fp::max and of `vmax` in vu_ops.hpp): sign and magnitude, a negative number as ~magnitude, so
+    // -0 is below +0; denormals NOT flushed (Tekken 5 builds its GIF tags with `MAXi vf1, vf00, I` after a LOI of a small integer, which has
+    // to come out unchanged).
     void vorder_of(std::uint32_t local) {
         c_.get(local);
         c_.vsplatc(0x7FFFFFFFu);
         c_.simd(kVAnd);
         c_.tee(kV5);
-        c_.simd(kI32x4Neg);
+        c_.simd(kVNot);
         c_.get(kV5);
         c_.get(local);
         c_.vsplatc(0);

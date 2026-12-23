@@ -1089,6 +1089,12 @@ void install_live_vu0() {
     for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
 }
 
+// VU0 programs calculate with the four-lane helpers of ps2/vu.hpp, as translated main-processor code does.
+void call_vu0(ProgramFn fn) {
+    const fp::GuestFloats guest;
+    fn(g_cpu.vu0, g_vu0_mem);
+}
+
 bool run_compiled_vu0(std::uint32_t address) {
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
     if (!interpret_only && live::ready_vu0() && !snapshot::speculating()) install_live_vu0();
@@ -1101,7 +1107,7 @@ bool run_compiled_vu0(std::uint32_t address) {
     if (!verify) {
         g_cpu.vu0.tpc = address & 4095u;
         g_vu0_running_fn = fn;
-        fn(g_cpu.vu0, g_vu0_mem);
+        call_vu0(fn);
         if (!vu0_wait_mask) g_vu0_running_fn = nullptr;
         return true;
     }
@@ -1112,7 +1118,7 @@ bool run_compiled_vu0(std::uint32_t address) {
     std::memcpy(memory, g_vu0_mem, sizeof memory);
     g_cpu.vu0.tpc = address & 4095u;
     g_vu0_running_fn = fn;
-    fn(g_cpu.vu0, g_vu0_mem);
+    call_vu0(fn);
     const std::uint32_t compiled_wait = vu0_wait_mask;
     const Vu0Regs after = g_cpu.vu0;
     std::memcpy(after_memory, g_vu0_mem, sizeof after_memory);
@@ -2399,7 +2405,7 @@ void vu0_vi_written(unsigned reg) {
     if (ProgramFn fn = g_vu0_wait_fn) {
         g_vu0_wait_fn = nullptr;
         g_vu0_running_fn = fn;
-        fn(g_cpu.vu0, g_vu0_mem);
+        call_vu0(fn);
         if (!vu0_wait_mask) g_vu0_running_fn = nullptr;
         return;
     }

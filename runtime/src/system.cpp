@@ -599,6 +599,7 @@ std::uint64_t scheduled_at(int event) {
 }
 
 bool preempt(Cpu &c) {
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
     const bool outer = g_preempting;
     g_preempting = true;
     run_due_events();
@@ -679,7 +680,9 @@ std::uint32_t post_fence() {
 
 void sync_vu_thread() {
     if (!gs::queue::vu_active()) return;
-    wait_vu_fence(post_fence());  // its own fence: the vblank's (below) may still be on the way
+    const std::uint32_t fence = post_fence();  // its own fence: the vblank's (below) may still be on the way
+    gs::queue::vu().show();                    // in the middle of a DMA chain the fence and what is before it are in a held batch (vif::Batch)
+    wait_vu_fence(fence);
 }
 
 // PATH1's SIGNAL, FINISH and LABEL at a vblank (gif.hpp): a fence closes what was sent before it, and what the fence of two vblanks ago
@@ -951,6 +954,7 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
 }
 
 void sync_iop() {
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
     const cost::Timer whole(cost::kSync);
     const std::uint64_t t = now();
     if (t > g_iop_synced) {
@@ -1342,6 +1346,7 @@ void step(Cpu &c) {
     if (halted()) return;
     if (c.pc == kIdle) return idle(c);
     if (c.budget <= 0) refill(c);
+    const fp::GuestFloats guest;  // the float settings translated code runs with (ps2/fpu.hpp)
     for (;;) {
         dispatch(c, 0, 0);
         if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||

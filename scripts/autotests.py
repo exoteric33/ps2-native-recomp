@@ -318,8 +318,8 @@ def finish(out, result):
 # ---------------------------------------------------------------- summary
 
 ORDER = ['PASS', 'DIFF', 'HANG', 'FAIL']
-# Tests whose DIFF is known and does not fail the run (docs/autotests.md says why); --known-diff adds more.
-KNOWN_DIFF = {'vu/lower/efu'}
+# Tests whose DIFF is known and does not fail the run; --known-diff adds more.
+KNOWN_DIFF = set()
 
 
 def load_results(out_root, tests):
@@ -398,7 +398,7 @@ def main():
     parser.add_argument('--fetch', action='store_true', help='only download the selected tests and exit')
     parser.add_argument('--reclassify', action='store_true', help='judge the logs of the last run again with the current rules (nothing is run), then rebuild summary.md')
     parser.add_argument('--summary', action='store_true', help='only rebuild summary.md from the results on disk')
-    parser.add_argument('--known-diff', action='append', default=[], metavar='PATH', help='a test (vu/lower/efu or vu-lower-efu) whose DIFF does not fail the run, repeatable; always known: %s' % ', '.join(sorted(KNOWN_DIFF)))
+    parser.add_argument('--known-diff', action='append', default=[], metavar='PATH', help='a test (vu/lower/efu or vu-lower-efu) whose DIFF does not fail the run, repeatable; always known: %s' % (', '.join(sorted(KNOWN_DIFF)) or 'none'))
     parser.add_argument('--no-fail', action='store_true', help='exit 0 whatever the results (by default a HANG, FAIL, missing result or unknown DIFF exits 1)')
     options = parser.parse_args()
 

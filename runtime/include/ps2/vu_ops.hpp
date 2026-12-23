@@ -1544,151 +1544,271 @@ PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
 PS2_VU_INLINE void set_vi(std::uint16_t &dst, std::uint32_t v) { dst = static_cast<std::uint16_t>(v); }
 PS2_VU_INLINE void drop_vi(std::uint32_t) {}
 
-// The elementary function unit works on the same floats as the multipliers: no infinities or NaNs (the exponent 255
-// holds ordinary numbers, a result too large is the largest number) and denormals are zero. The sums go through the
-// truncating multiplier and adder, as on the console (vu/lower/efu matches them bit for bit). Sine, exp and arctangent
-// are the console's own polynomials, built from that multiplier and adder, and all three overflow into the same odd
-// values as the console for huge arguments.
+// The VU1 elementary function unit. Keep this integer-only so compiled programs can call it in their own rounding
+// mode. The instruction sequences follow the VU User's Manual, section 7.2. The order of the operands matters.
 //
-// What is exact and what is not (ps2autotests vu/lower/efu, 16 inputs per instruction):
-//   - exp and arctangent give the console's result on all their inputs; sine on 9 of 16 (the coefficients are right,
-//     but how the console orders its sums and products is not known, see efu_sine);
-//   - the reciprocal and the square root are exact roots and quotients with a rounding rule; the console's own units
-//     are not exact (ERCPR on 0xDEADBEEF and 0x4096CBE4 is one step above the nearest float, the reciprocal root is
-//     off by one in some cases), so ERCPR, ERSQRT and ERLENG still differ in a few last bits (6 lines);
-//   - the rules marked FIT below were chosen so that this test passes. They are not derived from the hardware.
-inline std::uint32_t efu_nearest(double d) {
-    const std::uint64_t bits = std::bit_cast<std::uint64_t>(d);
-    const std::uint32_t sign = static_cast<std::uint32_t>(bits >> 32) & fp::kSign;
-    int e = static_cast<int>((bits >> 52) & 0x7FFu);
-    if (!e) return sign;
-    std::uint32_t m = static_cast<std::uint32_t>((bits >> 29) & 0x7FFFFFu);
-    const std::uint32_t rest = static_cast<std::uint32_t>(bits & 0x1FFFFFFFu);
-    if (rest > 0x10000000u || (rest == 0x10000000u && (m & 1u))) {
-        if (++m == 0x800000u) {
-            m = 0;
-            ++e;
+// Arithmetic below uses the carry-save and digit selection rules from the PS2Float interpreter research
+// (PCSX2 PR 12001, PS2Float.cpp), adapted here for the EFU.
+// SPDX-FileCopyrightText: 2002-2024 PCSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0+
+
+struct EfuPartial {
+    std::uint32_t sum, carry;
+
+    // Add a third row without propagating carries to the top of the word.
+    EfuPartial add(std::uint32_t row) const {
+        return {sum ^ carry ^ row, ((sum & carry) | (row & (sum ^ carry))) << 1};
+    }
+};
+
+// The two rows at the end of the Booth multiplier each lose bits 0..14 before they are added.
+// Reconstruct just bit 15 from the eight partial products that reach it. Higher columns cannot affect it.
+inline __attribute__((noinline)) std::uint32_t efu_product_bit(std::uint32_t a, std::uint32_t b) {
+    constexpr int digits[] = {0, 1, 1, 2, -2, -1, -1, 0};
+    std::uint32_t row[8], correction[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned shift = 2 * i;
+        const int d = digits[((b << 1) >> shift) & 7u];
+        // Negative rows are complemented. The +1 goes into a separate column of the tree.
+        row[i] = (a * static_cast<std::uint32_t>(d) - (d < 0)) << shift;
+        correction[i] = static_cast<std::uint32_t>(d < 0) << shift;
+    }
+    const auto low = EfuPartial{row[1], row[2]}.add(row[3]).add(row[0]);
+    // The upper group starts at column 11. The spare columns below rows 6 and 7 take the
+    // corrections for rows 6 and 5. Earlier corrections cannot reach bit 15 in the remaining stages.
+    auto high = EfuPartial{row[4] & ~0x7FFu, row[5] & ~0xFFFu}.add(row[6]);
+    high.carry |= correction[6] | (row[5] & 0x800u);
+    const auto last = row[7] | ((row[5] & 0x400u) + correction[5]);
+    const auto product = high.add(last).add(low.carry).add(low.sum);
+    return (product.sum ^ (product.carry + correction[7])) & 0x8000u;
+}
+
+inline std::uint32_t efu_mul(std::uint32_t x, std::uint32_t y) {
+    const auto sign = (x ^ y) & fp::kSign;
+    if (!fp::exponent(x) || !fp::exponent(y)) return sign;
+    const auto a = fp::mantissa(x), b = fp::mantissa(y);
+    auto product = static_cast<std::uint64_t>(a) * b;
+    // Losing the carry matters only within 2^15 of a truncation boundary.
+    if ((product & 0x7FFFFFu) < 0x8000u && (b & 0xFFFFu))
+        product -= (product & 0x8000u) ^ efu_product_bit(a, b);
+    const int high = static_cast<int>(product >> 47);
+    const int e = static_cast<int>(fp::exponent(x) + fp::exponent(y)) - 127 + high;
+    return fp::pack(sign, e, static_cast<std::uint32_t>(product >> (23 + high)));
+}
+
+// A divide subtracts a multiple of the divisor. A square root subtracts the change in the square of the partial root when
+// a signed bit is added. Both take 25 digits of 1, 0 or -1 (radix-2 SRT), with no remainder correction, so the last digit
+// can leave the result one too high. The next digit comes from an estimate that adds only the high columns of the two rows
+// of the remainder: 1 when that sum is above 0, or 0 with bit 23 set in either row; -1 when it is below -1 (in units of
+// bit 24); else 0. A full subtraction or a final rounding step changes the last digit. tests/test_vu_efu.cpp has the loop
+// written out like that.
+//
+// After every step the remainder is in [-D, D) (D is the divisor, two to four units), so the 25 digits give the exact result
+// cut to 25 bits, or one more. One of the two is even and one is odd, and the number is odd if the last digit is not 0. This
+// function only says whether it is not 0; the callers work out the exact result.
+//
+// The rows are kept as x = sum ^ carry and y = 2 * (sum & carry). The next digit is chosen from x, y and the row t that is
+// about to be added, so choosing it and adding the row run side by side. `up` is the sum of the high columns with bit 23 of
+// both rows added in, which is at least kUp when the next digit is 1. `down` has bit 23 of the sum row only, which is below
+// kDown when the next digit is -1. After a digit 0 the console looks at the rows from before the adder: then `down` is at
+// least kUp for a 1, and the `up` of the step before is below -kUp for a -1. The digits are close to random, so
+// everything is a select and never a branch.
+// Bit 0 of x is always set. With an odd t (digit 1) it puts the +1 of two's complement into the carry row; t | 1 keeps it out
+// of the sum row.
+template <bool Root>
+inline __attribute__((noinline)) bool efu_last_digit(std::uint32_t dividend, std::uint32_t divisor) {
+    constexpr std::uint32_t k22 = ~0u << 22, k23 = ~0u << 23, k24 = ~0u << 24;
+    constexpr std::int32_t kUp = 1 << 23, kDown = -(1 << 24);
+    std::uint32_t x = dividend | 1u, y = 0, twice = 1u << 25;  // twice: two times the partial root
+    std::uint32_t t = Root ? ~(1u << 24) : ~divisor;           // the first digit is 1
+    std::int32_t before = 0;
+    for (std::uint32_t bit = 1u << 23;; bit >>= 1) {
+        const auto up = static_cast<std::int32_t>((x & k22) + (y & k23) + (t & k22));
+        const auto down = static_cast<std::int32_t>((x & k23) + (y & k24) + (t & k23));
+        const std::int32_t high = __builtin_unpredictable(t != 0) ? up : down;
+        const std::int32_t low = __builtin_unpredictable(t != 0) ? down : before - kUp;
+        const bool one = high >= kUp, minus = low < kDown;
+        if (bit == 1) return one | minus;
+        const std::uint32_t sum = x ^ (t | 1u), carry = y + 2 * (x & t);
+        const std::uint32_t add = Root ? twice - bit : divisor, subtract = Root ? ~(twice | bit) : ~divisor;
+        before = up;
+        x = 2 * (sum ^ carry) + 1;
+        y = 4 * (sum & carry);
+        t = __builtin_unpredictable(minus) ? add : 0u;
+        t = __builtin_unpredictable(one) ? subtract : t;
+        if (Root) {
+            const std::uint32_t less = twice - 2 * bit, more = twice + 2 * bit;
+            twice = __builtin_unpredictable(minus) ? less : twice;
+            twice = __builtin_unpredictable(one) ? more : twice;
         }
     }
-    return fp::pack(sign, e - 1023 + 127, m);
+}
+
+// The 25 digits of n / d (significands). `exact` is the quotient cut to 25 bits. The double is right in every rounding mode:
+// a quotient that is not a whole number is much farther from the next one than a double's last bit.
+// The exact remainder r before the last digit settles nearly half of the cases. The console's remainder there is r or r - D.
+// - One unit <= r < D - one unit: both are too far from 0 for the digit 0, so the result is odd.
+// - r below half a unit: r gives the digit 0 (result exact), r - D the digit -1 (one more). It is r if the console was exact
+//   at the lowest set bit of the quotient, since only digits 0 followed from there on. It was exact there if the remainder
+//   before that bit was more than a unit below D (`margin`).
+// Here a unit is 1 << 23 and D is 2 * d. Everything else depends on how the rows happen to be split, so on every digit.
+inline std::uint32_t efu_quotient_digits(std::uint32_t n, std::uint32_t d) {
+    const auto dividend = static_cast<std::int64_t>(n) << 24;
+    const auto exact = static_cast<std::uint32_t>(static_cast<double>(dividend) / static_cast<double>(d));
+    const auto left = static_cast<std::uint32_t>(dividend) - exact * d;
+    const std::uint32_t rest = left + ((0u - (exact & 1u)) & d);
+    if (rest - 0x800000u < 2 * d - 0x1000000u) return exact | 1u;
+    const std::uint64_t margin = static_cast<std::uint64_t>(d - 0x800000u) * (exact & (0u - exact));
+    if (!(exact & 1u) & (rest < 0x400000u) & (rest < margin)) return exact;
+    return exact + ((exact ^ efu_last_digit<false>(n << 2, d << 2)) & 1u);
+}
+
+// The console's root of n (a significand times 2 or 4): 25 digits cut to 24 bits. The first 24 digits give the exact root cut to
+// 24 bits, or one more, and then the last digit is -1 or 0. A -1 takes the one back. The digit can only be 0 if the remainder that
+// belongs to one more is not below -1 unit (1 << 23 here), which settles two thirds of the cases.
+inline std::uint32_t efu_root_digits(std::uint32_t n) {
+    const auto square = static_cast<std::int64_t>(n) << 22;
+    const auto exact = static_cast<std::uint32_t>(__builtin_sqrt(static_cast<double>(square)));
+    const auto next = static_cast<std::int64_t>(exact) + 1;
+    if (next * next - square > 0x800000u) return exact;
+    return exact + !efu_last_digit<true>(n, 0);
+}
+
+inline std::uint32_t efu_quotient(std::uint32_t num, std::uint32_t den) {
+    const auto sign = (num ^ den) & fp::kSign;
+    if (!fp::exponent(den)) return sign | fp::kAbs;
+    if (!fp::exponent(num)) return sign;
+    const int e = static_cast<int>(fp::exponent(num)) - static_cast<int>(fp::exponent(den)) + 127;
+    const auto q = efu_quotient_digits(fp::mantissa(num), fp::mantissa(den));
+    const int high = static_cast<int>(q >> 24);
+    return fp::pack(sign, e - 1 + high, q >> high);
 }
 
 inline std::uint32_t efu_reciprocal(std::uint32_t x) {
-    x = fp::flush(x);
-    if (!(x & fp::kAbs)) return (x & fp::kSign) | fp::kAbs;
-    return efu_nearest(1.0 / fp::to_double(x));
+    return efu_quotient(fp::kOne, x);
 }
 
-// FIT: the root is rounded to nearest when the (unbiased) exponent of the operand is even and cut off when it is odd.
-// All the odd-exponent operands of the test (3, 2, pi, 14 and 12) came out cut off, and for two of them (pi and 14)
-// the nearest float is the other one; the even-exponent operands whose root has a fraction above one half (0.72 to 0.92)
-// came out rounded up. That is two deciding cases on one side and four on the other, and the console's reason for it is
-// not known. The reciprocal root (ERSQRT, ERLENG) takes this root and rounds its reciprocal to nearest, which is still
-// off by one for 4 of the 32 inputs of the two instructions.
 inline std::uint32_t efu_root(std::uint32_t x) {
-    x = fp::flush(x) & fp::kAbs;
-    if (!x) return 0u;
-    const double root = std::sqrt(fp::to_double(x));
-    return (fp::exponent(x) & 1u) ? efu_nearest(root) : fp::from_double(root);
+    const auto e = fp::exponent(x);
+    if (!e) return 0;
+    return fp::pack(0, (e + 127) >> 1, efu_root_digits(fp::mantissa(x) << (2 - (e & 1u))));
 }
 
+inline __attribute__((noinline, cold)) std::uint32_t efu_squares_long(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    return fp::add(fp::add(efu_mul(x, x), efu_mul(y, y)), efu_mul(z, z));
+}
+
+// x * x + y * y + z * z, cut to 24 bits after every step. A double holds each product whole, and its sum of two cut numbers is
+// right down to the bit where the cut is made, in every rounding mode. The products that may lose a carry (see efu_mul), numbers of
+// 2^128 and more and sums near the ends of the range go the long way. A product too small for a float counts as 0 on the console;
+// next to the smallest sum taken here it is far below the cut.
 inline std::uint32_t efu_squares(const Reg128 &v) {
-    return fp::add(fp::add(fp::mul(v.w[0], v.w[0]), fp::mul(v.w[1], v.w[1])), fp::mul(v.w[2], v.w[2]));
+    typedef double Double4 __attribute__((vector_size(32)));
+    typedef double Double2 __attribute__((vector_size(16)));
+    typedef std::int64_t Long4 __attribute__((vector_size(32)));
+    typedef std::uint64_t Long2 __attribute__((vector_size(16)));
+    constexpr std::uint64_t kCut = ~0ull << 29;
+    const auto word = __builtin_bit_cast(v4u, v);
+    const Double4 value = __builtin_convertvector((v4f)word, Double4), square = value * value;
+    // Bits 15 to 22 of the product are bits 20 to 27 or 21 to 28 here. A number with 16 zero bits at its end has an exact product.
+    const Long4 near = ((Long4)square & 0x0FE00000) == 0, whole = __builtin_convertvector((v4i)((word & 0xFFFFu) == 0), Long4);
+    if (!__builtin_reduce_or(near & ~whole & Long4{-1, -1, -1, 0})) {
+        const auto cut = [](Double2 x) { return (Double2)((Long2)x & kCut); };
+        const Double2 xy = cut(__builtin_shufflevector(square, square, 0, 1)), z = cut(__builtin_shufflevector(square, square, 2, 3));
+        const auto sum = ((Long2)cut(cut(xy + __builtin_shufflevector(xy, xy, 1, 1)) + z))[0];
+        if ((sum >> 52) - (1023 - 90) < 90 + 127) return static_cast<std::uint32_t>(sum >> 29) - ((1023u - 127u) << 23);
+    }
+    return efu_squares_long(v.w[0], v.w[1], v.w[2]);
 }
 
-// The quotient of the arctangent argument is the numerator times the reciprocal of the denominator, the reciprocal
-// rounded to nearest and the product cut off, both with the exponent range of a double (a huge denominator must not
-// turn the reciprocal into zero before the product). A plain quotient cannot give the console's arguments: -2 / 6 needs
-// the 0xBEAAAAAB the nearest reciprocal gives (a cut-off quotient is 0xBEAAAAAA), while (4.712389 - 1) / (4.712389 + 1)
-// needs the cut-off value (the nearest quotient is one step higher). All 48 arctangent lines of the test agree.
-inline std::uint32_t efu_quotient(std::uint32_t num, std::uint32_t den) {
-    std::uint64_t r = std::bit_cast<std::uint64_t>(1.0 / fp::to_double(den));
-    const std::uint64_t rest = r & 0x1FFFFFFFull;
-    r &= ~0x1FFFFFFFull;
-    if (rest > 0x10000000ull || (rest == 0x10000000ull && ((r >> 29) & 1u))) r += 1ull << 29;
-    return fp::from_double(fp::to_double(num) * std::bit_cast<double>(r));
-}
-
-// atan(y / x) as the console forms it, pi/4 + atan((y - x) / (y + x)), which is also how EATAN gets its argument
-// (y = the argument, x = 1). The arctangent is an odd polynomial of degree 15 in that argument; the constant pi/4 is
-// the truncated 0x3F490FDA. A zero (y + x) leaves a result that is a number only in its low bits.
+// The constant term enters the accumulator just before the last product. In particular at t = -1,
+// adding pi/4 after the last product would lose the nonzero low bits left by cancellation.
 inline std::uint32_t efu_arctangent(std::uint32_t y, std::uint32_t x) {
     constexpr std::uint32_t kCoef[8] = {0x3F7FFFF5u, 0xBEAAA61Cu, 0x3E4C40A6u, 0xBE0E6C63u,
                                         0x3DC577DFu, 0xBD6501C4u, 0x3CB31652u, 0xBB84D7E7u};
-    const std::uint32_t num = fp::flush(fp::sub(y, x)), den = fp::flush(fp::add(y, x));
-    if (!(den & fp::kAbs)) return ((num ^ den) & fp::kSign) | 0x7FC90FD7u;
-    const std::uint32_t t = efu_quotient(num, den);
-    // The polynomial does not cancel pi/4 exactly at t = -1: atan(0) reads 1.07e-7.
-    if (t == 0xBF800000u) return 0x33E60000u;
-    const std::uint32_t t2 = fp::mul(t, t);
-    std::uint32_t power = t, sum = fp::mul(t, kCoef[0]);
-    for (int i = 1; i < 8; ++i) {
-        power = fp::mul(power, t2);
-        sum = fp::add(sum, fp::mul(power, kCoef[i]));
+    const auto t = efu_quotient(fp::sub(y, x), fp::add(y, x));
+    const auto t2 = efu_mul(t, t);
+    auto power = efu_mul(t2, t), sum = efu_mul(kCoef[0], t);
+    for (int i = 1; i < 7; ++i) {
+        sum = fp::add(sum, efu_mul(power, kCoef[i]));
+        power = efu_mul(power, t2);
     }
-    return fp::add(sum, 0x3F490FDAu);
+    sum = fp::add(sum, 0x3F490FDAu);
+    return fp::add(sum, efu_mul(power, kCoef[7]));
 }
 
-// sin(x) = x + S2 x^3 + S3 x^5 + S4 x^7 + S5 x^9, one term after the other. This gives the console's result for x = 0,
-// pi/2 and the huge and tiny values, but is a last bit or more off for 1, 2, 3, 1.9999999, pi and 3 pi/2.
-// Not solved: no order of the five sums with any order of the products behind the terms (6.8 million combinations of
-// both, tried) gives the console's value for pi; and the inputs 1, 2 and 3, whose powers are exact so that only the sums
-// matter, want the x^5 term added last, while the largest float (saturated powers) wants it added early.
 inline std::uint32_t efu_sine(std::uint32_t x) {
-    constexpr std::uint32_t kCoef[4] = {0xBE2AAAA4u, 0x3C08873Eu, 0xB94FB222u, 0x362E9C14u};
-    const std::uint32_t x2 = fp::mul(x, x);
-    std::uint32_t power = x, sum = x;
-    for (const std::uint32_t c : kCoef) {
-        power = fp::mul(power, x2);
-        sum = fp::add(sum, fp::mul(power, c));
+    constexpr std::uint32_t kCoef[4] = {0xBE2AAAA4u, 0x3C08873Eu, 0xB94FB21Fu, 0x362E9C14u};
+    const auto x2 = efu_mul(x, x);
+    auto power = efu_mul(x2, x), sum = x;
+    for (int i = 0; i < 4; ++i) {
+        sum = fp::add(sum, efu_mul(power, kCoef[i]));
+        if (i != 3) power = efu_mul(power, x2);
     }
     return sum;
 }
 
-// exp(-x) = 1 / (1 + E1 x + E2 x^2 + ... + E6 x^6)^4, the powers of x one multiplication after the other, the sum
-// squared twice and the reciprocal rounded to nearest.
-//
-// FIT: the order of the sums. It is not known from the hardware; it was found by trying all 10395 ways to add the
-// seven terms. The inputs 1, -1, 2 and 3 have exact powers, so only the order can matter there: 440 orders give the
-// console's four results. Four of those 440 also give the console's result for the other twelve inputs (pi/2, pi,
-// 3 pi/2, 1.9999999 and the huge, tiny and garbage values), where the powers are rounded and which were not used to
-// choose. The one used here is the first of the four: (E1 x + E3 x^3) + (E2 x^2 + E4 x^4) first, then 1 +, then
-// E5 x^5, then E6 x^6. The other three swap E5 and E6, or add E3 x^3 after E1 x + (E2 x^2 + E4 x^4); they give the same
-// results on this test, so the test cannot tell the four apart.
+// exp(-x) = 1 / (1 + E1 x + ... + E6 x^6)^4. As for EATAN, add the constant before the final term.
 inline std::uint32_t efu_exponential(std::uint32_t x) {
     constexpr std::uint32_t kCoef[6] = {0x3E7FFFA8u, 0x3D0007F4u, 0x3B29D3FFu, 0x3933E553u, 0x36B63510u, 0x353961ACu};
-    std::uint32_t term[6], power = x;
-    term[0] = fp::mul(x, kCoef[0]);
-    for (int i = 1; i < 6; ++i) {
-        power = fp::mul(power, x);
-        term[i] = fp::mul(power, kCoef[i]);
+    auto power = efu_mul(x, x), sum = efu_mul(x, kCoef[0]);
+    for (int i = 1; i < 5; ++i) {
+        sum = fp::add(sum, efu_mul(power, kCoef[i]));
+        power = efu_mul(power, x);
     }
-    std::uint32_t sum = fp::add(fp::add(term[0], term[2]), fp::add(term[1], term[3]));
-    sum = fp::add(fp::add(fp::kOne, sum), term[4]);
-    sum = fp::add(sum, term[5]);
-    sum = fp::mul(sum, sum);
-    sum = fp::mul(sum, sum);
-    return efu_reciprocal(sum);
+    sum = fp::add(fp::add(sum, fp::kOne), efu_mul(power, kCoef[5]));
+    sum = efu_mul(sum, sum);
+    return efu_reciprocal(efu_mul(sum, sum));
 }
 
-inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+// 1 / sqrt(x), the same as efu_reciprocal(efu_root(x)): the exponent stays far inside the range, and a quotient of 1 << 24 (the root was
+// a power of two) carries into it.
+inline std::uint32_t efu_inverse_root(std::uint32_t x) {
+    const auto e = fp::exponent(x);
+    if (!e) return fp::kAbs;
+    const auto root = efu_root_digits(fp::mantissa(x) << (2 - (e & 1u)));
+    return ((252 - ((e + 127) >> 1)) << 23) + efu_quotient_digits(0x800000u, root);
+}
+
+// The finished results of functions of one number, because games feed them the same numbers again and again: the corners that
+// triangles share, normals of length one. One atomic word holds a number and its result, so another thread never sees half of an
+// entry, and no state of the machine depends on what is in here. An empty entry looks like the number 0, which never gets this far.
+template <std::uint32_t (*Function)(std::uint32_t)>
+PS2_VU_INLINE std::uint32_t efu_known(std::uint32_t x) {
+    static std::atomic<std::uint64_t> known[1024]{};
+    if (!fp::exponent(x)) return Function(x);
+    auto &entry = known[(x * 0x9E3779B9u) >> 22];
+    const auto word = entry.load(std::memory_order_relaxed);
+    if (static_cast<std::uint32_t>(word) == x) return static_cast<std::uint32_t>(word >> 32);
+    const auto result = Function(x);
+    entry.store((static_cast<std::uint64_t>(result) << 32) | x, std::memory_order_relaxed);
+    return result;
+}
+
+inline __attribute__((noinline)) void efu_other(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     const Reg128 &v = r.vf[fs];
     switch (index) {
     case 0x70: r.p = efu_squares(v); break;
-    case 0x71: r.p = efu_reciprocal(efu_squares(v)); break;
-    case 0x72: r.p = efu_root(efu_squares(v)); break;
-    case 0x73: r.p = efu_reciprocal(efu_root(efu_squares(v))); break;
+    case 0x71: r.p = efu_known<efu_reciprocal>(efu_squares(v)); break;
+    case 0x72: r.p = efu_known<efu_root>(efu_squares(v)); break;
     case 0x74: r.p = efu_arctangent(v.w[1], v.w[0]); break;
     case 0x75: r.p = efu_arctangent(v.w[2], v.w[0]); break;
     case 0x76: r.p = fp::add(fp::add(fp::add(v.w[0], v.w[1]), v.w[2]), v.w[3]); break;
-    case 0x78: r.p = efu_root(v.w[fsf]); break;
-    case 0x79: r.p = efu_reciprocal(efu_root(v.w[fsf])); break;
-    case 0x7A: r.p = efu_reciprocal(v.w[fsf]); break;
+    case 0x78: r.p = efu_known<efu_root>(v.w[fsf]); break;
+    case 0x79: r.p = efu_known<efu_inverse_root>(v.w[fsf]); break;
+    case 0x7A: r.p = efu_known<efu_reciprocal>(v.w[fsf]); break;
     case 0x7C: r.p = efu_sine(v.w[fsf]); break;
     case 0x7D: r.p = efu_arctangent(v.w[fsf], fp::kOne); break;
-    case 0x7E: r.p = efu_exponential(v.w[fsf]); break;
+    case 0x7E: r.p = efu_known<efu_exponential>(v.w[fsf]); break;
     default: break;
     }
+}
+
+// ERLENG (1 / length) is nearly the only one that games use much. Between two of them runs a lot of other code, so what
+// counts is how little code and data this path touches: it stands alone, and its rare parts are calls.
+inline __attribute__((noinline)) void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+    if (index != 0x73) return efu_other(r, index, fs, fsf);
+    r.p = efu_known<efu_inverse_root>(efu_squares(r.vf[fs]));
 }
 
 // ---- The clean-up of the compiled VU1 programs, done late ----
@@ -1712,7 +1832,7 @@ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
 //
 // What keeps this exact against the compiler, which assumes the default MXCSR:
 //  - every float instruction of a program is in its body function, which is never inlined into the function that sets and restores
-//    MXCSR, and the calls that leave the body (XGKICK, the elementary-function unit) go through functions that put MXCSR back for the
+//    MXCSR, and XGKICK goes through a function that restores the caller's MXCSR for the
 //    time of the call; a hop to the interpreter is done after the body has returned;
 //  - the compiler works out arithmetic on constants with the default rules, so no denormal constant may reach a float instruction:
 //    every value that becomes an operand goes through vopaque (no instruction, but the compiler no longer knows the value), except the
@@ -1845,11 +1965,6 @@ inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     daz.on = false;
     vu::kick(packet);
 }
-inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    _mm_setcsr(csr);
-    efu(r, index, fs, fsf);
-    _mm_setcsr(csr | kMxcsrVu);
-}
 #else
 #define PS2_VU_BODY static __attribute__((noinline))  // not inlined into the function that sets the rounding, as above
 // Opaque as above, so that a LOI just before cannot make the compiler work out vf00.w + I with its own rounding (to nearest; found by
@@ -1883,7 +1998,7 @@ PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vmaddn(acc, a, b); }
 PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vmsubn(acc, a, b); }
 PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) { vu::div(r, s, t); }  // no rounding control to rely on
 // No DAZ here, but the same rounding as above: toward zero for the body, the caller's (round to nearest, which nothing in the runtime
-// changes) for XGKICK and the elementary-function unit. Through <cfenv>, which also reaches the rounding mode of other processors.
+// changes) for XGKICK. Through <cfenv>, which also reaches the rounding mode of other processors.
 #if defined(FE_TOWARDZERO) && defined(FE_TONEAREST)
 inline void vround_body() { std::fesetround(FE_TOWARDZERO); }
 inline void vround_caller() { std::fesetround(FE_TONEAREST); }
@@ -1916,12 +2031,9 @@ inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     daz.on = false;
     vu::kick(packet);
 }
-inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    vround_caller();
-    efu(r, index, fs, fsf);
-    vround_body();
-}
 #endif
+// Older generated programs pass MXCSR to the EFU. All its arithmetic now uses integers.
+inline void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) { efu(r, index, fs, fsf); }
 
 // Aliasing a packet already in flight is rare. Save live vectors in the callee on that path only.
 // C linkage avoids Clang's MSVC C++ mangling restriction on preserve_all.

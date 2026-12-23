@@ -542,6 +542,8 @@ if(NOT EMSCRIPTEN)
     target_include_directories(ps2floatfuzz PRIVATE runtime/include)
     find_package(Threads REQUIRED)
     target_link_libraries(ps2floatfuzz PRIVATE Threads::Threads)
+    add_executable(ps2vuefutest EXCLUDE_FROM_ALL tests/test_vu_efu.cpp)
+    target_include_directories(ps2vuefutest PRIVATE runtime/include)
     # the decode cache's blocks (runtime/src/gs/gpu/gpu.cpp, for_cells) against the drawing program's address tables, no game needed: ninja ps2decodecachetest
     add_executable(ps2decodecachetest EXCLUDE_FROM_ALL tests/decode_cache.cpp)
     target_link_libraries(ps2decodecachetest PRIVATE ps2runtime)

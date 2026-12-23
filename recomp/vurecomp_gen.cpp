@@ -1085,7 +1085,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         }
     }
     // The last XGKICK of a run. A kick leaves the body with MXCSR put back (vkick) and sets the bit again afterwards, for the float
-    // arithmetic still to come. Where none can come any more (`daz_out`: no add, subtract, multiply or EFU call on any way from the
+    // arithmetic still to come. Where none can come any more (`daz_out`: no add, subtract or multiply on any way from the
     // pair to the end of the program; everything else does not care about the bit, see ps2/vu_ops.hpp), MXCSR simply stays as the
     // caller has it (vkick_last) and the function around the body has nothing to put back: two writes of MXCSR less per call.
     // Every result of the arithmetic before the kick is in the register file by then (each pair stores what it computes), so no
@@ -1099,8 +1099,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (lazy) {
         for (std::uint32_t pc : pcs) {
             const std::uint32_t hi = word(p.code, pc + 4);
-            const bool has_lower = !(hi & 0x80000000u);
-            daz_use[pc] = !hops_interp(pc) && (upper(hi, true, false).arith || (has_lower && lowers[pc].code.find("efu(r, ") != std::string::npos));
+            daz_use[pc] = !hops_interp(pc) && upper(hi, true, false).arith;
             daz_in[pc] = daz_out[pc] = false;
         }
         for (bool changed = true; changed;) {
@@ -1677,10 +1676,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     o = local_vi(o);
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
     replace_all(o, "vu::interpret(1, ", pipe_hop ? "hop_pipe = fl; vhop(hop, " : "vhop(hop, ");
-    if (any_arith) {
-        replace_all(o, "vu::kick(packet", "vkick(daz.csr, packet");
-        replace_all(o, "efu(r, ", "vefu(daz.csr, r, ");
-    }
+    if (any_arith) replace_all(o, "vu::kick(packet", "vkick(daz.csr, packet");
     o.erase(o.size() - 1);  // one empty line after the two functions, not between them
     const std::string args = (any_arith ? std::string("r, mem, daz, hop, start_p") : std::string("r, mem, hop, start_p")) + (pipe_hop ? ", hop_pipe" : "");
     if (sticky_split)
@@ -1717,7 +1713,8 @@ namespace ps2::vurecomp {
 // 29: Preserve live 4-cycle FlagPipe across VU1 JR/JALR hops via vu::interpret_pipe (#274).
 // 31: keep PATH1 packets live for VU1 stores until the GIF reaches each quadword (#196).
 // 32: VU1 programs read their float constants (pairs with the I bit) from the code memory; their key does not hold them (#310).
-const char *const kGeneratorVersion = "vurecomp 32";
+// 33: the EFU uses integer arithmetic and can run under the body's rounding mode.
+const char *const kGeneratorVersion = "vurecomp 33";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

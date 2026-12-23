@@ -19,6 +19,8 @@ The recompiler, the runtime and the tools were published under the MIT license b
 those versions; its text and copyright notices are in LICENSE-MIT.txt and have to be kept.
 
 Parts by others in the project's own files, under their own licenses (all allow use in a GPL program):
+  runtime/include/ps2/vu_ops.hpp       EFU arithmetic based on the PS2Float interpreter research (PCSX2 PR 12001),
+                                        Copyright (C) 2002-2024 PCSX2 Dev Team, GPL-3.0-or-later
   runtime/src/ipu/tables.hpp            MPEG tables adapted from Play!, Copyright (c) 2006-2026 Jean-Philip Desjardins,
                                         BSD 2-clause, text in runtime/src/ipu/NOTICE
   runtime/src/gs/gpu/gpu.cpp            inflate_rfc1951, altered from puff, Copyright (C) 2002-2013 Mark Adler, zlib license,

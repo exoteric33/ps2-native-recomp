@@ -462,6 +462,11 @@ bool open(const BackendOptions& options)
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
 	EmuConfig.GS.FXAA = false;
+	// PS2_NO_DEINTERLACE (as for the other renderers): each field as it is, without the half-height field's offset of one line on
+	// alternate fields. A game patched to draw every field at the same place (a progressive or 60 fps patch) would otherwise jump by a
+	// line from one picture to the next. PS2_GS_FIXES "deinterlace=n" still sets another mode.
+	if (std::getenv("PS2_NO_DEINTERLACE"))
+		EmuConfig.GS.InterlaceMode = GSInterlaceMode::Off;
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");
 	g_fixes = {VMManager::GetDiscSerial(), !list || std::strcmp(list, "0") != 0, options.blending, options.fixes};

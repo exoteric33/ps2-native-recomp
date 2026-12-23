@@ -527,9 +527,9 @@ bool open(const BackendOptions& options)
 		const u32 files = GSTextureReplacements::GetReplacementFileCount();
 		const std::string shown(Path::GetFileName(pack)); // the last folder only: a path can hold the player's name, and this log goes into reports
 		if (files)
-			std::fprintf(stderr, "[gs] texture pack: %u replacements (.dds) in %s\n", files, shown.c_str());
+			std::fprintf(stderr, "[gs] texture pack: %u replacements in %s\n", files, shown.c_str());
 		else
-			std::fprintf(stderr, "[gs] texture pack: no .dds replacements in %s (.png files work with the classic renderer only)\n", shown.c_str());
+			std::fprintf(stderr, "[gs] texture pack: no .dds or .png replacements in %s\n", shown.c_str());
 		ps2::set_tex_pack_loaded(files != 0);
 		if (!files || !ps2::tex_pack_on()) // nothing to draw, or switched off in the menu before this renderer took over
 			switch_pack(false);

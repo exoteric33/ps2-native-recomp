@@ -491,7 +491,7 @@ function Test-HasTextureFiles([string]$folder, [int]$MaxVisited = 262144) {
 
 function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisited = 262144, [int]$MaxPathBytes = 16777216, [long]$MaxFileBytes = 67108864) {
     if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
-        return @{ Ok = $false; Path = $folder; AutoSub = $false; MultiGame = $false; Count = 0; Png = 0; Duplicates = 0; Skipped = 0; Oversized = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
+        return @{ Ok = $false; Path = $folder; AutoSub = $false; MultiGame = $false; Count = 0; Duplicates = 0; Skipped = 0; Oversized = 0; Archives = 0; Truncated = $false; Error = 'That folder does not exist.' }
     }
     $clean = $folder.TrimEnd('\', '/')
     if ($clean -match '^[A-Za-z]:$') { $clean += '\' }
@@ -587,11 +587,9 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
         if ($sz -gt $MaxFileBytes) { $oversized++ }
     }
     [long]$usableBytes = 0
-    $png = 0   # the new renderer does not read these
     foreach ($key in $seenSizes.Keys) {
         if ($seenSizes[$key] -gt $MaxFileBytes) { continue }
         $usableBytes += $seenSizes[$key]
-        if ([IO.Path]::GetExtension($seenPaths[$key]) -ieq '.png') { $png++ }
     }
     $valid = $seenPaths.Count - $oversized
     $multiGame = ($repDirs -gt 1)
@@ -619,7 +617,7 @@ function Scan-TexturePack([string]$folder, [int]$MaxFiles = 65536, [int]$MaxVisi
             $err = 'No .dds or .png texture pack files were found in this folder.'
         }
     }
-    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Png = $png; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks + $oversized); Oversized = $oversized; Archives = $archives; Truncated = $truncated; Bytes = $usableBytes; Error = $err }
+    @{ Ok = ($valid -gt 0 -and -not $truncated -and -not $multiGame -and -not $scanError); Path = $clean; AutoSub = $autoSub; MultiGame = $multiGame; Count = $valid; Duplicates = $duplicates; Skipped = ($otherImg + $symlinks + $oversized); Oversized = $oversized; Archives = $archives; Truncated = $truncated; Bytes = $usableBytes; Error = $err }
 }
 
 function Get-TexPackSummary([string]$folder) {
@@ -1806,7 +1804,7 @@ $U.texOpenBtn = Add-Button $card 'TexOpenFolder' 'Open folder' 336 98 140 42 'se
 
 $infoCard = New-Glass $w 'TexPackInfoCard' 40 284 720 132
 [void](Add-Label $infoCard 'TexInfoTitle' 'Good to know' 18 14 400 24 (New-Font 12 $true) $C.Ink)
-[void](Add-Label $infoCard 'TexInfoBody' "Texture packs take effect immediately without rebuilding the game.`nPick the folder containing the .dds or .png replacement files (or a 'replacements' subfolder).`nThe new renderer shows .dds files only; the classic renderer shows .dds and .png files.`nF1 in the game switches the pack on and off." 18 44 684 82 (New-Font 10) $C.Muted)
+[void](Add-Label $infoCard 'TexInfoBody' "Texture packs take effect immediately without rebuilding the game.`nPick the folder containing the .dds or .png replacement files (or a 'replacements' subfolder).`nWhen a texture is there as .dds and as .png, the .dds file is used.`nF1 in the game switches the pack on and off." 18 44 684 82 (New-Font 10) $C.Muted)
 
 $U.texDone = Add-Button $w 'TexDone' 'Done' 560 508 200 56 'primary' 15
 
@@ -1837,9 +1835,7 @@ function Update-TexPackScreen {
         $State.TexPackScan = $scan
     }
     if ($scan.Ok) {
-        $U.texStatusLabel.Text = if ($scan.Png -eq 0) { "$($scan.Count) replacement texture(s) ready." }
-            elseif ($scan.Png -ge $scan.Count) { "$($scan.Count) texture(s), all .png: only the classic renderer shows them." }
-            else { "$($scan.Count) texture(s) ready, $($scan.Png) of them .png (classic renderer only)." }
+        $U.texStatusLabel.Text = "$($scan.Count) replacement texture(s) ready."
         $U.texStatusLabel.ForeColor = $C.Good
     } else {
         $U.texStatusLabel.Text = "Not usable: $($scan.Error)"

@@ -11,8 +11,10 @@
 #include "GS/Renderers/HW/GSTextureReplacements.h"
 
 #include <csetjmp>
-#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
+#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng, our own reader
 #include <png.h>
+#else
+#include "gs/gpu/pack_png.hpp"
 #endif
 
 struct LoaderDefinition
@@ -21,15 +23,11 @@ struct LoaderDefinition
 	GSTextureReplacements::ReplacementTextureLoader loader;
 };
 
-#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
 static bool PNGLoader(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image);
-#endif
 static bool DDSLoader(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image);
 
 static constexpr LoaderDefinition s_loaders[] = {
-#ifndef PCSX2_GS_LIBRARY // ps2-native-recomp: no libpng
 	{"png", PNGLoader},
-#endif
 	{"dds", DDSLoader},
 };
 
@@ -270,6 +268,20 @@ bool GSTextureReplacements::SavePNGImage(const std::string& filename, u32 width,
 	return true;
 }
 #else
+bool PNGLoader(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image)
+{
+	std::string why;
+	if (!ps2::gs::gpu::pcsx2tex::read_pack_png(filename, g_gs_device->GetMaxTextureSize(), tex->width, tex->height, tex->data, why))
+	{
+		Console.Warning("Replacement texture %s: %s", std::string(Path::GetFileName(filename)).c_str(), why.c_str());
+		return false;
+	}
+
+	tex->format = GSTexture::Format::Color;
+	tex->pitch = tex->width * sizeof(u32);
+	return true;
+}
+
 bool GSTextureReplacements::SavePNGImage(const std::string& filename, u32 width, u32 height, const u8* buffer, u32 pitch)
 {
 	return false;

@@ -4,6 +4,7 @@
 #include "pcsx2tex.hpp"
 
 #include "bc7.hpp"
+#include "pack_png.hpp"
 #include "xxh3.hpp"
 #include "../gs.hpp"
 #include "ps2/os.hpp"
@@ -1052,7 +1053,11 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     std::ifstream f(os::path(path), std::ios::binary | std::ios::ate);
     if (!f) return false;
     const auto sz = f.tellg();
-    if (sz < 33 || sz > 64 * 1024 * 1024) return false;
+    if (sz > 64 * 1024 * 1024) {
+        if (error) *error = "over 64 MB";
+        return false;
+    }
+    if (sz < 33) return false;
     std::vector<std::uint8_t> data(static_cast<std::size_t>(sz));
     f.seekg(0);
     if (!f.read(reinterpret_cast<char *>(data.data()), sz)) return false;
@@ -1096,6 +1101,10 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
         }
         pos += 12 + clen;
     }
+    if (got_ihdr && ((bit_depth != 8 && bit_depth <= 16) || interlace == 1)) {
+        if (error) *error = interlace == 1 ? "interlaced, not supported" : "not 8 bits a channel";
+        return false;
+    }
     if (!got_ihdr || !got_iend || !w || !h || w > 8192u || h > 8192u || bit_depth != 8 || compression != 0 || filter_method != 0 ||
         interlace != 0 || idat.size() < 6)
         return false;
@@ -1105,6 +1114,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     }
     const std::size_t bpp = (color_type == 6) ? 4 : (color_type == 2) ? 3 : (color_type == 4) ? 2 : (color_type == 0 || color_type == 3) ? 1 : 0;
     if (!bpp) return false;
+    if (color_type == 3 && plte.empty()) return false;
     // RFC 1950 zlib header: deflate method (8), window <= 32 KiB (CINFO <= 7), valid FCHECK, and no preset dictionary (PNG forbids FDICT).
     if ((idat[0] & 0x0Fu) != 8u || (idat[0] >> 4) > 7u) return false;
     if (((static_cast<std::uint32_t>(idat[0]) << 8) | idat[1]) % 31u != 0u) return false;
@@ -1132,7 +1142,8 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
     }
     if (((s2 << 16) | s1) != be32(idat.data() + idat.size() - 4)) return false;
 
-    std::vector<std::uint8_t> recon(static_cast<std::size_t>(h) * stride, 0);
+    // the rows are unfiltered in place, one after the other without their filter bytes: each byte is written to a place already read
+    std::vector<std::uint8_t> &recon = raw;
     for (std::uint32_t y = 0; y < h; ++y) {
         const std::uint8_t ftype = raw[static_cast<std::size_t>(y) * (1 + stride)];
         if (ftype > 4u) return false;
@@ -1165,7 +1176,7 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
             r = recon[i * 4]; g = recon[i * 4 + 1]; b = recon[i * 4 + 2]; a = recon[i * 4 + 3];
         } else if (color_type == 2) {
             r = recon[i * 3]; g = recon[i * 3 + 1]; b = recon[i * 3 + 2];
-            if (trns.size() >= 6 &&
+            if (fold_alpha && trns.size() >= 6 &&
                 r == ((static_cast<std::uint32_t>(trns[0]) << 8) | trns[1]) &&
                 g == ((static_cast<std::uint32_t>(trns[2]) << 8) | trns[3]) &&
                 b == ((static_cast<std::uint32_t>(trns[4]) << 8) | trns[5])) a = 0;
@@ -1186,6 +1197,28 @@ bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold
                        (static_cast<std::uint32_t>(b) << 16) | (ps2_a << 24);
     }
     return true;
+}
+
+bool read_pack_png(const std::string &path, std::uint32_t max_side, std::uint32_t &width, std::uint32_t &height, std::vector<std::uint8_t> &rgba,
+                   std::string &why) noexcept {
+    try {
+        std::vector<std::uint32_t> words;
+        why.clear();
+        if (!decode_png_rgba(path, kMaxPngWords, false, width, height, words, &why)) {
+            if (why.empty()) why = "not a readable PNG";
+            return false;
+        }
+        if (width > max_side || height > max_side) {
+            why = "larger than the graphics chip takes";
+            return false;
+        }
+        rgba.resize(words.size() * 4);
+        std::memcpy(rgba.data(), words.data(), rgba.size());
+        return true;
+    } catch (const std::exception &) {  // no memory left: the caller has no exceptions
+        why = "no memory left";
+        return false;
+    }
 }
 
 }  // namespace ps2::gs::gpu::pcsx2tex

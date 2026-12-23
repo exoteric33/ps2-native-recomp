@@ -20,7 +20,11 @@ Left out, with PCSX2_GS_LIBRARY
   pcsx2/GS/Renderers/Common/GSDevice.cpp
                                     shader files come out of the program (cmake/pcsx2-gs-shaders.cmake), not from a folder
   pcsx2/GS/Renderers/HW/GSTextureReplacementLoaders.cpp
-                                    no PNG textures and no PNG saving (no libpng); DDS textures work
+                                    no libpng: PNG textures are read by our own decoder (runtime/src/gs/gpu/pack_png.hpp), none are saved;
+                                    a DDS file has to fit its header
+  pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
+                                    the pack can be any folder; .dds goes before .png; "dumps" folders are left out; loaded textures take 1 GB of
+                                    memory at most, uncompressed ones 2 GB on the graphics card; a file that cannot be read is tried once
   pcsx2/GS/Renderers/SW/GSDrawScanline.h, GSDrawScanline.cpp
                                     no code generator; PCSX2's own C++ version of the scanlines draws the few small things the hardware
                                     renderer gives to the processor (SwPrimRender)

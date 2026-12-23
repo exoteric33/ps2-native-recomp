@@ -2,6 +2,7 @@
 // the xxHash values, the name of a texture, the hash of the data of a texture, the DDS decoder and the pack loader.
 // No game needed: ninja ps2pcstest
 #include "gs/gs.hpp"
+#include "gs/gpu/pack_png.hpp"
 #include "gs/gpu/pcsx2tex.hpp"
 #include "gs/gpu/xxh3.hpp"
 #include "ps2/video.hpp"
@@ -1050,8 +1051,48 @@ int main()
                   pwords.size() == 2 && pwords[0] == 0x00332211u && pwords[1] == 0x80342211u,
               "RGB tRNS makes only the keyed color transparent");
         check(pcsx2tex::decode_png_rgba(pfile.string(), 16, false, pw, ph, pwords, &perr) &&
-                  pwords.size() == 2 && pwords[1] == 0x80342211u,
-              "RGB tRNS leaves non-matching colors opaque without folding");
+                  pwords.size() == 2 && pwords[0] == 0x80332211u && pwords[1] == 0x80342211u,
+              "RGB in a pack is opaque with a tRNS colour too, as in PCSX2");
+
+        // read_pack_png: the same decoder for PCSX2's renderer, with a reason for the log.
+        {
+            std::vector<std::uint8_t> rgba;
+            std::string why;
+            const auto refuses = [&](const char *reason, const char *what, std::uint32_t side = 8192) {
+                rgba.clear();
+                check(!pcsx2tex::read_pack_png(pfile.string(), side, pw, ph, rgba, why) && why == reason && rgba.empty(), what);
+            };
+            check(pcsx2tex::read_pack_png(pfile.string(), 8192, pw, ph, rgba, why) && pw == 2 && ph == 1 &&
+                      rgba == std::vector<std::uint8_t>{0x11, 0x22, 0x33, 0x80, 0x11, 0x22, 0x34, 0x80},
+                  "read_pack_png gives the bytes R, G, B, 0x80 for an RGB file");
+            refuses("larger than the graphics chip takes", "read_pack_png refuses what the graphics chip does not take", 1);
+            auto palette_png = make_variant(3, {0, 1, 0}, {0x37});
+            write_bytes(pfile, palette_png);
+            refuses("not a readable PNG", "read_pack_png refuses a palette file without its palette");
+            std::vector<std::uint8_t> plte;
+            append_chunk(plte, "PLTE", {0x0A, 0x0B, 0x0C});  // one colour, the picture also asks for the second
+            palette_png.insert(palette_png.begin() + 33, plte.begin(), plte.end());
+            write_bytes(pfile, palette_png);
+            check(pcsx2tex::read_pack_png(pfile.string(), 8192, pw, ph, rgba, why) &&
+                      rgba == std::vector<std::uint8_t>{0, 0, 0, 0x80, 0x0A, 0x0B, 0x0C, 0x37},
+                  "read_pack_png reads a palette file, alpha from its table, a colour the table does not have is black");
+            auto kind = make_png(2, 1, 0, 0, 0, 0x78, 0x01, 0, false, false, false);
+            kind[24] = 16;
+            write_bytes(pfile, kind);
+            refuses("not 8 bits a channel", "read_pack_png says that a 16-bit file is not read");
+            write_bytes(pfile, make_png(2, 1, 0, 0, 1, 0x78, 0x01, 0, false, false, false));
+            refuses("interlaced, not supported", "read_pack_png says that an interlaced file is not read");
+            write_bytes(pfile, make_png(8192, 8192, 0, 0, 0, 0x78, 0x01, 0, false, false, false));
+            refuses("truncated pixel data", "read_pack_png refuses a huge size in the header of a small file");
+            write_bytes(pfile, make_png(0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0, 0, 0x78, 0x01, 0, false, false, false));
+            refuses("not a readable PNG", "read_pack_png refuses 4 billion pixels a side");
+            write_bytes(pfile, {});
+            refuses("not a readable PNG", "read_pack_png refuses an empty file");
+            std::filesystem::resize_file(pfile, (64u << 20) + 1);
+            refuses("over 64 MB", "read_pack_png refuses a file over 64 MB");
+            std::filesystem::remove(pfile);
+            refuses("not a readable PNG", "read_pack_png refuses a file that is not there");
+        }
 
         // Valid 2x1 RGBA8 PNG compressed with fixed Huffman (btype=1)
         {
@@ -1182,9 +1223,9 @@ int main()
         vals.tex_pack_loaded = true;
         vals.tex_pack_on = false;
         vals.renderer = "new (PCSX2)";
-        check(menu.row_text(quickmenu::Command::tex_pack, vals) == "Texture pack:  < off >  this run (DDS only)", "quickmenu: the new renderer's row says DDS only");
+        check(menu.row_text(quickmenu::Command::tex_pack, vals) == "Texture pack:  < off >  this run", "quickmenu: the new renderer's row is the classic one's");
         vals.tex_pack_loaded = false;
-        check(menu.row_text(quickmenu::Command::tex_pack, vals) == "Texture pack: no DDS files found", "quickmenu: a pack without DDS files on the new renderer");
+        check(menu.row_text(quickmenu::Command::tex_pack, vals) == "Texture pack: no usable files found", "quickmenu: a pack with nothing in it on the new renderer");
         vals.renderer = "classic";
         check(menu.row_text(quickmenu::Command::tex_pack, vals) == "Texture pack: no usable files found", "quickmenu: a chosen pack with nothing in it");
         vals.tex_pack_loaded = true;

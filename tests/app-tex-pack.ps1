@@ -258,7 +258,8 @@ try {
     Check 'the build of game A with the pack cleared removes it' ((Save-BuildTexPack @{ Name = 'gamea'; TexPack = '' }) -and (Get-SavedTexPack 'gamea') -eq '')
     [IO.File]::WriteAllBytes((Join-Path $packA 'a-00002500.dds'), @(0, 1)); [IO.File]::WriteAllBytes((Join-Path $packA 'b-00002500.png'), @(0, 1))
     $mix = Scan-TexturePack $packA
-    Check 'the scan counts the .png files the new renderer does not read' ($mix.Ok -and $mix.Count -eq 2 -and $mix.Png -eq 1)
+    Check 'the scan counts .dds and .png files alike' ($mix.Ok -and $mix.Count -eq 2)
+    Check 'no text says that a renderer leaves .png files out' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\app\app.ps1')) -notmatch '\.dds files only|classic renderer (only|shows them)|only the classic renderer')
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
 }

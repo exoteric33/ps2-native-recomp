@@ -175,9 +175,12 @@ bool decode_dds_rgba(const std::string &path, std::uint32_t max_words, std::uint
 // Decode an 8-bit non-interlaced PNG file into the words the GPU samples. Validates IHDR method bytes,
 // zlib header and Adler-32 checksum, and scanline filter types; refuses files larger than 64 MiB or
 // whose decoded pixel count exceeds max_words (setting *error to "exceeds decoded buffer budget").
-// fold_alpha: a live .png override, 0..255 becomes 0..128; false: a pack file, alpha as it is.
+// fold_alpha: a live .png override, 0..255 becomes 0..128; false: a pack file, alpha as it is, and an RGB file is opaque (0x80) also where
+// it names a transparent colour (tRNS), as in PCSX2's loader.
 bool decode_png_rgba(const std::string &path, std::uint32_t max_words, bool fold_alpha,
                      std::uint32_t &out_w, std::uint32_t &out_h, std::vector<std::uint32_t> &out_words,
                      std::string *error = nullptr);
+
+// read_pack_png, the same for a pack file in the new renderer, is declared in pack_png.hpp.
 
 }  // namespace ps2::gs::gpu::pcsx2tex

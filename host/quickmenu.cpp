@@ -168,11 +168,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         const int n = std::max(v.scale_next, 1);
         return "Resolution:  < " + std::to_string(n) + "x" + (n <= 4 ? kSize[n - 1] : "") + " >";
     }
-    case Command::tex_pack: {
-        const bool dds_only = v.renderer.find("PCSX2") != std::string::npos;  // PCSX2's code is built without its PNG reader
-        if (!v.tex_pack_loaded) return dds_only ? "Texture pack: no DDS files found" : "Texture pack: no usable files found";
-        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run" + (dds_only ? " (DDS only)" : "");
-    }
+    case Command::tex_pack:
+        if (!v.tex_pack_loaded) return "Texture pack: no usable files found";
+        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run";
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
         const auto name = [](int n) { return kNames[n >= 0 && n <= 2 ? n : 1]; };

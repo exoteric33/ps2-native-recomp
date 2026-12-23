@@ -452,6 +452,10 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         add_executable(ps2bilinearcuttest EXCLUDE_FROM_ALL tests/bilinear_cut.cpp)
         target_include_directories(ps2bilinearcuttest PRIVATE runtime/src)
         target_link_libraries(ps2bilinearcuttest PRIVATE ps2runtime)
+        # the names of dumped and replaced textures (PS2_TEX_DUMP, PS2_TEX_OVERRIDES), no game data: ninja ps2texnamestest
+        add_executable(ps2texnamestest EXCLUDE_FROM_ALL tests/tex_names.cpp)
+        target_include_directories(ps2texnamestest PRIVATE runtime/src)
+        target_link_libraries(ps2texnamestest PRIVATE ps2runtime)
     endif()
 endif()
 

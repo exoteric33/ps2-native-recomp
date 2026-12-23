@@ -44,6 +44,7 @@
 
 #include "texel_bounds.hpp"
 #include "trusted.hpp"
+#include "xxh3.hpp"
 #include "hwcache.hpp"
 #include "hwstat.hpp"
 #include "mip_span.hpp"
@@ -1631,6 +1632,18 @@ struct WholeUploadInfo {
     std::uint32_t w = 0, h = 0, psm = 0;
 };
 WholeUploadInfo g_dbp_whole_upload[16384] = {};
+// The rectangle last sent to each address, for textures drawn larger than they were sent (padded_tex_name). Only a rectangle: what lies in it is
+// always read from memory, so an old one can never give a wrong name.
+struct UploadShape {
+    std::uint32_t w = 0, h = 0, psm = 0, dbw = 0;
+    bool operator==(const UploadShape &) const = default;
+};
+UploadShape g_dbp_shape[16384] = {};
+std::uint64_t g_tex_uploads = 0;                                                  // uploads seen so far (the version of memory when there are no identities)
+std::unordered_map<std::uint64_t, std::vector<UploadShape>> g_tex_shapes;        // by texture format and size: the rectangles such textures were sent as
+std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> g_cover_memo;  // texture layout + rectangle -> the texels it covers
+std::unordered_map<std::uint64_t, std::uint64_t> g_padded_memo;                  // texture identity + rectangle -> name
+std::unordered_set<std::uint64_t> g_shapes_in_index;                             // rectangles the dump folder's index already lists
 struct PendingVramCopy {
     std::uint32_t dbp = 0, dbw = 0, dpsm = 0, dsax = 0, dsay = 0, rrw = 0, done = 0, bpp = 0;
     std::uint32_t offset = 0;
@@ -1979,6 +1992,37 @@ void poll_tex_overrides_frame() {
     }
 }
 
+void clear_tex_shapes() {
+    std::fill(std::begin(g_dbp_shape), std::end(g_dbp_shape), UploadShape{});
+    g_padded_memo.clear();
+}
+
+std::uint64_t tex_layout_id(std::uint32_t tpsm, std::uint32_t tw, std::uint32_t th, std::uint32_t tbw) {
+    return tpsm | (tw << 8) | (th << 16) | (static_cast<std::uint64_t>(tbw) << 24);
+}
+
+std::uint64_t shape_id(std::uint64_t layout, const UploadShape &s) {
+    return mix64(mix64(layout, s.w | (static_cast<std::uint64_t>(s.h) << 32)), s.psm | (static_cast<std::uint64_t>(s.dbw) << 32));
+}
+
+void learn_tex_shape(std::uint64_t layout, const UploadShape &s) {
+    std::vector<UploadShape> &known = g_tex_shapes[layout];
+    if (known.size() < 8 && std::find(known.begin(), known.end(), s) == known.end()) known.push_back(s);
+}
+
+// A comment line of the index that names a rectangle textures were sent as (written by dump_drawn_texture). It lets the name be found
+// again when the upload itself was not seen: after a save state was loaded.
+bool read_tex_shape_line(const std::string &line, bool own_dump) {
+    unsigned tpsm = 0, tw = 0, th = 0, tbw = 0;
+    UploadShape s;
+    if (std::sscanf(line.c_str(), "# sent-as\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u", &tpsm, &tw, &th, &tbw, &s.w, &s.h, &s.psm, &s.dbw) != 8) return false;
+    if (tpsm > 0x3Fu || tw > 10 || th > 10 || tbw > 63 || !s.w || !s.h || s.w > 1024 || s.h > 1024 || s.psm > 0x3Fu || s.dbw > 63) return false;
+    const std::uint64_t layout = tex_layout_id(tpsm, tw, th, tbw);
+    learn_tex_shape(layout, s);
+    if (own_dump) g_shapes_in_index.insert(shape_id(layout, s));
+    return true;
+}
+
 void load_tex_index_file(const std::filesystem::path &tsv_path) {
     std::ifstream f(tsv_path);
     if (!f) return;
@@ -1986,7 +2030,10 @@ void load_tex_index_file(const std::filesystem::path &tsv_path) {
     std::string line;
     std::size_t count = 0;
     while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') continue;
+        if (line.empty() || line[0] == '#') {
+            read_tex_shape_line(line, false);
+            continue;
+        }
         unsigned long long key = 0, mtime_ns = 0, fsize = 0;
         unsigned int w = 0, h = 0;
         char rel_buf[1024] = {};
@@ -2022,6 +2069,10 @@ void init_tex_overrides() {
     std::memset(g_tex_size_in_index, 0, sizeof g_tex_size_in_index);
     std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
     std::memset(g_dbp_whole_upload, 0, sizeof g_dbp_whole_upload);
+    clear_tex_shapes();
+    g_tex_shapes.clear();
+    g_cover_memo.clear();
+    g_shapes_in_index.clear();
     g_pending_vram_copies.clear();
     g_pending_vram_bytes.clear();
     g_tracked_tex_keys.clear();
@@ -2095,7 +2146,10 @@ void init_tex_overrides() {
             std::ifstream tf(dump_tsv);
             std::string line;
             while (std::getline(tf, line)) {
-                if (line.empty() || line[0] == '#') continue;
+                if (line.empty() || line[0] == '#') {
+                    read_tex_shape_line(line, true);
+                    continue;
+                }
                 unsigned long long k = 0;
                 if (std::sscanf(line.c_str(), "%llx", &k) == 1 && k != 0) g_dumped_tex_keys.insert(static_cast<std::uint64_t>(k));
             }
@@ -2153,9 +2207,10 @@ void init_tex_overrides() {
     if (g_tex_dump_enabled) g_tex_overrides_enabled = true;
 }
 
-std::uint64_t recover_state_vram_tex_key(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+// The bytes of a texture as an upload in its own format would send them, read from memory; null when that cannot be done. Valid until the next call.
+const std::vector<std::uint8_t> *read_state_texels(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
     flush_pending_vram_copies();
-    if (g_state_vram_1x.size() < kMemorySize || g_swizzle.empty() || base_w > 1024 || base_h > 1024) return 1ull;
+    if (g_state_vram_1x.size() < kMemorySize || g_swizzle.empty() || base_w > 1024 || base_h > 1024) return nullptr;
     const std::uint32_t psm = w[14];
     const std::uint32_t *f = w + 25;
     const std::uint32_t pws = f[3] & 15u, phs = (f[3] >> 4) & 15u, nbit = (f[3] >> 10) & 1u;
@@ -2258,9 +2313,15 @@ std::uint64_t recover_state_vram_tex_key(const std::uint32_t *w, std::uint32_t b
             }
         }
     } else {
-        return 1ull;
+        return nullptr;
     }
-    const std::uint64_t key = content_key(unswiz.data(), unswiz.size());
+    return &unswiz;
+}
+
+std::uint64_t recover_state_vram_tex_key(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+    const std::vector<std::uint8_t> *texels = read_state_texels(w, base_w, base_h);
+    if (!texels) return 1ull;
+    const std::uint64_t key = content_key(texels->data(), texels->size());
     return key ? key : 1ull;
 }
 
@@ -2540,10 +2601,111 @@ std::uint64_t clut_tex_key(const std::uint32_t *w, std::uint64_t base_key) {
     return (combined && combined != 1ull) ? combined : base_key;
 }
 
-void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+// ---- Names of textures drawn larger than they were sent
+// A texture's size is a power of two, so a 96x96 texture is drawn as 128x128 and what lies in the padding belongs to its neighbours. Named by the
+// whole region (recover_state_vram_tex_key) such a texture gets a new name whenever a neighbour changes. So when the rectangle sent to the texture's
+// address covers more than half of it each way, and the draw reads only texels the rectangle covers (plan_decodes asks setup_reads_inside), the name
+// is made of the rectangle's own bytes, in the order they were sent (all of them: content_key looks at about 500 bytes only):
+//     mix64(XXH3_64(bytes), texture format | TW << 8 | TH << 16 | rectangle width << 24 | rectangle format << 40)
+// and then the palette, as for every name (clut_tex_key). Textures the rectangle fills completely keep the name they always had.
+void note_upload_shape(const Image &im, std::uint32_t pixels) {
+    ++g_tex_uploads;
+    if (im.done + pixels < im.total || im.dsax != 0 || !im.rrw) return;
+    UploadShape &s = g_dbp_shape[im.dbp & 0x3FFFu];
+    const std::uint32_t h = im.total / im.rrw;
+    if (im.dsay == 0) s = {im.rrw, h, im.dpsm, im.dbw};
+    else if (s.w == im.rrw && s.h == im.dsay && s.psm == im.dpsm && s.dbw == im.dbw) s.h += h;  // sent in strips, one below the other
+}
+
+// The texels (0, 0) to (first - 1, second - 1) of the texture that lie in the rectangle, {0, 0} when they are not more than half of it each way (a
+// piece of a larger sheet) or all of it.
+std::pair<std::uint32_t, std::uint32_t> covered_texels(const std::uint32_t *w, const UploadShape &s) {
+    constexpr std::pair<std::uint32_t, std::uint32_t> none{0u, 0u};
+    const auto whole_word = [](std::uint32_t psm) { return psm == PSMCT32 || psm == PSMCT16 || psm == PSMCT16S || psm == PSMT8 || psm == PSMT4; };
+    const std::uint32_t tpsm = w[14], tw = w[15] & 0xFFu, th = w[15] >> 8;
+    if (!s.w || !s.h || s.w > 1024 || s.h > 1024 || tw > 10 || th > 10 || g_swizzle.empty()) return none;
+    if (s.psm != tpsm && !(whole_word(s.psm) && whole_word(tpsm))) return none;  // formats that share their words with another texture
+    if (s.psm == PSMT4 && (s.w & 1u)) return none;
+    const std::uint64_t id = shape_id(tex_layout_id(tpsm, tw, th, w[13]), s);
+    if (const auto it = g_cover_memo.find(id); it != g_cover_memo.end()) return it->second;
+    if (g_cover_memo.size() >= 4096) g_cover_memo.clear();
+    static std::vector<std::uint32_t> sent;  // the bits of graphics memory the rectangle writes, for a base address of 0 (addresses are linear in it)
+    sent.assign(kMemorySize / 4, 0);
+    std::uint32_t f[5], shift = 0, mask = 0;
+    fmt_words(s.psm, 0, s.dbw, f);
+    for (std::uint32_t y = 0; y < s.h; ++y)
+        for (std::uint32_t x = 0; x < s.w; ++x) {
+            const std::uint32_t at = loc_at_1x(f, x, y, shift, mask);
+            sent[at] |= mask << shift;
+        }
+    fmt_words(tpsm, 0, w[13], f);
+    const auto covered = [&](std::uint32_t x, std::uint32_t y) {
+        const std::uint32_t at = loc_at_1x(f, x, y, shift, mask);
+        return (sent[at] & (mask << shift)) == mask << shift;
+    };
+    const std::uint32_t full_w = 1u << tw, full_h = 1u << th;
+    std::uint32_t cw = 0, ch = 0;
+    while (cw < full_w && covered(cw, 0)) ++cw;
+    for (; cw && ch < full_h; ++ch) {
+        std::uint32_t x = 0;
+        while (x < cw && covered(x, ch)) ++x;
+        if (x < cw) break;
+    }
+    const bool padded = cw * 2 > full_w && ch * 2 > full_h && (cw < full_w || ch < full_h);
+    return g_cover_memo[id] = padded ? std::pair{cw, ch} : none;
+}
+
+struct PaddedName {
+    std::uint64_t key = 0;               // 0: the texture has no such name
+    std::uint32_t cover_w = 0, cover_h = 0;  // the texels the name speaks for
+    UploadShape shape;
+};
+
+PaddedName padded_tex_name(const std::uint32_t *w) {
+    PaddedName out;
+    if (g_state_vram_1x.size() < kMemorySize || w[15] >> 8 > 10 || (w[15] & 0xFFu) > 10) return out;
+    const std::uint64_t layout = tex_layout_id(w[14], w[15] & 0xFFu, w[15] >> 8, w[13]);
+    const UploadShape &sent = g_dbp_shape[w[12] & 0x3FFFu];
+    const auto learned = g_tex_shapes.find(layout);
+    auto cover = covered_texels(w, sent);
+    if (!cover.first && learned == g_tex_shapes.end()) return out;
+    std::uint64_t ident = 0;
+    if (!g_dec_on) ident = mix64(mix64(g_tex_uploads, w[12]), layout);
+    else if (!texture_id(w, ident)) return out;  // a picture the GS drew
+    const auto name_as = [&](const UploadShape &s) -> std::uint64_t {
+        const std::uint64_t id = shape_id(ident, s);
+        if (const auto it = g_padded_memo.find(id); it != g_padded_memo.end()) return it->second;
+        std::uint32_t r[kSetupWords] = {};  // the rectangle, read back as if it were a texture
+        r[14] = s.psm;
+        fmt_words(s.psm, w[12], s.dbw, r + 25);
+        std::uint64_t key = 0;
+        if (const std::vector<std::uint8_t> *sent_bytes = read_state_texels(r, s.w, s.h))
+            key = mix64(xxh3::hash(sent_bytes->data(), sent_bytes->size()),
+                        (layout & 0xFFFFFFu) | (static_cast<std::uint64_t>(s.w) << 24) | (static_cast<std::uint64_t>(s.psm) << 40));
+        if (key == 1ull) key = 0;
+        if (g_padded_memo.size() >= 16384) g_padded_memo.clear();
+        return g_padded_memo[id] = key;
+    };
+    if (cover.first) {
+        out = {name_as(sent), cover.first, cover.second, sent};
+        if (out.key) learn_tex_shape(layout, sent);
+        return out;
+    }
+    // The upload was not seen (a loaded save state) or was no such rectangle: a rectangle that gives a name we have is the right one.
+    const auto have = [](std::uint64_t k) { return g_tex_index.count(k) != 0 || g_dumped_tex_keys.count(k) != 0; };
+    for (const UploadShape &s : learned->second) {
+        cover = covered_texels(w, s);
+        if (!cover.first) continue;
+        const std::uint64_t key = name_as(s);
+        if (key && (have(clut_tex_key(w, key)) || have(key))) return {key, cover.first, cover.second, s};
+    }
+    return out;
+}
+
+void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h, const PaddedName &padded) {
     if (!g_tex_dump_enabled || g_state_vram_1x.size() < kMemorySize || g_swizzle.empty() || base_w > 1024 || base_h > 1024) return;
     if (rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return;
-    const std::uint64_t base_key = lookup_drawn_tex_key(w, base_w, base_h);
+    const std::uint64_t base_key = padded.key ? padded.key : lookup_drawn_tex_key(w, base_w, base_h);
     const std::uint64_t key = clut_tex_key(w, base_key);
     if (!key || key == 1ull) return;
     if (!g_dumped_tex_keys.insert(key).second) return;
@@ -2591,6 +2753,9 @@ void dump_drawn_texture(const std::uint32_t *w, std::uint32_t base_w, std::uint3
     const bool need_header = !std::filesystem::exists(tsv_path, ec);
     if (std::FILE *f = os::open(os::utf8(tsv_path).c_str(), "ab")) {
         if (need_header) std::fprintf(f, "# key_hex\twidth\theight\tmtime_ns\tsize_bytes\trel_path\n");
+        const UploadShape &s = padded.shape;
+        if (padded.key && g_shapes_in_index.insert(shape_id(tex_layout_id(w[14], w[15] & 0xFFu, w[15] >> 8, w[13]), s)).second)
+            std::fprintf(f, "# sent-as\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n", w[14], w[15] & 0xFFu, w[15] >> 8, w[13], s.w, s.h, s.psm, s.dbw);
         std::fprintf(f, "%016llx\t%u\t%u\t%llu\t%llu\t%s\n", static_cast<unsigned long long>(key), base_w, base_h,
                      static_cast<unsigned long long>(mtime_ns), static_cast<unsigned long long>(fsize), fname);
         std::fclose(f);
@@ -3043,24 +3208,29 @@ std::uint32_t resolve_pack_override(const std::uint32_t *w, const std::uint32_t 
     return dec;
 }
 
-std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
+std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h, const PaddedName &padded) {
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     if (tw > 10 || th > 10 || !g_tex_size_in_index[tw][th]) return 0xFFFFFFFFu;
     if (rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return 0xFFFFFFFFu;
-    const std::uint64_t base_key = lookup_drawn_tex_key(w, base_w, base_h);
-    if (!base_key || base_key == 1ull) return 0xFFFFFFFFu;
-    const std::uint64_t pal_key = clut_tex_key(w, base_key);
-    auto it = g_tex_index.find(pal_key);
-    if (it == g_tex_index.end() && pal_key != base_key) it = g_tex_index.find(base_key);
-    if (it == g_tex_index.end()) return 0xFFFFFFFFu;
+    auto it = g_tex_index.end();
+    const auto usable = [&](std::uint64_t base_key) {
+        if (!base_key || base_key == 1ull) return false;
+        const std::uint64_t pal_key = clut_tex_key(w, base_key);
+        it = g_tex_index.find(pal_key);
+        if (it == g_tex_index.end() && pal_key != base_key) it = g_tex_index.find(base_key);
+        if (it == g_tex_index.end()) return false;
+        TexIndexEntry &e = it->second;
+        if (!e.tracked) {
+            e.tracked = true;
+            g_tracked_tex_keys.push_back(it->first);
+            check_tex_entry_stat(e);
+        }
+        return e.modified && base_w == e.orig_w && base_h == e.orig_h;
+    };
+    // The name of the texture's own bytes goes first (dumps are written under it); then the name of the whole region, which folders made before have.
+    if (!usable(padded.key) && !usable(lookup_drawn_tex_key(w, base_w, base_h))) return 0xFFFFFFFFu;
     TexIndexEntry &e = it->second;
-    if (!e.tracked) {
-        e.tracked = true;
-        g_tracked_tex_keys.push_back(it->first);
-        check_tex_entry_stat(e);
-    }
-    if (!e.modified || base_w != e.orig_w || base_h != e.orig_h) return 0xFFFFFFFFu;
     if (!e.dirty && e.cached_dec != 0xFFFFFFFFu) {
         if (e.alloc) e.alloc->last_frame = g_frame_no;
         return e.cached_dec;
@@ -3138,6 +3308,56 @@ struct SetupRowRange {
 std::vector<Decode> g_decodes;   // the decodes this batch dispatches
 std::vector<Decode> g_assigned;  // every decoded texture a setup of this batch reads, dispatched or kept, for setups that share it
 std::vector<double> g_setup_taps;  // per setup of the batch: pixels in the boxes of its shapes (plan_decodes, filled when first asked)
+struct SetupSpan {
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+};
+std::vector<SetupSpan> g_setup_spans;  // per setup of the batch: the texture coordinates its shapes read (setup_reads_inside, filled when first asked)
+
+// Widens `out` by the texture coordinates a shape reads, in texels after wrapping. Coordinates between a shape's corners lie between those of
+// the corners at every resolution, so the corners are enough; what cannot be said counts as everything.
+void add_shape_span(const std::uint32_t *rec, const std::uint32_t *w, SetupSpan &out) {
+    const std::uint32_t kind = rec[1] & kKindMask;
+    const int corners = kind == 0u ? 3 : kind == 3u ? 1 : 2;
+    float stq[9];
+    std::memcpy(stq, rec + 15, sizeof stq);
+    const bool fst = (w[0] & 16u) != 0;
+    int signs = 0;
+    for (int i = 0; i < corners; ++i) signs |= stq[i * 3 + 2] > 0.0f ? 1 : stq[i * 3 + 2] < 0.0f ? 2 : 4;
+    for (int axis = 0; axis < 2; ++axis) {
+        const std::uint32_t mode = (w[7] >> (24 + 2 * axis)) & 3u, region = w[18 + axis];
+        const float size = static_cast<float>(1u << (axis ? w[15] >> 8 : w[15] & 0xFFu));
+        const float mn = static_cast<float>(region & 0x3FFu), mx = static_cast<float>(region >> 16);
+        float lo = 1e30f, hi = -1e30f;
+        if (mode == 3u) {  // (u & MINU) | MAXU
+            lo = mx;
+            hi = static_cast<float>((region & 0x3FFu) | (region >> 16)) + 1.0f;
+        } else {
+            for (int i = 0; i < corners; ++i) {
+                if (fst) {
+                    lo = std::min(lo, stq[i * 3 + axis] / 16.0f);
+                    hi = std::max(hi, stq[i * 3 + axis] / 16.0f);
+                    continue;
+                }
+                for (int k = 0; k < corners; ++k) {
+                    if (k != i && kind != 1u) continue;  // a sprite has one Q for both corners
+                    const float t = stq[i * 3 + axis] / stq[k * 3 + 2] * size;
+                    lo = std::min(lo, t);
+                    hi = std::max(hi, t);
+                }
+            }
+            if ((!fst && signs != 1 && signs != 2) || !(lo > -1e6f && hi < 1e6f)) lo = -1e30f, hi = 1e30f;
+            else if (mode == 0u) {  // repeat: a whole number of textures further on is the same place
+                const float turns = std::floor((lo + 0.5f) / size) * size;
+                lo -= turns;
+                hi -= turns;
+            }
+            if (mode == 1u) lo = std::max(lo, 0.0f), hi = std::max(hi, 0.0f);
+            if (mode == 2u) lo = std::clamp(lo, mn, std::max(mn, mx)), hi = std::clamp(hi, mn, std::max(mn, mx) + 1.0f);
+        }
+        out.lo[axis] = std::min(out.lo[axis], lo);
+        out.hi[axis] = std::max(out.hi[axis], hi);
+    }
+}
 std::vector<SetupRowRange> g_setup_rows;  // per setup of the batch: union of texel row bounds [v0, v1] from read_rect (filled lazily for picture decodes)
 
 void plan_decodes(std::uint32_t prims) {
@@ -3146,6 +3366,7 @@ void plan_decodes(std::uint32_t prims) {
     g_assigned.clear();
     g_setup_taps.clear();
     g_setup_rows.clear();
+    g_setup_spans.clear();
     const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
     static unsigned planned = 0;
     if (g_pack_debug && planned < 2) {
@@ -3168,6 +3389,18 @@ void plan_decodes(std::uint32_t prims) {
         if (!b.has_self_tex) return false;
         ensure_setup_taps();
         return g_setup_taps[idx] == 0.0;
+    };
+    // Whether the shapes of a setup read only the texels (0, 0) to (cw - 1, ch - 1), give or take the half texel a filter blends in at the edge.
+    const auto setup_reads_inside = [&](std::uint32_t idx, std::uint32_t cw, std::uint32_t ch) {
+        if (g_setup_spans.empty()) {
+            g_setup_spans.assign(setups, SetupSpan{});
+            for (std::uint32_t q = 0; q < prims; ++q) {
+                const std::uint32_t *rec = b.prims.data() + q * kPrimWords;
+                if (rec[0] < setups && !(rec[1] & kSelfTex)) add_shape_span(rec, b.setups.data() + rec[0] * kSetupWords, g_setup_spans[rec[0]]);
+            }
+        }
+        const SetupSpan &s = g_setup_spans[idx];
+        return s.lo[0] >= -0.5f && s.lo[1] >= -0.5f && s.hi[0] <= static_cast<float>(cw) + 0.5f && s.hi[1] <= static_cast<float>(ch) + 0.5f;
     };
     const auto ensure_setup_rows = [&] {
         if (g_setup_rows.empty()) {
@@ -3249,9 +3482,12 @@ void plan_decodes(std::uint32_t prims) {
                     if (taps * 8.0 < static_cast<double>(bw * bh)) skip_sparse_page = true;
                 }
                 if (!skip_sparse_page) {
-                    if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh);
+                    PaddedName padded;
+                    if (tw <= 10 && th <= 10 && (g_tex_dump_enabled || g_tex_size_in_index[tw][th])) padded = padded_tex_name(w);
+                    if (padded.key && !setup_reads_inside(i, padded.cover_w, padded.cover_h)) padded = {};
+                    if (g_tex_dump_enabled) dump_drawn_texture(w, bw, bh, padded);
                     if (ov == 0xFFFFFFFFu && g_tex_overrides_enabled && region_ok && (g_tex_pack.empty() || ps2::tex_pack_on())) {
-                        ov = resolve_tex_override(w, bw, bh);
+                        ov = resolve_tex_override(w, bw, bh, padded);
                     }
                 }
             }
@@ -4001,6 +4237,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
                 g_dbp_whole_upload[b].key = 0;
             }
         }
+        if (g_tex_overrides_enabled || g_tex_dump_enabled) note_upload_shape(im, pixels);
         const bool raw_match_fmt = (im.dpsm == PSMCT32 || im.dpsm == PSMCT16 || im.dpsm == PSMCT16S || im.dpsm == PSMT8 || im.dpsm == PSMT4);
         const bool single_whole = (im.done == 0 && pixels >= im.total && im.dsax == 0 && im.dsay == 0 && lead_bits == 0 && raw_match_fmt);
         if (single_whole && upload_key != 0) {
@@ -7223,6 +7460,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     if ((g_tex_overrides_enabled || g_tex_dump_enabled || !g_tex_pack.empty()) && from > 0 && vram.size() >= words * from) {
         std::memset(g_dbp_tex_key, 0, sizeof g_dbp_tex_key);
         std::memset(g_dbp_whole_upload, 0, sizeof g_dbp_whole_upload);
+        clear_tex_shapes();
         g_pending_vram_copies.clear();
         g_pending_vram_bytes.clear();
         g_ident_tex_key.clear();

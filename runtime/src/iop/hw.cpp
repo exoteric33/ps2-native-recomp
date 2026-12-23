@@ -4,6 +4,7 @@
 #include "kernel.hpp"
 #include "sio2.hpp"
 #include "spu2.hpp"
+#include "usb.hpp"
 
 #include "ps2/state.hpp"
 
@@ -108,7 +109,6 @@ struct Dma {
     std::uint32_t madr, bcr, chcr, tadr;
 };
 Dma g_dma[14];
-std::uint32_t g_ohci[0x18];
 
 int dma_channel(std::uint32_t a, std::uint32_t &reg) {
     if (a >= 0x1F801080u && a < 0x1F8010F0u) {
@@ -162,14 +162,14 @@ void reset() {
     }
     spu2::reset();
     sio2::reset();
-    std::memset(g_ohci, 0, sizeof g_ohci);
+    usb::reset();
 }
 
 void soft_reset() {
     g_istat = g_imask = g_dicr = g_dicr2 = 0;
     g_ictrl = 1;
     std::memset(g_dma, 0, sizeof g_dma);
-    std::memset(g_ohci, 0, sizeof g_ohci);
+    usb::soft_reset();
     spu2::restart_ticks();
 }
 
@@ -235,25 +235,8 @@ void dma_progress(unsigned ch, std::uint32_t madr) {
     if (ch < 14 && (g_dma[ch].chcr & 0x01000000u)) g_dma[ch].madr = madr;
 }
 
-std::uint32_t ohci_read(std::uint32_t a) {
-    const std::uint32_t reg = (a - 0x1F801600u) >> 2;
-    switch (reg) {
-    case 0x00: return 0x110u;
-    case 0x02: return g_ohci[reg] & ~1u;
-    case 0x0E: return static_cast<std::uint32_t>(kernel::now() / 36864u) & 0xFFFFu;
-    case 0x12: return 0x00000202u;
-    default: return reg < 0x18 ? g_ohci[reg] : 0u;
-    }
-}
-
-void ohci_write(std::uint32_t a, std::uint32_t v) {
-    const std::uint32_t reg = (a - 0x1F801600u) >> 2;
-    if (reg >= 0x18) return;
-    if (reg == 0x03) g_ohci[reg] &= ~v;
-    else if (reg == 0x05) g_ohci[0x04] &= ~v;
-    else if (reg == 0x04) g_ohci[reg] |= v;
-    else g_ohci[reg] = v;
-}
+std::uint32_t ohci_read(std::uint32_t a) { return usb::read(a); }
+void ohci_write(std::uint32_t a, std::uint32_t v) { usb::write(a, v); }
 
 // The i.LINK (IEEE 1394) link chip at 0x1F808400, as it answers with no cable plugged in. Register names and bits from ps2sdk's
 // iLinkman (iop/iLink/iLinkman/src/include/iLink_internal.h, iLink_internal.c, iLink_PHY.c; AFL-2.0). A driver switches the link
@@ -437,7 +420,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_dicr2);
     s.map(g_regs);
     s.pod(g_dma);
-    s.pod(g_ohci);
+    usb::state(s);
     s.pod(g_scratchpad);
 }
 

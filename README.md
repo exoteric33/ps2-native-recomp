@@ -456,7 +456,7 @@ runs the same build steps as the command line.
 - **Exact pictures.** The drawing follows the chip's rules as far as they are known and tested, but wrong pictures happen.
 - **Faults.** There is no memory protection or fault handling like on the console. A game that depends on it does not work.
 - **Patches written into memory while the game runs** have no effect on translated code.
-- **Some hardware.** There is nothing yet for the network adapter, USB devices, a multitap, light guns or the camera.
+- **Some hardware.** There is nothing yet for the network adapter, a multitap, light guns or the camera. USB has a controller and one device, the SingStar USB converter (two microphones), which is off unless asked for; no other USB device exists. Switch it on with `PS2_USB_SINGSTAR=1` (or by naming a microphone: `PS2_MIC1=<part of a capture device's name>` for player 1, `PS2_MIC2=...` for player 2, `PS2_MIC_LIST=1` lists them; a 2-channel device such as the original converter gives both players; `PS2_USB_MIC_TEST=1` sends a test tone). Tried only with SingStar; singing with a real voice is not checked yet.
 - **Most games** have not been tried. A game is only known to work if somebody played it (see [*What runs*](#what-runs)).
 
 ## Credits and license

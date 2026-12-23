@@ -152,6 +152,7 @@ else()
         runtime/src/iop/libs.cpp
         runtime/src/iop/hw.cpp
         runtime/src/iop/spu2.cpp
+        runtime/src/iop/usb.cpp
         runtime/src/iop/sio2.cpp
         runtime/src/iop/io.cpp
         runtime/src/iop/cdvd.cpp
@@ -766,6 +767,13 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2cdvdreadytest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2cdvdreadytest PRIVATE synchronization)
+    endif()
+    # the OHCI controller and the virtual SingStar USB converter, no game needed: ninja ps2usbsingstartest
+    add_executable(ps2usbsingstartest EXCLUDE_FROM_ALL tests/usb_singstar.cpp)
+    target_include_directories(ps2usbsingstartest PRIVATE runtime/src)
+    target_link_libraries(ps2usbsingstartest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2usbsingstartest PRIVATE synchronization)
     endif()
     # a two-layer disc's plain search reads layer 0, cdvdman sceCdRM (#64), the i.LINK link chip with no cable (issues 57 and 91, no game needed): ninja ps2disclayerstest
     add_executable(ps2disclayerstest EXCLUDE_FROM_ALL tests/disc_layers_ilink.cpp)

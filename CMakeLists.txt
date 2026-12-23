@@ -1182,6 +1182,9 @@ if(PS2_GENERATED)
         add_executable(ps2keymaptest EXCLUDE_FROM_ALL tests/keymap_input_mode.cpp host/keymap.cpp)
         target_include_directories(ps2keymaptest PRIVATE runtime/src host)
         target_link_libraries(ps2keymaptest PRIVATE ps2runtime SDL2::SDL2)
+        # the line "The classic renderer is slow at 4x" (host/slow_hint.hpp), made-up runs, no game and no window needed: ninja ps2slowhinttest
+        add_executable(ps2slowhinttest EXCLUDE_FROM_ALL tests/slow_hint_test.cpp host/quickmenu.cpp)
+        target_include_directories(ps2slowhinttest PRIVATE host)
         # the quick menu controls page, 3s countdown capture, defaults popup, and K+M vs controller isolation
         add_executable(ps2quickmenuinputtest EXCLUDE_FROM_ALL tests/quickmenu_input_test.cpp host/quickmenu.cpp host/keymap.cpp)
         target_include_directories(ps2quickmenuinputtest PRIVATE runtime/src host)

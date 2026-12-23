@@ -47,6 +47,8 @@
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
+#include "slow_hint.hpp"
+#include "ps2/card_wait.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
@@ -175,6 +177,8 @@ bool g_sharp_locked = false;
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
+slowhint::Watch g_slow_watch;  // the classic renderer is too slow for the resolution (show_speed looks once a second, the window's thread)
+std::string g_slow_text;       // its line, waiting for show_notice
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
 
@@ -1250,6 +1254,7 @@ void open_menu(const char *why) {
 void close_menu(const char *why) {
     if (!g_menu.is_open()) return;
     g_menu.close();
+    g_slow_watch.reset();
     for (bool &blocked : g_block_input) blocked = true;
     menu_paint();  // takes the panel away (shown at once, before the game's next picture)
     SDL_ShowCursor(SDL_DISABLE);
@@ -1868,6 +1873,7 @@ void show_notice() {
                 menu_paint(false);
             }
         }
+        if (n.kind == 2) g_slow_watch.reset();
         if (n.kind == 2 && g_pipe) g_pipe->flush();  // the sound from before the load (the tone comes on top of the game's sound, so it stays)
         if (g_beep_on && n.kind > 0 && n.kind < 5) g_beep_request = n.kind;
         refresh_title();
@@ -1878,6 +1884,12 @@ void show_notice() {
     if (!g_note_text.empty() && static_cast<Sint32>(SDL_GetTicks() - g_note_until) >= 0) {
         g_note_text.clear();
         if (!g_menu.is_open()) menu_paint(false);
+    }
+    if (!g_slow_text.empty() && g_note_text.empty() && !g_menu.is_open()) {
+        g_note_text = std::move(g_slow_text);
+        g_slow_text.clear();
+        g_note_until = SDL_GetTicks() + 10000;
+        menu_paint(false);
     }
 }
 
@@ -2147,9 +2159,32 @@ double resident_mb() {
 #endif
 }
 
+// Once a second: is the classic renderer too slow for the chosen resolution? Then a line over the picture says so (slow motion looks like
+// a bug), once per resolution. PS2_SLOW_HINT=0 turns it off.
+void watch_slow(double seconds, double frames, double card_wait) {
+    static const bool off = ps2::os::env("PS2_SLOW_HINT") == "0";
+    if (off || !g_gpu_present) return;
+    slowhint::Sample s;
+    s.seconds = seconds;
+    s.frames = frames;
+    s.full_rate = ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0;
+    s.card_wait = card_wait;
+    s.scale = g_scale_now;
+    s.classic = !g_other_renderer;
+    s.may_show = !no_limit() && !g_menu.is_open() && !(SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+    SDL_DisplayMode mode;
+    if (const int display = SDL_GetWindowDisplayIndex(g_window); display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0) s.screen_hz = mode.refresh_rate;
+    static const bool log = std::getenv("PS2_PRESENT_LOG") != nullptr;
+    if (log) std::fprintf(stderr, "[waits] %.1f frames/s at %dx; the drawing thread waited for the graphics card %.0f%% of the time\n", frames / seconds, s.scale, card_wait / seconds * 100.0);
+    if (!g_slow_watch.second(s)) return;
+    std::fprintf(stderr, "[window] the classic renderer is slow at %dx: %.1f of %.1f frames a second, %.0f%% of the time waiting for the graphics card\n", s.scale,
+                 frames / seconds, s.full_rate, card_wait / seconds * 100.0);
+    g_slow_text = slowhint::text(s.scale, ps2::gs::offered_backend() != nullptr);
+}
+
 void show_speed() {
     static std::uint64_t start = 0, frames = 0;
-    static double cpu_start = 0.0, gpu_start = 0.0;
+    static double cpu_start = 0.0, gpu_start = 0.0, card_start = 0.0;
     const std::uint64_t now = SDL_GetPerformanceCounter();
     const int cur_scale = static_cast<int>(ps2::video_scale());
     const bool other = ps2::gs::backend_on();
@@ -2162,6 +2197,7 @@ void show_speed() {
         start = now;
         cpu_start = process_cpu_seconds();
         gpu_start = ps2::gpu_busy_ms();
+        card_start = ps2::card_wait::total_seconds();
     }
     ++frames;
     const double seconds = static_cast<double>(now - start) / static_cast<double>(SDL_GetPerformanceFrequency());
@@ -2175,6 +2211,9 @@ void show_speed() {
                   (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
     g_speed_title = title;
     refresh_title();
+    const double card = ps2::card_wait::total_seconds();
+    watch_slow(seconds, static_cast<double>(frames), card - card_start);
+    card_start = card;
     start = now;
     frames = 0;
     cpu_start = cpu;

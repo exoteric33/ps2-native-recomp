@@ -5,6 +5,7 @@
 #include "pcsx2tex.hpp"
 #include "setup.hpp"
 #include "tiles.hpp"
+#include "ps2/card_wait.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
@@ -4081,6 +4082,7 @@ void pump() {
     browser_yield();
     wgpuInstanceProcessEvents(g_instance);
 #else
+    ps2::card_wait::Scope waiting;
     if (g_device) wgpuDevicePoll(g_device, true, nullptr);
     else wgpuInstanceProcessEvents(g_instance);
 #endif
@@ -7817,6 +7819,7 @@ bool present(const DisplaySource &src) {
     if (faked && fake.status) st.status = static_cast<WGPUSurfaceGetCurrentTextureStatus>(fake.status);
     else {
         wt::Scope s(wt::kAcquire);
+        ps2::card_wait::Scope waiting;
         wgpuSurfaceGetCurrentTexture(g_surface, &st);
     }
     ps2::hitch::enter_present_stage(nullptr);

@@ -114,7 +114,8 @@ public:
     // button is held (`dragging`) only the x counts and the ends stop it.
     int volume_at(int x, int y, bool dragging) const;
     void draw(int window_width, int window_height, const Values &values, Picture &out);
-    // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
+    // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded"), or a few
+    // lines ('\n' between them), each in the middle
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
 
 private:

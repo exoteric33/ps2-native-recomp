@@ -5797,6 +5797,10 @@ static void make_memory() {
         kv.second.alloc = nullptr;
     }
     g_readback = make_buffer(static_cast<std::uint64_t>(g_copy_words) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+    if (g_timestamps) {
+        g_query_resolve = make_buffer(16, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
+        g_query_read = make_buffer(16, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+    }
 }
 
 static bool g_hardware_only = false;  // init_hardware_only: no second round with software adapters
@@ -5936,8 +5940,6 @@ bool init(Mode m, std::uint32_t wanted_scale) {
         qd.type = WGPUQueryType_Timestamp;
         qd.count = 2;
         g_queries = wgpuDeviceCreateQuerySet(g_device, &qd);
-        g_query_resolve = make_buffer(16, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
-        g_query_read = make_buffer(16, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
 
     WGPUBindGroupLayoutEntry le[8] = {};
@@ -7947,7 +7949,6 @@ bool make_overlay_pipeline() {
     g_overlay.pipeline = wgpuDeviceCreateRenderPipeline(g_device, &rd);
     wgpuShaderModuleRelease(module);
     wgpuPipelineLayoutRelease(pipeline_layout);
-    g_overlay.rect = make_buffer(16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     if (!g_overlay.pipeline) std::fprintf(stderr, "[gpu] cannot make the overlay's pipeline: the quick menu is not shown\n");
     return g_overlay.pipeline != nullptr;
 }
@@ -7962,6 +7963,7 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
         return;
     }
     if (!g_overlay.pipeline && !make_overlay_pipeline()) return;
+    if (!g_overlay.rect) g_overlay.rect = make_buffer(16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     const std::uint64_t bytes = static_cast<std::uint64_t>(width) * height * 4;
     if (bytes > g_overlay.capacity) {
         if (g_overlay.group) wgpuBindGroupRelease(g_overlay.group);
@@ -8145,10 +8147,16 @@ void suspend() {
     }
     release(g_overlay.group, wgpuBindGroupRelease);
     release(g_overlay.pixels, wgpuBufferRelease);
+    release(g_overlay.rect, wgpuBufferRelease);
     g_overlay.capacity = 0;
     g_overlay.on = false;
     release(g_group, wgpuBindGroupRelease);
-    for (WGPUBuffer *b : {&g_vram, &g_tables, &g_params, &g_data, &g_clut, &g_scratch, &g_cache, &g_decoded, &g_readback}) release(*b, wgpuBufferRelease);
+    while (g_query_pending && !g_query_ready) pump();  // its map callback sets one of the two
+    if (g_query_ready) wgpuBufferUnmap(g_query_read);
+    g_query_ready = g_query_pending = false;
+    // Every buffer goes, small ones too: wgpu puts them into shared blocks of 64 to 256 MB, and 16 bytes keep a whole block. It always keeps the
+    // block that is emptied last, so the ones in the first and smallest block (the first that make_memory makes) go at the end.
+    for (WGPUBuffer *b : {&g_params, &g_data, &g_scratch, &g_cache, &g_decoded, &g_query_resolve, &g_query_read, &g_vram, &g_tables, &g_clut, &g_readback}) release(*b, wgpuBufferRelease);
     g_params_size = g_data_size = 0;
     // what the upload cache held went with its memory
     flush_pending_vram_copies();

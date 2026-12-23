@@ -529,8 +529,8 @@ if(NOT EMSCRIPTEN)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
         target_compile_options(ps2vuroundtest PRIVATE -msse4.1)
     endif()
-    # the PS2's float arithmetic: a slow reference model against the recorded hardware results, and ps2/fpu.hpp against the model
-    #, no game needed: ninja ps2floatfuzz. tests/float_fuzz.py adds both interpreters and the generated code
+    # the PS2's float arithmetic: a slow reference model against the recorded hardware results, and ps2/fpu.hpp against the model,
+    # no game needed: ninja ps2floatfuzz. tests/float_fuzz.py adds both interpreters and the generated code
     add_executable(ps2floatfuzz EXCLUDE_FROM_ALL tests/float_fuzz.cpp)
     target_include_directories(ps2floatfuzz PRIVATE runtime/include)
     find_package(Threads REQUIRED)
@@ -970,6 +970,10 @@ if(NOT EMSCRIPTEN)
         add_executable(ps2pcsx2losstest EXCLUDE_FROM_ALL tests/pcsx2_loss.cpp)
         target_link_libraries(ps2pcsx2losstest PRIVATE ps2runtime)
         ps2_link_pcsx2_gs(ps2pcsx2losstest)
+        # packets that come in pieces: ninja ps2pcsx2cuttest, then ps2pcsx2cuttest [d3d11|d3d12|vulkan]
+        add_executable(ps2pcsx2cuttest EXCLUDE_FROM_ALL tests/pcsx2_cut.cpp)
+        target_link_libraries(ps2pcsx2cuttest PRIVATE ps2runtime)
+        ps2_link_pcsx2_gs(ps2pcsx2cuttest)
         # the quick menu over its picture, the live resolution: ninja ps2pcsx2menutest, then ps2pcsx2menutest d3d11|d3d12|vulkan
         # (Linux: vulkan only, with a hidden SDL window: SDL_VIDEODRIVER=x11 or wayland)
         if(NOT WIN32 AND NOT APPLE)

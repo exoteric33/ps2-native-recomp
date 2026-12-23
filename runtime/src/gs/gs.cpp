@@ -779,6 +779,16 @@ static void backend_vsync(const Backend &b, const PrivRegs &r) {
     b.set_widescreen(g_options.widescreen);
     b.vsync(r);
     frame_stats(&b);
+    // PS2_GS_SCALE_EVERY=<n>, for tests: another resolution every n pictures, always the same list, 1x often in it
+    static const std::uint32_t every = static_cast<std::uint32_t>(std::max(std::atoi(os::env("PS2_GS_SCALE_EVERY").c_str()), 0));
+    if (every) [[unlikely]] {
+        static std::uint32_t pictures = 0, seed = 1;
+        if (++pictures % every == 0) {
+            seed = seed * 1103515245u + 12345u;
+            const std::uint32_t pick = seed >> 16;
+            set_video_scale(pick & 1u ? 1u : 1u + (pick >> 1) % b.max_scale);
+        }
+    }
     // the resolution the quick menu asks for: from the next picture on
     if (const std::uint32_t wanted = std::clamp<std::uint32_t>(video_scale(), 1u, b.max_scale); wanted != g_backend_scale) {
         g_backend_scale = b.set_scale(wanted);

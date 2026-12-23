@@ -84,6 +84,12 @@ Mistakes in the original that only show in a build like ours
                                     PrepareDownloadTexture checks the texture it made, not the pointer to its place (never null): a readback
                                     texture that could not be made crashed on its first use
 
+Packets that come in pieces. PCSX2's core hands its renderer whole tags only; ours hands them on as the game's DMA cut them
+  pcsx2/GS/GSState.cpp              Transfer: a message that ends inside a loop of a PACKED tag, or that begins inside the tag's last one, made it read
+                                    on behind the data until the memory ended
+  pcsx2/GS/GSLocalMemoryMultiISA.cpp
+                                    WriteImageX: the last pixel of a 24-bit upload read one byte behind the data
+
 Memory the original loses each time the renderer is opened and closed (changing the renderer while a game runs does that)
   pcsx2/GS/GS.cpp                   GSFreeWrappedMemory (Windows) closes the mapping's handle and gives the address space back: 4 MB
   pcsx2/GS/GSState.cpp, GSState.h   ResetDrawBuffers frees the buffers it is about to make anew: 2.3 MB

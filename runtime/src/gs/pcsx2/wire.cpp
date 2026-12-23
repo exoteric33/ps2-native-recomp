@@ -16,6 +16,13 @@
 #include "SaveState.h"
 #include "VMManager.h"
 
+#include "common/AlignedMalloc.h"
+#ifdef _WIN32
+#include "common/RedtapeWindows.h"
+#else
+#include <sys/mman.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -478,10 +485,63 @@ struct alignas(16) Quad
 // that a message does not end): our messages hold exactly what was kicked, and a packet that wraps round VU1's memory comes in two.
 constexpr int kReader[4] = {3, 3, 1, 2};
 
+// PS2_GS_GUARD=1, for tests: every message is read from the end of a buffer with a page behind it that nobody may
+// read, so a read past the message's end stops the program at once, and not only where no memory happens to follow. At the end it says how
+// many messages ended inside a loop of a PACKED tag, and how many of those in the tag's last loop.
+struct Guard
+{
+	static constexpr std::size_t kPage = 0x10000;
+	static bool on()
+	{
+		static const bool set = std::getenv("PS2_GS_GUARD") != nullptr;
+		return set;
+	}
+	u8* memory = nullptr;
+	std::size_t room = 0;
+	u64 messages[4] = {}, cut[4] = {}, cut_last[4] = {};
+
+	const u8* at_the_end(const u8* data, std::size_t bytes)
+	{
+		if (bytes > room) // a smaller buffer from before stays as it is
+		{
+			room = std::max<std::size_t>(std::bit_ceil(bytes), 1 << 22);
+			memory = static_cast<u8*>(_aligned_malloc(room + kPage, kPage));
+#ifdef _WIN32
+			DWORD before;
+			const bool shut = VirtualProtect(memory + room, kPage, PAGE_NOACCESS, &before);
+#else
+			const bool shut = mprotect(memory + room, kPage, PROT_NONE) == 0;
+#endif
+			if (!shut)
+				std::fprintf(stderr, "[gs] guard: this system does not close the page\n");
+		}
+		return static_cast<const u8*>(std::memcpy(memory + room - bytes, data, bytes));
+	}
+
+	void count(int path)
+	{
+		const GIFPath& p = g_gs_renderer->m_path[kReader[path]];
+		const bool inside = p.nloop && p.tag.FLG == GIF_FLG_PACKED && p.reg;
+		messages[path]++;
+		cut[path] += inside;
+		cut_last[path] += inside && p.nloop == 1;
+	}
+
+	void tell() const
+	{
+		for (int i = 1; on() && i < 4; i++)
+			std::fprintf(stderr, "[gs] guard: path %d: %llu messages, %llu ended inside a loop, %llu of them the last one\n", i,
+				static_cast<unsigned long long>(messages[i]), static_cast<unsigned long long>(cut[i]), static_cast<unsigned long long>(cut_last[i]));
+	}
+};
+Guard g_guard;
+
 void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 {
 	if (dead())
 		return;
+	if (Guard::on()) [[unlikely]]
+		data = g_guard.at_the_end(data, static_cast<std::size_t>(qwc) * 16);
 	// PCSX2 reads quadwords with aligned loads; VIF1's DIRECT data can start in the middle of one
 	if (reinterpret_cast<std::uintptr_t>(data) & 15)
 	{
@@ -497,6 +557,8 @@ void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 		case 3: g_gs_renderer->Transfer<2>(data, qwc); break;
 		default: g_gs_renderer->Transfer<3>(data, qwc); break;
 	}
+	if (Guard::on()) [[unlikely]]
+		g_guard.count(path & 3);
 }
 
 void end_packet(int path)
@@ -833,7 +895,12 @@ void load_paths(const PathState (&paths)[4])
 		GIFPath& to = g_gs_renderer->m_path[kReader[i]];
 		alignas(16) u64 tag[2] = {paths[i].tag[0], paths[i].tag[1]};
 		to.SetTag(tag);
-		to.reg = to.nloop ? paths[i].reg : 0;
+		to.reg = 0;
+		if (to.nloop) // SetTag turns some tags of 9 and 12 registers into three or four times as many loops of 3
+		{
+			to.nloop -= paths[i].reg / to.nreg;
+			to.reg = paths[i].reg % to.nreg;
+		}
 	}
 }
 
@@ -858,6 +925,7 @@ BackendStats stats()
 
 void close()
 {
+	g_guard.tell();
 	GSclose(); // on_closing first
 }
 

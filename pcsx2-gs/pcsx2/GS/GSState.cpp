@@ -3397,6 +3397,12 @@ void GSState::Transfer(const u8* mem, u32 size)
 							mem += sizeof(GIFPackedReg);
 							size--;
 						} while (path.StepReg() && size > 0 && path.reg != 0);
+
+						// ps2-native-recomp: PCSX2's core only hands over whole tags, ours hands over a packet as the DMA chain cut it. When this
+						// loop was the tag's last one or the data end inside it, nothing is left for the code below: it would take 0 for 2^32 and
+						// read on behind the data until the memory ends.
+						if (path.nloop == 0 || size == 0)
+							break;
 					}
 
 					// all data available? usually is

@@ -351,7 +351,7 @@ inline std::int64_t order(u32 x) {
     return x & kSign ? -m : m;
 }
 // [H] The EE's MAX.S and MIN.S go by the bits: denormals are not flushed, -0 is below +0. [A] for the vector units' MAX and MINI (the VU manual
-// only says "greater", and a tie gives the second operand there; ours keeps Tekken 5's denormals, docs/tekken5.md).
+// only says "greater", and a tie gives the second operand there; ours keeps Tekken 5's denormals).
 inline std::int64_t bit_order(u32 x) {
     const auto m = static_cast<std::int64_t>(x & kMax);
     return x & kSign ? -m * 2 - 1 : m * 2;

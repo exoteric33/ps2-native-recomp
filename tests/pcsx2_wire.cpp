@@ -238,7 +238,21 @@ void renderers() {
     expect("and it still draws", pixel(350, 350), 0x123456);
 }
 
+// The ten A+D writes of a sprite as one loop of ten registers, cut inside that loop, as a DMA chain can (every way to
+// cut a packet: pcsx2_cut.cpp). PCSX2's reader ran on behind the second piece until the memory ended.
+void pieces() {
+    for (const int path : {2, 3}) {
+        const std::uint32_t colour = path == 2 ? 0x00C04020 : 0x002040C0;
+        Data q = sprite(16, 16, 48, 48, colour);
+        q[0] = {{1 | (1ull << 15) | (10ull << 60), 0xEEEEEEEEEE}};
+        send(path, q, 0, 5);
+        send(path, q, 5);
+        expect(path == 2 ? "a packet cut inside a loop, path 2" : "a packet cut inside a loop, path 3", pixel(32, 32), colour);
+    }
+}
+
 void run(bool threads) {
+    pieces();
     const struct {
         const char *name;
         std::uint32_t psm, bits;

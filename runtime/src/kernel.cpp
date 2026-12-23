@@ -1601,7 +1601,7 @@ void syscall(Cpu &c, std::uint32_t pc) {
 
 std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
     switch (reg) {
-    case 9: return static_cast<std::uint32_t>(now());
+    case 9: return static_cast<std::uint32_t>(now()) + c.cop0[9];
     case 12: return c.cop0[12];
     case 15: return 0x2E20u;
     default: return c.cop0[reg];
@@ -1610,7 +1610,9 @@ std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
 
 void mtc0(Cpu &c, std::uint32_t reg, std::uint32_t value) {
     const bool was = kernel::interrupts_enabled();
-    c.cop0[reg] = value;
+    // Count goes on from the value the program writes: cop0[9] holds the distance to our cycle counter (0 until a program writes Count).
+    // Unreal Engine 2 on the PS2 sets it to 0 at every vertical blank and adds up what it read: Ghost Recon 2, public #141.
+    c.cop0[reg] = reg == 9 ? value - static_cast<std::uint32_t>(now()) : value;
     if (reg == 12 && !was) kernel::take_pending(c);
 }
 

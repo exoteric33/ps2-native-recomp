@@ -26,5 +26,19 @@ int main() {
             !check(number, 14, static_cast<std::int32_t>(cpu.cop0[14])) ||
             !check(number, 15, 0x2E20) || !check(number, 32, 0)) return 1;
     }
+    // A program's write to Count (mtc0) moves it: it goes on from that value, wraps at 32 bits, and mfc0 and GetCop0 agree.
+    const auto count = [&](std::uint32_t want) {
+        const auto got = ps2::mfc0(cpu, 9, 0);
+        if (got != want) std::fprintf(stderr, "mfc0 Count: expected 0x%08X, got 0x%08X\n", want, got);
+        return got == want && check(0x63, 9, static_cast<std::int32_t>(want)) && check(-0x67, 9, static_cast<std::int32_t>(want));
+    };
+    ps2::mtc0(cpu, 9, 0);
+    if (!count(0)) return 1;
+    cpu.budget -= 512;
+    if (!count(512)) return 1;
+    ps2::mtc0(cpu, 9, 0xFFFFFF00u);
+    if (!count(0xFFFFFF00u)) return 1;
+    cpu.budget -= 512;
+    if (!count(0x100u)) return 1;
     return 0;
 }

@@ -75,6 +75,7 @@ public:
     void set_picture_entries(bool usable);
     void set_bilinear_entry(bool usable);  // the look uses the filter (soft and crisp; the sharp looks enlarge in another way); else the entry is dim
     void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim
+    std::string row_text(Command c, const Values &v) const;              // the main page's line for `c` as it is drawn; "" when hidden
     // --- the Sound page: the same panel, one line per setting ---
     bool on_sound_page() const { return page_ == Page::sound; }
     // The mouse on the volume's bar, as the last drawing put it: the percent under the pointer, -1 when it is not on the bar. While the

@@ -4,6 +4,7 @@
 #include "ps2/disc.hpp"
 
 #include "checkpoint.hpp"
+#include "../log_fold.hpp"
 #include "ps2/snapshot.hpp"
 
 #include <algorithm>
@@ -233,8 +234,10 @@ void install_io() {
         c.r[2] = static_cast<std::uint32_t>(n);
     });
     def("ioman", 7, "write", [](Cpu &c) {
-        if (!snapshot::speculating() && (arg(c, 0) == 1 || arg(c, 0) == 2))
+        if (!snapshot::speculating() && (arg(c, 0) == 1 || arg(c, 0) == 2)) {
+            ps2::iop_tty_fold().end([](const std::string &s) { std::fprintf(stderr, "[iop-tty] %s\n", s.c_str()); });
             std::fprintf(stderr, "[iop-tty] %s", ram_string(arg(c, 1), arg(c, 2)).c_str());
+        }
         c.r[2] = static_cast<std::uint32_t>(io::write(static_cast<int>(arg(c, 0)), nullptr, arg(c, 2)));
     });
     def("ioman", 8, "lseek", [](Cpu &c) {

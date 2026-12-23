@@ -4,6 +4,7 @@
 #include "sif.hpp"
 
 #include "checkpoint.hpp"
+#include "../log_fold.hpp"
 #include "ps2/snapshot.hpp"
 #include "ps2/system.hpp"
 
@@ -123,7 +124,8 @@ void print(const std::string &text) {
     for (char ch : text) {
         if (ch == '\n') {
             if (with_frame) std::fprintf(stderr, "[iop-tty f%llu] %s\n", static_cast<unsigned long long>(ps2::frames_run()), line.c_str());
-            else std::fprintf(stderr, "[iop-tty] %s\n", line.c_str());
+            // a line said over and over is folded; with the frame numbers asked for, every one is printed
+            else ps2::iop_tty_fold().line(line, [](const std::string &s) { std::fprintf(stderr, "[iop-tty] %s\n", s.c_str()); });
             line.clear();
         } else if (ch != '\r') {
             line += ch;

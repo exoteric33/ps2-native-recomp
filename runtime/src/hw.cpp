@@ -8,6 +8,7 @@
 #include "vif.hpp"
 #include "vu_micro.hpp"
 #include "kernel.hpp"
+#include "log_fold.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 
@@ -36,8 +37,13 @@ std::set<std::uint32_t> g_reported;
 std::uint32_t g_crt[3] = {};
 
 void report(const char *what, std::uint32_t a, std::uint64_t v) {
-    if (g_options.trace_io || g_reported.insert(a).second)
-        std::fprintf(stderr, "[io] %s 0x%08X = 0x%llX (pc 0x%08X)\n", what, a, static_cast<unsigned long long>(v), g_cpu.pc);
+    if (!g_options.trace_io && !g_reported.insert(a).second) return;
+    // a game that follows bad pointers would fill the log with them: the first ones with their caller, then only how many there are
+    if (g_options.trace_io || list_bad_address(g_reported.size()))
+        std::fprintf(stderr, "[io] %s 0x%08X = 0x%llX (pc 0x%08X, ra 0x%08X, frame %llu)\n", what, a, static_cast<unsigned long long>(v), g_cpu.pc,
+                     g_cpu.r[31].w[0], static_cast<unsigned long long>(frames_run()));
+    else if (round_count(g_reported.size()))
+        std::fprintf(stderr, "[io] %zu addresses so far, only the first 20 are listed\n", g_reported.size());
 }
 
 struct Timer {

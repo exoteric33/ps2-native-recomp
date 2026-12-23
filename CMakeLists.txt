@@ -1166,5 +1166,8 @@ if(PS2_GENERATED)
         add_executable(ps2audiomenutest EXCLUDE_FROM_ALL tests/audio_menu_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         target_include_directories(ps2audiomenutest PRIVATE runtime/src host)
         target_link_libraries(ps2audiomenutest PRIVATE ps2runtime SDL2::SDL2)
+        # the folding of repeated log lines, no game and no window needed: ninja ps2logfoldtest
+        add_executable(ps2logfoldtest EXCLUDE_FROM_ALL tests/log_fold_test.cpp)
+        target_include_directories(ps2logfoldtest PRIVATE runtime/src)
     endif()
 endif()

@@ -109,7 +109,11 @@ void test_quickmenu_rows() {
     quickmenu::Picture pic_sharp;
     m.draw(960, 720, v, pic_sharp);
     check(pic_sharp.height == pic_classic.height && pic_sharp.width == pic_classic.width, "sharp look: the menu keeps its size");
+    check(m.row_text(quickmenu::Command::bilinear, v) == "Bilinear filter: for Soft and Crisp looks", "sharp look: the dim bilinear row names itself and why");
+    check(m.row_text(quickmenu::Command::overscan, v).rfind("Overscan crop:  <", 0) == 0, "sharp look: overscan crop is not dim");
     m.set_bilinear_entry(true);
+    m.set_renderer_entry(false);
+    check(m.row_text(quickmenu::Command::renderer, v) == "Renderer: only one in this program", "dim renderer row");
 
     // PCSX2's renderer: Deinterlace and Bilinear MUST be hidden / not visible.
     m.set_picture_entries(false);
@@ -125,6 +129,10 @@ void test_quickmenu_rows() {
     }
     check(!saw_deinterlace_hw, "PCSX2 renderer: Command::deinterlace is hidden");
     check(!saw_bilinear_hw, "PCSX2 renderer: Command::bilinear is hidden");
+    check(m.row_text(quickmenu::Command::look, v) == "Picture look: not with this renderer", "dim look row");
+    check(m.row_text(quickmenu::Command::sharp_2d, v) == "Text and menus: not with this renderer", "dim text row");
+    check(m.row_text(quickmenu::Command::overscan, v) == "Overscan crop: not with this renderer", "dim overscan row");
+    check(m.row_text(quickmenu::Command::bilinear, v).empty(), "PCSX2 renderer: no bilinear line");
 
     quickmenu::Picture pic_hw;
     m.draw(960, 720, v, pic_hw);

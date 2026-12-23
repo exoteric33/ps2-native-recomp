@@ -150,6 +150,8 @@ bool classic_only(Command c) { return c == Command::deinterlace || c == Command:
 std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
     if (kCommands[i] == Command::renderer) return usable ? "Renderer:  < " + v.renderer + " >" : "Renderer: only one in this program";
     if (!usable) {
+        // the sharp looks enlarge the picture without the filter; the other three are greyed because of the renderer
+        if (kCommands[i] == Command::bilinear) return "Bilinear filter: for Soft and Crisp looks";
         const char *name = kCommands[i] == Command::look ? "Picture look" : kCommands[i] == Command::sharp_2d ? "Text and menus" : "Overscan crop";
         return std::string(name) + ": not with this renderer";
     }
@@ -174,7 +176,6 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         return std::string("Deinterlace:  < ") + kNames[std::clamp(v.deinterlace, 0, 2)] + " >";
     }
     case Command::bilinear: {
-        if (!usable) return "Bilinear filter: for Soft and Crisp looks";
         static const char *const kNames[] = {"auto", "off", "smooth", "sharp"};
         return std::string("Bilinear filter:  < ") + kNames[std::clamp(v.bilinear, -1, 2) + 1] + " >";
     }
@@ -204,6 +205,12 @@ void Menu::set_picture_entries(bool usable) {
 void Menu::set_bilinear_entry(bool usable) {
     bilinear_entry_ = usable;
     if (page_ == Page::main && !this->usable(selected_)) selected_ = 0;
+}
+
+std::string Menu::row_text(Command c, const Values &v) const {
+    for (int i = 0; i < kEntries; ++i)
+        if (kCommands[i] == c) return visible(i) ? entry_text(i, v, quit_armed_, usable(i)) : "";
+    return "";
 }
 
 bool Menu::visible(int entry) const { return picture_entries_ || !classic_only(kCommands[entry]); }

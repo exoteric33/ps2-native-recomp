@@ -247,8 +247,13 @@ static GSVSyncMode present_mode()
 
 static bool open_renderer(GSRendererType type, std::uint8_t* registers)
 {
-	if (!GSopen(EmuConfig.GS, type, registers, present_mode(), false))
+	const GSVSyncMode wanted = present_mode();
+	if (!GSopen(EmuConfig.GS, type, registers, wanted, false))
 		return false;
+	// A Vulkan driver without Mailbox: PCSX2 takes FIFO, and then the game waits for a screen that is slower than it. The classic renderer takes
+	// Immediate there (FIFO only when there is nothing else), and so does this one.
+	if (wanted == GSVSyncMode::Mailbox && g_gs_device->GetVSyncMode() == GSVSyncMode::FIFO)
+		GSSetVSyncMode(GSVSyncMode::Disabled, false);
 	constexpr const char* names[] = {"Immediate", "Fifo", "Mailbox"};
 	std::fprintf(stderr, "[gs] presenting with %s\n", names[static_cast<int>(g_gs_device->GetVSyncMode())]);
 	return true;

@@ -766,7 +766,9 @@ op_hle:
     after = next + 4;
     SAVE();
     r[0] = 0;
+    budget_out = budget;  // what is left of the slice, for the clock the function may read (kernel.cpp, clock_now)
     call_hle(c, w & 0x03FFFFFFu);
+    budget = budget_out;  // PS2_IOP_HLE_CYCLES takes from it
     LOAD();
     r[0] = 0;
     if (kernel::switch_pending()) LEAVE();

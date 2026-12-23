@@ -7,10 +7,12 @@
 #include "../load_stats.hpp"
 
 #include "checkpoint.hpp"
+#include "ps2/os.hpp"
 #include "ps2/snapshot.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -19,6 +21,7 @@
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 namespace ps2::iop {
 
@@ -45,6 +48,7 @@ struct HleEntry {
     std::string library;
     std::uint32_t index;
     HleFunction function;
+    bool charged = false;  // PS2_IOP_HLE_CYCLES counts for it (g_hle_cycles)
 };
 
 struct Event {
@@ -97,6 +101,26 @@ std::uint64_t g_event_seq = 0;
 std::uint64_t g_now = 0;
 std::uint64_t g_target = 0;
 std::uint64_t g_ee_remainder = 0;
+
+// The clock inside a slice (clock_now). g_now moves only when a slice of up to kSlice instructions has ended, so a driver that reads the
+// time twice in one slice saw no time pass. The interpreter counts `left` down from `given` and has it up to date whenever a library
+// function runs (op_hle in cpu.cpp; the compiled blocks never call one).
+struct Slice {
+    std::int64_t given = 0, left = 0;  // instructions of the running execute(); both 0 outside it
+    std::uint64_t ahead = 0;           // spent in call_guest before this execute(): g_now does not count a handler's instructions
+    std::uint64_t owed = 0;            // PS2_IOP_HLE_CYCLES: what a call took beyond the end of its slice
+    std::uint64_t used() const { return static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, left)) + owed; }
+};
+Slice g_slice;
+std::uint64_t g_clock_seen = 0;  // the largest time given out
+
+// PS2_IOP_HLE_CYCLES=<n>: a call into the IOP's kernel libraries (kChargedLibraries) takes n cycles. Off (0) by default: here a call takes
+// one instruction, on the console a few dozen to a few hundred. A test switch for a driver that times such calls; it moves every game's timing.
+std::int64_t g_hle_cycles = 0;
+bool charged_library(const std::string &name) {
+    static const char *const kChargedLibraries[] = {"thbase", "thevent", "thsemap", "thmsgbx", "thfpool", "thvpool", "timrman", "intrman", "vblank"};
+    return std::find(std::begin(kChargedLibraries), std::end(kChargedLibraries), name) != std::end(kChargedLibraries);
+}
 
 std::map<unsigned, Interrupt> g_interrupts;
 bool g_suspended = false;
@@ -323,6 +347,18 @@ void syscall(Cpu &c, std::uint32_t pc) {
 void set_status(Cpu &c, std::uint32_t value) { c.status = value; }
 
 std::uint64_t now() { return g_now; }
+
+// What the console's timer shows: PCSX2 (IopCounters.cpp, psxRcntSync) and ps2sdk (threadman's thbase.c, GetSystemTime) both read a counter
+// that moves with every instruction. Two things need care. A handler's instructions are not part of g_now, so the thread it interrupted would read
+// less than the handler did: the largest value given out is the least the next read gets. And between two runs of the IOP the clock has to be
+// g_now again (a saved state and run-ahead's snapshot keep g_now only, and the EE must not hear of a time that has not come yet), so no
+// read gives more than the end of the run: a handler that is still busy then sees the clock wait there, for the rest of that handler.
+std::uint64_t clock_now() {
+    const std::uint64_t t = g_now + g_slice.ahead + g_slice.used();
+    g_clock_seen = std::max(g_clock_seen, std::min(t, std::max(g_now, g_target)));
+    return g_clock_seen;
+}
+
 std::uint64_t usec_to_cycles(std::uint64_t usec) { return usec * 36864u / 1000u; }
 
 void schedule(std::uint64_t at, std::function<void()> action) {
@@ -460,13 +496,18 @@ std::uint32_t call_guest(std::uint32_t address, std::uint32_t a0, std::uint32_t 
     std::int64_t guard = 50'000'000;
     bool switch_wanted = g_switch;
     g_switch = false;
+    // the clock goes on from what the library call that led here has used of its slice, and comes back to it
+    const Slice caller = g_slice;
+    std::uint64_t ahead = caller.ahead + caller.used();
     while (!g_nested_done && guard > 0) {
-        std::int64_t budget = kSlice;
-        execute(g_cpu, budget);
-        guard -= kSlice - budget;
+        g_slice = Slice{kSlice, kSlice, ahead};
+        execute(g_cpu, g_slice.left);
+        guard -= kSlice - g_slice.left;
+        ahead += g_slice.used();
         switch_wanted |= g_switch;
         g_switch = false;
     }
+    g_slice = caller;
     g_switch = switch_wanted;
     if (guard <= 0) std::fprintf(stderr, "[iop] guest call to 0x%08X did not return\n", address);
     const std::uint32_t result = g_cpu.r[2];
@@ -653,6 +694,10 @@ void boot() {
     g_next_thread = g_next_module = 1;
     g_kernel_top = kKernelBase;
     g_now = g_target = 0;
+    g_clock_seen = 0;
+    const std::int64_t hle_cycles = std::clamp<std::int64_t>(std::atoi(os::env("PS2_IOP_HLE_CYCLES").c_str()), 0, 10000);
+    if (hle_cycles != g_hle_cycles) std::fprintf(stderr, "[iop] PS2_IOP_HLE_CYCLES: a call into the IOP's kernel libraries takes %d cycles\n", static_cast<int>(hle_cycles));
+    g_hle_cycles = hle_cycles;
     g_switch = g_suspended = false;
     g_nesting = 0;
     g_interrupts.clear();
@@ -686,7 +731,7 @@ std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleF
         return it->second;
     }
     const auto id = static_cast<std::uint32_t>(kernel::g_hle.size());
-    kernel::g_hle.push_back({library, index, std::move(function)});
+    kernel::g_hle.push_back({library, index, std::move(function), kernel::charged_library(library)});
     kernel::g_hle_ids[key] = id;
     return id;
 }
@@ -708,6 +753,12 @@ void call_hle(Cpu &c, std::uint32_t id) {
         slot->at = g_now;
         ++slot->count;
     }
+    if (kernel::g_hle_cycles && kernel::g_hle[id].charged && kernel::g_slice.given) {
+        using namespace kernel;
+        const std::int64_t taken = std::clamp<std::int64_t>(g_slice.left, 0, g_hle_cycles);
+        g_slice.left -= taken;
+        g_slice.owed += static_cast<std::uint64_t>(g_hle_cycles - taken);
+    }
     kernel::g_hle[id].function(c);
 }
 
@@ -717,11 +768,12 @@ void reset() {
 }
 
 void soft_reset() {
-    const std::uint64_t now = kernel::g_now, target = kernel::g_target;
+    const std::uint64_t now = kernel::g_now, target = kernel::g_target, seen = kernel::g_clock_seen;
     hw::soft_reset();
     kernel::boot();
     kernel::g_now = now;
     kernel::g_target = target;
+    kernel::g_clock_seen = seen;
 }
 
 std::uint64_t cycles() { return kernel::g_now; }
@@ -733,6 +785,7 @@ void run(std::uint64_t ee_cycles) {
     g_target += g_ee_remainder / kClockDivider;
     g_ee_remainder %= kClockDivider;
     std::vector<Event> deferred;
+    const Slice outer = std::exchange(g_slice, Slice{});  // a SIF call answered inside a library call brings the IOP up to date: run() in run()
     while (g_now < g_target) {
         deferred.clear();
         const Thread *running = g_suspended ? current() : nullptr;
@@ -772,14 +825,16 @@ void run(std::uint64_t ee_cycles) {
         if (!g_events.empty() && g_events.top().at > g_now)
             budget = std::min<std::int64_t>(budget, static_cast<std::int64_t>(g_events.top().at - g_now));
         if (budget <= 0) budget = 1;
-        const std::int64_t given = budget;
+        g_slice = Slice{budget, budget};
         {
             const cost::Timer exec_time(cost::kIopExec);
-            execute(g_cpu, budget);
+            execute(g_cpu, g_slice.left);
         }
-        if (cost::on()) cost::g_exec_cycles += static_cast<std::uint64_t>(given - std::max<std::int64_t>(0, budget));
-        g_now += static_cast<std::uint64_t>(std::max<std::int64_t>(1, given - std::max<std::int64_t>(0, budget)));
+        const std::uint64_t used = std::exchange(g_slice, Slice{}).used();
+        if (cost::on()) cost::g_exec_cycles += used;
+        g_now += std::max<std::uint64_t>(1, used);
     }
+    g_slice = outer;
 }
 
 bool idle() { return !kernel::current() && kernel::g_events.empty(); }
@@ -1119,6 +1174,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_nested_done);
     s.pod(g_return_stub);
     s.pod(g_exit_stub);
+    if (s.loading()) g_clock_seen = g_now;  // no read before the save gave more (clock_now), and the state may be older than this run
     if (s.loading() && !s.transient()) relink_hle_imports();
 }
 

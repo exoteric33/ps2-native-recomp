@@ -302,8 +302,9 @@ void fire_irq_timer(std::uint32_t id, std::uint64_t generation) {
 std::uint32_t hard_timer_counter(std::uint32_t id) {
     const auto it = g_hard_timers.find(id);
     if (it == g_hard_timers.end()) return 0;
-    const std::uint64_t start = g_hard_timer_start.try_emplace(id, now()).first->second;
-    return static_cast<std::uint32_t>((now() - start) / timer_cycles(it->second, 1));
+    const std::uint64_t clock = clock_now();
+    const std::uint64_t start = g_hard_timer_start.try_emplace(id, clock).first->second;
+    return static_cast<std::uint32_t>((clock - start) / timer_cycles(it->second, 1));
 }
 
 void fire_hard_timer(std::uint32_t id, std::uint64_t generation) {
@@ -643,7 +644,7 @@ void install_thbase() {
         // than an NTSC field of 16,683 us, never slipped, and the game waited forever after the throne room.
         schedule(now() + kDelayWakeCycles + std::max<std::uint64_t>(1, usec_to_cycles(arg(c, 0))), Job{kJobDelayWake, static_cast<std::uint32_t>(id)});
     });
-    def("thbase", 34, "GetSystemTime", [](Cpu &c) { write_clock(arg(c, 0), now()); c.r[2] = 0; });
+    def("thbase", 34, "GetSystemTime", [](Cpu &c) { write_clock(arg(c, 0), clock_now()); c.r[2] = 0; });
     auto set_alarm = [](Cpu &c) {
         const std::uint64_t delay = read_clock(arg(c, 0));
         const std::uint64_t key = g_next_alarm++;
@@ -668,7 +669,7 @@ void install_thbase() {
         c.r[2] = 0;
     });
     def("thbase", 41, "GetSystemStatusFlag", [](Cpu &c) { c.r[2] = 0; });
-    def("thbase", 43, "GetSystemTimeLow", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(now()); });
+    def("thbase", 43, "GetSystemTimeLow", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(clock_now()); });
 
     // 42 GetThreadCurrentPriority: KE_ILLEGAL_CONTEXT inside an interrupt handler, else the running thread's current priority
     // (thbase.c). With no thread running the idle thread is meant, whose priority is 127 (CreateThread refuses anything above 126).
@@ -1461,7 +1462,7 @@ void install_timrman() {
     def("timrman", 7, "SetTimerMode", [](Cpu &c) {
         if (const auto it = g_irq_timers.find(arg(c, 0)); it != g_irq_timers.end()) {
             it->second.mode = arg(c, 1);
-            g_hard_timer_start[arg(c, 0)] = now();
+            g_hard_timer_start[arg(c, 0)] = clock_now();
             arm_irq_timer(arg(c, 0));
         }
         c.r[2] = 0;
@@ -1475,7 +1476,7 @@ void install_timrman() {
     });
     def("timrman", 9, "SetTimerCounter", [](Cpu &c) {
         const auto it = g_hard_timers.find(arg(c, 0));
-        if (it != g_hard_timers.end()) g_hard_timer_start[arg(c, 0)] = now() - std::min<std::uint64_t>(now(), static_cast<std::uint64_t>(arg(c, 1)) * timer_cycles(it->second, 1));
+        if (it != g_hard_timers.end()) g_hard_timer_start[arg(c, 0)] = clock_now() - std::min<std::uint64_t>(clock_now(), static_cast<std::uint64_t>(arg(c, 1)) * timer_cycles(it->second, 1));
         c.r[2] = 0;
     });
     def("timrman", 10, "GetTimerCounter", [](Cpu &c) { c.r[2] = hard_timer_counter(arg(c, 0)); });
@@ -1506,7 +1507,7 @@ void install_timrman() {
     });
     def("timrman", 23, "StartHardTimer", [](Cpu &c) {
         g_hard_timers[arg(c, 0)].running = true;
-        g_hard_timer_start[arg(c, 0)] = now();
+        g_hard_timer_start[arg(c, 0)] = clock_now();
         arm_hard_timer(arg(c, 0));
         c.r[2] = 0;
     });

@@ -51,7 +51,8 @@ extern bool g_nested_done;
 // asked after every IOP instruction, so inline
 inline bool switch_pending() { return g_switch || (g_nesting && g_nested_done); }
 
-std::uint64_t now();
+std::uint64_t now();        // the scheduler's time: stands still inside a slice; everything that is scheduled counts from it
+std::uint64_t clock_now();  // the time a driver reads: moves with every instruction and never goes back
 std::uint64_t usec_to_cycles(std::uint64_t usec);
 void schedule(std::uint64_t at, std::function<void()> action);
 

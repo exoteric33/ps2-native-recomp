@@ -161,6 +161,7 @@ else()
         runtime/src/iop/libs.cpp
         runtime/src/iop/hw.cpp
         runtime/src/iop/spu2.cpp
+        runtime/src/iop/usb.cpp
         runtime/src/iop/sio2.cpp
         runtime/src/iop/io.cpp
         runtime/src/iop/cdvd.cpp
@@ -867,6 +868,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2cdvdcommandstest PRIVATE synchronization)
     endif()
+    # the OHCI controller and the virtual SingStar USB converter, no game needed: ninja ps2usbsingstartest
+    add_executable(ps2usbsingstartest EXCLUDE_FROM_ALL tests/usb_singstar.cpp)
+    target_include_directories(ps2usbsingstartest PRIVATE runtime/src)
+    target_link_libraries(ps2usbsingstartest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2usbsingstartest PRIVATE synchronization)
+    endif()
     # a two-layer disc's plain search reads layer 0, cdvdman sceCdRM (#64), the i.LINK link chip with no cable (issues 57 and 91, no game needed): ninja ps2disclayerstest
     add_executable(ps2disclayerstest EXCLUDE_FROM_ALL tests/disc_layers_ilink.cpp)
     target_include_directories(ps2disclayerstest PRIVATE runtime/src)
@@ -1150,7 +1158,7 @@ if(PS2_GENERATED)
         find_package(SDL2 QUIET)
     endif()
     if(SDL2_FOUND AND NOT EMSCRIPTEN)
-        target_sources(ps2run PRIVATE host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        target_sources(ps2run PRIVATE host/window.cpp host/mic.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         if(WIN32 AND PS2_WIN_STATIC AND TARGET SDL2::SDL2-static)
             target_link_libraries(ps2run PRIVATE SDL2::SDL2-static)
@@ -1181,7 +1189,7 @@ if(PS2_GENERATED)
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
         endif()
         # the game controller path tested with SDL's virtual controllers, no game needed: ninja -C build/native-<game> ps2padtest
-        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/mic.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         target_include_directories(ps2padtest PRIVATE runtime/src)
         target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2)
         # the keys.ini widescreen line, no game and no window needed: ninja -C build/native-<game> ps2keymapwidescreentest
@@ -1193,7 +1201,7 @@ if(PS2_GENERATED)
         target_include_directories(ps2videofiltertest PRIVATE runtime/src host)
         target_link_libraries(ps2videofiltertest PRIVATE ps2runtime SDL2::SDL2)
         # the quick menu's Sound page: volume, keys.ini lines, moving through it (tests/audio_menu.py runs it): ninja ps2audiomenutest
-        add_executable(ps2audiomenutest EXCLUDE_FROM_ALL tests/audio_menu_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        add_executable(ps2audiomenutest EXCLUDE_FROM_ALL tests/audio_menu_test.cpp host/window.cpp host/mic.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         target_include_directories(ps2audiomenutest PRIVATE runtime/src host)
         target_link_libraries(ps2audiomenutest PRIVATE ps2runtime SDL2::SDL2)
         # the folding of repeated log lines, no game and no window needed: ninja ps2logfoldtest

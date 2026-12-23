@@ -78,6 +78,7 @@
 #include <vector>
 
 #include "keymap.hpp"
+#include "mic.hpp"
 #include "quickmenu.hpp"
 #include "slow_hint.hpp"
 #include "ps2/card_wait.hpp"
@@ -1963,6 +1964,7 @@ void poll() {
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
         if (e.type == SDL_AUDIODEVICEADDED || e.type == SDL_AUDIODEVICEREMOVED) {
+            if (e.adevice.iscapture) ps2host::mic_device_event(e.type == SDL_AUDIODEVICEADDED, e.adevice.which);
             sound_device_event(e.adevice);
             continue;
         }
@@ -2514,6 +2516,7 @@ void note_audio() {
 
 // at the end of a window run: how much sound the game made, how it was played, and how much silence there was
 void finish_audio() {
+    ps2host::mic_stop();
     if (g_sound_played && g_pipe) {
         if (const SDL_AudioDeviceID id = g_audio.exchange(0)) SDL_CloseAudioDevice(id);  // the device thread stops here
         write_audio_dumps();
@@ -2685,6 +2688,7 @@ bool open_window(bool fullscreen) {
     }
     // Also without a device: one can come later (plugged in, chosen in the menu). Until then the pipe drops what it cannot hold.
     if (g_audio || ps2::os::env("PS2_DUMP_AUDIO").empty()) ps2::set_audio_sink(queue_audio);
+    ps2host::mic_start();
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     match_port1_controller();

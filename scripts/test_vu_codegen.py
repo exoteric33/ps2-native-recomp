@@ -74,7 +74,7 @@ constexpr std::uint32_t kPool[12] = {0x00000000, 0x80000000, 0x3F800000, 0xBF800
 // sums and products land on the edges (0x3F7FFFFF * 0x00800000 is just below the smallest normal number and rounds up to it,
 // 2^-64 * 2^-64 is a denormal with no rounding, 0x00800001 - 0x00800000 is the smallest denormal, 2^64 * 2^64 overflows). Each wide
 // program runs from kInits register and memory states (run index = program + 100000 * state) and is compared with unit 1 only.
-constexpr unsigned kClassic = 150, kInits = 4, kRunStep = 100000;
+constexpr unsigned kClassic = 150, kConstants = 360, kInits = 4, kRunStep = 100000;
 constexpr std::uint32_t kEdge[] = {0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x00000001, 0x80000001, 0x007FFFFF, 0x807FFFFF, 0x00800000, 0x80800000,
                                    0x00800001, 0x80800001, 0x00FFFFFF, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFFFFFFF, 0x7FFFFFFF,
                                    0x7F800001, 0x3F7FFFFF, 0xBF7FFFFF, 0x3F800001, 0x3F000000, 0x40000000, 0x1F800000, 0x9F800000, 0x20000000, 0x5F800000,
@@ -171,8 +171,12 @@ inline std::vector<Pair> random_program(unsigned seed) {
     std::mt19937 g(seed * 2654435761u + 12345u);
     const auto R = [&](unsigned n) { return static_cast<unsigned>(g() % n); };
     const bool wide = seed >= kClassic;
+    // The last programs of the wide ones read vf00 in half of their operands: the compiler knows its value and may leave out more than the
+    // vector unit does (x - 0 and x * 1 are x, but the instruction flushes a denormal).
+    const bool constants = seed >= kConstants;
+    const auto operand = [&]() { const unsigned r = R(7); return constants && R(2) ? 0u : r; };
     const auto wide_upper = [&]() -> Word {
-        const unsigned k = R(22), dest = 1 + R(15), fd = R(7), fs = R(7), ft = R(7), bc = R(4);
+        const unsigned k = R(22), dest = 1 + R(15), fd = R(7), fs = operand(), ft = operand(), bc = R(4);
         // The interpreter of the micro programs and the compiled code order a -0 against a +0 differently in MAX and MINI (fp::max
         // against fp::vu_max; older than this test). The programs with an odd number are compared with the
         // interpreter and only take the forms that cannot show it (a register against itself: the bits are read and come out as
@@ -225,7 +229,7 @@ inline std::vector<Pair> random_program(unsigned seed) {
     };
     const auto upper = [&]() -> Word {
         if (wide && R(3) == 0) return wide_upper();
-        const unsigned c = R(100), dest = 1 + R(15), fd = R(7), fs = R(7), ft = R(7), bc = R(4);
+        const unsigned c = R(100), dest = 1 + R(15), fd = R(7), fs = operand(), ft = operand(), bc = R(4);
         if (c < 16) return kUnop;
         if (c < 46) {
             static const unsigned f[] = {0x28, 0x2C, 0x2A, 0x28, 0x2C};

@@ -1145,6 +1145,18 @@ bool run_compiled_vu0(std::uint32_t address) {
 }
 
 
+enum class Waits : std::uint8_t { no, open, yes };  // open: only while a packet is open
+
+// One answer of packet_waits (below): what the program with this key does after a caller that left this waiting.
+struct Handover {
+    std::uint64_t key = 0;
+    const std::uint8_t *pending = nullptr;
+    std::uint8_t q_wait = 0, p_wait = 0;
+    Waits waits = Waits::no;
+    std::uint16_t first_store = 0;
+    bool answers(std::uint64_t k, const Entry &start) const { return key == k && pending == start.pending && q_wait == start.q_wait && p_wait == start.p_wait; }
+};
+
 struct EntryCache {
     std::uint32_t generation = 0;
     KickInfo kick{};
@@ -1153,6 +1165,7 @@ struct EntryCache {
     ProgramFn jit = nullptr;
     std::vector<Candidate> candidates;
     std::uint32_t next = 0;
+    Handover handover;  // the last one asked for
 };
 
 std::unordered_map<std::uint64_t, ProgramFn> g_jit_programs;  // by key and address: the code the web JIT writes is made for the address it was started at
@@ -1719,8 +1732,6 @@ __attribute__((noinline)) bool packet_waits_slow(std::uint32_t pc, const Entry &
 }
 
 // Whether the program at `pc` has to start in the interpreter because of what its caller left waiting.
-enum class Waits : std::uint8_t { no, open, yes };  // open: only while a packet is open
-
 Waits work_out_waits(std::uint32_t pc, const Entry &start, KickInfo info) {
     const std::uint8_t *w = start.pending;
     const unsigned q_wait = start.q_wait, p_wait = start.p_wait;
@@ -1776,17 +1787,10 @@ Waits work_out_waits(std::uint32_t pc, const Entry &start, KickInfo info) {
     return packet_waits_slow(pc, start, info, false) ? Waits::yes : Waits::open;
 }
 
-// The answers so far. They depend on the target's code (its key) and on what the caller left waiting, not on registers or memory. God of War
-// II's hall makes 35,000 calls a frame from one compiled program to the next, and working the answer out each time cost more than all its
+// The answers so far (Handover). They depend on the target's code (its key) and on what the caller left waiting, not on registers or memory. God
+// of War II's hall makes 35,000 calls a frame from one compiled program to the next, and working the answer out each time cost more than all its
 // store checks together. A compiled caller's table is a constant that is never freed, so its address stands for it; the browser's compiler
-// writes all its tables into one buffer, so with that one nothing is remembered.
-struct Handover {
-    std::uint64_t key = 0;
-    const std::uint8_t *pending = nullptr;
-    std::uint8_t q_wait = 0, p_wait = 0;
-    Waits waits = Waits::no;
-    std::uint16_t first_store = 0;
-};
+// writes all its tables into one buffer, so with that one nothing is remembered. The last answer for a program is in its entry too.
 std::array<Handover, 512> g_handovers;
 
 // A compiled target assumes an empty pipeline (while propagating Q/P countdowns via FlagPipe::q_ready / p_ready).
@@ -1802,12 +1806,16 @@ bool packet_waits(std::uint32_t pc, Entry &start) {
     if (!e.function) return false;
     if (!start.packet.active() && !e.kick.first_kick && !(e.kick.flags & (KickInfo::kExitMask | KickInfo::kHasFlagRead))) return false;
     static const bool constant_tables = jit::mode() == 0;
-    const std::uint64_t mixed = (e.key ^ reinterpret_cast<std::uintptr_t>(w) ^ (static_cast<std::uint64_t>(q_wait) << 20) ^ (static_cast<std::uint64_t>(p_wait) << 28)) * 0x9E3779B97F4A7C15ull;
-    Handover &h = g_handovers[mixed >> 55];
-    if (!constant_tables || h.key != e.key || h.pending != w || h.q_wait != q_wait || h.p_wait != p_wait) {
-        h = Handover{e.key, w, q_wait, p_wait, work_out_waits(pc, start, e.kick), 0};
-        if (h.waits != Waits::no) h.first_store = static_cast<std::uint16_t>(first_store(pc));
+    if (!constant_tables || !e.handover.answers(e.key, start)) [[unlikely]] {
+        const std::uint64_t mixed = (e.key ^ reinterpret_cast<std::uintptr_t>(w) ^ (static_cast<std::uint64_t>(q_wait) << 20) ^ (static_cast<std::uint64_t>(p_wait) << 28)) * 0x9E3779B97F4A7C15ull;
+        Handover &known = g_handovers[mixed >> 55];
+        if (!constant_tables || !known.answers(e.key, start)) {
+            known = Handover{e.key, w, q_wait, p_wait, work_out_waits(pc, start, e.kick), 0};
+            if (known.waits != Waits::no) known.first_store = static_cast<std::uint16_t>(first_store(pc));
+        }
+        e.handover = known;
     }
+    const Handover &h = e.handover;
     if (h.waits == Waits::no) return false;
     // The GIF may have all of the packet before the program's first store.
     if (start.packet.active())
@@ -1815,19 +1823,19 @@ bool packet_waits(std::uint32_t pc, Entry &start) {
     return h.waits == Waits::yes || start.packet.active();
 }
 
+void run_chain(std::uint32_t pc);
+
 void interpret(int unit, std::uint32_t pc) {
-    if (unit == 1 && g_capture) {
-        *g_capture = pc;
-        return;
-    }
-    if (unit != 1) {
-        run_reference(unit, pc);
-        return;
-    }
-    if (g_chaining) {
+    if (unit == 1 && g_chaining && !g_capture) [[likely]] {  // a compiled program that ends in a jump: run_chain goes on with it
         g_chained = pc;
         return;
     }
+    if (unit != 1) run_reference(unit, pc);
+    else if (g_capture) *g_capture = pc;
+    else run_chain(pc);
+}
+
+void run_chain(std::uint32_t pc) {
     g_chaining = true;
     if (live::ready() && !snapshot::speculating()) install_live();
     const std::uint32_t start_pc = pc & 16383u;
@@ -1844,13 +1852,14 @@ void interpret(int unit, std::uint32_t pc) {
     // A compiled program that jumps to a register comes back here with the next one, so a chain of them (one that jumps to itself is enough)
     // could go on for ever: no program in it is long, and only the interpreter counts across the jumps. It gets the same limit here.
     const std::uint32_t chain_limit = step_limit(1);
+    const bool lost = vif::lost_stream(1);  // VIF1 reads nothing while VU1 runs, so this holds for the whole chain
     for (std::uint32_t chains = 0;; ++chains) {
         if (chains >= chain_limit || (!(chains & 0xFFu) && chains && halted())) [[unlikely]] {
             abort_kick(g_vu1_entry.packet);
             if (chains >= chain_limit) note_unended(1, start_pc);
             break;
         }
-        if (vif::lost_stream(1)) {
+        if (lost) [[unlikely]] {
             // Data read as commands starts programs nobody asked for (step_limit): in the interpreter, whose lower limit holds for all of it.
             g_trace_vu1_pc = pc;
             g_vu1_entry.pc = pc & 16383u;

@@ -88,7 +88,13 @@ int main() {
     constexpr int modes[] = {FE_TOWARDZERO, FE_TONEAREST, FE_UPWARD, FE_DOWNWARD};
     std::mt19937 random(123);
     for (Word fraction = 0; fraction < 0x800000u; ++fraction) {
-        if (!(fraction & 0xFFFFu)) std::fesetround(modes[(fraction >> 16) & 3u]);
+        if (!(fraction & 0xFFFFu)) {
+            std::fesetround(modes[(fraction >> 16) & 3u]);
+            // and with denormals read and written as zeros (MXCSR's DAZ and FTZ bits), as the body of a compiled program has it
+#if PS2_VU_DAZ
+            _mm_setcsr((_mm_getcsr() & ~(kMxcsrDaz | kMxcsrFlush)) | ((fraction >> 18) & 1u ? kMxcsrDaz | kMxcsrFlush : 0u));
+#endif
+        }
         const Word x = fp::kOne | fraction, m = fp::mantissa(x);
         const Word inverse = check_quotient(0x800000u, m), whole = check_quotient(m, 0x800000u);
         if (fraction) check("reciprocal", x, 0, efu_reciprocal(x), fp::pack(0, 126, inverse));
@@ -126,6 +132,9 @@ int main() {
         check_squares(nx, ny, near());
     }
     std::fesetround(FE_TONEAREST);
+#if PS2_VU_DAZ
+    _mm_setcsr(_mm_getcsr() & ~(kMxcsrDaz | kMxcsrFlush));
+#endif
     constexpr Word edges[] = {0, 1, 0x7FFFFF, 0x800000, 0x800001, 0x3F7FFFFF, 0x3F800000, 0x3F800001,
                               0x3F807FFF, 0x3F808000, 0x3F808001, 0x3F80FFFF, 0x3F810000, 0x3FB504F3,
                               0x3FB504F4, 0x3FFFFFFF, 0x40000000, 0x7F7FFFFF, 0x7F800000, 0x7FFFFFFF,

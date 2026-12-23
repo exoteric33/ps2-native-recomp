@@ -1218,14 +1218,18 @@ PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {
 // CVTTPS2DQ truncates, and answers 0x80000000 for everything that does not fit, which is the right answer below -2^31 (and for
 // -2^31 itself); a number from 2^31 up wants 0x7FFFFFFF, which is that answer turned over bit by bit. Checked against vftoi_generic
 // on every one of the 2^32 inputs for each of the four fractions.
-PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
-    const __m128 f = _mm_mul_ps((__m128)vfix(x), _mm_set1_ps(static_cast<float>(1u << fraction)));
+// vftoi_clean: of a value without an exponent of 255. A denormal, or a zero in its place, is far below 1 after the multiply, so it gives 0 in
+// every mode of MXCSR; an overflow of the multiply is at least 2^31 whatever it is rounded to.
+PS2_VU_INLINE v4u vftoi_clean(v4u x, int fraction) {
+    const __m128 f = _mm_mul_ps((__m128)x, _mm_set1_ps(static_cast<float>(1u << fraction)));
     const __m128i t = _mm_cvttps_epi32(f);
     const __m128 big = _mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f));
     return (v4u)_mm_xor_si128(t, _mm_castps_si128(big));
 }
+PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_clean(vfix(x), fraction); }
 #else
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction); }
+PS2_VU_INLINE v4u vftoi_clean(v4u x, int fraction) { return vftoi_generic(x, fraction); }
 #endif
 PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     const v4i v = (v4i)x;
@@ -1359,6 +1363,18 @@ struct FlagPipe {
         r.q = q_value;
         q_pending = false;
     }
+    // The same for a program that keeps Q as an operand of its arithmetic too (vurecomp_gen.cpp): `now` belongs to r.q, `next` to q_value.
+    PS2_VU_INLINE std::uint32_t begin_q(Vu0Regs &r, v4u &now, v4u next) {
+        flush_q(r, now, next);
+        return r.q;
+    }
+    PS2_VU_INLINE void sync_q(Vu0Regs &r, v4u &now, v4u next) {
+        if (q_pending && t >= q_ready) flush_q(r, now, next);
+    }
+    PS2_VU_INLINE void flush_q(Vu0Regs &r, v4u &now, v4u next) {
+        if (q_pending) now = next;
+        flush_q(r);
+    }
 
     void start(const Vu0Regs &r) {
         for (int i = 0; i < 8; ++i) {
@@ -1417,8 +1433,8 @@ struct FlagPipe {
 //    bits of that result; so after n results it is (status at the start & 0xFF0) | (OR of every low) << 6 | the last low.
 //    The OR of every low is kept as two running lanes: the smallest magnitude (zero: one below 2^-126, the exponent
 //    field is 0) and the OR of the sign bits. The overflow bit needs no lane: no value a compiled VU1 program gives a flag
-//    site has the largest magnitude 0x7FFFFFFF in a lane it writes (every result goes through fout, vfix or vclamp_result,
-//    which clamp to 0x7F7FFFFF, or is a sum or product of such a value with 0 or 1), so its overflow and sticky overflow
+//    site has the largest magnitude 0x7FFFFFFF in a lane it writes (the largest result is 0x7F7FFFFF,
+//    see "The float arithmetic" below), so its overflow and sticky overflow
 //    bits are never set.
 //  - The sticky bits only ever go from 0 to 1 in such a program (no FSSET). The generator makes every program body a
 //    template on kSticky and runs it with kSticky false when the status already has the sticky zero and sign bits (0xC0)
@@ -1811,16 +1827,19 @@ inline __attribute__((noinline)) void efu(Vu0Regs &r, unsigned index, unsigned f
     r.p = efu_known<efu_inverse_root>(efu_squares(r.vf[fs]));
 }
 
-// ---- The clean-up of the compiled VU1 programs, done late ----
+// ---- The float arithmetic of the compiled VU1 programs ----
 //
-// vfix does two things: an exponent of 255 becomes the largest float, and a denormal becomes a zero with its sign. The processor can do
-// the second one by itself: with the DAZ bit of MXCSR set ("denormals are zero"), every float instruction reads a denormal operand as a
-// zero with its sign. So inside a compiled program, which runs with DAZ set, a result only needs the first half at once (vclamp, two
-// instructions instead of six); a denormal may stay in the value, because every add, subtract and multiply that reads it sees the zero
-// it stands for. The flags see the same too (zero is "exponent 0", the sign bit is the same). Only where the bits themselves are read
-// (a store to memory, MAX, MINI, ABS, ITOF, MOVE, MTIR, the end of the program ...) the generator puts the second half first (vflush),
-// for exactly the lanes an add, subtract or multiply wrote since. DAZ changes how operands are read, never how a result is rounded (the
-// flush-to-zero bit, which does, stays off: it disagrees with vfix for products just below the smallest normal number).
+// The console has no denormals (one is a zero with its sign) and no infinities or NaNs: a result that is too large becomes the largest
+// float. vfix does both to a value with six integer instructions. A compiled program leaves both to the processor: its body runs with
+// MXCSR set so that every add, subtract and multiply gives the console's bits at once, with nothing to put right afterwards:
+//  - "denormals are zero" (DAZ): a denormal operand is read as the zero with its sign;
+//  - rounding toward zero: an overflow gives the largest float with the sign of the result, never an infinity (IEEE 754, 7.4), and as no
+//    operand is an infinity or a NaN (loaded values go through vclamp first), no result is one;
+//  - "flush to zero" (FTZ): a result below the smallest normal number becomes a zero with its sign. The processor decides that on the
+//    rounded result, and rounded toward zero it is below exactly when the exact one is, so this is vfix of the cut result. (With rounding to
+//    nearest the two disagree for products just below the smallest normal number.)
+// So the register file and the operands kept in locals hold the same bits. tests/test_vu_cleanup.cpp compares all of it with the eager
+// helpers.
 //
 // The rounding: the vector units cut a sum, difference or product to 24 bits instead of rounding it to nearest (fp::add and fp::mul
 // in fpu.hpp, the model the interpreters and VU0 use). So the body also runs with the rounding control of MXCSR set to "toward zero".
@@ -1837,8 +1856,9 @@ inline __attribute__((noinline)) void efu(Vu0Regs &r, unsigned index, unsigned f
 //  - the compiler works out arithmetic on constants with the default rules, so no denormal constant may reach a float instruction:
 //    every value that becomes an operand goes through vopaque (no instruction, but the compiler no longer knows the value), except the
 //    constant vf00 and what comes from it alone (whole numbers). The same keeps the compiler from working out a sum or product of
-//    constants with its own rounding (to nearest) instead of the body's (toward zero).
-// Without SSE4.1 (and on other processors) nothing changes: the helpers below are the old eager ones and vflush does nothing.
+//    constants with its own rounding (to nearest) instead of the body's (toward zero);
+//  - the compiler takes x - 0 and x * 1 for x, which leaves a denormal in the result, so there the constant goes through vopaque too.
+// Without SSE4.1 (and on other processors) every result goes through vfix: the helpers below are the eager ones.
 #if defined(__SSE4_1__) && !defined(PS2_VU_NO_DAZ)
 #define PS2_VU_DAZ 1
 #else
@@ -1855,7 +1875,8 @@ PS2_VU_INLINE void vhop(std::uint32_t &hop, std::uint32_t pc) { hop = pc; }
 #define PS2_VU_BODY static __attribute__((noinline))
 inline constexpr unsigned kMxcsrDaz = 0x0040u;
 inline constexpr unsigned kMxcsrRoundZero = 0x6000u;  // rounding control 11: toward zero
-inline constexpr unsigned kMxcsrVu = kMxcsrDaz | kMxcsrRoundZero;  // what a body runs with
+inline constexpr unsigned kMxcsrFlush = 0x8000u;
+inline constexpr unsigned kMxcsrVu = kMxcsrDaz | kMxcsrRoundZero | kMxcsrFlush;  // what a body runs with
 PS2_VU_INLINE v4u vopaque(v4u x) {
     __m128i t = (__m128i)x;
     __asm__("" : "+x"(t));
@@ -1863,45 +1884,17 @@ PS2_VU_INLINE v4u vopaque(v4u x) {
 }
 // An exponent of 255 (any mantissa) becomes the largest float with the same sign; everything else, denormals included, is left alone.
 // Unsigned, only a negative number with exponent 255 is above 0xFF7FFFFF; signed, only a positive one is above 0x7F7FFFFF.
-// vflush_value(vclamp(x)) is vfix(x) on every one of the 2^32 inputs (tests/test_vu_cleanup.cpp).
+// For every value that comes from a register or from memory before it becomes an operand; DAZ does the other half of vfix.
 PS2_VU_INLINE v4u vclamp(v4u x) {
     return (v4u)_mm_min_epi32(_mm_min_epu32((__m128i)x, _mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))), _mm_set1_epi32(0x7F7FFFFF));
 }
-// The same for the result of an add, subtract or multiply, done with float instructions (MINPS, MAXPS), so that a result on its way
-// from one float instruction to the next does not go through the integer side of the processor and back (a cycle each way on
-// today's processors; measured on a Zen 3, a multiply-add chain takes 9.1 instead of 13.0 ticks per step). Such a result is never
-// a NaN: no operand of the arithmetic has an exponent of 255 (every one of them went through vclamp, vfix or this), and without an
-// infinity among the operands a sum or product is a finite number or an infinity. So the two instructions only pick: plus infinity
-// becomes the largest float, minus infinity the largest negative one, everything else is below and above the limits and stays (a
-// zero keeps its sign; a denormal counts as zero in the comparison and comes out as itself or as that zero, which is the same to
-// everything after it). vflush_value(vclamp_result(x)) is vfix(x) on every input that is not a NaN, with the denormals-are-zero
-// bit set (tests/test_vu_cleanup.cpp). Never for a value loaded from a register or from memory: that may be a NaN, which MINPS
-// would turn into the positive limit whatever its sign.
-PS2_VU_INLINE v4u vclamp_result(v4f x) {
-    return (v4u)_mm_max_ps(_mm_min_ps((__m128)x, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF))), _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))));
-}
-// The second half, for the lanes in `lanes` (all bits of a lane set): exponent 0 becomes a zero with its sign.
-PS2_VU_INLINE v4u vflush_value(v4u x, v4u lanes) {
-    const __m128i xi = (__m128i)x;
-    const __m128i tiny = _mm_cmpgt_epi32(_mm_set1_epi32(0x00800000), _mm_and_si128(xi, _mm_set1_epi32(0x7FFFFFFF)));
-    return (v4u)_mm_andnot_si128(_mm_and_si128(tiny, (__m128i)(lanes & 0x7FFFFFFFu)), xi);
-}
-PS2_VU_INLINE void vflush(Reg128 &r, v4u lanes) { vstore(r, vflush_value(vload(r), lanes)); }
-// The second half done by the processor itself, where the generator knows the "denormals are zero" bit is set (`daz_in`): a
-// multiply by one reads a denormal as the zero with its sign it stands for and gives that zero; every other number comes out as
-// it went in (a multiply by one is exact, and the value is never a NaN or an infinity: the lanes flushed hold results of vclamp_result
-// only). One float instruction, and a blend for some of the lanes, instead of four integer ones. The one is opaque, or the
-// compiler would drop the multiply. vflush_mul_value(x, lanes) is vflush_value(x, lanes) on every input whose exponent is not 255,
-// with the bit set (tests/test_vu_cleanup.cpp).
-PS2_VU_INLINE v4u vflush_mul_value(v4u x, v4u lanes) { return vsel(x, (v4u)((v4f)x * (v4f)vopaque(vsplat(0x3F800000u))), lanes); }
-PS2_VU_INLINE void vflushd(Reg128 &r, v4u lanes) { vstore(r, vflush_mul_value(vload(r), lanes)); }
 PS2_VU_INLINE v4u vshadow(const Reg128 &r) { return vopaque(vclamp(vload(r))); }
 PS2_VU_INLINE v4u vqd(std::uint32_t q) { return vopaque(vclamp(vsplat(q))); }
-PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a + (v4f)b)); }
-PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a - (v4f)b)); }
-PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vaddd(acc, vclamp_result((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_result((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vopaque((v4u)((v4f)a + (v4f)b)); }
+PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vopaque((v4u)((v4f)a - (v4f)b)); }
+PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vopaque((v4u)((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vaddd(acc, (v4u)((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, (v4u)((v4f)a * (v4f)b)); }
 // DIV in a body, at a pair where MXCSR is the body's for certain (the generator's `daz_in`): the processor's own single-precision
 // divide, a few instructions in line instead of the call to vu::div (the biggest single piece of the vector-unit thread in the
 // God of War fights: about 12 %). With the rounding toward zero, the quotient of two normal numbers comes out cut to 24 bits, as
@@ -1912,16 +1905,28 @@ PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_resul
 // range, no overflow and no result below the smallest normal number. All of that goes to vu::div, as before. Such a division sets
 // neither I nor D: both are cleared, the sticky bits stay. The operands go through an empty asm, so that the compiler can never
 // divide two constants itself with its own rounding (to nearest). tests/test_vu_cleanup.cpp part 3 compares it with vu::div.
-PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) {
+// `operand` is the quotient as the operand the arithmetic takes (vqd), without a way through an integer register. `divisor` holds `t` in all
+// lanes, as vshadow has it.
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t, v4u &operand, v4u divisor) {
     const std::uint32_t es = (s >> 23) & 0xFFu, et = (t >> 23) & 0xFFu;
     if (es - 1u < 254u && et - 1u < 254u && es - et + 125u <= 252u) [[likely]] {
-        float a = std::bit_cast<float>(s), b = std::bit_cast<float>(t);
-        __asm__("" : "+x"(a), "+x"(b));
-        r.q = std::bit_cast<std::uint32_t>(a / b);
+        const __m128 q = _mm_div_ss((__m128)vopaque((v4u)_mm_cvtsi32_si128(static_cast<int>(s))), (__m128)vopaque(divisor));
+        operand = (v4u)_mm_shuffle_ps(q, q, 0);
+        r.q = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(q)));
         r.status &= ~0x30u;
     } else {
         vu::div(r, s, t);
+        operand = vqd(r.q);
     }
+}
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) {
+    v4u operand;
+    vdivz(r, s, t, operand, vsplat(t));
+}
+// ITOF in a body, at a pair where MXCSR is the body's for certain: CVTDQ2PS cuts a number of more than 24 bits itself. The scale is a power
+// of two and no number but 0 is below 1 before it, so the product is exact.
+PS2_VU_INLINE v4u vitofd(v4u x, int fraction) {
+    return (v4u)(__builtin_convertvector((v4i)vopaque(x), v4f) * (1.0f / static_cast<float>(1u << fraction)));
 }
 // MXCSR as the caller of a program has it. Reading it (STMXCSR) costs far more than the instruction: it has to wait until every float
 // instruction before it has left the processor, and with the value coming out of it the program's own float instructions cannot start
@@ -1984,11 +1989,6 @@ PS2_VU_INLINE v4u vopaque(v4u x) {
 PS2_VU_INLINE v4u vopaque(v4u x) { return x; }
 #endif
 PS2_VU_INLINE v4u vclamp(v4u x) { return vfix(x); }
-PS2_VU_INLINE v4u vclamp_result(v4f x) { return vfix((v4u)x); }
-PS2_VU_INLINE v4u vflush_value(v4u x, v4u) { return x; }
-PS2_VU_INLINE void vflush(Reg128 &, v4u) {}
-PS2_VU_INLINE v4u vflush_mul_value(v4u x, v4u) { return x; }
-PS2_VU_INLINE void vflushd(Reg128 &, v4u) {}
 PS2_VU_INLINE v4u vshadow(const Reg128 &r) { return vfix(vload(r)); }
 PS2_VU_INLINE v4u vqd(std::uint32_t q) { return vfix(vsplat(q)); }
 PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vaddn(a, b); }
@@ -1997,6 +1997,11 @@ PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vmuln(a, b); }
 PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vmaddn(acc, a, b); }
 PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vmsubn(acc, a, b); }
 PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) { vu::div(r, s, t); }  // no rounding control to rely on
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t, v4u &operand, v4u) {
+    vu::div(r, s, t);
+    operand = vqd(r.q);
+}
+PS2_VU_INLINE v4u vitofd(v4u x, int fraction) { return vitof(x, fraction); }
 // No DAZ here, but the same rounding as above: toward zero for the body, the caller's (round to nearest, which nothing in the runtime
 // changes) for XGKICK. Through <cfenv>, which also reaches the rounding mode of other processors.
 #if defined(FE_TOWARDZERO) && defined(FE_TONEAREST)

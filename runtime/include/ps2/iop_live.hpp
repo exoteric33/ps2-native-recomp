@@ -43,6 +43,9 @@ struct BlockInput {
 // True when the background worker has newly compiled blocks waiting in take().
 extern std::atomic<bool> g_ready;
 
+// Instructions that ran as native code (the emulation thread counts them; PS2_IOP_LIVE_STATS=1 prints them at the end).
+inline std::uint64_t g_native_run = 0;
+
 // Start live compilation for hot IOP blocks, loading any matching cached libraries from `cache`
 // and spawning the background compiler thread. Safe to call once; no-op if `cache` is empty.
 void start(const std::string &cache);
@@ -50,7 +53,11 @@ void start(const std::string &cache);
 // True once start() has initialized live compilation (and found a C++ compiler or loaded cached code).
 bool active();
 
-// Hit threshold before cpu.cpp submits a block (default 100, overridable via PS2_IOP_LIVE_HOT).
+// cpu.cpp submits a block when the interpreter ran it hot_threshold() times within one kHotWindow of IOP time (4 seconds). A rate and not
+// a total: in a long game every block that runs at all would reach a total, and native code only pays for a block that runs several
+// times a frame. One that runs less often is out of the processor's caches each time, and its native code is several times bigger
+// than what the interpreter reads for it. PS2_IOP_LIVE_HOT sets another number.
+constexpr std::uint64_t kHotWindow = 4u * 36864000u;
 std::uint32_t hot_threshold();
 
 // Submit a hot block from the emulation thread. Deduplicated by (p, hash).

@@ -8,6 +8,7 @@
 #include "ps2/system.hpp"
 
 #include "ps2/state.hpp"
+#include "ps2/disc.hpp"
 #include "ps2/pace.hpp"
 #include "ipu/ipu.hpp"
 #include "ps2/crash.hpp"
@@ -134,12 +135,13 @@ std::uint32_t g_osd_config = 0;
 // thread's place in its code is exact: the thread that changed the shown buffer, or, for a change made in an interrupt handler,
 // the thread that runs after the handler (-1 until then). g_pace_until is 0 when no hold is due.
 pace::Hold g_pace;
-pace::Sign g_pace_sign = pace::Sign::flip;  // which sign of a new picture feeds the hold (the counts below keep both)
+pace::Setting g_pace_set{1};  // how the game is held; its sign is the one that feeds the hold (the counts below keep both)
 pace::Count g_pace_count;
 pace::Count g_copy_count;  // refreshes in which the game started drawing into the shown buffer (pace.hpp, into_shown)
 std::uint64_t g_pace_until = 0;
 int g_pace_thread = 0;
 std::uint64_t g_pace_decoded = 0;  // the decoder's commands at the last refresh
+std::uint64_t g_pace_sectors = 0;  // the disc sectors read at the last refresh
 int g_pace_held = 0;  // threads in kWaitPace (a hint for on_vblank_start, counted again there)
 // The copy sign's hold: which thread ran the most lately (for a sign that comes while no thread runs), the refresh
 // whose vertical blank the kernel has seen (a sign in a later refresh comes from the vertical blank's own work: VU1's drawing handed on
@@ -656,6 +658,7 @@ void reset() {
     g_in_handler = g_reschedule = false;
     g_pending_alarms.clear();
     g_pace.have_last = false;
+    g_pace.load(0);
     g_pace.film_until = 0;
     g_pace_until = 0;
     g_pace_thread = 0;
@@ -796,14 +799,21 @@ void on_vblank_start() {
     g_pace_vblank = frame_count();
     if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
-    if (g_pace.every > 1 || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
+    if (g_pace_set.on() || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
         const std::uint64_t decoded = ipu::decode_commands();
         if (decoded != g_pace_decoded) {
-            if (g_pace.every > 1) g_pace.decoder(frame_count());
+            if (g_pace_set.on()) g_pace.decoder(frame_count());
             if (trace_film) std::fprintf(stderr, "[ipu] f%llu %llu decode commands\n", static_cast<unsigned long long>(frame_count()),
                                          static_cast<unsigned long long>(decoded - g_pace_decoded));
         }
         g_pace_decoded = decoded;
+    }
+    if (g_pace.cap || trace_film) [[unlikely]] {  // the game is loading while it reads the disc again and again: no hold (pace.hpp, kLoadRefreshes)
+        const std::uint64_t sectors = disc::sectors_read();
+        if (sectors != g_pace_sectors) g_pace.disc(frame_count());
+        if (sectors != g_pace_sectors && trace_film)
+            std::fprintf(stderr, "[disc] f%llu %llu sectors read\n", static_cast<unsigned long long>(frame_count()), static_cast<unsigned long long>(sectors - g_pace_sectors));
+        g_pace_sectors = sectors;
     }
     if (g_pace_held) [[unlikely]] pace_release();
     if (!g_vsync_flag) return;
@@ -814,17 +824,18 @@ void on_vblank_start() {
 
 void wake_idle() { g_reschedule = true; }
 
-void pace_setup(int every, pace::Sign sign, const char *source) {
-    g_pace.every = every > 1 ? every : 1;
-    g_pace_sign = sign;
-    g_pace_busy_on = g_pace.every > 1 && sign == pace::Sign::copy;
-    const char *seen = sign == pace::Sign::copy ? ", a new picture seen as the game drawing into the shown buffer" : "";
-    if (g_pace.every > 1) std::fprintf(stderr, "[pace] holding the game to one picture every %d refreshes%s (%s)\n", g_pace.every, seen, source);
+void pace_setup(const pace::Setting &set, const char *source) {
+    g_pace_set = set;
+    g_pace.every = g_pace_set.every = std::max(set.every, 1);
+    g_pace.cap = set.cap;
+    g_pace_busy_on = set.on() && set.sign == pace::Sign::copy;
+    const char *seen = set.sign == pace::Sign::copy ? ", a new picture seen as the game drawing into the shown buffer" : "";
+    if (set.cap) std::fprintf(stderr, "[pace] holding the game to at most one picture per refresh%s (%s)\n", seen, source);
+    else if (set.on()) std::fprintf(stderr, "[pace] holding the game to one picture every %d refreshes%s (%s)\n", g_pace.every, seen, source);
     else if (source && *source) std::fprintf(stderr, "[pace] off (%s)\n", source);
 }
 
-int pace_every() { return g_pace.every; }
-pace::Sign pace_sign() { return g_pace_sign; }
+pace::Setting pace_setting() { return g_pace_set; }
 
 // A new picture by the sign the setting names (`until` from pace::Hold): the hold of a game with a picture pace.
 // The swap sign is a processor write (DISPFB), so a thread or a handler made it; the copy sign may come while no thread runs (pace.hpp,
@@ -833,7 +844,7 @@ static void pace_hold(std::uint64_t until) {
     if (!until) return;
     ++g_pace_asked;
     g_pace_until = until;
-    if (g_pace_sign == pace::Sign::copy) {
+    if (g_pace_set.sign == pace::Sign::copy) {
         const Thread *t = current();
         g_pace_thread = pace::hold_thread(g_in_handler, g_current, t && t->status == kRun, g_pace_busy.busiest());
     } else {
@@ -842,10 +853,12 @@ static void pace_hold(std::uint64_t until) {
     g_reschedule = true;  // served at the next safe point (service), at most one time slice later
 }
 
-void pace_picture() {
+void pace_picture(bool lead) {
     const std::uint64_t frame = frame_count();
+    const std::uint64_t again = g_pace_count.again;
     g_pace_count.picture(frame);
-    if (g_pace.every > 1 && g_pace_sign == pace::Sign::flip) pace_hold(g_pace.picture(frame));
+    if (!lead) g_pace_count.again = again;  // the other circuit's change for the same picture
+    if (g_pace_set.on() && g_pace_set.sign == pace::Sign::flip && (lead || !g_pace.cap)) pace_hold(g_pace.picture(frame));
 }
 
 // A sign in a refresh whose vertical blank the kernel has not seen yet comes from the vertical blank's own work before it (system.cpp
@@ -860,7 +873,7 @@ void pace_copy() {
         const Thread *t = current();
         ++g_copy_where[late ? 3 : g_in_handler ? 1 : t && t->status == kRun ? 0 : 2];
     }
-    if (g_pace.every > 1 && g_pace_sign == pace::Sign::copy && !late) pace_hold(g_pace.copied(frame));
+    if (g_pace_set.on() && g_pace_set.sign == pace::Sign::copy && !late) pace_hold(g_pace.copied(frame));
 }
 
 std::uint64_t pace_pictures() { return g_pace_count.pictures; }
@@ -873,15 +886,17 @@ void pace_report() {
     const pace::Count &n = g_pace_count, &c = g_copy_count;
     if (!n.refreshes) return;
     char pace[96];
-    if (g_pace.every > 1) std::snprintf(pace, sizeof pace, "pace: one picture every %d refreshes%s", g_pace.every, g_pace_sign == pace::Sign::copy ? ", copy" : "");
+    const char *word = g_pace_set.sign == pace::Sign::copy ? ", copy" : "";
+    if (g_pace.cap) std::snprintf(pace, sizeof pace, "pace: at most one picture per refresh%s", word);
+    else if (g_pace_set.on()) std::snprintf(pace, sizeof pace, "pace: one picture every %d refreshes%s", g_pace.every, word);
     else std::snprintf(pace, sizeof pace, "pace: off");
     auto line = [&](const pace::Count &k, const char *sign) {
         std::fprintf(stderr, "[pace] %llu new pictures in %llu refreshes (one every %.2f%s); gaps of 1 refresh %llu, 2 %llu, 3 %llu, 4 or more %llu; "
-                             "held %llu times (%s)\n",
+                             "%llu more in a refresh that had one already; held %llu times (%s)\n",
                      static_cast<unsigned long long>(k.pictures), static_cast<unsigned long long>(n.refreshes),
                      static_cast<double>(n.refreshes) / static_cast<double>(k.pictures), sign, static_cast<unsigned long long>(k.gaps[0]),
                      static_cast<unsigned long long>(k.gaps[1]), static_cast<unsigned long long>(k.gaps[2]), static_cast<unsigned long long>(k.gaps[3]),
-                     static_cast<unsigned long long>(n.holds), pace);
+                     static_cast<unsigned long long>(k.again), static_cast<unsigned long long>(n.holds), pace);
     };
     if (n.pictures && n.pictures * 8 >= n.refreshes) {
         line(n, "");
@@ -1668,11 +1683,14 @@ void state(ps2::state::Stream &s) {
     s.pod(g_boot_argv);
     if (s.version() >= 10) {  // the picture pace's last picture and a hold that is due (an older state has neither)
         s.pod(g_pace.have_last);
-        s.pod(g_pace.last);
+        std::uint64_t last = g_pace.saved();
+        s.pod(last);
+        if (s.loading()) g_pace.load(last);
         s.pod(g_pace_until);
         s.pod(g_pace_thread);
     } else if (s.loading()) {
         g_pace.have_last = false;
+        g_pace.load(0);
         g_pace_until = 0;
         g_pace_thread = 0;
     }

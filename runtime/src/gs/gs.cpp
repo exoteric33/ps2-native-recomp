@@ -2153,7 +2153,7 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
     case 0x0070:
         if (value != g_dispfb[0]) {
             if (trace_display()) std::fprintf(stderr, "[gs] dispfb1 0x%llX f%llu\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame_count()));
-            kernel::pace_picture();  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
+            kernel::pace_picture(pace::lead_circuit(g_pmode) == 0);  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
         }
         g_dispfb[0] = value;
         break;
@@ -2164,7 +2164,7 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
     case 0x0090:
         if (value != g_dispfb[1]) {
             if (trace_display()) std::fprintf(stderr, "[gs] dispfb2 0x%llX f%llu\n", static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame_count()));
-            kernel::pace_picture();  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
+            kernel::pace_picture(pace::lead_circuit(g_pmode) == 1);  // a new picture shown (the end-of-run count; the hold of a game with a picture pace)
         }
         g_dispfb[1] = value;
         break;

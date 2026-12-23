@@ -603,7 +603,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
-            else bad("pace is 30, 20, 15, 60 or off (30 copy for a game with one shown buffer), ignored");
+            else bad("pace is 30, 20, 15, 60 or off (30 copy, 60 copy for a game with one shown buffer), ignored");
             continue;
         }
         if (name == "mousespeed") {
@@ -715,6 +715,8 @@ std::string default_file_text() {
         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
         "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line. When the log's last [pace] line says the game\n"
         "# copies its pictures into one buffer, write 'copy' after the number (pace = 30 copy).\n"
+        "# 60 copy (or 60 flip, for a game that swaps two buffers) is for a menu that is slow because the game draws several pictures per\n"
+        "# refresh and the TV shows only one: the game then waits for the next refresh. Speed and pictures a second stay the same.\n"
         "# pace = 30\n"
         "\n# Widescreen: on shows a 16:9 picture (with the game's widescreen patch, when it has one), off the console's 4:3. The quick\n"
         "# menu (F1) switches it while the game runs and writes it here. Without this line the game's own setting is used.\n"

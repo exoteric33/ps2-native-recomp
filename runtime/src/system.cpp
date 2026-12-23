@@ -993,16 +993,16 @@ static void setup_pace() {
     if (const std::string setting = os::env("PS2_PACE"); !setting.empty()) {
         if (const pace::Setting set = pace::parse_setting(setting); set.every) {
             const std::string from = os::env("PS2_PACE_FROM");
-            kernel::pace_setup(set.every, set.sign, (from.empty() ? "PS2_PACE=" + setting : from + ": pace = " + setting).c_str());
+            kernel::pace_setup(set, (from.empty() ? "PS2_PACE=" + setting : from + ": pace = " + setting).c_str());
             return;
         }
-        std::fprintf(stderr, "[pace] PS2_PACE=%s is not 30, 20, 15, 60 or off (or one of them with 'copy' after it): ignored\n", setting.c_str());
+        std::fprintf(stderr, "[pace] PS2_PACE=%s is not 30, 20, 15, 60 or off (or a number with 'copy' after it): ignored\n", setting.c_str());
     }
     if (const pace::Listed *l = pace::listed(serial)) {
-        kernel::pace_setup(l->every, l->sign, ("built-in list for " + serial + ", " + l->why).c_str());
+        kernel::pace_setup(pace::setting_of(*l), ("built-in list for " + serial + ", " + l->why).c_str());
         return;
     }
-    kernel::pace_setup(1, pace::Sign::flip, "");
+    kernel::pace_setup({1}, "");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

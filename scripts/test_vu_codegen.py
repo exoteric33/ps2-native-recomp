@@ -481,7 +481,7 @@ int main(int argc, char **argv) {
     const fs::path out = argv[1];
     std::ofstream native(out / "native.cpp");
     native << "#include <stdexcept>\n#include <chrono>\n#include <cstdio>\n#include <cstdlib>\n#include \"cases.h\"\n"
-              "namespace ps2::vu { std::uint32_t entry() { return 0; } void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
+              "namespace ps2::vu { void kick(Kick &, std::uint32_t) { std::abort(); } void late_stores(Kick &, std::uint32_t, const StoreNote *, std::uint32_t) { std::abort(); } Entry g_entry_obj; Entry *g_entry = &g_entry_obj; void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
               "using namespace ps2; using namespace ps2::vuops;\n";
     constexpr std::uint32_t nop = 0x8000033C, unop = 0x000002FF, end = 0x40000000;
     const auto addi = [](unsigned it, unsigned is, unsigned imm) { return (8u << 25) | (it << 16) | (is << 11) | imm; };
@@ -524,7 +524,7 @@ int main(int argc, char **argv) {
         if (text.find("steps") != std::string::npos) { std::fprintf(stderr, "regression %d has no loop but counts steps\n", test); return 1; }
         native << text;
         std::vector<std::uint8_t> wasm;
-        if (!ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm)) return 1;
+        if (!ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm)) return 1;
         std::ofstream(out / std::format("{}.wasm", test), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
     }
 
@@ -569,10 +569,15 @@ int main(int argc, char **argv) {
         put(72, nop, unop | end);
         if (!ps2::vu::branch_in_delay_slot(p.code.data(), kMask, at)) { std::fprintf(stderr, "branch_in_delay_slot misses the double branch\n"); return 1; }
         std::vector<std::uint8_t> wasm;
-        if (ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm) == at_entry) { std::fprintf(stderr, "Wasm translation of a double branch %s\n", at_entry ? "worked at the entry" : "failed further in"); return 1; }
+        if (ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm) == at_entry) { std::fprintf(stderr, "Wasm translation of a double branch %s\n", at_entry ? "worked at the entry" : "failed further in"); return 1; }
         std::string name;
         const std::string text = generate(p, name);
-        if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at); return 1; }
+        if (at_entry) {
+            if (!text.empty()) { std::fprintf(stderr, "the double branch at 0 was compiled instead of left to the interpreter\n"); return 1; }
+        } else if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) {
+            std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at);
+            return 1;
+        }
     }
 
     // A VU1 JR/JALR with pending MAC/STATUS/CLIP flag writes in its 4-cycle pipeline is left to the interpreter only when a
@@ -731,7 +736,7 @@ int main(int argc, char **argv) {
         if (name.empty()) { std::fprintf(stderr, "case %zu: no plan\n", i); return 1; }
         case_table += "    " + name + ",\n";
         std::vector<std::uint8_t> wasm;
-        const bool jit = ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm);
+        const bool jit = ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm);
         if (jit != cases[i].jit) { std::fprintf(stderr, "case %zu: Wasm translation %d, expected %d\n", i, jit, cases[i].jit); return 1; }
         if (jit) std::ofstream(out / std::format("case{}.wasm", i), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
         json << std::format("{}{{\"name\":\"{}\",\"jit\":{},\"vi1\":{},\"check\":{},\"want\":{},\"mac\":{},\"status\":{},\"stub_mac\":{},\"stub_status\":{},\"file\":\"case{}.wasm\"}}", i ? "," : "", cases[i].name, jit ? "true" : "false", cases[i].vi1, cases[i].check, cases[i].want, cases[i].mac == tc::kAny ? -1 : static_cast<int>(cases[i].mac), cases[i].status == tc::kAny ? -1 : static_cast<int>(cases[i].status), cases[i].stub_mac, cases[i].stub_status, i);

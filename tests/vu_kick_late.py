@@ -3,11 +3,13 @@
 
 The GIF reads a kicked packet over time, one quadword every two cycles, while the program goes on. Loops that overlap their turns
 kick first and store the last vertices a few pairs later; those must be in the packet. A quadword the GIF has already read (the tag, changed
-for the next packet) must go out as it was. The rule is kick_delay and kick_head in runtime/include/ps2/vu_ops.hpp; the interpreter loops
+for the next packet) must go out as it was. The model is vu::Kick in runtime/include/ps2/vu_ops.hpp (public PR 284: the GIF's read position;
+the part already read is sent before a store reaches it, the rest at the next kick or the program's end); the interpreter loops
 (runtime/src/vu_micro.cpp) and the generated code (recomp/vurecomp_gen.cpp) both follow it.
 
 No game data: the programs are made up. Each one kicks a packet of ten quadwords (a tag and nine of data) and stores into it around the
 kick; the test looks at what the GIF was handed, in the fast interpreter, the reference interpreter (PS2_VU_EXACT) and the compiled program.
+A packet may be handed over in parts, so the test joins all the GIF got into one stream.
 
 Usage: python tests/vu_kick_late.py [c++ compiler]        (VU_KEEP=<folder>: build there and keep it)
 """
@@ -60,9 +62,10 @@ inline std::vector<Case> cases() {
     c.push_back({"SQI right after it, and nothing else", {p(xgkick(1)), {sqi(1, 4), kUnop | kEnd}, nop}, 1u << 9});
     c.push_back({"a store after the next kick belongs to no packet", {p(xgkick(1)), p(sq(1, 4, 1)), p(xgkick(2)), p(sq(1, 9, 1)), end, nop}, 1u << 4, 2});
     c.push_back({"kicks in a row", {p(xgkick(1)), p(xgkick(2)), p(sq(1, 9, 1)), end, nop}, 0, 2});
-    c.push_back({"a kick in the delay slot of a taken branch: the pair at the target counts, the next does not", {p(branch(0x20, 0, 0, 3)), p(xgkick(1)), p(sq(1, 7, 1)), end, p(sq(1, 8, 1)), p(sq(1, 9, 1)), end, nop},
-                 1u << 8});
-    c.push_back({"a store far behind the kick", {p(xgkick(1)), nop, nop, nop, nop, nop, nop, nop, nop, p(sq(1, 9, 1)), end, nop}, 0});
+    c.push_back({"a kick in the delay slot of a taken branch: the pairs at the target count, the pair behind the kick does not", {p(branch(0x20, 0, 0, 3)), p(xgkick(1)), p(sq(1, 7, 1)), end, p(sq(1, 8, 1)), p(sq(1, 9, 1)), end, nop},
+                 1u << 8 | 1u << 9});
+    c.push_back({"a store 9 pairs after the kick, to the last quadword: the GIF gets there only after 18 cycles", {p(xgkick(1)), nop, nop, nop, nop, nop, nop, nop, nop, p(sq(1, 9, 1)), end, nop}, 1u << 9});
+    c.push_back({"a store 9 pairs after the kick, to quadword 2: the GIF has read it", {p(xgkick(1)), nop, nop, nop, nop, nop, nop, nop, nop, p(sq(1, 2, 1)), end, nop}, 0});
     c.push_back({"the kick in the program's last pair", {end, p(xgkick(1)), p(sq(1, 9, 1))}, 0});
     return c;
 }
@@ -159,7 +162,11 @@ int main(int argc, char **argv) {
         g_packets.clear();
         vu::run(1, kl::kEntry);
         unsigned fresh = 0;
-        bool ok = g_packets.size() == c.kicks && g_packets[0].size() == 160;
+        std::vector<std::uint8_t> all;
+        for (const auto &part : g_packets) all.insert(all.end(), part.begin(), part.end());
+        const std::size_t parts = g_packets.size();
+        g_packets.assign(1, all);
+        bool ok = all.size() == 160u * c.kicks;
         if (ok)
             for (std::uint32_t n = 0; n < 10; ++n) {
                 std::uint32_t w;
@@ -170,7 +177,7 @@ int main(int argc, char **argv) {
         // the memory itself keeps what the program stored last
         for (const kl::Pair &p : c.code)
             if (p.lo == kl::isw_x(3, 0, 1)) ok = ok && (word(kl::kPacket)[0] & 0xFFFFu) == next_tag;
-        std::printf("%s %s (%zu packets, new quadwords %03X, want %03X)\n", ok ? "ok  " : "FAIL", c.what, g_packets.size(), fresh, c.fresh);
+        std::printf("%s %s (%zu parts, new quadwords %03X, want %03X)\n", ok ? "ok  " : "FAIL", c.what, parts, fresh, c.fresh);
         failures += !ok;
     }
     return failures ? 1 : 0;

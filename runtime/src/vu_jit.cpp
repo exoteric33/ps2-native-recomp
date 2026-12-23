@@ -11,7 +11,7 @@
 namespace ps2::vu::jit {
 
 const char *const kImportNames[kImports] = {
-    "mac", "status", "clip", "force_mac", "efu", "kick", "top", "itop", "interpret",
+    "mac", "status", "clip", "force_mac", "efu", "kick", "store", "finish", "top", "itop", "interpret",
 };
 
 namespace {
@@ -25,7 +25,7 @@ struct ImportType {
 };
 
 constexpr ImportType kImportTypes[kImports] = {
-    {1, true}, {1, true}, {1, true}, {2, false}, {4, false}, {1, false}, {0, true}, {0, true}, {2, false},
+    {1, true}, {1, true}, {1, true}, {2, false}, {4, false}, {2, false}, {2, false}, {0, false}, {0, true}, {0, true}, {2, false},
 };
 
 enum Local : std::uint32_t {
@@ -46,7 +46,7 @@ constexpr std::uint32_t kOffMac = offsetof(Vu0Regs, mac);
 constexpr std::uint32_t kOffMh = offsetof(vuops::FlagPipe, mh), kOffCh = offsetof(vuops::FlagPipe, ch), kOffMacTs = offsetof(vuops::FlagPipe, mac_ts),
                         kOffMacV = offsetof(vuops::FlagPipe, mac_v), kOffStatusV = offsetof(vuops::FlagPipe, status_v), kOffClipTs = offsetof(vuops::FlagPipe, clip_ts),
                         kOffClipV = offsetof(vuops::FlagPipe, clip_v), kOffT = offsetof(vuops::FlagPipe, t), kOffQPending = offsetof(vuops::FlagPipe, q_pending),
-                        kOffQValue = offsetof(vuops::FlagPipe, q_value), kOffQReady = offsetof(vuops::FlagPipe, q_ready);
+                        kOffQValue = offsetof(vuops::FlagPipe, q_value), kOffQReady = offsetof(vuops::FlagPipe, q_ready), kOffPReady = offsetof(vuops::FlagPipe, p_ready);
 constexpr std::uint32_t kOffStatus = offsetof(Vu0Regs, status), kOffClip = offsetof(Vu0Regs, clip), kOffTpc = offsetof(Vu0Regs, tpc);
 
 bool lane(unsigned dest, int i) { return dest & (8u >> i); }
@@ -192,7 +192,7 @@ struct Code : Out {
 };
 
 enum : std::uint8_t {
-    kOpDrop = 0x1A, kOpSelect = 0x1B, kOpEq = 0x46, kOpNe = 0x47, kOpLtS = 0x48, kOpGtS = 0x4A, kOpLeS = 0x4C, kOpGeS = 0x4E, kOpGeU = 0x4F,
+    kOpDrop = 0x1A, kOpSelect = 0x1B, kOpEq = 0x46, kOpNe = 0x47, kOpLtS = 0x48, kOpGtS = 0x4A, kOpGtU = 0x4B, kOpLeS = 0x4C, kOpGeS = 0x4E, kOpGeU = 0x4F,
     kOpAdd = 0x6A, kOpSub = 0x6B, kOpMul = 0x6C, kOpAnd = 0x71, kOpOr = 0x72, kOpXor = 0x73, kOpShl = 0x74, kOpShrU = 0x76, kOpExt16 = 0xC1, kOpBr = 0x0C,
     kOpI64Add = 0x7C, kOpI64Or = 0x84, kOpI64Shl = 0x86, kOpI64ShrU = 0x88, kOpF64Sqrt = 0x9F, kOpF64Div = 0xA3, kOpWrap = 0xA7, kOpExtendU = 0xAD,
     kOpI64FromF64 = 0xBD, kOpF64FromI64 = 0xBF,
@@ -403,7 +403,7 @@ private:
     }
 
     bool hops_interp(std::uint32_t pc) const {
-        return e_handoff_.count(pc) != 0 || (!(word(pc + 4) & 0x80000000u) && !lowers_.at(pc).supported);
+        return e_handoff_.count(pc) != 0;
     }
 
     std::vector<std::int64_t> successors(std::uint32_t pc) {
@@ -641,11 +641,49 @@ private:
         }
     }
 
+    void if_kick() {
+        c_.i32c(layout_.entry);
+        c_.load(offsetof(Entry, packet) + offsetof(Kick, cycle));
+        c_.i32c(0);
+        c_.op(kOpGtS);
+        c_.open_if();
+    }
+
+    void save_waits(std::uint32_t pc) {
+        const auto &waits = plan_.exits[pc >> 3];
+        if (waits.empty()) return;
+        std::uint32_t count = 0;
+        for (unsigned i = 0; i < kPipeQ; ++i) {
+            if (!waits[0][i]) continue;
+            c_.i32c(layout_.wait_buf);
+            c_.i32c(i);
+            c_.store8(1 + count * 2);
+            c_.i32c(layout_.wait_buf);
+            c_.i32c(waits[0][i]);
+            c_.store8(2 + count * 2);
+            ++count;
+        }
+        c_.i32c(layout_.wait_buf);
+        c_.i32c(count);
+        c_.store8(0);
+        c_.i32c(layout_.entry);
+        c_.i32c(layout_.wait_buf);
+        c_.store(offsetof(Entry, pending));
+    }
+
     template <typename F>
-    void qword(F index) {
+    void qword(F index, bool store = false) {
         c_.get(kMem);
         index();
-        c_.i32c(1023);
+        if (store) {
+            c_.tee(kTmp);
+            if_kick();
+            c_.get(kTmp);
+            c_.get(kT);
+            c_.call(kStore);
+            c_.end();
+        }
+        c_.i32c(kVu1Qwords - 1);
         c_.op(kOpAnd);
         c_.i32c(4);
         c_.op(kOpShl);
@@ -1328,7 +1366,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
             });
             break;
         case 0x35:
-            qword([&] { vi(it); });
+            qword([&] { vi(it); }, true);
             c_.set(kTmp);
             lanes_store(dest, fs);
             set_vi(it, [&] {
@@ -1353,7 +1391,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                 c_.i32c(1);
                 c_.op(kOpSub);
             });
-            qword([&] { vi(it); });
+            qword([&] { vi(it); }, true);
             c_.set(kTmp);
             lanes_store(dest, fs);
             break;
@@ -1427,7 +1465,12 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                 },
                 13);
             break;
-        case 0x3B: flush_q(); break;
+        case 0x3B:
+            flush_q();
+            fl();
+            c_.i32c(0);
+            c_.store(kOffQReady);
+            break;
         case 0x3C: set_vi(it, [&] { mem_lane(fs, fsf); }); break;
         case 0x3D:
             if (ft) {
@@ -1448,7 +1491,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
                 }
             break;
         case 0x3F:
-            qword([&] { vi(is); });
+            qword([&] { vi(is); }, true);
             c_.set(kTmp);
             vi(it);
             c_.set(kTmp2);
@@ -1529,6 +1572,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
         case 0x69: set_vi(it, [&] { c_.call(kItop); }); break;
         case 0x6C:
             vi(is);
+            c_.get(kT);
             c_.call(kKick);
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
@@ -1537,8 +1581,19 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
             c_.i32c(fs);
             c_.i32c(fsf);
             c_.call(kEfu);
+            if (const std::uint32_t plat = p_unit_latency(w, 0)) {
+                fl();
+                c_.get(kT);
+                c_.i32c(plat - 1u);
+                c_.op(kOpAdd);
+                c_.store(kOffPReady);
+            }
             break;
-        case 0x7B: break;
+        case 0x7B:
+            fl();
+            c_.i32c(0);
+            c_.store(kOffPReady);
+            break;
         default: return false;
         }
         return true;
@@ -1573,7 +1628,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
         if (ft) lanes_copy(dest, ft);
         break;
     case 0x01:
-        qword([&] { offset(it); });
+        qword([&] { offset(it); }, true);
         c_.set(kTmp);
         lanes_store(dest, fs);
         break;
@@ -1588,7 +1643,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
             }
         break;
     case 0x05:
-        qword([&] { offset(is); });
+        qword([&] { offset(is); }, true);
         c_.set(kTmp);
         vi(it);
         c_.set(kTmp2);
@@ -1772,6 +1827,7 @@ void Translator::fsset(std::uint32_t w) {
 
 void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
     if (hops_interp(pc)) {
+        save_waits(pc);
         leave(pc);
         return;
     }
@@ -1903,6 +1959,7 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
         if (prev_j) {
             c_.get(kPrevPendj);
             c_.open_if();
+            save_waits(pc);
             c_.get(kPrevJpc);
             c_.set(kExit);
             br(fallback_depth());
@@ -1942,8 +1999,25 @@ void Translator::prologue() {
     fl();
     c_.i32c(0);
     c_.store8(kOffQPending);
-    c_.i32c(16);
+    c_.i32c(layout_.entry);
+    c_.load(offsetof(Entry, cycle));
+    c_.tee(kTmp);
+    c_.i32c(kStartCycle);
+    c_.get(kTmp);
+    c_.op(kOpSelect);
     c_.set(kT);
+    fl();
+    c_.get(kT);
+    c_.i32c(layout_.entry);
+    c_.load8(offsetof(Entry, q_wait));
+    c_.op(kOpAdd);
+    c_.store(kOffQReady);
+    fl();
+    c_.get(kT);
+    c_.i32c(layout_.entry);
+    c_.load8(offsetof(Entry, p_wait));
+    c_.op(kOpAdd);
+    c_.store(kOffPReady);
     for (unsigned i = 1; i < 16; ++i) {
         if (!(vi_used_ & (1u << i))) continue;
         c_.get(kR);
@@ -1965,33 +2039,27 @@ void Translator::prologue() {
 bool Translator::run(std::vector<std::uint8_t> &out) {
     pcs_ = reachable(code_, kMask, entry_);
     if (pcs_.empty() || branch_in_delay_slot(code_, kMask, entry_)) return false;
-    // Stalls that depend on the path taken are left to the interpreter, which counts them as they happen.
-    plan_ = stall_plan(code_, kMask, pcs_, entry_);
-    if (!plan_.ok || plan_.any_tracked) return false;
     in_.insert(pcs_.begin(), pcs_.end());
+    std::array<std::uint8_t, 2048> in_pcs{}, handoff{};
     for (std::uint32_t pc : pcs_) {
+        in_pcs[pc >> 3] = 1;
         LowerInfo l;
         if (!(word(pc + 4) & 0x80000000u)) l = analyze_lower(word(pc), pc);
-        if (branch_in_delay_slot(code_, kMask, pc)) l.supported = false;
+        if (branch_in_delay_slot(code_, kMask, pc) ||
+            ((l.jump || (l.branch && in_.count(l.target & kMask))) && (word(((pc + 8u) & kMask) + 4u) & 0x40000000u)))
+            l.supported = false;
+        if (!l.supported) handoff[pc >> 3] = 1;
         any_status_ = any_status_ || l.reads_status;
         any_flags_ = any_flags_ || l.reads_flags;
         lowers_[pc] = l;
     }
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (std::uint32_t pc : pcs_) {
-            if (hops_interp(pc)) continue;
-            const std::uint32_t slot = (pc + 8u) & kMask;
-            if (!in_.count(slot) || !hops_interp(slot)) continue;
-            const std::uint32_t hi = word(pc + 4);
-            const bool has_e = (hi & 0x40000000u) != 0u;
-            const bool has_pending_lower = !(hi & 0x80000000u) && (lowers_[pc].branch || lowers_[pc].jump);
-            if (!has_e && !has_pending_lower) continue;
-            e_handoff_.insert(pc);
-            changed = true;
-        }
-    }
+    propagate_handoff(code_, kMask, pcs_, entry_, in_pcs, handoff);
+    for (std::uint32_t pc : pcs_)
+        if (handoff[pc >> 3]) e_handoff_.insert(pc);
     if (hops_interp(entry_)) return false;
+    // Stalls that depend on the path taken are left to the interpreter, which counts them as they happen.
+    plan_ = stall_plan(code_, kMask, pcs_, entry_, nullptr, e_handoff_);
+    if (!plan_.ok || plan_.any_tracked) return false;
     for (std::uint32_t pc : pcs_) live_in_[pc] = false;
     for (bool changed = true; changed;) {
         changed = false;
@@ -2117,6 +2185,24 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
     }
     c_.byte(0x0B);
     write_back_vi();
+    store_t();
+    for (const auto &[ready_off, wait_off] : std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{
+             {kOffQReady, offsetof(Entry, q_wait)}, {kOffPReady, offsetof(Entry, p_wait)}}) {
+        c_.i32c(layout_.entry);
+        fl();
+        c_.load(ready_off);
+        c_.get(kT);
+        c_.op(kOpSub);
+        c_.i32c(0);
+        fl();
+        c_.load(ready_off);
+        c_.get(kT);
+        c_.i32c(1);
+        c_.op(kOpAdd);
+        c_.op(kOpGtU);
+        c_.op(kOpSelect);
+        c_.store8(wait_off);
+    }
     c_.get(kR);
     c_.get(kExit);
     c_.tail(kInterpret);
@@ -2124,6 +2210,9 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
     c_.byte(0x0B);
     write_back_vi();
     flush_q();
+    if_kick();
+    c_.call(kFinish);
+    c_.end();
     c_.get(kR);
     c_.get(kExit);
     c_.store(kOffTpc);

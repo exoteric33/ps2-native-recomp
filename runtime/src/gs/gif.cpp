@@ -490,12 +490,11 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
 // data, does that) this ends it, in order with the data, so the next kick is read as a new packet instead of as more of this one. Without it one bad tag with a large NLOOP swallowed the
 // packets of many kicks after it and sprayed them over random GS registers.
 void end_runaway_kick(std::uint32_t address) {
+    g_scan[1].active = false;
     if (!gs::queue::active()) {
-        if (gs::backend_on()) g_scan[1].active = false;
         render(1 | kEndPacket, nullptr, address);
         return;
     }
-    g_scan[1].active = false;  // called on the thread that runs VU1, whose reader this is
     gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(1 | kEndPacket), address, nullptr, 0);
 }
 

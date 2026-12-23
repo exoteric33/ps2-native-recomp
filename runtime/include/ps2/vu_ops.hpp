@@ -16,9 +16,11 @@
 #include <cassert>
 #include <cfenv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <vector>
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
@@ -29,14 +31,81 @@ struct FlagPipe;
 
 namespace ps2::vu {
 
+constexpr std::uint32_t kVu1Qwords = 1024;
+constexpr std::uint32_t kStartCycle = 16;
+
+// PATH1 reads the packet while VU1 runs. Before a store reuses a quadword the GIF has read, send that prefix
+// from memory. The tail stays live for stores that reach it first. Most packets go in one piece at the next
+// XGKICK or the end of the program.
+struct Kick {
+    static constexpr std::uint32_t kCycles = 2;  // model one quadword every two issue cycles, the tag first
+    static constexpr std::uint32_t kInactive = 0x80000000u;
+    std::uint32_t address = 0, cycle = kInactive, pc = 0;
+    std::uint32_t sent = 0, end = 0;  // the end of the last tag and its data, in quadwords from address
+    bool eop = false;
+
+    bool active() const { return static_cast<std::int32_t>(cycle) > 0; }
+    void clear() { cycle = kInactive; }
+
+    std::uint32_t progress(std::uint32_t now) const { return (now - cycle) / kCycles; }
+
+    std::uint32_t before_store(std::uint32_t index, std::uint32_t now) const {
+        if (!active()) return 0;
+        const std::uint32_t offset = (index - address) & (kVu1Qwords - 1);
+        const std::uint32_t p = progress(now);
+        return offset >= sent && offset < p ? p : 0;
+    }
+};
+
+constexpr unsigned kPipeVi = 128, kPipeQ = 144, kPipeP = 145, kPipeSize = 146;
+using PipeState = std::array<std::uint8_t, kPipeSize>;
+
+// Flat byte encoding of pending VF/VI exit latencies (pure .rodata, zero pointers/relocations):
+// [0] = pair count, followed by `count` {reg, cycles} byte pairs.
+// Q and P waits travel in `q_wait` and `p_wait` via FlagPipe::q_ready / p_ready so StallPlan
+// never has to track Q/P countdowns across loops solely for jump exits.
+// A jump to another compiled function or the interpreter continues the same VU1 run.
+struct Entry {
+    std::uint32_t pc = 0, cycle = kStartCycle;
+    Kick packet;
+    std::uint8_t q_wait = 0, p_wait = 0;
+    alignas(8) const std::uint8_t *pending = nullptr;
+};
+static_assert(offsetof(Entry, pc) == 0);
+static_assert(offsetof(Entry, cycle) == 4);
+static_assert(offsetof(Entry, packet) == 8);
+static_assert(offsetof(Entry, q_wait) == 32);
+static_assert(offsetof(Entry, p_wait) == 33);
+static_assert(offsetof(Entry, pending) == 40);
+static_assert(sizeof(Entry) == 48);
+
+// One store of a run of stores that share a check (vurecomp_gen.cpp, store groups): how many quadwords from the first store of the run,
+// how many cycles after it, and the lanes it writes (8 = x). A note without lanes ends the list.
+struct StoreNote {
+    std::int16_t offset;
+    std::uint8_t cycles, lanes;
+};
+constexpr unsigned kStoreGroup = 16;  // the most stores that share a check
+
+// Send up to `limit` quadwords of an active PATH1 packet (limit == 0 aborts a partially sent packet).
+void kick(Kick &packet, std::uint32_t limit = kVu1Qwords);
 void kick(int unit, std::uint32_t address);
+// The stores of a run, the first of them to quadword `index` in cycle `now`: some of them come after the GIF has read their quadword.
+void late_stores(Kick &packet, std::uint32_t index, const StoreNote *notes, std::uint32_t now);
+// Drop an in-flight packet when a program aborts (step limit or host stop).
+// The runtime ends the packet at the GIF when a prefix was already sent.
+inline void abort_kick(Kick &packet) {
+    if (!packet.active()) return;
+    kick(packet, 0);
+}
 std::uint32_t top();
 std::uint32_t itop();
 std::uint32_t itop(int unit);  // VU0 reads VIF0; the no-argument form retains the VU1 live-library ABI.
 // Where the VU1 program that is running was started in the code memory. A compiled VU1 program stands for every copy of its code at any
 // address (program_key_moved), so it works out how far the copy that runs is from the one it was made from and adds that to the
 // addresses it hands back (the program counter, the return address of a call, the place the interpreter goes on at).
-std::uint32_t entry();
+extern Entry *g_entry;
+inline Entry &entry() { return *g_entry; }
 void interpret(int unit, std::uint32_t pc);
 // Continue from a compiled VU1 JR/JALR exit with the caller's live 4-cycle FlagPipe intact
 // so jump targets that read MAC/STATUS/CLIP within 4 cycles see exact pipeline latency.
@@ -74,11 +143,12 @@ void register_programs(const Program *programs, std::uint32_t count);
 struct LiveHost {
     void (*interpret)(int unit, std::uint32_t pc);
     void (*interpret_pipe)(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe);
-    void (*kick)(int unit, std::uint32_t address);
+    void (*kick)(Kick &packet, std::uint32_t limit);
+    void (*late_stores)(Kick &packet, std::uint32_t index, const StoreNote *notes, std::uint32_t now);
     std::uint32_t (*top)();
     std::uint32_t (*itop)();
     std::uint32_t (*itop_unit)(int unit);
-    std::uint32_t (*entry)();
+    Entry *entry;
     const std::atomic<bool> *stop;
     bool (*stopped)();
     std::uint64_t (*vu0_key)(std::uint32_t entry);
@@ -124,6 +194,15 @@ inline bool is_branch(std::uint32_t lo) {
     const std::uint32_t op = lower_major(lo);
     return op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25 || (op >= 0x28 && op <= 0x2F && op != 0x2A && op != 0x2B);
 }
+// Bitmask of VI registers whose branch VI delay a conditional branch observes.
+inline unsigned cond_branch_vi_reads(std::uint32_t lo, std::uint32_t hi) {
+    if (hi & 0x80000000u) return 0;
+    const std::uint32_t op = lower_major(lo);
+    const unsigned is = (lo >> 11) & 15u, it = (lo >> 16) & 15u;
+    if (op == 0x28 || op == 0x29) return ((1u << is) | (1u << it)) & ~1u;
+    if (op >= 0x2C && op <= 0x2F) return (1u << is) & ~1u;
+    return 0;
+}
 // A VU0 IBEQ/IBNE poll loop that can only make progress when the EE changes a VI register.
 // Matches either the 2-instruction form (IBEQ/IBNE -1; NOP) or the 4-instruction form
 // (IBEQ/IBNE exit; NOP; B -3; NOP, used by Ratchet: Deadlocked).
@@ -157,45 +236,6 @@ inline bool branch_in_delay_slot(const std::uint8_t *code, std::uint32_t mask, s
     std::memcpy(&next_hi, code + ((pc + 12u) & mask), 4);
     return !(hi & 0x80000000u) && is_branch(lo) && !(next_hi & 0x80000000u) && is_branch(next_lo);
 }
-inline bool is_xgkick(std::uint32_t lo) { return lower_major(lo) == 0x40 && (lo & 0x7FFu) == 0x6FCu; }
-inline bool is_vu_store(std::uint32_t lo) {  // SQ, ISW, SQI, SQD, ISWR
-    if (lower_major(lo) != 0x40) return lower_major(lo) == 0x01 || lower_major(lo) == 0x05;
-    const std::uint32_t special = lo & 0x7FFu;
-    return special == 0x37Du || special == 0x37Fu || special == 0x3FFu;
-}
-
-// After how many pairs the packet of the XGKICK at `pc` is taken from VU1's data memory. The console's GIF starts to read when the kick
-// runs and takes one quadword every two cycles (128 bits at the bus clock, half the VU's) while the program goes on, so what the program
-// stores into the packet behind the point the GIF has reached is still drawn. Programs whose loops overlap their turns count on it:
-// they kick with the last vertices not yet stored (WRC 4, public issue 127: the last one 2 pairs after the kick, or three 2, 3 and 5 pairs
-// after it; before, those vertices were whatever lay there and the triangles reached across the picture). Here a packet is copied
-// in one go, so that is done after the last store that follows the kick in a row: within kKickWindow pairs, up to the next XGKICK, the
-// end of the program or the delay slot of a branch. With no such store it is 1, the pair after the kick. A store can
-// also come too late for the GIF, which the first quadwords of the packet decide (kick_head).
-inline constexpr std::uint32_t kKickWindow = 8;
-inline std::uint32_t kick_delay(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
-    const auto pair = [&](std::uint32_t at, std::uint32_t &lo, std::uint32_t &hi) {
-        std::memcpy(&lo, code + (at & mask), 4);
-        std::memcpy(&hi, code + ((at + 4u) & mask), 4);
-    };
-    std::uint32_t lo, hi, delay = 1, last = kKickWindow;
-    pair(pc, lo, hi);
-    if (hi & 0x40000000u) return 1;
-    for (std::uint32_t n = 1; n <= last; ++n) {
-        pair(pc + n * 8u, lo, hi);
-        const bool lower = !(hi & 0x80000000u);
-        if (lower && (is_xgkick(lo) || branch_in_delay_slot(code, mask, pc + n * 8u))) break;
-        if (last > n + 1u && ((hi & 0x40000000u) || (lower && is_branch(lo)))) last = n + 1u;  // the pair after it is the last one in a row
-        if (lower && is_vu_store(lo)) delay = n;
-    }
-    return delay;
-}
-// The quadwords at the start of the packet the GIF has read before the store `delay` pairs after the kick (quadword n is read 2 n cycles
-// after it): they go out as they were one pair after the kick, so a tag changed for the next packet does not change this one.
-inline std::uint32_t kick_head(std::uint32_t delay) { return delay > 1u ? (delay + 1u) / 2u : 0u; }
-// In the unit argument of vu::kick: not the kick itself, but "keep that many quadwords of the packet now" (kick_head).
-inline constexpr int kKickHeadShift = 8;
-
 inline bool is_jump_register(std::uint32_t lo) { return lower_major(lo) == 0x24 || lower_major(lo) == 0x25; }
 inline bool is_unconditional(std::uint32_t lo) { return lower_major(lo) == 0x20 || lower_major(lo) == 0x21; }
 inline bool links(std::uint32_t lo) { return lower_major(lo) == 0x21 || lower_major(lo) == 0x25; }
@@ -275,6 +315,7 @@ inline bool waits_p(std::uint32_t lo, std::uint32_t hi) {
 struct VfUse {
     std::uint8_t lanes_read[16] = {}, lanes_written[8] = {};
     std::uint8_t nr = 0, nw = 0, vi_load = 0, q_wait = 0, q_set = 0, p_wait = 0, p_set = 0;
+    bool store = false;
     std::uint16_t vi_reads = 0;
     void read_vi(unsigned r) { vi_reads = static_cast<std::uint16_t>(vi_reads | ((1u << (r & 15u)) & ~1u)); }
     void read(unsigned r, unsigned m) {
@@ -331,6 +372,7 @@ inline VfUse vf_use(std::uint32_t lo, std::uint32_t hi) {
     const unsigned ldest = (lo >> 21) & 15u, lft = (lo >> 16) & 31u, lfs = (lo >> 11) & 31u, fsf = 8u >> ((lo >> 21) & 3u), ftf = 8u >> ((lo >> 23) & 3u);
     const unsigned it = (lo >> 16) & 15u, is = (lo >> 11) & 15u, major = lower_major(lo);
     if (major == 0x00 || major == 0x08 || major == 0x09 || major == 0x18 || major == 0x1A || major == 0x1B || major == 0x24 || major == 0x25 || (major >= 0x2C && major <= 0x2F)) u.read_vi(is);
+    u.store = major == 0x01 || major == 0x05;
     if (major == 0x01) u.read_vi(it);
     if (major == 0x04 || major == 0x05 || major == 0x28 || major == 0x29) u.read_vi(is);
     if (major == 0x05 || major == 0x28 || major == 0x29) u.read_vi(it);
@@ -343,7 +385,8 @@ inline VfUse vf_use(std::uint32_t lo, std::uint32_t hi) {
     if (major == 0x40 && (lo & 0x3Cu) == 0x3Cu) {
         const unsigned index = ((lo >> 6) & 31u) * 4u + (lo & 3u);
         if (index == 0x34 || index == 0x36 || index == 0x3D || index == 0x3E || index == 0x3F || index == 0x6C) u.read_vi(is);
-        if (index == 0x35 || index == 0x37 || index == 0x3F) u.read_vi(it);
+        u.store = index == 0x35 || index == 0x37 || index == 0x3F;
+        if (u.store) u.read_vi(it);
         if (index == 0x3E) u.vi_load = it;
     }
     if (major == 0x00) u.write(lft, ldest);
@@ -397,9 +440,6 @@ inline std::uint32_t issue_cycle(const VfUse &u, std::uint32_t cycle, const std:
 // integer registers 128 to 143, the quotient 144); the stall is the longest of those minus the cycle the instruction gets
 // anyway. Where two paths reach an instruction with different states and the stalls differ, the compiled program keeps the
 // index of the state it is in (`tracked`).
-constexpr unsigned kPipeVi = 128, kPipeQ = 144, kPipeP = 145, kPipeSize = 146;
-using PipeState = std::array<std::uint8_t, kPipeSize>;
-
 inline unsigned pipe_stall(const PipeState &s, const VfUse &u) {
     unsigned wait = 0;
     for (unsigned i = 0; i < u.nr; ++i) wait = std::max<unsigned>(wait, s[u.lanes_read[i]]);
@@ -419,6 +459,192 @@ inline PipeState pipe_step(const PipeState &s, const VfUse &u, unsigned stall) {
     return o;
 }
 
+inline bool is_xgkick(std::uint32_t lo, std::uint32_t hi) {
+    return !(hi & 0x80000000u) && lower_major(lo) == 0x40 && (lo & 0x7FFu) == 0x6FCu;
+}
+
+// Flag pipeline kind written by an upper instruction: bit 0 = MAC/status, bit 1 = CLIP.
+inline unsigned upper_pipe_flag_kind(std::uint32_t hi) {
+    const unsigned dest = (hi >> 21) & 15u, funct = hi & 63u;
+    if (funct < 0x3C) {
+        if (funct == 0x2E) return 1u;  // OPMSUB always writes xyz
+        if (!dest) return 0u;
+        return (funct <= 0x0F || (funct >= 0x18 && funct <= 0x1C) || funct == 0x1E || (funct >= 0x20 && funct <= 0x2A) || funct == 0x2C || funct == 0x2D) ? 1u : 0u;
+    }
+    const unsigned index = ((hi >> 6) & 31u) * 4u + (funct & 3u);
+    if (index == 0x1F) return 2u;  // CLIP
+    if (index == 0x2E) return 1u;  // OPMULA always writes xyz
+    if (!dest) return 0u;
+    return (index <= 0x0F || (index >= 0x18 && index <= 0x1C) || index == 0x1E || (index >= 0x20 && index <= 0x2A) || index == 0x2C || index == 0x2D) ? 1u : 0u;
+}
+
+// Propagate interpreter-handoff sites (`handoff[pc >> 3]`) backward in O(N) time so a handoff never
+// drops a pending E-bit, branch, XGKICK, branch VI delay, or an in-flight MAC/CLIP/VF/ILW/Q write.
+inline void propagate_handoff(const std::uint8_t *code, std::uint32_t mask, const std::vector<std::uint32_t> &pcs,
+                              std::uint32_t entry, const std::array<std::uint8_t, 2048> &in_pcs, std::array<std::uint8_t, 2048> &handoff) {
+    bool any = false;
+    for (std::uint32_t pc : pcs)
+        if (handoff[pc >> 3]) { any = true; break; }
+    if (!any) return;
+    std::array<std::uint8_t, 2048> direct{};
+    direct[(entry & mask) >> 3] = 1;
+    for (std::uint32_t pc : pcs) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        if (!(hi & 0x80000000u) && is_branch(lo)) {
+            if (!is_jump_register(lo)) direct[branch_target(lo, pc, mask) >> 3] = 1;
+            if (links(lo)) direct[((pc + 16u) & mask) >> 3] = 1;
+        }
+    }
+    struct Pred {
+        std::uint16_t src;
+        std::uint8_t via_branch;
+        std::int32_t next;
+    };
+    std::array<std::int32_t, 2048> head;
+    head.fill(-1);
+    std::vector<Pred> edges;
+    edges.reserve(pcs.size() * 2u);
+    const auto add_pred = [&](std::uint32_t dst, std::uint32_t src, std::uint8_t via_branch) {
+        const std::size_t di = dst >> 3;
+        edges.push_back(Pred{static_cast<std::uint16_t>(src), via_branch, head[di]});
+        head[di] = static_cast<std::int32_t>(edges.size() - 1u);
+    };
+    for (std::uint32_t pc : pcs) {
+        const std::uint32_t slot = (pc + 8u) & mask;
+        const std::uint32_t prev = (pc - 8u) & mask;
+        bool continues = true;
+        if (in_pcs[prev >> 3]) {
+            std::uint32_t plo, phi;
+            std::memcpy(&plo, code + prev, 4);
+            std::memcpy(&phi, code + prev + 4, 4);
+            const bool prev_lower = !(phi & 0x80000000u);
+            if ((phi & 0x40000000u) || (prev_lower && (is_jump_register(plo) || is_unconditional(plo))))
+                continues = direct[pc >> 3] != 0;
+            if (prev_lower && is_branch(plo) && !is_jump_register(plo)) {
+                const std::uint32_t tgt = branch_target(plo, prev, mask);
+                if (in_pcs[tgt >> 3]) add_pred(tgt, pc, 1);
+            }
+        }
+        if (continues && in_pcs[slot >> 3]) add_pred(slot, pc, 0);
+    }
+    std::array<std::uint16_t, 2048> vi_need{};
+    std::vector<std::uint16_t> work;
+    work.reserve(pcs.size());
+    std::array<std::uint8_t, 2048> queued{};
+    const auto enqueue = [&](std::uint32_t pc) {
+        const std::size_t idx = pc >> 3;
+        if (!queued[idx]) {
+            queued[idx] = 1;
+            work.push_back(static_cast<std::uint16_t>(pc));
+        }
+    };
+    for (std::uint32_t pc : pcs) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        if (const unsigned rd = cond_branch_vi_reads(lo, hi)) {
+            vi_need[pc >> 3] = static_cast<std::uint16_t>(rd);
+            enqueue(pc);
+        }
+    }
+    for (std::size_t q = 0; q < work.size(); ++q) {
+        const std::uint32_t u = work[q];
+        const std::size_t ui = u >> 3;
+        queued[ui] = 0;
+        const std::uint16_t need = vi_need[ui];
+        for (std::int32_t ei = head[ui]; ei >= 0; ei = edges[ei].next) {
+            const std::uint32_t p = edges[ei].src;
+            const std::size_t pi = p >> 3;
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, code + p, 4);
+            std::memcpy(&hi, code + p + 4, 4);
+            if (hi & 0x80000000u) continue;
+            const unsigned wreg = !branch_delay_exempt(lo) ? vi_written_reg(lo, hi) : 0u;
+            if (wreg && ((need >> wreg) & 1u)) {
+                const std::uint16_t nv = static_cast<std::uint16_t>(vi_need[pi] | (1u << wreg));
+                if (nv != vi_need[pi]) {
+                    vi_need[pi] = nv;
+                    enqueue(p);
+                }
+            }
+        }
+    }
+    work.clear();
+    constexpr std::uint8_t kMaxPipeDist = 12u;  // max Q latency (RSQRT = 13) minus 1
+    std::array<std::uint8_t, 2048> rem_dist{};
+    std::array<std::uint8_t, 2048> need_div_status{};
+    for (std::uint32_t pc : pcs) {
+        const std::size_t idx = pc >> 3;
+        if (!handoff[idx]) continue;
+        rem_dist[idx] = kMaxPipeDist;
+        need_div_status[idx] = 1;
+        enqueue(pc);
+    }
+    for (std::size_t q = 0; q < work.size(); ++q) {
+        const std::uint32_t u = work[q];
+        const std::size_t ui = u >> 3;
+        queued[ui] = 0;
+        const std::uint8_t d = rem_dist[ui];
+        const bool u_hop = handoff[ui] != 0;
+        const bool u_div_st = need_div_status[ui] != 0;
+        const std::uint16_t u_vi = vi_need[ui];
+        const unsigned step = kMaxPipeDist + 1u - d;
+        for (std::int32_t ei = head[ui]; ei >= 0; ei = edges[ei].next) {
+            const std::uint32_t p = edges[ei].src;
+            const std::size_t pi = p >> 3;
+            if (handoff[pi]) continue;
+            const bool via_branch = edges[ei].via_branch != 0;
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, code + p, 4);
+            std::memcpy(&hi, code + p + 4, 4);
+            const bool has_lower = !(hi & 0x80000000u);
+            const unsigned wreg = has_lower && !branch_delay_exempt(lo) ? vi_written_reg(lo, hi) : 0u;
+            bool pull = u_hop && wreg != 0u && ((u_vi >> wreg) & 1u) != 0u;
+            if (!pull && u_hop) {
+                const bool has_kick = is_xgkick(lo, hi);
+                if (!via_branch) {
+                    const bool has_e = (hi & 0x40000000u) != 0u;
+                    const bool has_pending = has_lower && (is_branch(lo) || has_kick);
+                    if (has_e || has_pending) pull = true;
+                } else if (has_kick) {
+                    pull = true;
+                }
+            }
+            const unsigned fkind = upper_pipe_flag_kind(hi);
+            const bool flushes_status = (fkind & 1u) != 0u || (has_lower && lower_major(lo) == 0x15u);
+            if (!pull && (d > 0 || u_div_st)) {
+                if (d > 0 && step <= 3u && fkind != 0u) {
+                    pull = true;
+                } else {
+                    const VfUse fu = vf_use(lo, hi);
+                    if ((d > 0 && ((step <= 3u && (fu.nw > 0 || fu.vi_load)) || (fu.q_set > 0 && step < fu.q_set))) ||
+                        (u_div_st && fu.q_set > 0 && !flushes_status))
+                        pull = true;
+                }
+            }
+            if (pull) {
+                handoff[pi] = 1;
+                rem_dist[pi] = kMaxPipeDist;
+                need_div_status[pi] = 1;
+                enqueue(p);
+            } else {
+                bool changed = false;
+                if (d > 1u && rem_dist[pi] < d - 1u) {
+                    rem_dist[pi] = static_cast<std::uint8_t>(d - 1u);
+                    changed = true;
+                }
+                if (u_div_st && !flushes_status && !need_div_status[pi]) {
+                    need_div_status[pi] = 1;
+                    changed = true;
+                }
+                if (changed) enqueue(p);
+            }
+        }
+    }
+}
+
 struct StallPlan {
     struct Edge {
         std::uint32_t from, to;
@@ -428,10 +654,11 @@ struct StallPlan {
     bool any_tracked = false;
     unsigned start = 0;                                // the state index at the entry
     std::vector<std::uint8_t> stall;                   // by pc / 8: the stall, for the instructions every path agrees on
-    std::vector<std::uint8_t> tracked;                 // by pc / 8: the stall depends on the path
-    std::vector<std::vector<std::uint8_t>> by_state;   // by pc / 8, tracked ones: the stall in each state
+    std::vector<std::uint8_t> tracked;                 // by pc / 8: this pc has multiple pipeline states
+    std::vector<std::uint8_t> stall_varies;            // by pc / 8: the stall depends on the path
+    std::vector<std::vector<std::uint8_t>> by_state;   // by pc / 8, varying ones: the stall in each state
     std::vector<Edge> edges;                           // the edges into tracked instructions
-    std::vector<std::vector<PipeState>> exit_pipe;     // by pc / 8 (JR/JALR delay slots when keep_exit_pipe=true): post-slot PipeState per state
+    std::vector<std::vector<PipeState>> exits;         // remaining latencies when handing off to another program or the interpreter
 
     const Edge *edge(std::uint32_t from, std::uint32_t to) const {
         for (const Edge &e : edges)
@@ -443,14 +670,15 @@ struct StallPlan {
 // `jump_targets` (VU0 programs compiled with their subroutines, vurecomp_gen.cpp): where a jump through a register (JR, JALR) can go
 // from its delay slot. Without it such a jump leaves the program, as for VU1.
 inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const std::vector<std::uint32_t> &pcs, std::uint32_t entry,
-                            const std::vector<std::uint32_t> *jump_targets = nullptr, bool keep_exit_pipe = false) {
+                            const std::vector<std::uint32_t> *jump_targets = nullptr, const std::set<std::uint32_t> &handoffs = {}) {
     constexpr std::size_t kMaxStates = 24, kMaxSteps = 200000;
     const std::size_t slots = (mask + 1u) / 8u;
     StallPlan plan;
     plan.stall.assign(slots, 0);
     plan.tracked.assign(slots, 0);
+    plan.stall_varies.assign(slots, 0);
     plan.by_state.resize(slots);
-    if (keep_exit_pipe) plan.exit_pipe.resize(slots);
+    plan.exits.resize(slots);
     entry &= mask;
     std::vector<VfUse> use(slots);
     std::vector<std::uint32_t> lower(slots, 0), upper(slots, 0);
@@ -516,6 +744,10 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             for (int i = 0; i < 3; ++i) w[i] |= o.w[i];
         }
     };
+    const auto jump_slot = [&](std::uint32_t pc) {
+        const auto prev = ((pc - 8u) & mask) >> 3;
+        return mask == 16383u && in[prev] && !(upper[prev] & 0xC0000000u) && is_jump_register(lower[prev]);
+    };
     std::vector<Need> reads(slots), near1(slots), near2(slots);
     std::vector<std::uint8_t> q_distance(slots, 255), p_distance(slots, 255);
     for (std::uint32_t pc : pcs) {
@@ -525,19 +757,10 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         for (unsigned m = u.vi_reads; m; m &= m - 1u) reads[at].set(kPipeVi + static_cast<unsigned>(__builtin_ctz(m)));
         if (u.q_wait) q_distance[at] = 0;
         if (u.p_wait) p_distance[at] = 0;
-    }
-    // When preserving register-stall latencies across JR/JALR pipe hops, treat every VF lane, VI reg, and P as live at the JR/JALR delay slot.
-    std::vector<std::uint8_t> jr_slot;
-    if (keep_exit_pipe) {
-        jr_slot.assign(slots, 0);
-        for (std::uint32_t pc : pcs) {
-            const std::uint32_t prev = (pc - 8u) & mask;
-            const std::size_t p = prev >> 3, at = pc >> 3;
-            if (in[p] && !(upper[p] & 0xC0000000u) && is_jump_register(lower[p])) {
-                jr_slot[at] = 1;
-                for (unsigned i = 0; i < kPipeQ; ++i) reads[at].set(i);
-                p_distance[at] = 0;
-            }
+        // The next program can read any VF/VI register. Keep their 3-cycle window until the handoff;
+        // Q and P waits are tracked dynamically via FlagPipe::q_ready / p_ready without expanding states.
+        if (jump_slot(pc) || handoffs.count(pc)) {
+            for (auto &word : reads[at].w) word = ~0ull;
         }
     }
     for (int round = 0; round < 2; ++round) {
@@ -607,14 +830,31 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         std::vector<std::uint8_t> stalls;
         for (const PipeState &s : v) stalls.push_back(static_cast<std::uint8_t>(pipe_stall(s, use[at])));
         plan.stall[at] = stalls[0];
+        if (jump_slot(pc) || handoffs.count(pc)) {
+            bool busy = false;
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                // A register jump runs its slot here. At an unsupported pair the interpreter runs the pair itself.
+                auto pending = handoffs.count(pc) ? v[i] : pipe_step(v[i], use[at], stalls[i]);
+                pending[kPipeQ] = 0;
+                pending[kPipeP] = 0;
+                for (unsigned r = 0; r < kPipeQ; ++r) {
+                    if (pending[r] <= 1) pending[r] = 0;
+                    else busy = true;
+                }
+                plan.exits[at].push_back(pending);
+            }
+            if (!busy) {
+                plan.exits[at].clear();
+            } else if (std::all_of(plan.exits[at].begin() + 1, plan.exits[at].end(), [&](const PipeState &p) { return p == plan.exits[at][0]; })) {
+                plan.exits[at].resize(1);
+            }
+        }
         if (v.size() > 1) {
             plan.tracked[at] = 1;
-            plan.any_tracked = true;
-            plan.by_state[at] = stalls;
-        }
-        if (keep_exit_pipe && jr_slot[at]) {
-            plan.exit_pipe[at].reserve(v.size());
-            for (std::size_t i = 0; i < v.size(); ++i) plan.exit_pipe[at].push_back(pipe_step(v[i], use[at], stalls[i]));
+            if (std::any_of(stalls.begin() + 1, stalls.end(), [&](std::uint8_t x) { return x != stalls[0]; })) {
+                plan.stall_varies[at] = 1;
+                plan.by_state[at] = stalls;
+            }
         }
         const Next s = successors(pc);
         for (unsigned k = 0; k < s.size(); ++k) {
@@ -630,6 +870,17 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             }
             plan.edges.push_back(std::move(e));
         }
+    }
+    for (std::uint32_t pc : pcs) {
+        const std::size_t at = pc >> 3;
+        if (plan.stall_varies[at] || plan.exits[at].size() > 1) {
+            plan.any_tracked = true;
+            break;
+        }
+    }
+    if (!plan.any_tracked) {
+        std::fill(plan.tracked.begin(), plan.tracked.end(), 0);
+        plan.edges.clear();
     }
     for (std::size_t i = 0; i < states[entry >> 3].size(); ++i)
         if (states[entry >> 3][i] == PipeState{}) plan.start = static_cast<unsigned>(i);
@@ -1059,7 +1310,7 @@ PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
 // The MAC, status and clip flags an instruction sets can be read four cycles later, and `t` counts cycles, not instructions:
 // it is the cycle the current pair issued at, after the stalls of ps2::vu::issue_cycle (or of the compiled program's plan).
 struct FlagPipe {
-    std::uint32_t t = 16;
+    std::uint32_t t = vu::kStartCycle;
     std::uint32_t mac_ts[8] = {}, mac_v[8] = {}, status_v[8] = {}, clip_ts[8] = {}, clip_v[8] = {};
     unsigned mh = 0, ch = 0;
     std::uint32_t q_value = 0, q_ready = 0;
@@ -1263,7 +1514,7 @@ struct FlagPipeV : FlagPipe {
     }
 };
 
-template <std::uint32_t Mask = 1023u>
+template <std::uint32_t Mask = vu::kVu1Qwords - 1>
 PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & Mask) * 16u; }
 PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
@@ -1555,17 +1806,22 @@ struct VuDaz {
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
-inline __attribute__((noinline)) void vkick(unsigned csr, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick(unsigned csr, vu::Kick &packet, std::uint32_t limit = vu::kVu1Qwords) {
     _mm_setcsr(csr);
-    vu::kick(unit, address);
+    vu::kick(packet, limit);
+    _mm_setcsr(csr | kMxcsrVu);
+}
+inline __attribute__((noinline)) void vlate_stores(unsigned csr, vu::Kick &packet, std::uint32_t index, const vu::StoreNote *notes, std::uint32_t now) {
+    _mm_setcsr(csr);
+    vu::late_stores(packet, index, notes, now);
     _mm_setcsr(csr | kMxcsrVu);
 }
 // The last XGKICK of a run: no add, subtract or multiply follows it on any path (the generator says so), so MXCSR stays as the caller
 // has it for the rest of the body.
-inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     _mm_setcsr(daz.csr);
     daz.on = false;
-    vu::kick(unit, address);
+    vu::kick(packet);
 }
 inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     _mm_setcsr(csr);
@@ -1623,15 +1879,20 @@ struct VuDaz {
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
-inline __attribute__((noinline)) void vkick(unsigned, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick(unsigned, vu::Kick &packet, std::uint32_t limit = vu::kVu1Qwords) {
     vround_caller();
-    vu::kick(unit, address);
+    vu::kick(packet, limit);
     vround_body();
 }
-inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vlate_stores(unsigned, vu::Kick &packet, std::uint32_t index, const vu::StoreNote *notes, std::uint32_t now) {
+    vround_caller();
+    vu::late_stores(packet, index, notes, now);
+    vround_body();
+}
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     vround_caller();
     daz.on = false;
-    vu::kick(unit, address);
+    vu::kick(packet);
 }
 inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     vround_caller();
@@ -1639,5 +1900,99 @@ inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index,
     vround_body();
 }
 #endif
+
+// Aliasing a packet already in flight is rare. Save live vectors in the callee on that path only.
+// C linkage avoids Clang's MSVC C++ mangling restriction on preserve_all.
+#if defined(__clang__) && __has_attribute(preserve_all) && \
+    (defined(__x86_64__) || (defined(__aarch64__) && __clang_major__ >= 17))
+#define PS2_VU_PRESERVE_ALL __attribute__((preserve_all))
+#define PS2_VU_HAS_PRESERVE_ALL 1
+#else
+#define PS2_VU_PRESERVE_ALL
+#define PS2_VU_HAS_PRESERVE_ALL 0
+#endif
+#if !defined(_WIN32)
+#define PS2_VU_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define PS2_VU_HIDDEN
+#endif
+
+// Under AVX/AVX-512 on x86-64, Clang's X86VZeroUpper pass emits a trailing vzeroupper before ret on
+// void preserve_all callees (zeroing upper YMM/ZMM lanes and, on Win64, breaking the SEH epilogue).
+// Returning a dummy vector of the active AVX width suppresses the trailing vzeroupper while keeping
+// all other vector registers preserved and distinct per-ISA symbol names ODR-safe across TUs.
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX512F__)
+using KickPrefixRet = float __attribute__((vector_size(64)));
+#define PS2_VU_KICK_PREFIX_FN ps2_vu_kick_prefix_avx512
+#elif PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+using KickPrefixRet = float __attribute__((vector_size(32)));
+#define PS2_VU_KICK_PREFIX_FN ps2_vu_kick_prefix_avx
+#else
+using KickPrefixRet = void;
+#define PS2_VU_KICK_PREFIX_FN ps2_vu_kick_prefix
+#endif
+
+extern "C" PS2_VU_PRESERVE_ALL PS2_VU_HIDDEN inline __attribute__((noinline, cold))
+KickPrefixRet PS2_VU_KICK_PREFIX_FN(vu::Kick *packet, std::uint32_t offset, std::uint32_t count, VuDaz *daz) {
+    if (packet->active() && offset >= packet->sent) {
+        if (daz && daz->on) vkick(daz->csr, *packet, count);
+        else vu::kick(*packet, count);
+    }
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+    // Keep the address taken so LTO/ThinLTO DeadArgumentElimination cannot rewrite the return type back to void.
+    __asm__ volatile("" : : "X"(&PS2_VU_KICK_PREFIX_FN));
+    return KickPrefixRet{};
+#endif
+}
+
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX512F__)
+#define PS2_VU_LATE_STORES_FN ps2_vu_late_stores_avx512
+#elif PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+#define PS2_VU_LATE_STORES_FN ps2_vu_late_stores_avx
+#else
+#define PS2_VU_LATE_STORES_FN ps2_vu_late_stores
+#endif
+extern "C" PS2_VU_PRESERVE_ALL PS2_VU_HIDDEN inline __attribute__((noinline, cold))
+KickPrefixRet PS2_VU_LATE_STORES_FN(vu::Kick *packet, std::uint32_t index, const vu::StoreNote *notes, std::uint32_t now, VuDaz *daz) {
+    if (packet->active()) {
+        if (daz && daz->on) vlate_stores(daz->csr, *packet, index, notes, now);
+        else vu::late_stores(*packet, index, notes, now);
+    }
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+    __asm__ volatile("" : : "X"(&PS2_VU_LATE_STORES_FN));
+    return KickPrefixRet{};
+#endif
+}
+
+// The first store of a run (vu::StoreNote): one check for all of it. kLow and kHigh are the lowest and the highest quadword of the run
+// seen from the first store, kLast the cycles to the last one. The offset of the lowest quadword in the packet comes out negative
+// when the run goes over the start of the packet, so that counts as read by the GIF too; with no packet on its way `p` is far below zero.
+template <int kLow, int kHigh, unsigned kLast>
+PS2_VU_INLINE std::uint8_t *store_group(std::uint8_t *mem, vu::Kick &packet, std::uint32_t now, VuDaz *daz, const vu::StoreNote *notes, std::uint32_t index) {
+    const std::int32_t low = static_cast<std::int32_t>((index + static_cast<std::uint32_t>(kHigh) - packet.address) & (vu::kVu1Qwords - 1)) - (kHigh - kLow);
+    const std::int32_t p = static_cast<std::int32_t>(now + kLast - packet.cycle) >> 1;
+    if (low < p) [[unlikely]] (void)PS2_VU_LATE_STORES_FN(&packet, index, notes, now, daz);
+    return qword(mem, index);
+}
+
+PS2_VU_INLINE std::uint8_t *store_qword(std::uint8_t *mem, vu::Kick &packet, std::uint32_t now, VuDaz *daz, std::uint32_t index) {
+    const std::uint32_t offset = (index - packet.address) & (vu::kVu1Qwords - 1);
+    const std::int32_t p = static_cast<std::int32_t>(now - packet.cycle) >> 1;
+    if (static_cast<std::int32_t>(offset) < p) [[unlikely]] (void)PS2_VU_KICK_PREFIX_FN(&packet, offset, static_cast<std::uint32_t>(p), daz);
+    return qword(mem, index);
+}
+
+// Decrement incoming Q/P countdowns across a compiled function that has no Q/P instructions of its own,
+// keeping fl.q_ready / fl.p_ready out of registers across the body.
+template <bool kQ, bool kP>
+PS2_VU_INLINE void advance_waits(vu::Entry &start, std::uint32_t now) {
+    if constexpr (kQ || kP) {
+        if ((kQ && start.q_wait) || (kP && start.p_wait)) [[unlikely]] {
+            const std::uint32_t dt = now - start.cycle;
+            if constexpr (kQ) start.q_wait = start.q_wait > 1u && dt < static_cast<std::uint32_t>(start.q_wait - 1u) ? static_cast<std::uint8_t>(start.q_wait - dt) : 0u;
+            if constexpr (kP) start.p_wait = start.p_wait > 1u && dt < static_cast<std::uint32_t>(start.p_wait - 1u) ? static_cast<std::uint8_t>(start.p_wait - dt) : 0u;
+        }
+    }
+}
 
 }

@@ -36,7 +36,7 @@ std::uint32_t g_trace_vu1_pc = 0;  // entry of the vector program run last (show
 
 // The vector program that runs now: its entry, its key and whether it is a compiled one. For the report of a packet that does not end;
 // defined below, where the table of entries is.
-static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &compiled);
+static void current_program(std::uint32_t entry, std::uint64_t &key, bool &compiled);
 
 namespace {
 
@@ -62,19 +62,14 @@ struct Unit {
     std::int32_t fsset = -1;
     // where this run of the interpreter started: a read of Q is decided from the pairs it can reach (q_read_kind)
     std::uint32_t start = 0;
-    // XGKICK starts reading VU1 memory after a 1-instruction delay (2 cycles on real PS2 hardware),
-    // so a store in the immediately following instruction (e.g. SQI in the [E]-bit delay slot, as in
-    // PaRappa the Rapper 2) completes before the GIF reads the packet. Stores a few pairs later can belong to the packet
-    // too: xgkick_wait is the number of pairs until it is taken (kick_delay).
-    bool xgkick_pending = false;
-    std::uint32_t xgkick_addr = 0;
-    std::uint32_t xgkick_wait = 0, xgkick_delay = 0;
+    bool dynamic_q = false;
+    Kick kick{};
 };
 
 Vu0Regs g_vu1;
 std::uint32_t g_generation[2] = {1, 1};
 std::uint32_t g_top = 0, g_itop = 0;
-std::uint32_t g_vu1_entry = 0;  // where the VU1 program that runs was started (entry())
+Entry g_vu1_entry;
 
 struct QDelay {
     std::uint32_t generation = 0, start = 0, value = 0;
@@ -91,6 +86,10 @@ QReach g_q_reach[2];
 
 void read_q(const Unit &u, vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc, std::uint32_t hi) {
     if (!pipe.q_pending || !reads_q(hi)) return;
+    if (u.dynamic_q) {
+        pipe.sync_q(r);
+        return;
+    }
     const int n = u.code == g_vu1_code ? 1 : 0;
     QDelay &d = g_q_kind[n][(pc & u.code_mask) >> 3];
     if (d.generation != g_generation[n] || d.start != u.start) {
@@ -111,12 +110,17 @@ void read_q(const Unit &u, vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc, 
 
 std::uint64_t g_reported = 0;
 bool g_reference_dry = false;
-// PS2_VU_CHECK: the addresses the interpreter kicks while a sampled call is checked (null otherwise; the compiled side logs through kick()).
-std::vector<std::uint32_t> *g_check_kicks = nullptr;
+struct CheckPacket {
+    std::uint32_t address = 0;
+    std::vector<std::uint8_t> bytes;
+    bool operator==(const CheckPacket &) const = default;
+};
+// PS2_VU_CHECK / check_jit: full reassembled PATH1 packets handed to the GIF (null otherwise).
+std::vector<CheckPacket> *g_check_packets = nullptr;
 
 Unit unit_of(int n) {
     if (n == 0) return Unit{&g_cpu.vu0, g_vu0_code, g_vu0_mem, 4095u, 256u, g_cpu.vu0.tpc};
-    return Unit{&g_vu1, g_vu1_code, g_vu1_mem, 16383u, 1024u, g_vu1.tpc};
+    return Unit{&g_vu1, g_vu1_code, g_vu1_mem, 16383u, kVu1Qwords, g_vu1.tpc};
 }
 
 struct UpperOut {
@@ -456,7 +460,7 @@ void scan_flags(int unit, const std::uint8_t *code, std::uint32_t size) {
         switch (lo >> 25) {
         case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: used = clock = true; break;
         case 0x10: case 0x11: case 0x12: case 0x13: case 0x1C: clock = true; break;
-        case 0x40: clock = clock || waits_q(lo, hi) || q_unit_latency(lo, hi) || waits_p(lo, hi) || p_unit_latency(lo, hi); break;
+        case 0x40: clock = clock || is_xgkick(lo, hi) || waits_q(lo, hi) || q_unit_latency(lo, hi) || waits_p(lo, hi) || p_unit_latency(lo, hi); break;
         default: break;
         }
     }
@@ -505,8 +509,7 @@ std::uint64_t g_runaway_total = 0, g_runaway_other = 0;
 
 // The first packet that does not end prints what a log needs to find out why: the program that kicked it, the tags the GIF walks
 // through, the kicks before it and VIF1's state; the next three print one line, then only the counts of the end-of-run summary.
-void note_runaway(std::uint32_t first) {
-    std::uint32_t entry = 0;
+void note_runaway(std::uint32_t first, std::uint32_t entry) {
     std::uint64_t key = 0;
     bool compiled = false;
     current_program(entry, key, compiled);
@@ -537,94 +540,123 @@ void note_runaway(std::uint32_t first) {
 
 // A packet that runs past the end of the data memory goes on at its start; the queue wants it in one piece.
 __attribute__((noinline)) void xgkick_wrapped(Unit &u, std::uint32_t first, std::uint32_t count) {
-    std::uint8_t buffer[16 * 1024 + 16];
+    std::uint8_t buffer[16 * kVu1Qwords + 16];
     const std::uint32_t head = u.data_qwords - first;
     std::memcpy(buffer, u.data + first * 16, head * 16);
     std::memcpy(buffer + head * 16, u.data, (count - head) * 16);
     gif::transfer(1, buffer, count);
 }
 
+// Quadwords of the packet on its way that a store writes after the GIF has read them but before that part is sent (late_stores): the lanes of
+// `lanes` as the GIF reads them. A note stays until its quadword is sent: a store through another register may send the part before it first.
+// How many there can be: a note is added once all the GIF has read by then is sent, and each is about a store at most 255 cycles after the
+// check that noted it, so all their quadwords are among the 128 the GIF reads next. Only the thread that runs VU1 kicks.
+struct OldQword {
+    std::uint32_t offset = 0;  // in the packet
+    std::uint32_t lanes = 0;
+    std::uint32_t w[4] = {};
+};
+struct OldNotes {
+    std::array<OldQword, 128> at;
+    unsigned count = 0;
+};
+OldNotes g_old;
+
+// Puts them back in the data memory while a part of the packet is sent, and the new ones again after it. (Where the store is still to come both
+// are the same.)
+struct OldQwords {
+    Unit &u;
+    const Kick &k;
+    const std::uint32_t first;
+    void swap() const {
+        for (unsigned i = 0; i < g_old.count; ++i) {
+            OldQword &o = g_old.at[i];
+            std::uint8_t *q = qword(u, first + o.offset);
+            for (int lane = 0; lane < 4; ++lane) {
+                if (!(o.lanes & (8u >> lane))) continue;
+                std::uint32_t now;
+                std::memcpy(&now, q + lane * 4, 4);
+                std::memcpy(q + lane * 4, &o.w[lane], 4);
+                o.w[lane] = now;
+            }
+        }
+    }
+    OldQwords(Unit &unit, const Kick &kick) : u(unit), k(kick), first(kick.address) {
+        if (g_old.count) [[unlikely]] swap();
+    }
+    ~OldQwords() {
+        if (g_old.count) [[unlikely]] {
+            swap();
+            unsigned left = 0;
+            if (k.active())
+                for (unsigned i = 0; i < g_old.count; ++i)
+                    if (g_old.at[i].offset >= k.sent) g_old.at[left++] = g_old.at[i];
+            g_old.count = left;
+        }
+    }
+};
+
 // The packet is only measured here (one 8-byte read per GIF tag); the bytes are handed over where they lie in the data memory,
 // which gif::transfer copies before it returns, so nothing is copied twice and no 16 KiB buffer is set up for each kick.
-void xgkick_packet(Unit &u, std::uint32_t address) {
-    const std::uint32_t qwords = u.data_qwords, first = address & (qwords - 1);
-    std::uint32_t q = first, count = 0;
-    bool done = false, cut = false;
-    while (!done && count < qwords) {
+void xgkick(Unit &u, Kick &k, std::uint32_t limit = kVu1Qwords) {
+    if (limit <= k.sent) return;
+    const OldQwords old(u, k);
+    const std::uint32_t qwords = u.data_qwords, first = k.address & (qwords - 1);
+    limit = std::min(limit, qwords);
+    bool cut = false;
+    // The previous tag may have been overwritten. Keep its end, and read the next tag only once PATH1 reaches it.
+    while (!k.eop && k.end < limit) {
         std::uint64_t tag;
-        std::memcpy(&tag, qword(u, q), 8);
-        ++q;
-        ++count;
+        std::memcpy(&tag, qword(u, first + k.end), 8);
         const std::uint32_t nloop = static_cast<std::uint32_t>(tag) & 0x7FFFu;
-        const bool eop = (tag >> 15) & 1u;
         const std::uint32_t flg = static_cast<std::uint32_t>(tag >> 58) & 3u;
         std::uint32_t nreg = static_cast<std::uint32_t>(tag >> 60) & 0xFu;
         if (!nreg) nreg = 16;
         const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
-        if (body > qwords - count) {
+        if (body >= qwords - k.end) {
             // The data of this tag is more than the whole memory holds, so it is no tag but vertex data or other noise: the tag and what
             // follows it are not sent (they only spray random GS registers); what came before it is a whole number of tags.
-            --count;
             cut = true;
             break;
         }
-        q += body;
-        count += body;
-        done = eop;
+        k.end += 1 + body;
+        k.eop = (tag >> 15) & 1u;
     }
-    g_kicks[g_kick_count++ & 7u] = KickNote{first, count, g_trace_vu1_pc & 16383u, cut || !done};
+    const std::uint32_t start = (first + k.sent) & (qwords - 1);
+    const std::uint32_t count = std::min(k.end, limit) - k.sent;
     if (count) {
-        if (first + count <= qwords) gif::transfer(1, u.data + first * 16, count);
-        else xgkick_wrapped(u, first, count);
+        if (g_check_packets) {
+            if (!k.sent || g_check_packets->empty()) g_check_packets->push_back(CheckPacket{first, {}});
+            auto &dst = g_check_packets->back().bytes;
+            if (start + count <= qwords) {
+                dst.insert(dst.end(), u.data + start * 16, u.data + (start + count) * 16);
+            } else {
+                const std::uint32_t head = qwords - start;
+                dst.insert(dst.end(), u.data + start * 16, u.data + qwords * 16);
+                dst.insert(dst.end(), u.data, u.data + (count - head) * 16);
+            }
+        }
+        if (!g_reference_dry) {
+            if (start + count <= qwords) gif::transfer(1, u.data + start * 16, count);
+            else xgkick_wrapped(u, start, count);
+        }
+        k.sent += count;
     }
+    if (!cut && (k.sent < k.end || (!k.eop && k.sent < qwords))) return;
+    k.clear();
+    if (g_reference_dry) return;
+    g_kicks[g_kick_count++ & 7u] = KickNote{first, k.sent, k.pc, !k.eop};
     // More than the whole memory is never a real packet: the GIF met a "tag" that is not one. The packet ends with this kick, as the
     // console's next XGKICK starts a packet of its own (gif::end_runaway_kick).
-    if (cut || !done) [[unlikely]] {
-        note_runaway(first);
+    if (!k.eop) [[unlikely]] {
+        note_runaway(first, k.pc);
         gif::end_runaway_kick(first);
     }
 }
 
-// The start of a packet that is taken later than one pair after its kick, as it was then (kick_delay and kick_head in ps2/vu_ops.hpp).
-// Only the thread that runs VU1 kicks.
-struct KickHead {
-    std::uint32_t count = 0;
-    std::uint8_t data[(kKickWindow + 1u) / 2u * 16u];
-};
-KickHead g_kick_head;
-
-void keep_kick_head(Unit &u, std::uint32_t address, std::uint32_t count) {
-    g_kick_head.count = std::min<std::uint32_t>(count, sizeof g_kick_head.data / 16u);
-    for (std::uint32_t i = 0; i < g_kick_head.count; ++i) std::memcpy(g_kick_head.data + i * 16u, qword(u, address + i), 16);
-}
-
-void xgkick(Unit &u, std::uint32_t address) {
-    const std::uint32_t head = std::exchange(g_kick_head.count, 0u);
-    if (g_reference_dry) return;
-    // The quadwords the GIF had read before they were written again go out as they were: put back for the copy, then the new ones again.
-    std::uint8_t now[sizeof g_kick_head.data];
-    std::uint32_t changed = 0;
-    for (std::uint32_t i = 0; i < head; ++i) {
-        std::uint8_t *q = qword(u, address + i);
-        if (std::memcmp(q, g_kick_head.data + i * 16u, 16) == 0) continue;
-        std::memcpy(now + i * 16u, q, 16);
-        std::memcpy(q, g_kick_head.data + i * 16u, 16);
-        changed |= 1u << i;
-    }
-    xgkick_packet(u, address);
-    for (std::uint32_t i = 0; changed >> i; ++i)
-        if ((changed >> i) & 1u) std::memcpy(qword(u, address + i), now + i * 16u, 16);
-}
-
-// The interpreter loops call this after each pair while a kick waits: `here` is the pair's address, `next` that of the pair that runs after it (an
-// XGKICK in the delay slot of a taken branch has no pairs behind it in a row).
-void kick_step(Unit &u, std::uint32_t here, std::uint32_t next) {
-    if (u.xgkick_wait == 0) {  // this pair was the XGKICK
-        u.xgkick_delay = next == ((here + 8u) & u.code_mask) ? kick_delay(u.code, u.code_mask, here) : 1u;
-        u.xgkick_wait = u.xgkick_delay;
-    } else if (u.xgkick_wait-- == u.xgkick_delay) {  // the pair after it, and the packet is taken later
-        keep_kick_head(u, u.xgkick_addr, kick_head(u.xgkick_delay));
-    }
+std::uint8_t *store_qword(Unit &u, std::uint32_t index) {
+    if (const auto limit = u.kick.before_store(index, u.pipe->t)) [[unlikely]] xgkick(u, u.kick, limit);
+    return qword(u, index);
 }
 
 // A VU branch that reads an integer register the instruction right before it
@@ -722,7 +754,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             break;
         }
         case 0x35: {
-            std::uint8_t *q = qword(u, r.vi[it]);
+            std::uint8_t *q = store_qword(u, r.vi[it]);
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
             store_vi(r, it, r.vi[it] + 1u);
             break;
@@ -735,7 +767,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         }
         case 0x37: {
             store_vi(r, it, r.vi[it] - 1u);
-            std::uint8_t *q = qword(u, r.vi[it]);
+            std::uint8_t *q = store_qword(u, r.vi[it]);
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
             break;
         }
@@ -772,7 +804,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             break;
         }
         case 0x3F: {
-            std::uint8_t *q = qword(u, r.vi[is]);
+            std::uint8_t *q = store_qword(u, r.vi[is]);
             const std::uint32_t v = r.vi[it];
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &v, 4);
             break;
@@ -790,13 +822,9 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         case 0x68: store_vi(r, it, u.code == g_vu1_code ? g_top : 0u); break;
         case 0x69: store_vi(r, it, u.code == g_vu1_code ? g_itop : vif::itop(0)); break;
         case 0x6C:
-            if (u.xgkick_pending) {
-                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
-                xgkick(u, u.xgkick_addr);
-            }
-            u.xgkick_pending = true;
-            u.xgkick_addr = r.vi[is];
-            u.xgkick_wait = 0;  // kick_step works the wait out
+            if (u.code != g_vu1_code) break;
+            if (u.kick.active()) xgkick(u, u.kick);
+            u.kick = {r.vi[is], u.pipe->t, u.start};
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
             vuops::efu(r, index, fs, fsf);
@@ -816,7 +844,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         break;
     }
     case 0x01: {
-        std::uint8_t *q = qword(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
+        std::uint8_t *q = store_qword(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
         for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
         break;
     }
@@ -832,7 +860,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         break;
     }
     case 0x05: {
-        std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+        std::uint8_t *q = store_qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
         const std::uint32_t v = r.vi[it];
         for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &v, 4);
         break;
@@ -912,6 +940,24 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe 
 std::unordered_map<std::uint64_t, ProgramFn> g_programs;
 std::unordered_map<std::uint64_t, ProgramFn> g_vu0_programs;
 void run_reference(int n, std::uint32_t address);
+struct KickInfo {
+    static constexpr std::uint8_t kExitMask = 3u, kExitNear = 1u, kExitFar = 2u;
+    static constexpr std::uint8_t kHasStore = 4u, kHasHandoff = 8u;
+    static constexpr std::uint8_t kHasMacRead = 16u, kHasClipRead = 32u, kHasQRead = 64u;
+    static constexpr std::uint8_t kHasFlagRead = kHasMacRead | kHasClipRead | kHasQRead;
+    // 0 = none in reachable(entry), else min_pairs + 1 (1..255). All-zero default keeps g_entries in .bss.
+    std::uint8_t first_kick = 0;
+    std::uint8_t first_q = 0;
+    std::uint8_t first_p = 0;
+    std::uint8_t flags = 0;
+};
+static_assert(sizeof(KickInfo) == 4);
+
+struct EarlyReads {
+    std::uint32_t vf = 0;
+    std::uint16_t vi = 0;
+};
+
 // A program seen at an entry before: the instruction pairs it can reach (as runs of addresses) and their code. When the code is
 // uploaded again and those pairs hold the same code, reachable() would find the same pairs and program_key() the same key.
 struct Candidate {
@@ -920,6 +966,8 @@ struct Candidate {
     std::uint64_t key = 0;
     ProgramFn function = nullptr;
     ProgramFn jit = nullptr;
+    KickInfo kick{};
+    EarlyReads early{};
 };
 
 bool candidate_matches(const Candidate &c, const std::uint8_t *unit_code) {
@@ -1096,6 +1144,7 @@ bool run_compiled_vu0(std::uint32_t address) {
 
 struct EntryCache {
     std::uint32_t generation = 0;
+    KickInfo kick{};
     std::uint64_t key = 0;
     ProgramFn function = nullptr;
     ProgramFn jit = nullptr;
@@ -1104,7 +1153,6 @@ struct EntryCache {
 };
 
 std::unordered_map<std::uint64_t, ProgramFn> g_jit_programs;  // by key and address: the code the web JIT writes is made for the address it was started at
-std::vector<std::uint32_t> *g_kick_log = nullptr;
 std::int64_t *g_capture = nullptr;
 vuops::FlagPipe *g_capture_pipe = nullptr;  // PS2_VU_CHECK: the pipeline a captured hop hands over (interpret_pipe)
 bool g_capture_piped = false;
@@ -1118,6 +1166,7 @@ ProgramFn jit_program(std::uint64_t key, std::uint32_t address) {
     return fn;
 }
 EntryCache g_entries[2048];
+EarlyReads g_early_reads[2048];
 
 void code_changed(int unit) {
     g_scan[unit & 1] = true;
@@ -1152,19 +1201,56 @@ void install_live() {
     }
 }
 
-void kick(int unit, std::uint32_t address) {
-    if (const int head = unit >> kKickHeadShift) {  // the pair after a kick whose packet is taken later (kick_delay)
-        Unit u = unit_of(unit & 1);
-        keep_kick_head(u, address, static_cast<std::uint32_t>(head));
+void kick(Kick &packet, std::uint32_t limit) {
+    if (limit == 0) {
+        if (!packet.active()) return;
+        const bool partial = packet.sent != 0;
+        const std::uint32_t first = packet.address & (kVu1Qwords - 1);
+        packet.clear();
+        g_old.count = 0;
+        if (partial && !g_reference_dry) gif::end_runaway_kick(first);
         return;
     }
-    if (g_kick_log && unit == 1) g_kick_log->push_back(address);
-    Unit u = unit_of(unit);
-    xgkick(u, address);
+    Unit u = unit_of(1);
+    xgkick(u, packet, limit);
 }
 
-static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &compiled) {
-    entry = g_trace_vu1_pc & 16383u;
+// The compiled code asks once for a run of stores (vurecomp_gen.cpp, store groups), before the first of them. A store to a quadword the GIF
+// has read by now: that part goes out here, as before a store of its own. One the GIF reads between now and the store: what it reads is
+// what lies there now, so that is noted (g_old) for when the part is sent. The generator puts no two stores to the same place in one run
+// and none that crosses a store through another register that may go there, so nothing changes the quadword in between.
+void late_stores(Kick &packet, std::uint32_t index, const StoreNote *notes, std::uint32_t now) {
+    const auto place = [&](const StoreNote &n) { return (index + static_cast<std::uint32_t>(static_cast<std::int32_t>(n.offset)) - packet.address) & (kVu1Qwords - 1); };
+    bool late = false;
+    for (const StoreNote *n = notes; n->lanes; ++n) {
+        const std::uint32_t at = place(*n);
+        late = late || (at >= packet.sent && static_cast<std::int32_t>(at) < static_cast<std::int32_t>(now + n->cycles - packet.cycle) >> 1);
+    }
+    if (!late) return;
+    Unit u = unit_of(1);
+    const std::uint32_t read = packet.progress(now);
+    xgkick(u, packet, read);
+    if (!packet.active()) return;
+    for (const StoreNote *n = notes; n->lanes; ++n) {
+        const std::uint32_t at = place(*n);
+        if (at < read || at >= packet.progress(now + n->cycles)) continue;
+        unsigned i = 0;
+        while (i < g_old.count && g_old.at[i].offset != at) ++i;
+        if (i == g_old.count) g_old.at[g_old.count++] = OldQword{at, 0, {}};
+        OldQword &o = g_old.at[i];
+        for (int lane = 0; lane < 4; ++lane)
+            if (n->lanes & (8u >> lane)) std::memcpy(&o.w[lane], qword(u, index + static_cast<std::uint32_t>(static_cast<std::int32_t>(n->offset))) + lane * 4, 4);
+        o.lanes |= n->lanes;
+    }
+}
+
+void kick(int unit, std::uint32_t address) {
+    Unit u = unit_of(unit);
+    u.kick = {address, kStartCycle, g_trace_vu1_pc & 16383u};
+    xgkick(u, u.kick);
+}
+
+static void current_program(std::uint32_t entry, std::uint64_t &key, bool &compiled) {
     const EntryCache &e = g_entries[entry >> 3];
     key = e.key;
     compiled = e.function != nullptr;
@@ -1172,7 +1258,7 @@ static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &comp
 
 // The GIF tags a kick at `address` walks through, as the console's GIF reads them (the same walk as xgkick's), up to ten, one line each.
 std::string describe_packet(std::uint32_t address) {
-    constexpr std::uint32_t qwords = 1024;
+    constexpr std::uint32_t qwords = kVu1Qwords;
     std::string out;
     std::uint32_t q = address & (qwords - 1), count = 0;
     for (int i = 0; i < 10 && count < qwords; ++i) {
@@ -1216,7 +1302,7 @@ void runaway_summary() {
 std::uint32_t top() { return g_top; }
 std::uint32_t itop() { return g_itop; }
 std::uint32_t itop(int unit) { return unit == 0 ? vif::itop(0) : g_itop; }
-std::uint32_t entry() { return g_vu1_entry; }
+Entry *g_entry = &g_vu1_entry;
 
 ProgramFn lookup(std::uint32_t address);
 
@@ -1228,27 +1314,40 @@ void check_jit(ProgramFn compiled, ProgramFn jit) {
     static std::uint64_t calls = 0, escapes = 0, mismatches = 0;
     static std::uint8_t before_mem[16384], jit_mem[16384];
     const Vu0Regs before = g_vu1;
+    const Entry start = g_vu1_entry;
+    const OldNotes start_old = g_old;
     std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
-    std::vector<std::uint32_t> jit_kicks, kicks;
+    std::vector<CheckPacket> jit_packets, packets;
     jit::g_dry = true;
     jit::g_escape = -1;
-    jit::g_kicks = &jit_kicks;
+    g_reference_dry = true;
+    g_check_packets = &jit_packets;
     jit(g_vu1, g_vu1_mem);
-    jit::g_dry = false;
     const std::int64_t jit_escape = jit::g_escape;
+    jit::g_dry = false;
+    if (jit_escape >= 0) run_fast(1, static_cast<std::uint32_t>(jit_escape), nullptr, false);
+    g_check_packets = nullptr;
+    g_reference_dry = false;
     const Vu0Regs after = g_vu1;
     std::memcpy(jit_mem, g_vu1_mem, sizeof jit_mem);
+    g_vu1_entry = start;
+    g_old = start_old;
     g_vu1 = before;
     std::memcpy(g_vu1_mem, before_mem, sizeof before_mem);
     std::int64_t escape = -1;
-    g_kick_log = &kicks;
+    static vuops::FlagPipe escape_pipe;
+    g_check_packets = &packets;
     g_capture = &escape;
+    g_capture_pipe = &escape_pipe;
+    g_capture_piped = false;
     compiled(g_vu1, g_vu1_mem);
+    g_capture_pipe = nullptr;
     g_capture = nullptr;
-    g_kick_log = nullptr;
+    if (escape >= 0) run_fast(1, static_cast<std::uint32_t>(escape), g_capture_piped ? &escape_pipe : nullptr, false);
+    g_check_packets = nullptr;
     ++calls;
     if (escape >= 0) ++escapes;
-    if (escape != jit_escape || std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0 || kicks != jit_kicks) {
+    if (escape != jit_escape || std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0 || packets != jit_packets) {
         if (++mismatches <= 10) {
             int vf = -1;
             for (int i = 0; i < 32 && vf < 0; ++i)
@@ -1257,21 +1356,461 @@ void check_jit(ProgramFn compiled, ProgramFn jit) {
                          std::memcmp(&after.acc, &g_vu1.acc, 16) != 0, std::memcmp(after.vi, g_vu1.vi, sizeof after.vi) != 0,
                          after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
                          after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip,
-                         std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0, jit_kicks.size(), kicks.size());
+                         std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0, jit_packets.size(), packets.size());
         }
     }
     if (calls % 2000 == 0)
         std::fprintf(stderr, "[jit] checked %llu calls, %llu mismatches, %llu through the interpreter\n", static_cast<unsigned long long>(calls),
                      static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(escapes));
-    if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
 }
 
 void run_entry(int unit, std::uint32_t pc);
+std::uint32_t step_limit(int n);
+bool note_unended(int n, std::uint32_t address);
+std::uint64_t g_wait_fallbacks = 0;
 
 bool g_chaining = false;
 constexpr std::uint32_t kStepLimit = 1'000'000;  // see step_limit
 std::int64_t g_chained = -1;
 std::uint64_t g_last_key = 0;
+
+// The packet may finish before even the earliest store. Count the delay slot and take the shorter path
+// of one direct branch. Stop at a further branch or a computed jump, where we do not know the path.
+unsigned first_store(std::uint32_t pc, bool follow = true) {
+    unsigned limit = kVu1Qwords * Kick::kCycles;
+    bool ending = false;
+    for (unsigned i = 1; i < limit; ++i, pc = (pc + 8u) & 16383u) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, g_vu1_code + pc, 4);
+        std::memcpy(&hi, g_vu1_code + pc + 4, 4);
+        if (vf_use(lo, hi).store) return i;
+        if (!(hi & 0x80000000u) && is_branch(lo)) {
+            if (!follow || is_jump_register(lo)) return i;
+            limit = std::min(limit, i + 1 + first_store(branch_target(lo, pc, 16383u), false));
+            follow = false;
+        }
+        if (ending) break;
+        ending = (hi & 0x40000000u) != 0;
+    }
+    return limit;
+}
+
+std::uint8_t flag_read_kind(std::uint32_t lo, std::uint32_t hi) {
+    if (hi & 0x80000000u) return 0u;
+    switch (lower_major(lo)) {
+    case 0x10: case 0x12: case 0x13: case 0x1C: return KickInfo::kHasClipRead;
+    case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: return KickInfo::kHasMacRead;
+    default: return 0u;
+    }
+}
+
+bool is_known_lower(std::uint32_t lo, std::uint32_t hi) {
+    if (hi & 0x80000000u) return true;
+    const std::uint32_t op = lower_major(lo);
+    if (op == 0x40) {
+        const unsigned funct = lo & 63u;
+        if (funct < 0x3C) return funct == 0x30 || funct == 0x31 || funct == 0x32 || funct == 0x34 || funct == 0x35;
+        const unsigned index = ((lo >> 6) & 31u) * 4u + (funct & 3u);
+        return index == 0x30 || index == 0x31 || (index >= 0x34 && index <= 0x43) || index == 0x64 || index == 0x68 || index == 0x69 || index == 0x6C ||
+               (index >= 0x70 && index <= 0x76) || (index >= 0x78 && index <= 0x7E);
+    }
+    switch (op) {
+    case 0x00: case 0x01: case 0x04: case 0x05: case 0x08: case 0x09:
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: case 0x1C:
+    case 0x20: case 0x21: case 0x24: case 0x25: case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+        return true;
+    default: return false;
+    }
+}
+
+bool seed_handoff(const std::uint8_t *code, const std::vector<std::uint32_t> &pcs, const std::array<std::uint8_t, 2048> &in_pcs,
+                  std::array<std::uint8_t, 2048> &handoff) {
+    bool any = false;
+    for (std::uint32_t pc : pcs) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        const bool has_lower = !(hi & 0x80000000u);
+        const bool br = has_lower && is_branch(lo);
+        const bool jr = br && is_jump_register(lo);
+        const bool dir_br = br && !jr;
+        std::uint32_t slot_hi = 0;
+        if (br) std::memcpy(&slot_hi, code + (((pc + 8u) & 16383u) + 4u), 4);
+        const bool e_slot = (jr || (dir_br && in_pcs[branch_target(lo, pc, 16383u) >> 3])) && (slot_hi & 0x40000000u);
+        if (!is_known_lower(lo, hi) || branch_in_delay_slot(code, 16383u, pc) || e_slot) {
+            handoff[pc >> 3] = 1;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// Precompute minimum distances from `entry` to any XGKICK, Q/P wait, and indirect exit/handoff,
+// plus whether the target reads flags/Q-timing or stores to VU1 memory. Computed once per VU1 code upload.
+KickInfo analyze_kick_info(const std::uint8_t *code, std::uint32_t entry, const std::vector<std::uint32_t> &pcs) {
+    KickInfo info{};
+    std::array<std::uint8_t, 2048> in_pcs{};
+    std::array<std::uint8_t, 2048> handoff{};
+    for (std::uint32_t pc : pcs) in_pcs[pc >> 3] = 1;
+    bool any_kick = false, any_q = false, any_p = false, any_exit = false, any_q_set = false, any_q_read = false;
+    const bool any_handoff = seed_handoff(code, pcs, in_pcs, handoff);
+    if (any_handoff) {
+        any_exit = true;
+        info.flags |= KickInfo::kHasHandoff;
+    }
+    for (std::uint32_t pc : pcs) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        if (is_xgkick(lo, hi)) any_kick = true;
+        if (!(hi & 0x80000000u) && is_jump_register(lo)) any_exit = true;
+        info.flags |= flag_read_kind(lo, hi);
+        if (reads_q(hi)) any_q_read = true;
+        const VfUse u = vf_use(lo, hi);
+        if (u.store) info.flags |= KickInfo::kHasStore;
+        if (u.q_set) any_q_set = true;
+        if (u.q_wait) any_q = true;
+        if (u.p_wait) any_p = true;
+    }
+    if (any_q_set && any_q_read) info.flags |= KickInfo::kHasQRead;
+    if (any_handoff) propagate_handoff(code, 16383u, pcs, entry, in_pcs, handoff);
+    if (!any_kick && !any_q && !any_p && !any_exit) return info;
+    constexpr unsigned kMaxDepth = 54;
+    unsigned min_kick = 255, min_q = 255, min_p = 255, min_exit = 255;
+    std::array<std::uint8_t, 2048> dist;
+    dist.fill(255);
+    std::vector<std::pair<std::uint32_t, std::uint8_t>> work;
+    work.reserve(64);
+    const auto push = [&](std::uint32_t at, unsigned d) {
+        if (d > kMaxDepth) return;
+        const std::size_t idx = at >> 3;
+        if (d >= dist[idx]) return;
+        dist[idx] = static_cast<std::uint8_t>(d);
+        work.push_back({at, static_cast<std::uint8_t>(d)});
+    };
+    const auto inspect = [&](std::uint32_t at, unsigned d) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + at, 4);
+        std::memcpy(&hi, code + at + 4, 4);
+        if (is_xgkick(lo, hi)) min_kick = std::min(min_kick, d);
+        if (handoff[at >> 3]) min_exit = std::min(min_exit, d);
+        const VfUse u = vf_use(lo, hi);
+        if (u.q_wait) min_q = std::min(min_q, d);
+        if (u.p_wait) min_p = std::min(min_p, d);
+        return std::pair<std::uint32_t, std::uint32_t>{lo, hi};
+    };
+    push(entry & 16383u, 0);
+    for (std::size_t head = 0; head < work.size(); ++head) {
+        const auto [at, d] = work[head];
+        if (d > dist[at >> 3]) continue;
+        const auto [lo, hi] = inspect(at, d);
+        if (handoff[at >> 3]) continue;
+        const std::uint32_t slot = (at + 8u) & 16383u;
+        const bool is_end = (hi & 0x40000000u) != 0;
+        const bool is_br = !(hi & 0x80000000u) && is_branch(lo);
+        if (is_end || is_br) {
+            inspect(slot, d + 1u);
+            if (handoff[slot >> 3]) {
+                min_exit = std::min<unsigned>(min_exit, d);
+                continue;
+            }
+            if (is_end) continue;
+            if (is_jump_register(lo)) {
+                min_exit = std::min<unsigned>(min_exit, d + 2u);
+                continue;
+            }
+            push(branch_target(lo, at, 16383u), d + 2u);
+            if (!is_unconditional(lo)) push((slot + 8u) & 16383u, d + 2u);
+        } else {
+            push(slot, d + 1u);
+        }
+    }
+    if (min_kick < 255) info.first_kick = static_cast<std::uint8_t>(min_kick + 1u);
+    else if (any_kick) info.first_kick = 255;
+    if (min_q < 255) info.first_q = static_cast<std::uint8_t>(min_q + 1u);
+    if (min_p < 255) info.first_p = static_cast<std::uint8_t>(min_p + 1u);
+    if (min_exit <= 2u) info.flags |= KickInfo::kExitNear;
+    else if (any_exit || min_exit < 255u) info.flags |= KickInfo::kExitFar;
+    return info;
+}
+
+// Conservative register-read summary of the first three cycles from `entry` (all within reachable(entry)),
+// used to reject non-stalling JR hops in O(count) without touching g_vu1_code or g_decoded.
+__attribute__((noinline)) std::pair<std::uint32_t, std::uint32_t> add_early_reads(const std::uint8_t *code, std::uint32_t at, EarlyReads &er) {
+    std::uint32_t lo, hi;
+    std::memcpy(&lo, code + at, 4);
+    std::memcpy(&hi, code + at + 4, 4);
+    const VfUse u = vf_use(lo, hi);
+    for (unsigned k = 0; k < u.nr; ++k) er.vf |= 1u << (u.lanes_read[k] >> 2);
+    er.vi |= u.vi_reads;
+    return {lo, hi};
+}
+
+EarlyReads analyze_early_reads(const std::uint8_t *code, std::uint32_t entry) {
+    EarlyReads er{};
+    const std::uint32_t pc = entry & 16383u;
+    const auto [lo0, hi0] = add_early_reads(code, pc, er);
+    add_early_reads(code, (pc + 8u) & 16383u, er);
+    const bool has_lo0 = !(hi0 & 0x80000000u);
+    if (has_lo0 && is_jump_register(lo0)) {
+        er.vf = ~0u;
+        er.vi = 0xFFFFu;
+    } else if (!(hi0 & 0x40000000u)) {
+        if (has_lo0 && is_branch(lo0)) {
+            add_early_reads(code, branch_target(lo0, pc, 16383u), er);
+            if (!is_unconditional(lo0)) add_early_reads(code, (pc + 16u) & 16383u, er);
+        } else {
+            add_early_reads(code, (pc + 16u) & 16383u, er);
+        }
+    }
+    return er;
+}
+
+bool sparse_stalls(const std::uint8_t *w, const VfUse &u, unsigned elapsed) {
+    const unsigned count = w[0];
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned wait = w[2 + i * 2];
+        if (wait <= elapsed + 1u) continue;
+        const unsigned reg = w[1 + i * 2];
+        if (reg < kPipeVi) {
+            for (unsigned k = 0; k < u.nr; ++k)
+                if (u.lanes_read[k] == reg) return true;
+        } else if ((u.vi_reads >> (reg - kPipeVi)) & 1u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Slow-path pipeline walk, split out-of-line so the fast path in packet_waits() keeps a tiny stack frame
+// (avoiding multi-KiB stack allocation / ___chkstk_ms and XMM saves on Windows for the common no-stall case).
+// `open`: a packet is open when the program starts. An open one only adds reasons to wait (timing_matters below).
+__attribute__((noinline)) bool packet_waits_slow(std::uint32_t pc, const Entry &start, KickInfo info, bool open) {
+    const std::uint8_t *w = start.pending;
+    const unsigned q_wait = start.q_wait, p_wait = start.p_wait;
+    const unsigned count = w ? w[0] : 0;
+    const bool has_exit = (info.flags & KickInfo::kExitMask) != 0;
+    const bool has_mac_read = (info.flags & KickInfo::kHasMacRead) != 0;
+    const bool has_clip_read = (info.flags & KickInfo::kHasClipRead) != 0;
+    const bool has_q_read = (info.flags & KickInfo::kHasQRead) != 0;
+    const bool has_flag_read = (info.flags & KickInfo::kHasFlagRead) != 0;
+    const bool has_kick = info.first_kick != 0;
+    if (!open && !has_kick && !has_flag_read && !has_exit) return false;
+    Decoded *cache = g_decoded[1];
+    PipeState real{};
+    for (unsigned i = 0; i < count; ++i) real[w[1 + i * 2]] = w[2 + i * 2];
+    if (q_wait > 1) real[kPipeQ] = static_cast<std::uint8_t>(q_wait);
+    if (p_wait > 1) real[kPipeP] = static_cast<std::uint8_t>(p_wait);
+    const auto step_norm = [](const PipeState &s, const VfUse &u, unsigned stall) {
+        PipeState o = pipe_step(s, u, stall);
+        for (auto &x : o)
+            if (x <= 1) x = 0;
+        return o;
+    };
+    struct Walk {
+        std::uint32_t pc;
+        PipeState real, comp;
+        std::uint8_t comp_q = 0, comp_p = 0;  // compiled B's dynamic fl.q_ready / fl.p_ready relative to fl.t
+        std::uint8_t mac_rem = 0, clip_rem = 0, q_rem = 0;  // cycles remaining until an in-flight MAC/STATUS, CLIP, or Q write in B lands
+        bool kicked = false;
+        bool ending = false;
+        std::uint8_t br = 0;  // 0 = none, 1 = conditional, 2 = unconditional, 3 = register jump
+        std::uint32_t br_target = 0;
+    };
+    const bool has_handoff = (info.flags & KickInfo::kHasHandoff) != 0;
+    std::array<std::uint8_t, 2048> handoff;
+    if (has_handoff) {
+        handoff.fill(0);
+        const std::vector<std::uint32_t> pcs = reachable(g_vu1_code, 16383u, pc);
+        std::array<std::uint8_t, 2048> in_pcs{};
+        for (std::uint32_t p : pcs) in_pcs[p >> 3] = 1;
+        if (seed_handoff(g_vu1_code, pcs, in_pcs, handoff))
+            propagate_handoff(g_vu1_code, 16383u, pcs, pc, in_pcs, handoff);
+    }
+    Walk cur{pc, real, PipeState{}, static_cast<std::uint8_t>(q_wait > 1 ? q_wait : 0), static_cast<std::uint8_t>(p_wait > 1 ? p_wait : 0), 0, 0, 0, open};
+    std::vector<Walk> extra;
+    constexpr unsigned kMaxWalkSteps = 64;
+    unsigned steps = 0;
+    for (;;) {
+        if (++steps > kMaxWalkSteps) return true;
+        if (has_handoff && handoff[cur.pc >> 3]) {
+            const bool vf_eq = std::memcmp(cur.real.data(), cur.comp.data(), kPipeQ) == 0;
+            if (!vf_eq || cur.real[kPipeQ] != cur.comp_q || cur.real[kPipeP] != cur.comp_p) return true;
+            if (extra.empty()) return false;
+            cur = std::move(extra.back());
+            extra.pop_back();
+            continue;
+        }
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, g_vu1_code + cur.pc, 4);
+        std::memcpy(&hi, g_vu1_code + cur.pc + 4, 4);
+        if (!is_known_lower(lo, hi)) return true;
+        Decoded &d = cache[cur.pc >> 3];
+        if (!d.valid || d.lo != lo || d.hi != hi) d = decode_upper(lo, hi);
+        const VfUse &u = d.use;
+        const unsigned sr = pipe_stall(cur.real, u);
+        const unsigned sc = pipe_stall(cur.comp, u);
+        if (cur.mac_rem) --cur.mac_rem;
+        if (cur.clip_rem) --cur.clip_rem;
+        if (cur.q_rem) --cur.q_rem;
+        const bool timing_matters = cur.kicked
+            || (has_exit && (cur.mac_rem || cur.clip_rem || cur.q_rem))
+            || (has_mac_read && cur.mac_rem)
+            || (has_clip_read && cur.clip_rem)
+            || (has_q_read && cur.q_rem);
+        if (sr != sc && timing_matters) return true;
+        if (is_xgkick(lo, hi)) cur.kicked = true;
+        cur.mac_rem = cur.mac_rem > sc ? static_cast<std::uint8_t>(cur.mac_rem - sc) : 0u;
+        cur.clip_rem = cur.clip_rem > sc ? static_cast<std::uint8_t>(cur.clip_rem - sc) : 0u;
+        cur.q_rem = cur.q_rem > sc ? static_cast<std::uint8_t>(cur.q_rem - sc) : 0u;
+        const std::uint8_t fkind = upper_pipe_flag_kind(hi);
+        if (fkind == 1u) cur.mac_rem = 4u;
+        else if (fkind == 2u) cur.clip_rem = 4u;
+        if (u.q_set) cur.q_rem = u.q_set;
+        else if (waits_q(lo, hi)) cur.q_rem = 0u;
+        cur.real = step_norm(cur.real, u, sr);
+        cur.comp = step_norm(cur.comp, u, sc);
+        cur.comp_q = cur.comp_q > sc + 2u ? static_cast<std::uint8_t>(cur.comp_q - sc - 1u) : 0u;
+        cur.comp_p = cur.comp_p > sc + 2u ? static_cast<std::uint8_t>(cur.comp_p - sc - 1u) : 0u;
+        if (u.q_set) cur.comp_q = u.q_set;
+        else if (waits_q(lo, hi)) cur.comp_q = 0;
+        if (u.p_set) cur.comp_p = u.p_set;
+        else if (waits_p(lo, hi)) cur.comp_p = 0;
+        const bool vf_eq = std::memcmp(cur.real.data(), cur.comp.data(), kPipeQ) == 0;
+        const bool q_eq = (!info.first_q || cur.real[kPipeQ] == cur.comp[kPipeQ]) && (!has_exit || cur.real[kPipeQ] == cur.comp_q);
+        const bool p_eq = (!info.first_p || cur.real[kPipeP] == cur.comp[kPipeP]) && (!has_exit || cur.real[kPipeP] == cur.comp_p);
+        bool done = cur.ending || (vf_eq && q_eq && p_eq);
+        if (!done) {
+            const std::uint32_t next_pc = (cur.pc + 8u) & 16383u;
+            const bool is_end = (hi & 0x40000000u) != 0;
+            const bool is_br = !(hi & 0x80000000u) && is_branch(lo);
+            if (cur.br) {
+                if (is_end || is_br || cur.br == 3) return true;
+                const std::uint32_t tgt = cur.br_target;
+                const std::uint8_t kind = cur.br;
+                cur.br = 0;
+                cur.br_target = 0;
+                if (kind == 1) {
+                    Walk fall = cur;
+                    fall.pc = next_pc;
+                    extra.push_back(std::move(fall));
+                }
+                cur.pc = tgt;
+                continue;
+            }
+            cur.ending = is_end;
+            if (is_br) {
+                if (is_jump_register(lo)) cur.br = 3;
+                else {
+                    cur.br = is_unconditional(lo) ? 2 : 1;
+                    cur.br_target = branch_target(lo, cur.pc, 16383u);
+                }
+            }
+            cur.pc = next_pc;
+            continue;
+        }
+        if (extra.empty()) return false;
+        cur = std::move(extra.back());
+        extra.pop_back();
+    }
+}
+
+// Whether the program at `pc` has to start in the interpreter because of what its caller left waiting.
+enum class Waits : std::uint8_t { no, open, yes };  // open: only while a packet is open
+
+Waits work_out_waits(std::uint32_t pc, const Entry &start, KickInfo info) {
+    const std::uint8_t *w = start.pending;
+    const unsigned q_wait = start.q_wait, p_wait = start.p_wait;
+    const unsigned count = w ? w[0] : 0;
+    const bool has_exit = (info.flags & KickInfo::kExitMask) != 0;
+    const bool exit_near = (info.flags & KickInfo::kExitMask) == KickInfo::kExitNear;
+    const bool has_flag_read = (info.flags & KickInfo::kHasFlagRead) != 0;
+    const bool has_store = (info.flags & KickInfo::kHasStore) != 0;
+    if (!has_store && !has_exit && !has_flag_read) return Waits::no;
+    const bool q_live = q_wait > 1 && info.first_q != 0 && info.first_q < q_wait;
+    const bool p_live = p_wait > 1 && info.first_p != 0 && info.first_p < p_wait;
+    const EarlyReads er = g_early_reads[pc >> 3];
+    unsigned max_vf = 0;
+    bool maybe_waits = false;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned reg = w[1 + i * 2];
+        const unsigned wait = w[2 + i * 2];
+        if (wait > max_vf) max_vf = wait;
+        if (wait > 1u && (reg < kPipeVi ? ((er.vf >> (reg >> 2)) & 1u) : ((er.vi >> (reg - kPipeVi)) & 1u)))
+            maybe_waits = true;
+    }
+    const bool vf_can_exit = exit_near && max_vf > 1;
+    if (!q_live && !p_live && !vf_can_exit) {
+        if (!maybe_waits) return Waits::no;
+        Decoded *cache = g_decoded[1];
+        bool waits = false;
+        const auto check = [&](std::uint32_t at, unsigned elapsed) {
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, g_vu1_code + at, 4);
+            std::memcpy(&hi, g_vu1_code + at + 4, 4);
+            Decoded &d = cache[at >> 3];
+            if (!d.valid || d.lo != lo || d.hi != hi) d = decode_upper(lo, hi);
+            waits |= sparse_stalls(w, d.use, elapsed);
+            return std::pair<std::uint32_t, std::uint32_t>{lo, hi};
+        };
+        const auto [lo0, hi0] = check(pc, 0);
+        if (!waits && max_vf > 2) check((pc + 8u) & 16383u, 1);
+        if (!waits && max_vf > 3) {
+            const bool has_lo0 = !(hi0 & 0x80000000u);
+            if (has_lo0 && is_jump_register(lo0)) waits = true;
+            else if (!(hi0 & 0x40000000u)) {
+                if (has_lo0 && is_branch(lo0)) {
+                    check(branch_target(lo0, pc, 16383u), 2);
+                    if (!waits && !is_unconditional(lo0)) check((pc + 16u) & 16383u, 2);
+                } else {
+                    check((pc + 16u) & 16383u, 2);
+                }
+            }
+        }
+        if (!waits) return Waits::no;
+    }
+    if (!packet_waits_slow(pc, start, info, true)) return Waits::no;
+    return packet_waits_slow(pc, start, info, false) ? Waits::yes : Waits::open;
+}
+
+// The answers so far. They depend on the target's code (its key) and on what the caller left waiting, not on registers or memory. God of War
+// II's hall makes 35,000 calls a frame from one compiled program to the next, and working the answer out each time cost more than all its
+// store checks together. A compiled caller's table is a constant that is never freed, so its address stands for it; the browser's compiler
+// writes all its tables into one buffer, so with that one nothing is remembered.
+struct Handover {
+    std::uint64_t key = 0;
+    const std::uint8_t *pending = nullptr;
+    std::uint8_t q_wait = 0, p_wait = 0;
+    Waits waits = Waits::no;
+    std::uint16_t first_store = 0;
+};
+std::array<Handover, 512> g_handovers;
+
+// A compiled target assumes an empty pipeline (while propagating Q/P countdowns via FlagPipe::q_ready / p_ready).
+// Continue in the interpreter only if a pending latency from before the jump can change a stall that affects
+// an active PATH1 packet, a flag read, or an indirect exit/handoff before the pipelines converge.
+bool packet_waits(std::uint32_t pc, Entry &start) {
+    const std::uint8_t *const w = start.pending;
+    const std::uint8_t q_wait = start.q_wait, p_wait = start.p_wait;
+    if (!q_wait && !p_wait && (!w || !w[0])) return false;
+    EntryCache &e = g_entries[pc >> 3];
+    if (e.generation != g_generation[1]) lookup(pc);
+    // Uncompiled targets run in run_fast() via run_entry() anyway, preserving live/count stats.
+    if (!e.function) return false;
+    if (!start.packet.active() && !e.kick.first_kick && !(e.kick.flags & (KickInfo::kExitMask | KickInfo::kHasFlagRead))) return false;
+    static const bool constant_tables = jit::mode() == 0;
+    const std::uint64_t mixed = (e.key ^ reinterpret_cast<std::uintptr_t>(w) ^ (static_cast<std::uint64_t>(q_wait) << 20) ^ (static_cast<std::uint64_t>(p_wait) << 28)) * 0x9E3779B97F4A7C15ull;
+    Handover &h = g_handovers[mixed >> 55];
+    if (!constant_tables || h.key != e.key || h.pending != w || h.q_wait != q_wait || h.p_wait != p_wait) {
+        h = Handover{e.key, w, q_wait, p_wait, work_out_waits(pc, start, e.kick), 0};
+        if (h.waits != Waits::no) h.first_store = static_cast<std::uint16_t>(first_store(pc));
+    }
+    if (h.waits == Waits::no) return false;
+    // The GIF may have all of the packet before the program's first store.
+    if (start.packet.active())
+        if (const auto count = start.packet.progress(start.cycle + h.first_store)) kick(start.packet, count);
+    return h.waits == Waits::yes || start.packet.active();
+}
 
 void interpret(int unit, std::uint32_t pc) {
     if (unit == 1 && g_capture) {
@@ -1287,6 +1826,13 @@ void interpret(int unit, std::uint32_t pc) {
         return;
     }
     g_chaining = true;
+    if (live::ready() && !snapshot::speculating()) install_live();
+    const std::uint32_t start_pc = pc & 16383u;
+    g_vu1_entry.cycle = kStartCycle;
+    g_vu1_entry.packet.clear();
+    g_vu1_entry.q_wait = 0;
+    g_vu1_entry.p_wait = 0;
+    g_vu1_entry.pending = nullptr;
     // The plain case (no checking, timing, counting or tracing switch, no JIT) goes straight to the program the entry cache already knows:
     // what run_entry and lookup would do for it, without their set-up. Anything else (a new program, a changed code memory, a program
     // that is not compiled) takes the long way.
@@ -1294,17 +1840,24 @@ void interpret(int unit, std::uint32_t pc) {
                               std::getenv("PS2_VU_TIME") == nullptr && std::getenv("PS2_TRACE_VU1RUN") == nullptr && jit::mode() == 0;
     // A compiled program that jumps to a register comes back here with the next one, so a chain of them (one that jumps to itself is enough)
     // could go on for ever: no program in it is long, and only the interpreter counts across the jumps. It gets the same limit here.
-    for (std::uint32_t links = 1;; ++links) {
+    const std::uint32_t chain_limit = step_limit(1);
+    for (std::uint32_t chains = 0;; ++chains) {
+        if (chains >= chain_limit || (!(chains & 0xFFu) && chains && halted())) [[unlikely]] {
+            abort_kick(g_vu1_entry.packet);
+            if (chains >= chain_limit) note_unended(1, start_pc);
+            break;
+        }
         if (vif::lost_stream(1)) {
             // Data read as commands starts programs nobody asked for (step_limit): in the interpreter, whose lower limit holds for all of it.
             g_trace_vu1_pc = pc;
-            g_vu1_entry = pc & 16383u;
+            g_vu1_entry.pc = pc & 16383u;
             run_fast(1, pc);
-        } else if (plain && !live::ready()) {
+        } else if (plain) {
             const EntryCache &e = g_entries[(pc & 16383u) >> 3];
             if (e.generation == g_generation[1] && e.function) {
                 g_trace_vu1_pc = pc;
-                g_vu1_entry = pc & 16383u;
+                g_vu1_entry.pc = pc & 16383u;
+                g_vu1_entry.pending = nullptr;
                 e.function(g_vu1, g_vu1_mem);
             } else {
                 run_entry(1, pc);
@@ -1315,9 +1868,12 @@ void interpret(int unit, std::uint32_t pc) {
         if (g_chained < 0) break;
         pc = static_cast<std::uint32_t>(g_chained);
         g_chained = -1;
-        if (!(links & 0xFFu) && halted()) break;
-        if (links >= kStepLimit) {
-            std::fprintf(stderr, "[vu1] programs that jump from one to the next did not end (at 0x%04X)\n", pc & 16383u);
+        if (g_vu1_entry.cycle >= 0x40000000u && !g_vu1_entry.packet.active()) [[unlikely]] g_vu1_entry.cycle = kStartCycle;
+        if (((g_vu1_entry.pending != nullptr) | ((g_vu1_entry.q_wait | g_vu1_entry.p_wait) != 0)) && packet_waits(pc & 16383u, g_vu1_entry)) {
+            g_trace_vu1_pc = pc;
+            g_interpreted_calls.fetch_add(1, std::memory_order_relaxed);
+            ++g_wait_fallbacks;
+            run_fast(1, pc);
             break;
         }
     }
@@ -1413,10 +1969,11 @@ void run_entry(int unit, std::uint32_t pc) {
     static std::uint64_t compiled = 0, interpreted = 0;
     static std::unordered_map<std::uint32_t, std::uint64_t> misses;
     if (unit == 1 && !interpret_only) {
-        if (live::ready() && !snapshot::speculating()) install_live();
         const ProgramFn fn = lookup(pc);
         if (fn) {
-            g_vu1_entry = pc & 16383u;
+            const std::uint8_t *const incoming_pending = g_vu1_entry.pending;
+            g_vu1_entry.pc = pc & 16383u;
+            g_vu1_entry.pending = nullptr;
             ++compiled;
             const ProgramFn jit = g_entries[(pc & 16383u) >> 3].jit;
             static std::uint64_t sampled = 0;
@@ -1434,18 +1991,27 @@ void run_entry(int unit, std::uint32_t pc) {
                 // was then hardly checked at all (issue #146).
                 static std::uint64_t checked = 0, mismatches = 0, finished = 0;
                 static std::uint8_t before_mem[16384], run_mem[16384];
+                Entry start = g_vu1_entry;
+                const OldNotes start_old = g_old;
+                std::uint8_t saved_pending[1 + 2 * kPipeQ];
+                if (incoming_pending) {
+                    const unsigned n = std::min<unsigned>(incoming_pending[0], kPipeQ);
+                    std::memcpy(saved_pending, incoming_pending, 1u + 2u * n);
+                    saved_pending[0] = static_cast<std::uint8_t>(n);
+                    start.pending = saved_pending;
+                }
                 const Vu0Regs before = g_vu1;
                 std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
                 std::int64_t escape = -1;
                 const std::uint64_t key = program_key_moved(g_vu1_code, reachable(g_vu1_code, 16383u, pc & 16383u), pc & 16383u, 16383u);
-                std::vector<std::uint32_t> run_kicks, reference_kicks;
+                std::vector<CheckPacket> run_packets, reference_packets;
                 static vuops::FlagPipe escape_pipe;
                 g_capture = &escape;
                 g_capture_pipe = &escape_pipe;
                 g_capture_piped = false;
-                g_kick_log = &run_kicks;
+                g_check_packets = &run_packets;
                 fn(g_vu1, g_vu1_mem);
-                g_kick_log = nullptr;
+                g_check_packets = nullptr;
                 g_capture_pipe = nullptr;
                 g_capture = nullptr;
                 if (escape >= 0) {
@@ -1453,22 +2019,25 @@ void run_entry(int unit, std::uint32_t pc) {
                     // would only queue the entry while a chain is running.
                     ++finished;
                     checking = true;
-                    g_check_kicks = &run_kicks;
+                    g_check_packets = &run_packets;
                     run_fast(1, static_cast<std::uint32_t>(escape), g_capture_piped ? &escape_pipe : nullptr, false);
-                    g_check_kicks = nullptr;
+                    g_check_packets = nullptr;
                     checking = false;
                 }
+                const Entry after_entry = g_vu1_entry;
                 const Vu0Regs after = g_vu1;
                 std::memcpy(run_mem, g_vu1_mem, sizeof run_mem);
+                g_vu1_entry = start;
+                g_old = start_old;
                 g_vu1 = before;
                 std::memcpy(g_vu1_mem, before_mem, sizeof g_vu1_mem);
                 // The reference is the interpreter loop itself: interpret()
                 // would only queue the entry while a chain is running.
                 checking = true;
                 g_reference_dry = true;
-                g_check_kicks = &reference_kicks;
+                g_check_packets = &reference_packets;
                 run_fast(1, pc);
-                g_check_kicks = nullptr;
+                g_check_packets = nullptr;
                 g_reference_dry = false;
                 checking = false;
                 // The interpreter leaves MAC and status alone while no instruction in the code memory reads them (g_flags_used, scan_flags),
@@ -1479,7 +2048,7 @@ void run_entry(int unit, std::uint32_t pc) {
                     shown.mac = g_vu1.mac;
                     shown.status = g_vu1.status;
                 }
-                if (std::memcmp(&shown, &g_vu1, sizeof shown) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0 || run_kicks != reference_kicks) {
+                if (std::memcmp(&shown, &g_vu1, sizeof shown) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0 || run_packets != reference_packets) {
                     if (++mismatches <= 20) {
                         int vf = -1;
                         for (int i = 0; i < 32 && vf < 0; ++i)
@@ -1490,12 +2059,12 @@ void run_entry(int unit, std::uint32_t pc) {
                         std::uint32_t word = ~0u;
                         for (int i = 0; i < 16384 && word == ~0u; ++i) word = run_mem[i] ^ g_vu1_mem[i] ? i : ~0u;
                         std::size_t kick = 0;
-                        while (kick < run_kicks.size() && kick < reference_kicks.size() && run_kicks[kick] == reference_kicks[kick]) ++kick;
+                        while (kick < run_packets.size() && kick < reference_packets.size() && run_packets[kick] == reference_packets[kick]) ++kick;
                         std::fprintf(stderr, "[vu-check] key %016llX entry %04X call %llu: vf%d vi%d q/p/i/r %d flags %d mem %d kicks %zu/%zu (first differing kick %d)%s\n",
                                      static_cast<unsigned long long>(key), pc & 16383u, static_cast<unsigned long long>(checked), vf, vi,
                                      after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
                                      after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip, word == ~0u ? -1 : static_cast<int>(word),
-                                     run_kicks.size(), reference_kicks.size(), run_kicks == reference_kicks ? -1 : static_cast<int>(kick),
+                                     run_packets.size(), reference_packets.size(), run_packets == reference_packets ? -1 : static_cast<int>(kick),
                                      escape >= 0 ? ", the compiled code left at an address it does not hold" : "");
                     }
                 }
@@ -1503,6 +2072,7 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (checked == 1 || checked % 100 == 0)
                     std::fprintf(stderr, "[vu-check-summary] sampled %llu calls, %llu mismatches (%llu left the compiled code and were finished in the interpreter)\n",
                                  static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(finished));
+                g_vu1_entry = after_entry;
                 g_vu1 = after;
                 std::memcpy(g_vu1_mem, run_mem, sizeof g_vu1_mem);
                 return;
@@ -1524,7 +2094,8 @@ void run_entry(int unit, std::uint32_t pc) {
     if (count && unit == 1) {
         ++misses[pc];
         if (++interpreted % 5000 == 0) {
-            std::fprintf(stderr, "[vu1] compiled %llu interpreted %llu:", static_cast<unsigned long long>(compiled), static_cast<unsigned long long>(interpreted));
+            std::fprintf(stderr, "[vu1] compiled %llu interpreted %llu (wait %llu):", static_cast<unsigned long long>(compiled), static_cast<unsigned long long>(interpreted),
+                         static_cast<unsigned long long>(g_wait_fallbacks));
             for (const auto &[a, n] : misses) std::fprintf(stderr, " %04X:%llu", a, static_cast<unsigned long long>(n));
             std::fprintf(stderr, "\n");
         }
@@ -1533,7 +2104,8 @@ void run_entry(int unit, std::uint32_t pc) {
 }
 
 ProgramFn lookup(std::uint32_t address) {
-    EntryCache &e = g_entries[(address & 16383u) >> 3];
+    const std::size_t idx = (address & 16383u) >> 3;
+    EntryCache &e = g_entries[idx];
     g_last_key = 0;
     if (e.generation == g_generation[1]) return e.function;
     e.generation = g_generation[1];
@@ -1542,6 +2114,8 @@ ProgramFn lookup(std::uint32_t address) {
             e.function = c.function;
             e.jit = c.jit;
             e.key = c.key;
+            e.kick = c.kick;
+            g_early_reads[idx] = c.early;
             return e.function;
         }
     const std::vector<std::uint32_t> pcs = reachable(g_vu1_code, 16383u, address);
@@ -1551,16 +2125,20 @@ ProgramFn lookup(std::uint32_t address) {
     const auto it = g_programs.find(key);
     e.function = it == g_programs.end() ? nullptr : it->second;
     e.jit = nullptr;
-    // Let the first committed encounter trigger compilation and recording.
-    // A cached speculative miss would short-circuit both on the next lookup.
-    if (snapshot::speculating()) return e.function;
-    const int jit_mode = jit::mode();
+    const int jit_mode = snapshot::speculating() ? 0 : jit::mode();
     if (jit_mode == 2 || (jit_mode >= 1 && !e.function)) e.function = jit_program(key, address);
     else if (jit_mode == 3) e.jit = jit_program(key, address);
+    e.kick = e.function ? analyze_kick_info(g_vu1_code, address, pcs) : KickInfo{};
+    g_early_reads[idx] = e.function ? analyze_early_reads(g_vu1_code, address) : EarlyReads{};
+    // Let the first committed encounter trigger compilation and recording. A cached speculative miss would short-circuit both on the next
+    // lookup. (packet_waits needs the two lines above for this program, speculating or not.)
+    if (snapshot::speculating()) return e.function;
     Candidate c = make_candidate(pcs, g_vu1_code);
     c.key = key;
     c.function = e.function;
     c.jit = e.jit;
+    c.kick = e.kick;
+    c.early = g_early_reads[idx];
     if (e.candidates.size() < 8) e.candidates.push_back(std::move(c));
     else e.candidates[e.next++ % 8] = std::move(c);
     if (!e.function) live::unknown(key, address & 16383u, g_vu1_code);
@@ -1634,6 +2212,7 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
     std::uint32_t ready_max = 0;  // bridge only: the last cycle anything in flight makes an instruction wait for
     if (initial_pipe) {
         pipe = *initial_pipe;
+        if (n == 1) u.kick = g_vu1_entry.packet;
         ready_max = std::max(pipe.q_ready, pipe.p_ready);
         for (unsigned i = 0; i < 128u; ++i) {
             if (pipe.vf_rem[i]) {
@@ -1651,10 +2230,26 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
         }
     } else {
         pipe.start(r);
+        if (n == 1) {
+            u.kick = g_vu1_entry.packet;
+            pipe.t = g_vu1_entry.cycle;
+            if (const std::uint8_t *w = g_vu1_entry.pending) {
+                const unsigned count = w[0];
+                for (unsigned i = 0; i < count; ++i) {
+                    const unsigned reg = w[1 + i * 2];
+                    const std::uint32_t ready = pipe.t + w[2 + i * 2];
+                    if (reg < kPipeVi) vf_ready[reg / 4][reg % 4] = ready;
+                    else vi_ready[reg - kPipeVi] = ready;
+                }
+            }
+            if (g_vu1_entry.q_wait) pipe.q_ready = pipe.t + g_vu1_entry.q_wait;
+            if (g_vu1_entry.p_wait) pipe.p_ready = pipe.t + g_vu1_entry.p_wait;
+        }
     }
     u.pipe = &pipe;
     // a read of Q in the bridge is decided as if the interpreter had run the caller too: its divide may be the one in flight
-    u.start = initial_pipe ? g_vu1_entry : address & u.code_mask;
+    u.start = initial_pipe ? g_vu1_entry.pc : address & u.code_mask;
+    u.dynamic_q = n == 1 && !initial_pipe && (g_vu1_entry.pending != nullptr || g_vu1_entry.q_wait != 0 || g_vu1_entry.p_wait != 0);
     hand_back = hand_back && initial_pipe;
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
@@ -1666,15 +2261,22 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
     BranchView view;
     const std::uint32_t limit = step_limit(n);
     for (std::uint32_t steps = 0; steps < limit; ++steps, ++total) {
-        if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        if (!(steps & 0xFFu) && halted()) {
+            if (n == 1) {
+                abort_kick(u.kick);
+                g_vu1_entry.packet.clear();
+            }
+            return;
+        }
         // When entered via interpret_pipe to bridge a compiled JR/JALR with in-flight FlagPipe or register-stall
         // entries, hand back to compiled code as soon as everything in flight has landed (what the bridge itself started
-        // included) and we are not in a branch delay slot, E-bit delay slot or pending XGKICK, and the next pair does not
-        // need the old value of an integer register for a branch. The program there starts with the status register as it
+        // included) and we are not in a branch delay slot or E-bit delay slot, and the next pair does not
+        // need the old value of an integer register for a branch. An active XGKICK packet is handed over through
+        // g_vu1_entry when interpret() is chaining. The program there starts with the status register as it
         // stands, so the newest flags must hold it too (the bits a divide sets enter the pipeline with the next FMAC only).
         // It asks for a program once: every address asked for is a program of its own to record and to compile, so when
         // there is none here the interpreter finishes the target.
-        if (hand_back && steps > 0 && !ending && !u.xgkick_pending && npc == ((pc + 8u) & u.code_mask)
+        if (hand_back && steps > 0 && !ending && (!u.kick.active() || g_chaining) && npc == ((pc + 8u) & u.code_mask)
             && ready_max <= pipe.t + 1u
             && pipe.mac_ts[(pipe.mh - 1u) & 7u] + 4u <= pipe.t + 1u && pipe.status_v[(pipe.mh - 1u) & 7u] == r.status
             && pipe.clip_ts[(pipe.ch - 1u) & 7u] + 4u <= pipe.t + 1u
@@ -1682,6 +2284,13 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
             hand_back = false;
             if (lookup(pc)) {
                 pipe.flush_q(r);
+                if (n == 1) {
+                    g_vu1_entry.cycle = pipe.t;
+                    g_vu1_entry.packet = u.kick;
+                    g_vu1_entry.q_wait = 0;
+                    g_vu1_entry.p_wait = 0;
+                    g_vu1_entry.pending = nullptr;
+                }
                 interpret(1, pc);
                 return;
             }
@@ -1710,9 +2319,6 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
-        const bool kick_now = u.xgkick_pending && u.xgkick_wait == 1u;
-        const std::uint32_t kick_addr = u.xgkick_addr;
-        if (kick_now) u.xgkick_pending = false;
         if (hi & 0x80000000u) {
             r.i = lo;
         } else {
@@ -1722,11 +2328,6 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
             if (branch) npc = target;
             if (branch && record_jumps && n == 1 && ((lo >> 25) == 0x24u || (lo >> 25) == 0x25u)) lookup(target);
         }
-        if (kick_now) {
-            if (g_check_kicks) g_check_kicks->push_back(kick_addr);
-            xgkick(u, kick_addr);
-        }
-        if (u.xgkick_pending) kick_step(u, current, pc);
         u.branch_vi = nullptr;
         view.commit(was, lo, hi);
         if (out.target > 0) {
@@ -1752,16 +2353,17 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
         r.vf[0].w[3] = fp::kOne;
         r.vi[0] = 0;
         if (ending) {
-            if (u.xgkick_pending) {
-                u.xgkick_pending = false;
-                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
-                xgkick(u, u.xgkick_addr);
-            }
+            if (u.kick.active()) xgkick(u, u.kick);
+            if (n == 1) g_vu1_entry.packet.clear();
             pipe.flush_q(r);
             r.tpc = pc;
             return;
         }
         if (hi & 0x40000000u) ending = true;
+    }
+    if (n == 1) {
+        abort_kick(u.kick);
+        g_vu1_entry.packet.clear();
     }
     if (!note_unended(n, address)) return;
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
@@ -1841,7 +2443,10 @@ void run_reference(int n, std::uint32_t address) {
     std::uint32_t last_poll = ~0u, last_poll_step = 0;
     const std::uint32_t limit = step_limit(n);
     for (std::uint32_t steps = 0; steps < limit; ++steps) {
-        if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        if (!(steps & 0xFFu) && halted()) {
+            if (n == 1) abort_kick(u.kick);
+            return;
+        }
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);
@@ -1863,9 +2468,6 @@ void run_reference(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
-        const bool kick_now = u.xgkick_pending && u.xgkick_wait == 1u;
-        const std::uint32_t kick_addr = u.xgkick_addr;
-        if (kick_now) u.xgkick_pending = false;
         if (hi & 0x80000000u) {
             r.i = lo;
         } else {
@@ -1894,11 +2496,6 @@ void run_reference(int n, std::uint32_t address) {
             }
             if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
         }
-        if (kick_now) {
-            if (g_check_kicks) g_check_kicks->push_back(kick_addr);
-            xgkick(u, kick_addr);
-        }
-        if (u.xgkick_pending) kick_step(u, current, pc);
         u.branch_vi = nullptr;
         view.commit(was, lo, hi);
         commit(r, out);
@@ -1917,11 +2514,7 @@ void run_reference(int n, std::uint32_t address) {
         r.vf[0].w[3] = fp::kOne;
         r.vi[0] = 0;
         if (ending) {
-            if (u.xgkick_pending) {
-                u.xgkick_pending = false;
-                if (g_check_kicks) g_check_kicks->push_back(u.xgkick_addr);
-                xgkick(u, u.xgkick_addr);
-            }
+            if (u.kick.active()) xgkick(u, u.kick);
             if (log_calls && n == 0) log_state("vu0ret");
             pipe.flush_q(r);
             r.tpc = pc;
@@ -1929,6 +2522,7 @@ void run_reference(int n, std::uint32_t address) {
         }
         if (hi & 0x40000000u) ending = true;
     }
+    if (n == 1) abort_kick(u.kick);
     if (!note_unended(n, address)) return;
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
         std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);

@@ -554,29 +554,41 @@ static bool ParseDDSHeader(std::FILE* fp, DDSLoadInfo* info)
 	// Pitch can be specified in the header, otherwise we can derive it from the dimensions. For
 	// compressed formats, both DDS_HEADER_FLAGS_LINEARSIZE and DDS_HEADER_FLAGS_PITCH should be
 	// set. See https://msdn.microsoft.com/en-us/library/windows/desktop/bb943982(v=vs.85).aspx
+	const u32 tight_pitch = blocks_wide * info->bytes_per_block;
+	u64 base_size;
 	if (header.dwFlags & DDS_HEADER_FLAGS_PITCH && header.dwFlags & DDS_HEADER_FLAGS_LINEARSIZE)
 	{
 		// Convert pitch (in bytes) to texels/row length.
-		if (header.dwPitchOrLinearSize < info->bytes_per_block)
+		if (header.dwPitchOrLinearSize < tight_pitch) // ps2-native-recomp: was bytes_per_block; the rows are read up to their full width
 		{
 			// Likely a corrupted or invalid file.
 			return false;
 		}
 
 		info->base_image_pitch = header.dwPitchOrLinearSize;
-		info->base_image_size = info->base_image_pitch * blocks_high;
+		base_size = static_cast<u64>(info->base_image_pitch) * blocks_high;
 	}
 	else
 	{
 		// Assume no padding between rows of blocks.
-		info->base_image_pitch = blocks_wide * info->bytes_per_block;
-		info->base_image_size = info->base_image_pitch * blocks_high;
+		info->base_image_pitch = tight_pitch;
+		base_size = static_cast<u64>(info->base_image_pitch) * blocks_high;
 	}
 
 	// Check for truncated or corrupted files.
 	info->base_image_offset = sizeof(magic) + header_size;
-	if (info->base_image_offset >= FileSystem::FSize64(fp))
+	const s64 file_size = FileSystem::FSize64(fp);
+	if (info->base_image_offset >= file_size)
 		return false;
+
+	// ps2-native-recomp: packs come from strangers. The picture has to be in the file, no larger than the card takes, and 256 MB at most
+	// (8192 x 8192 RGBA), before any memory is taken for it; and no more mipmaps than the size has.
+	constexpr u64 max_size = 256u << 20;
+	if (base_size > max_size || base_size > static_cast<u64>(file_size - info->base_image_offset) ||
+		info->width > g_gs_device->GetMaxTextureSize() || info->height > g_gs_device->GetMaxTextureSize())
+		return false;
+	info->base_image_size = static_cast<u32>(base_size);
+	info->mip_count = std::min(info->mip_count, GSTextureReplacements::CalcMipmapLevelsForReplacement(info->width, info->height) - 1u);
 
 	return true;
 }

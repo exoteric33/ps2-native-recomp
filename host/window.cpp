@@ -1143,6 +1143,8 @@ void menu_paint(bool show_again = true) {
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
+        v.tex_pack_loaded = ps2::tex_pack_loaded();
+        v.tex_pack_on = ps2::tex_pack_on();
         v.overscan = g_overscan;
         v.deinterlace = g_keys.deinterlace;
         v.bilinear = g_keys.bilinear;
@@ -1225,6 +1227,11 @@ void open_menu(const char *why) {
     g_menu.set_picture_entries(!ps2::gs::backend_on());
     g_menu.set_bilinear_entry(look_filters());
     g_menu.set_renderer_entry(ps2::gs::offered_backend() && g_gpu_present);
+    {
+        const std::string pack = ps2::os::env("PS2_TEX_PACK");
+        g_menu.set_tex_pack_row(!pack.empty() && pack != "0");
+    }
+    g_menu.set_tex_pack_usable(ps2::tex_pack_loaded());
     g_menu.set_key_rows(keymap::kChangeableCount);
     g_menu.set_input_mode(static_cast<int>(g_keys.input_mode));
     refresh_controllers();
@@ -1523,6 +1530,15 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice("Resolution " + std::to_string(g_scale_next) + "x" +
                    (g_scale_locked ? " (PS2_SCALE still sets the next start)" : ""));
         std::fprintf(stderr, "[menu] resolution switched live to %dx\n", g_scale_next);
+        break;
+    case Command::tex_pack:
+        if (!ps2::tex_pack_loaded()) {
+            set_notice("This renderer found no file it can use in the texture pack");
+            break;
+        }
+        ps2::set_tex_pack_on(!ps2::tex_pack_on());
+        set_notice(std::string("Texture pack: ") + (ps2::tex_pack_on() ? "on" : "off") + " (this run)");
+        std::fprintf(stderr, "[menu] texture pack switched %s for this run\n", ps2::tex_pack_on() ? "on" : "off");
         break;
     case Command::sharp_2d:
         if (g_sharp_locked) {

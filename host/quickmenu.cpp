@@ -107,13 +107,13 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 16;
+constexpr int kEntries = 17;
 constexpr Command kCommands[kEntries] = {Command::resume,      Command::save,     Command::load,       Command::look,       Command::renderer,
-                                         Command::scale,       Command::sharp_2d, Command::deinterlace, Command::bilinear,   Command::overscan,
+                                         Command::scale,       Command::tex_pack, Command::sharp_2d, Command::deinterlace, Command::bilinear,   Command::overscan,
                                          Command::widescreen,  Command::fullscreen, Command::sound,   Command::keys,       Command::change_keys,
                                          Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "", "F11", "", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "", "", "F11", "", "", "", ""};
 constexpr int kVisibleRows = 10;  // lines of the binding table shown at once; the table scrolls
 constexpr int kKeysPageChars = 64;
 constexpr Command kSoundRows[] = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow};
@@ -168,6 +168,11 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
         const int n = std::max(v.scale_next, 1);
         return "Resolution:  < " + std::to_string(n) + "x" + (n <= 4 ? kSize[n - 1] : "") + " >";
     }
+    case Command::tex_pack: {
+        const bool dds_only = v.renderer.find("PCSX2") != std::string::npos;  // PCSX2's code is built without its PNG reader
+        if (!v.tex_pack_loaded) return dds_only ? "Texture pack: no DDS files found" : "Texture pack: no usable files found";
+        return std::string("Texture pack:  < ") + (v.tex_pack_on ? "on" : "off") + " >  this run" + (dds_only ? " (DDS only)" : "");
+    }
     case Command::sharp_2d: {
         static const char *const kNames[] = {"soft", "sharp", "sharpest"};
         const auto name = [](int n) { return kNames[n >= 0 && n <= 2 ? n : 1]; };
@@ -216,7 +221,15 @@ std::string Menu::row_text(Command c, const Values &v) const {
     return "";
 }
 
-bool Menu::visible(int entry) const { return picture_entries_ || !classic_only(kCommands[entry]); }
+void Menu::set_tex_pack_row(bool shown) {
+    tex_pack_row_ = shown;
+    if (page_ == Page::main && !visible(selected_)) selected_ = 0;
+}
+
+bool Menu::visible(int entry) const {
+    if (kCommands[entry] == Command::tex_pack) return tex_pack_row_;
+    return picture_entries_ || !classic_only(kCommands[entry]);
+}
 
 bool Menu::usable(int entry) const {
     if (!visible(entry)) return false;
@@ -397,7 +410,8 @@ Command Menu::side(int delta) {
     if (page_ == Page::sound) return selected_ < kSoundRowCount ? kSoundRows[selected_] : Command::none;
     const Command c = kCommands[selected_];
     return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::deinterlace ||
-                   c == Command::bilinear || c == Command::overscan || c == Command::widescreen || c == Command::fullscreen
+                   c == Command::bilinear || c == Command::overscan || c == Command::widescreen || c == Command::fullscreen ||
+                   (c == Command::tex_pack && tex_pack_usable_)
                ? c
                : Command::none;
 }

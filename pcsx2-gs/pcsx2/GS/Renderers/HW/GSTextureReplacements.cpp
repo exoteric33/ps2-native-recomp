@@ -143,6 +143,9 @@ namespace GSTextureReplacements
 	/// Second element is whether the texture should be created with mipmaps.
 	static std::vector<std::pair<TextureName, bool>> s_async_loaded_textures;
 
+	/// ps2-native-recomp: optional explicit replacement directory overriding <EmuFolders::Textures>/<serial>/replacements.
+	static std::string s_explicit_dir;
+
 	/// Loader/dumper thread.
 	static std::thread s_worker_thread;
 	static std::mutex s_worker_thread_mutex;
@@ -340,6 +343,16 @@ void GSTextureReplacements::Initialize()
 	ReloadReplacementMap();
 }
 
+void GSTextureReplacements::SetExplicitDirectory(std::string dir)
+{
+	s_explicit_dir = std::move(dir);
+}
+
+u32 GSTextureReplacements::GetReplacementFileCount()
+{
+	return static_cast<u32>(s_replacement_texture_filenames.size());
+}
+
 void GSTextureReplacements::GameChanged()
 {
 	std::string new_serial = VMManager::GetDiscSerial();
@@ -389,18 +402,20 @@ void GSTextureReplacements::ReloadReplacementMap()
 	}
 
 	// can't replace bios textures.
-	if (s_current_serial.empty() || !GSConfig.LoadTextureReplacements)
+	if ((s_current_serial.empty() && s_explicit_dir.empty()) || !GSConfig.LoadTextureReplacements)
 		return;
 
 	const std::string texture_dir = GetGameTextureDirectory();
-	const std::string replacement_dir(Path::Combine(texture_dir, TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME));
+	const std::string replacement_dir = !s_explicit_dir.empty() ? s_explicit_dir : Path::Combine(texture_dir, TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME);
 
 	FileSystem::FindResultsArray files;
 
 	// For some reason texture pack authors think it's a good idea to rename the replacements directory to something with the wrong case...
 	std::string wrong_case_path;
 	const std::string* right_case_path = nullptr;
-	if (GetWrongCasePath(&wrong_case_path, EmuFolders::Textures.c_str(), s_current_serial, &files))
+	if (!s_explicit_dir.empty())
+		; // ps2-native-recomp: the folder was picked by the player, there is no other spelling to look for
+	else if (GetWrongCasePath(&wrong_case_path, EmuFolders::Textures.c_str(), s_current_serial, &files))
 		right_case_path = &texture_dir;
 	else if (GetWrongCasePath(&wrong_case_path, texture_dir.c_str(), TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME, &files))
 		right_case_path = &replacement_dir;
@@ -638,7 +653,7 @@ std::optional<GSTextureReplacements::ReplacementTexture> GSTextureReplacements::
 	ReplacementTexture rtex;
 	if (!loader(filename.c_str(), &rtex, only_base_image))
 	{
-		Console.Warning("Failed to load replacement texture %s", filename.c_str());
+		Console.Warning("Failed to load replacement texture %s", std::string(Path::GetFileName(filename)).c_str()); // ps2-native-recomp: without the folder, logs are sent in
 		return std::nullopt;
 	}
 

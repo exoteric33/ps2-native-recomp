@@ -14,4 +14,9 @@ std::uint32_t video_scale();
 // blended), 1 = off (the field alone), 2 = blend (each picture blended over three of its own lines).
 void set_deinterlace_mode(int mode);
 int deinterlace_mode();
+// The PCSX2 texture pack: whether one was loaded at start-up, and whether its replacements are drawn (the F1 menu switches it live).
+void set_tex_pack_loaded(bool loaded);
+bool tex_pack_loaded();
+void set_tex_pack_on(bool on);
+bool tex_pack_on();
 }

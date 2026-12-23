@@ -4,6 +4,7 @@
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
+#include "ps2/video.hpp"
 
 #include "Config.h"
 #include "GS/GS.h"
@@ -12,11 +13,15 @@
 #include "GS/Renderers/Common/GSDevice.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/HW/GSTextureCache.h"
+#include "GS/Renderers/HW/GSTextureReplacements.h"
 #include "PerformanceMetrics.h"
 #include "SaveState.h"
 #include "VMManager.h"
 
 #include "common/AlignedMalloc.h"
+#include "common/FileSystem.h"
+#include "common/Path.h"
+#include "common/StringUtil.h"
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
 #else
@@ -453,6 +458,42 @@ void on_loss(const char* why)
 // The depth copies belong to the device that goes; kept, they would be drawn with on the next one.
 void on_closing();
 
+// The folder of the texture pack, or nothing: not set, "0", or not there.
+std::string pack_folder()
+{
+	std::string pack;
+#ifdef _WIN32
+	if (const wchar_t* value = _wgetenv(L"PS2_TEX_PACK"))
+		pack = StringUtil::WideStringToUTF8String(value);
+#else
+	if (const char* value = std::getenv("PS2_TEX_PACK"))
+		pack = value;
+#endif
+	if (pack.empty() || pack == "0")
+		return {};
+	pack = Path::RealPath(pack);
+	if (!FileSystem::DirectoryExists(pack.c_str()))
+	{
+		std::fprintf(stderr, "[gs] texture pack: the folder is not there\n");
+		return {};
+	}
+	return pack;
+}
+
+// The pack on or off while the game runs. The rest stays as it is, the resolution chosen in the menu included.
+void switch_pack(bool on)
+{
+	g_plain.LoadTextureReplacements = on;
+	Pcsx2Config::GSOptions next = g_plain;
+	next.UpscaleMultiplier = GSConfig.UpscaleMultiplier;
+	set_fixes(next);
+	next.Renderer = GSConfig.Renderer;
+	next.DisableShaderCache = GSConfig.DisableShaderCache;
+	next.TexturePreloading = std::min(next.TexturePreloading, GSConfig.TexturePreloading);
+	EmuConfig.GS = next;
+	GSUpdateConfig(next);
+}
+
 bool open(const BackendOptions& options)
 {
 	next_loss_run();
@@ -467,6 +508,11 @@ bool open(const BackendOptions& options)
 	// line from one picture to the next. PS2_GS_FIXES "deinterlace=n" still sets another mode.
 	if (std::getenv("PS2_NO_DEINTERLACE"))
 		EmuConfig.GS.InterlaceMode = GSInterlaceMode::Off;
+	// The texture pack (PS2_TEX_PACK): PCSX2's loader reads the chosen folder itself. It is opened switched on, so that what it finds is known.
+	const std::string pack = pack_folder();
+	GSTextureReplacements::SetExplicitDirectory(pack);
+	EmuConfig.GS.LoadTextureReplacements = !pack.empty();
+	ps2::set_tex_pack_loaded(false);
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");
 	g_fixes = {VMManager::GetDiscSerial(), !list || std::strcmp(list, "0") != 0, options.blending, options.fixes};
@@ -476,6 +522,18 @@ bool open(const BackendOptions& options)
 		set_cache_folder(options.cache_folder);
 	if (!ps2_pcsx2_gs_open(options.api.c_str(), g_registers))
 		return false;
+	if (!pack.empty())
+	{
+		const u32 files = GSTextureReplacements::GetReplacementFileCount();
+		const std::string shown(Path::GetFileName(pack)); // the last folder only: a path can hold the player's name, and this log goes into reports
+		if (files)
+			std::fprintf(stderr, "[gs] texture pack: %u replacements (.dds) in %s\n", files, shown.c_str());
+		else
+			std::fprintf(stderr, "[gs] texture pack: no .dds replacements in %s (.png files work with the classic renderer only)\n", shown.c_str());
+		ps2::set_tex_pack_loaded(files != 0);
+		if (!files || !ps2::tex_pack_on()) // nothing to draw, or switched off in the menu before this renderer took over
+			switch_pack(false);
+	}
 	if ((options.stats || g_windowed) && !g_gs_device->SetGPUTimingEnabled(true)) // the window's title shows it
 		std::fprintf(stderr, "[gs] this renderer cannot measure the graphics chip's time\n");
 	return true;
@@ -688,8 +746,11 @@ void resize_window(std::uint32_t width, std::uint32_t height)
 
 void present_again()
 {
-	if (!dead())
-		GSPresentCurrentFrame();
+	if (dead())
+		return;
+	if (ps2::tex_pack_loaded() && ps2::tex_pack_on() != g_plain.LoadTextureReplacements)
+		switch_pack(ps2::tex_pack_on());
+	GSPresentCurrentFrame();
 }
 
 constexpr std::uint32_t kMaxScale = 8;

@@ -74,6 +74,10 @@ struct Picture {
     int width = 0, height = 0, x = 0, y = 0;
 };
 
+struct MainSize {
+    int letters, row, height;  // window pixels: one pixel of the font, a row, the panel
+};
+
 class Menu {
 public:
     bool is_open() const { return open_; }
@@ -114,6 +118,8 @@ public:
     // button is held (`dragging`) only the x counts and the ends stop it.
     int volume_at(int x, int y, bool dragging) const;
     void draw(int window_width, int window_height, const Values &values, Picture &out);
+    // the main page's size with so many rows (the test asks for more than there are today)
+    static MainSize main_size(int window_width, int window_height, int rows);
     // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded"), or a few
     // lines ('\n' between them), each in the middle
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
@@ -130,6 +136,7 @@ private:
     int main_selected_ = 0;    // the main page's highlight while another page is shown
     int input_mode_ = 0;       // 0 KeyboardMouse, 1 Controller
     int key_rows_ = 0, top_ = 0;  // controls page: number of binding actions, first action row shown
+    int table_shown_ = 10;     // binding rows that fit in the window
     int keys_shown_ = 0;       // binding rows the last drawing showed
     CaptureColumn active_col_ = CaptureColumn::KeyboardMouse;
     CaptureState capture_;

@@ -114,8 +114,9 @@ constexpr Command kCommands[kEntries] = {Command::resume,      Command::save,   
                                          Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
 constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "", "", "", "F11", "", "", "", ""};
-constexpr int kVisibleRows = 10;  // lines of the binding table shown at once; the table scrolls
-constexpr int kKeysPageChars = 64;
+constexpr int kTableRows = 10, kTableRowsMin = 6;  // lines of the binding table shown at once (fewer in a low window); the table scrolls
+constexpr int kMainPageChars = 48, kKeysPageChars = 64;
+constexpr int kRoomForRows = 19;  // the main page's letters are chosen as if it had this many rows, so they stay the same with 14 or 19
 constexpr Command kSoundRows[] = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow};
 constexpr int kSoundPageChars = 58;
 constexpr int kSoundRowCount = 5;  // and "Back" below them
@@ -146,6 +147,58 @@ struct Canvas {
         }
     }
 };
+
+// The empty space of a page, in font pixels. Every page is: edge, title, line, rows (with `gap` between groups of them), line, a few lines of
+// small print, edge.
+struct Space {
+    int edge, title, after_line, gap, before_line, below_line, print;
+    int without_rows(int gaps, int prints) const { return 2 * edge + title + after_line + gaps * gap + before_line + below_line + (prints - 1) * print + 8; }
+};
+constexpr Space kRoomy{8, 14, 6, 4, 5, 6, 11}, kTight{3, 10, 2, 2, 2, 3, 9};
+constexpr int kRowMin = 9;  // font pixels: a letter with its tail, and one free
+
+struct PageSize {
+    int letters;    // one font pixel is this many window pixels: whole numbers only, so that the letters stay sharp
+    int row;        // the height of a row in window pixels
+    int scrolling;  // how many of the scrolling rows are shown
+    int height;     // of the panel, in window pixels
+    Space space;
+    int text_y() const { return (row - 7 * letters) / 2; }  // in a row; capitals are 7 font pixels high
+};
+
+struct PageNeeds {
+    int width, height;  // of the page with few rows and roomy spacing, in font pixels: the letters are as big as lets this fill 80 % of the window
+    int row;            // the roomy height of a row
+    int fixed, scrolling, scrolling_min;  // rows
+    int gaps, prints;
+    int room_for = 0;  // rows to leave room for when the letters are chosen
+};
+
+// The size of the letters depends on the window only, not on how many rows the page has at the moment. More rows first take more of the
+// window's height, then stand closer together, then scroll (where the page can).
+PageSize page_size(int window_width, int window_height, const PageNeeds &n) {
+    const int least = kTight.without_rows(n.gaps, n.prints) + kRowMin * std::max(n.fixed + n.scrolling_min, n.room_for);
+    PageSize p{};
+    int &s = p.letters;
+    s = std::clamp(std::min(window_height * 4 / 5 / n.height, window_width * 23 / 25 / n.width), 1, 6);
+    if (s == 1 && 2 * n.width <= window_width && 2 * least <= window_height) s = 2;  // 1x is hard to read: rather a full window
+    const int room = std::max(window_height * 23 / 25, std::min(window_height, least * s)), rows = n.fixed + n.scrolling;
+    p.space = kRoomy;
+    p.row = (room - kRoomy.without_rows(n.gaps, n.prints) * s) / rows;
+    if (p.row < 11 * s) {
+        p.space = kTight;
+        p.row = (room - kTight.without_rows(n.gaps, n.prints) * s) / rows;
+    }
+    p.row = std::clamp(p.row, kRowMin * s, n.row * s);
+    const int rest = p.space.without_rows(n.gaps, n.prints) * s;
+    p.scrolling = std::clamp((room - rest) / p.row - n.fixed, std::min(1, n.scrolling), n.scrolling);
+    p.height = rest + (n.fixed + p.scrolling) * p.row;
+    return p;
+}
+
+PageSize main_page_size(int window_width, int window_height, int rows) {
+    return page_size(window_width, window_height, {26 + kMainPageChars * 6, 273, 14, rows, 0, 0, 0, 3, kRoomForRows});
+}
 
 bool of_the_picture(Command c) { return c == Command::look || c == Command::sharp_2d || c == Command::overscan; }
 bool classic_only(Command c) { return c == Command::deinterlace || c == Command::bilinear; }
@@ -304,7 +357,7 @@ int Menu::defaults_popup_hit(int x, int y) const {
 
 void Menu::fit() {
     const int t = table_rows();
-    const int shown = std::min(t, kVisibleRows);
+    const int shown = std::min(t, table_shown_);
     const int row = key_row();
     if (row >= 0) {
         if (row < top_) top_ = row;
@@ -468,22 +521,20 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
     static const std::string kFixed = "Not usable: F1 F2 F5 F8 F9 F11 (the program's)";
     input_mode_ = std::clamp(values.input_mode, 0, 1);
     key_rows_ = static_cast<int>(values.key_rows.size());
-    fit();
     const int h_rows = header_rows();
     const int t_rows = table_rows();
     const int f_rows = footer_rows();
-    const int shown = std::min(t_rows, kVisibleRows);
-    keys_shown_ = shown;
-
-    const int pad = 8, bar_h = 12, bar_pad = 5;
+    const int pad = 8, bar_pad = 5;
     const int label_chars = 18, km_chars = 22, pad_chars = 18;
-    const int body_units_h = bar_h + shown * bar_h;
     const int units_w = 2 * pad + 2 * bar_pad + kKeysPageChars * 6;
-    const int units_h = pad + 8 + 12 + h_rows * bar_h + 4 + body_units_h + 4 + f_rows * bar_h + 11 + 12 + 12 + 8 + pad;
-    const int s = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);
+    const int table = std::min(t_rows, kTableRows);
+    const PageSize page = page_size(window_width, window_height, {units_w, 255, 12, h_rows + 1 + f_rows, table, std::min(table, kTableRowsMin), 2, 3});
+    const int s = page.letters, row_h = page.row, text_dy = page.text_y();
+    const int shown = table_shown_ = keys_shown_ = page.scrolling;
+    fit();
 
     out.width = units_w * s;
-    out.height = units_h * s;
+    out.height = page.height;
     out.x = std::max(0, (window_width - out.width) / 2);
     out.y = std::max(0, (window_height - out.height) / 2);
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
@@ -506,26 +557,26 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
     pad_col_w_ = pad_w_px;
     cap_x_ = cap_y_ = cap_w_ = cap_h_ = 0;
 
-    int y = pad * s;
+    int y = page.space.edge * s;
     c.text(text_x, y, s, kTitleText, kTitle);
     if (t_rows > shown) {
         const std::string where = std::to_string(top_ + 1) + "-" + std::to_string(top_ + shown) + " of " + std::to_string(t_rows);
         c.text(out.width - text_x - static_cast<int>(where.size()) * 6 * s + s, y, s, where, kDim);
     }
-    y += 8 * s + 6 * s;
+    y += page.space.title * s;
     c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
-    y += 6 * s;
+    y += page.space.after_line * s;
 
     entry_x_ = out.x + pad * s;
     entry_w_ = inner_w;
-    entry_h_ = bar_h * s;
+    entry_h_ = row_h;
     header_y_ = out.y + y;
 
     const auto full_row = [&](int index, const std::string &text) {
         const bool lit = !defaults_popup_ && index == selected_;
-        if (lit) c.fill(pad * s, y, inner_w, bar_h * s, kBar);
-        c.text(text_x, y + 2 * s, s, fit_text(text, kKeysPageChars), lit ? kBarText : kText);
-        y += bar_h * s;
+        if (lit) c.fill(pad * s, y, inner_w, row_h, kBar);
+        c.text(text_x, y + text_dy, s, fit_text(text, kKeysPageChars), lit ? kBarText : kText);
+        y += row_h;
     };
 
     // Row 0: Input mode selector
@@ -535,13 +586,13 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
         const std::string ctrl = values.controller_label.empty() ? "None detected" : values.controller_label;
         full_row(1, "Controller:  < " + ctrl + " >");
     }
-    y += 4 * s;
+    y += page.space.gap * s;
 
     // 2-column table header
-    c.text(text_x, y + 2 * s, s, "Action", kDim);
-    c.text(km_x_rel, y + 2 * s, s, "Keyboard/Mouse", kDim);
-    c.text(pad_x_rel, y + 2 * s, s, "Controller", kDim);
-    y += bar_h * s;
+    c.text(text_x, y + text_dy, s, "Action", kDim);
+    c.text(km_x_rel, y + text_dy, s, "Keyboard/Mouse", kDim);
+    c.text(pad_x_rel, y + text_dy, s, "Controller", kDim);
+    y += row_h;
     rows_y_ = out.y + y;
 
     for (int r = 0; r < shown; ++r) {
@@ -549,55 +600,55 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
         const int idx = h_rows + action;
         const Values::KeyRow &row = values.key_rows[action];
         const bool row_lit = !defaults_popup_ && idx == selected_;
-        if (row_lit) c.fill(pad * s, y, inner_w, bar_h * s, kRowHighlight);
+        if (row_lit) c.fill(pad * s, y, inner_w, row_h, kRowHighlight);
 
         const bool cap_km = capturing() && capture_.row == action && capture_.column == CaptureColumn::KeyboardMouse;
         const bool cap_pad = capturing() && capture_.row == action && capture_.column == CaptureColumn::Controller;
         const bool lit_km = row_lit && active_col_ == CaptureColumn::KeyboardMouse;
         const bool lit_pad = row_lit && active_col_ == CaptureColumn::Controller;
 
-        c.text(text_x, y + 2 * s, s, fit_text(row.label, label_chars), row_lit ? kTitle : kText);
+        c.text(text_x, y + text_dy, s, fit_text(row.label, label_chars), row_lit ? kTitle : kText);
 
         if (cap_km) {
-            c.fill(km_x_rel - 2 * s, y, km_w_px, bar_h * s, kCaptureBar);
+            c.fill(km_x_rel - 2 * s, y, km_w_px, row_h, kCaptureBar);
             cap_x_ = out.x + km_x_rel - 2 * s;
             cap_y_ = out.y + y;
             cap_w_ = km_w_px;
-            cap_h_ = bar_h * s;
+            cap_h_ = row_h;
             const std::string prompt = "Press input... (" + std::to_string(capture_.last_shown_sec) + ")";
-            c.text(km_x_rel, y + 2 * s, s, fit_text(prompt, km_chars), kText);
+            c.text(km_x_rel, y + text_dy, s, fit_text(prompt, km_chars), kText);
         } else {
-            if (lit_km) c.fill(km_x_rel - 2 * s, y, km_w_px, bar_h * s, kBar);
-            c.text(km_x_rel, y + 2 * s, s, fit_text(row.keys, km_chars), lit_km ? kBarText : kText);
+            if (lit_km) c.fill(km_x_rel - 2 * s, y, km_w_px, row_h, kBar);
+            c.text(km_x_rel, y + text_dy, s, fit_text(row.keys, km_chars), lit_km ? kBarText : kText);
         }
 
         if (cap_pad) {
-            c.fill(pad_x_rel - 2 * s, y, pad_w_px, bar_h * s, kCaptureBar);
+            c.fill(pad_x_rel - 2 * s, y, pad_w_px, row_h, kCaptureBar);
             cap_x_ = out.x + pad_x_rel - 2 * s;
             cap_y_ = out.y + y;
             cap_w_ = pad_w_px;
-            cap_h_ = bar_h * s;
+            cap_h_ = row_h;
             const std::string prompt = "Press input... (" + std::to_string(capture_.last_shown_sec) + ")";
-            c.text(pad_x_rel, y + 2 * s, s, fit_text(prompt, pad_chars), kText);
+            c.text(pad_x_rel, y + text_dy, s, fit_text(prompt, pad_chars), kText);
         } else {
-            if (lit_pad) c.fill(pad_x_rel - 2 * s, y, pad_w_px, bar_h * s, kBar);
-            c.text(pad_x_rel, y + 2 * s, s, fit_text(row.pad, pad_chars), lit_pad ? kBarText : kText);
+            if (lit_pad) c.fill(pad_x_rel - 2 * s, y, pad_w_px, row_h, kBar);
+            c.text(pad_x_rel, y + text_dy, s, fit_text(row.pad, pad_chars), lit_pad ? kBarText : kText);
         }
-        y += bar_h * s;
+        y += row_h;
     }
 
-    y += 4 * s;
+    y += page.space.gap * s;
     footer_y_ = out.y + y;
     full_row(h_rows + t_rows, "Restore Defaults");
     full_row(h_rows + t_rows + 1, "Back");
 
-    y += 5 * s;
+    y += page.space.before_line * s;
     c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
-    y += 6 * s;
+    y += page.space.below_line * s;
     c.text(text_x, y, s, fit_text(values.key_note, kKeysPageChars), kTitle);
-    y += 12 * s;
+    y += page.space.print * s;
     c.text(text_x, y, s, fit_text(kHint, kKeysPageChars), kDim);
-    y += 12 * s;
+    y += page.space.print * s;
     c.text(text_x, y, s, fit_text(kFixed, kKeysPageChars), kDim);
 
     // Centered modal confirmation popup for Restore Defaults
@@ -658,13 +709,13 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
                                                           "Silent while another window is in front.",
                                                           "Where the sound comes out. It changes at once.",
                                                           "Stretched: slower, no gaps. As it comes: with gaps.", ""};
-    const int pad = 8, bar_h = 14, bar_pad = 5, value_col = 28, value_chars = kSoundPageChars - value_col;
+    const int pad = 8, bar_pad = 5, value_col = 28, value_chars = kSoundPageChars - value_col;
     const int units_w = 2 * pad + 2 * bar_pad + kSoundPageChars * 6;
-    const int units_h = pad + 8 + 12 + kSoundRowCount * bar_h + 3 + bar_h + 11 + 12 + 8 + pad;
-    const int like = 238;  // about the keys page's height, so that both pages come out in the same size of letters
-    const int s = std::clamp(std::min(window_height * 4 / 5 / like, window_width * 23 / 25 / units_w), 1, 6);
+    // 238: about the keys page's height, so that both pages come out in the same size of letters
+    const PageSize page = page_size(window_width, window_height, {units_w, 238, 14, kSoundRowCount + 1, 0, 0, 1, 2});
+    const int s = page.letters, row_h = page.row, text_dy = page.text_y();
     out.width = units_w * s;
-    out.height = units_h * s;
+    out.height = page.height;
     out.x = std::max(0, (window_width - out.width) / 2);
     out.y = std::max(0, (window_height - out.height) / 2);
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
@@ -681,43 +732,43 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
         values.device_locked ? "set outside the menu" : choice(values.sound_device),
         values.slow_locked ? std::string(values.sound_as_it_comes ? "as it comes" : "stretched") + " (set outside)" : choice(values.sound_as_it_comes ? "as it comes" : "stretched")};
     const int text_x = (pad + bar_pad) * s, inner_w = out.width - 2 * pad * s, value_x = text_x + value_col * 6 * s;
-    int y = pad * s;
+    int y = page.space.edge * s;
     c.text(text_x, y, s, kTitleText, kTitle);
-    y += 8 * s + 6 * s;
+    y += page.space.title * s;
     c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
-    y += 6 * s;
+    y += page.space.after_line * s;
     entry_x_ = out.x + pad * s;
     entry_w_ = inner_w;
-    entry_h_ = bar_h * s;
+    entry_h_ = row_h;
     rows_y_ = out.y + y;
-    for (int i = 0; i < kSoundRowCount; ++i, y += bar_h * s) {
+    for (int i = 0; i < kSoundRowCount; ++i, y += row_h) {
         const bool lit = i == selected_;
         const std::uint32_t color = lit ? kBarText : kText;
-        if (lit) c.fill(pad * s, y, inner_w, bar_h * s, kBar);
-        c.text(text_x, y + 3 * s, s, kLabels[i], color);
-        c.text(value_x, y + 3 * s, s, shown[i], color);
+        if (lit) c.fill(pad * s, y, inner_w, row_h, kBar);
+        c.text(text_x, y + text_dy, s, kLabels[i], color);
+        c.text(value_x, y + text_dy, s, shown[i], color);
         if (kSoundRows[i] != Command::volume) continue;
         // the bar: 20 blocks, one for every 5 percent
         const int block = 6 * s;
         bar_x_ = out.x + value_x;
         bar_y_ = out.y + y;
         bar_w_ = 20 * block;
-        bar_h_ = bar_h * s;
+        bar_h_ = row_h;
         for (int b = 0; b < 20; ++b) {
             const bool on = values.volume >= (b + 1) * 5;
-            if (on) c.fill(value_x + b * block, y + 3 * s, block - s, 8 * s, color);
-            else c.fill(value_x + b * block, y + 6 * s, block - s, 2 * s, lit ? kBarDim : kDim);
+            if (on) c.fill(value_x + b * block, y + text_dy, block - s, 7 * s, color);
+            else c.fill(value_x + b * block, y + text_dy + text_dy, block - s, 2 * s, lit ? kBarDim : kDim);
         }
         const std::string percent = std::to_string(values.volume) + "%";
-        c.text(value_x + bar_w_ + 6 * s, y + 3 * s, s, percent, color);
+        c.text(value_x + bar_w_ + 6 * s, y + text_dy, s, percent, color);
     }
-    y += 3 * s;
+    y += page.space.gap * s;
     footer_y_ = out.y + y;
-    if (selected_ == kSoundRowCount) c.fill(pad * s, y, inner_w, bar_h * s, kBar);
-    c.text(text_x, y + 3 * s, s, "Back", selected_ == kSoundRowCount ? kBarText : kText);
-    y += bar_h * s + 5 * s;
+    if (selected_ == kSoundRowCount) c.fill(pad * s, y, inner_w, row_h, kBar);
+    c.text(text_x, y + text_dy, s, "Back", selected_ == kSoundRowCount ? kBarText : kText);
+    y += row_h + page.space.before_line * s;
     c.fill(pad * s, y, inner_w, std::max(1, s / 2), kFrame);
-    y += 6 * s;
+    y += page.space.below_line * s;
     // the line below the rows: the highlighted row's help, or what is special about it now
     const Command at = selected_ < kSoundRowCount ? kSoundRows[selected_] : Command::none;
     std::string help = kHelp[selected_];
@@ -726,7 +777,7 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
     if (at == Command::sound_slow && values.slow_locked) help = "Set by PS2_AUDIO_STRETCH; remove it to choose here.";
     if (!values.sound_note.empty() && (at == Command::sound_device || at == Command::volume || at == Command::none)) help = values.sound_note;
     c.text(text_x, y, s, fit_text(help, kSoundPageChars), kTitle);
-    y += 12 * s;
+    y += page.space.print * s;
     c.text(text_x, y, s, kHint, kDim);
 }
 
@@ -743,21 +794,16 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
                              kLicense[] = {"Free software, GPL-3.0-or-later, no warranty", "Source: github.com/exoteric33/ps2-native-recomp"};
     std::string lines[kEntries];
     int shown_entries = 0;
-    std::size_t chars = std::max({kTitleText.size(), kHint.size(), kLicense[0].size(), kLicense[1].size()});
     for (int i = 0; i < kEntries; ++i) {
         if (!visible(i)) continue;
         lines[i] = entry_text(i, values, quit_armed_, usable(i));
-        chars = std::max(chars, lines[i].size() + 5);  // room for the dim key at the right end
         ++shown_entries;
     }
-    // everything in font pixels first; one font pixel is `s` window pixels, as big as fits in about 80 % of the window
-    // (with all 16 entries the lines are a little closer, so that the panel still comes out in 2x letters in a window 720 high)
-    const int pad = 8, bar_h = shown_entries > 15 ? 13 : 14, bar_pad = 5;
-    const int units_w = 2 * pad + 2 * bar_pad + static_cast<int>(chars) * 6;
-    const int units_h = pad + 8 + 12 + shown_entries * bar_h + 11 + 8 + 2 * 11 + pad;
-    const int s = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);
-    out.width = units_w * s;
-    out.height = units_h * s;
+    const int pad = 8, bar_pad = 5;
+    const PageSize page = main_page_size(window_width, window_height, shown_entries);
+    const int s = page.letters, row_h = page.row, text_dy = page.text_y();
+    out.width = (2 * pad + 2 * bar_pad + kMainPageChars * 6) * s;
+    out.height = page.height;
     out.x = std::max(0, (window_width - out.width) / 2);
     out.y = std::max(0, (window_height - out.height) / 2);
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
@@ -767,29 +813,34 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
     c.fill(0, out.height - frame, out.width, frame, kFrame);
     c.fill(0, 0, frame, out.height, kFrame);
     c.fill(out.width - frame, 0, frame, out.height, kFrame);
-    int y = pad * s;
+    int y = page.space.edge * s;
     c.text((pad + bar_pad) * s, y, s, kTitleText, kTitle);
-    y += 8 * s + 6 * s;
+    y += page.space.title * s;
     c.fill(pad * s, y, out.width - 2 * pad * s, std::max(1, s / 2), kFrame);
-    y += 6 * s;
+    y += page.space.after_line * s;
     entry_x_ = out.x + pad * s;
     entry_y_ = out.y + y;
     entry_w_ = out.width - 2 * pad * s;
-    entry_h_ = bar_h * s;
+    entry_h_ = row_h;
     for (int i = 0; i < kEntries; ++i) {
         if (!visible(i)) continue;
         const bool lit = i == selected_;
-        if (lit) c.fill(pad * s, y, out.width - 2 * pad * s, bar_h * s, kBar);
-        c.text((pad + bar_pad) * s, y + 3 * s, s, lines[i], lit ? kBarText : usable(i) ? kText : kDim);
+        if (lit) c.fill(pad * s, y, out.width - 2 * pad * s, row_h, kBar);
+        c.text((pad + bar_pad) * s, y + text_dy, s, lines[i], lit ? kBarText : usable(i) ? kText : kDim);
         const std::string key = kKeys[i];
-        c.text(out.width - (pad + bar_pad) * s - static_cast<int>(key.size()) * 6 * s + s, y + 3 * s, s, key, lit ? kBarDim : kDim);
-        y += bar_h * s;
+        c.text(out.width - (pad + bar_pad) * s - static_cast<int>(key.size()) * 6 * s + s, y + text_dy, s, key, lit ? kBarDim : kDim);
+        y += row_h;
     }
-    y += 5 * s;
+    y += page.space.before_line * s;
     c.fill(pad * s, y, out.width - 2 * pad * s, std::max(1, s / 2), kFrame);
-    y += 6 * s;
+    y += page.space.below_line * s;
     c.text((pad + bar_pad) * s, y, s, kHint, kDim);
-    for (const std::string &line : kLicense) c.text((pad + bar_pad) * s, y += 11 * s, s, line, kDim);
+    for (const std::string &line : kLicense) c.text((pad + bar_pad) * s, y += page.space.print * s, s, line, kDim);
+}
+
+MainSize Menu::main_size(int window_width, int window_height, int rows) {
+    const PageSize p = main_page_size(window_width, window_height, rows);
+    return {p.letters, p.row, p.height};
 }
 
 void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out) {

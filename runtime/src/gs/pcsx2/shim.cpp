@@ -10,6 +10,7 @@
 #include "GS/GSPng.h"
 #include "GS/GSUtil.h"
 #include "GS/MultiISA.h"
+#include "GS/Renderers/Common/GSDevice.h"
 #include "Host.h"
 #include "VMManager.h"
 #include "common/Assertions.h"
@@ -23,10 +24,12 @@
 #include "ps2_loss.h"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 
 namespace ps2::gs::pcsx2 {
@@ -218,6 +221,39 @@ const char* ps2_shaderc_library()
 
 static const std::uint8_t* g_registers = nullptr;
 
+// How finished pictures reach the screen, the same choice as the classic renderer's (gpu.cpp): Mailbox, the newest picture at each refresh of the
+// screen, so none is swapped halfway down the screen (tearing) and the game never waits for the screen. With the speed limit off (PS2_NO_LIMIT, a
+// measuring run) pictures go out at once. PS2_PRESENT_MODE=fifo, mailbox or immediate asks for one of them.
+static GSVSyncMode present_mode()
+{
+	const char* no_limit = std::getenv("PS2_NO_LIMIT");
+	GSVSyncMode mode = no_limit && *no_limit && std::strcmp(no_limit, "0") ? GSVSyncMode::Disabled : GSVSyncMode::Mailbox;
+	if (const char* asked = std::getenv("PS2_PRESENT_MODE"); asked && *asked)
+	{
+		std::string want = asked;
+		for (char& c : want)
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (want == "fifo")
+			mode = GSVSyncMode::FIFO;
+		else if (want == "mailbox")
+			mode = GSVSyncMode::Mailbox;
+		else if (want == "immediate")
+			mode = GSVSyncMode::Disabled;
+		else
+			std::fprintf(stderr, "[gs] PS2_PRESENT_MODE=%s is not fifo, mailbox or immediate: ignored\n", asked);
+	}
+	return mode;
+}
+
+static bool open_renderer(GSRendererType type, std::uint8_t* registers)
+{
+	if (!GSopen(EmuConfig.GS, type, registers, present_mode(), false))
+		return false;
+	constexpr const char* names[] = {"Immediate", "Fifo", "Mailbox"};
+	std::fprintf(stderr, "[gs] presenting with %s\n", names[static_cast<int>(g_gs_device->GetVSyncMode())]);
+	return true;
+}
+
 extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 {
 	g_registers = registers;
@@ -258,7 +294,7 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 		EmuConfig.GS.DisableFramebufferFetch = true;
 #endif
 	EmuConfig.GS.Renderer = type;
-	if (GSopen(EmuConfig.GS, type, registers, GSVSyncMode::Disabled, false))
+	if (open_renderer(type, registers))
 	{
 		if (automatic)
 			std::fprintf(stderr, "[gs] automatic choice: %s\n", Pcsx2Config::GSOptions::GetRendererName(type));
@@ -269,7 +305,7 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 	{
 		std::fprintf(stderr, "[gs] %s did not open, trying Direct3D 11\n", Pcsx2Config::GSOptions::GetRendererName(type));
 		EmuConfig.GS.Renderer = GSRendererType::DX11;
-		return GSopen(EmuConfig.GS, GSRendererType::DX11, registers, GSVSyncMode::Disabled, false);
+		return open_renderer(GSRendererType::DX11, registers);
 	}
 #endif
 	return false;

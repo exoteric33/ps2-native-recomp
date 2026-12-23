@@ -1884,8 +1884,11 @@ void Translator::instruction(std::uint32_t pc, std::uint32_t following) {
     delay_reg_ = delay_mode_ == 1 ? vi_def_[(pc - 8u) & kMask] : 0;
     bool fsset_after = false;
     if (hi & 0x80000000u) {
+        // the constant as it stands in the code memory now: the key of the program does not hold it (program_key_moved)
         c_.get(kR);
-        c_.i32c(lo);
+        c_.i32c(layout_.entry);
+        c_.load(offsetof(Entry, code));
+        c_.load(pc);
         c_.store(kOffI);
     } else if (!li.supported || !lower(lo, pc)) {
         leave(pc);

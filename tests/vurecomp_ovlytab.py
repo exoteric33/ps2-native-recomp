@@ -115,6 +115,9 @@ def key_moved(code, entry):
         pc = pcs[(first + k) % len(pcs)]
         lo, hi = struct.unpack_from('<II', code, pc)
         for v in ((pc - e) & MASK, lo, hi):
+            if v is lo and hi & 0x80000000:  # a float constant does not count
+                h = ((h ^ 0x100) * FNV) & M64
+                continue
             for i in range(4):
                 h = ((h ^ ((v >> (i * 8)) & 0xFF)) * FNV) & M64
     return h

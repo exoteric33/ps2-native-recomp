@@ -65,6 +65,7 @@ static std::uint32_t mtir(unsigned it, unsigned fs) { return (0x40u << 25) | (it
 int main(int, char **argv) {
     std::ofstream out(argv[1]);
     out << "#include \"ps2/vu_ops.hpp\"\n#include <atomic>\n#include <cstdio>\n"
+           "namespace ps2 { std::uint8_t g_vu1_code[16384]; } "
            "namespace ps2::vu { unsigned g_hops = 0, g_hop_pc = 0, g_kicks = 0; "
            "std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; "
            "void interpret(int, std::uint32_t pc) { ++g_hops; g_hop_pc = pc; } "

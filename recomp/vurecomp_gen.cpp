@@ -1199,12 +1199,14 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // (it has no FSSET), and its sticky overflow bit is never set (vu_ops.hpp), so the sticky work would change nothing. That is
     // one branch per call instead of the sticky work at every flag site (in Silent Hill 2 and both God of War
     // games every call starts so).
+    const bool any_constant = moved && std::any_of(pcs.begin(), pcs.end(), [&](std::uint32_t pc) { return (word(p.code, pc + 4) & 0x80000000u) != 0; });
     std::string init_qp;
     if (any_exit && any_q_pipe) init_qp += "    fl.q_ready = fl.t + start.q_wait;\n";
     if (any_exit && any_p_pipe) init_qp += "    fl.p_ready = fl.t + start.p_wait;\n";
     std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
-                    (moved ? std::format("    auto &start = {};\n    auto &packet = start.packet;\n    (void)packet;\n    const std::uint32_t start_pc = start.pc;\n    (void)start_pc;\n    fl.t = start.cycle;\n{}    const std::uint32_t sh = (start_pc - {}u) & {}u;\n    (void)sh;\n",
-                                         lazy ? "*start_p" : "vu::entry()", init_qp, p.entry & kMask, kMask)
+                    (moved ? std::format("    auto &start = {};\n    auto &packet = start.packet;\n    (void)packet;\n    const std::uint32_t start_pc = start.pc;\n    (void)start_pc;\n    fl.t = start.cycle;\n{}    const std::uint32_t sh = (start_pc - {}u) & {}u;\n    (void)sh;\n{}",
+                                         lazy ? "*start_p" : "vu::entry()", init_qp, p.entry & kMask, kMask,
+                                         any_constant ? "    const std::uint8_t *const code = start.code;\n" : "")
                            : std::string());
     // A VU1 program that never reaches its E bit (bad data, a wrong loop count) gives up after a limit as the interpreter does
     // (vu_micro.cpp), instead of running on the vector-unit thread for ever (#177). The pairs stand in the function in address order
@@ -1475,7 +1477,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                     else if (reg == def[(pc - 8u) & kMask]) replace_all(lcode, std::format("r.vi[{}]", reg), "bk");
                 }
             }
-            if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
+            // A float constant. The key of a VU1 program does not hold it (program_key_moved), so the program reads the word from the code
+            // memory, at its place in the copy that runs, as the interpreter does.
+            if (hi & 0x80000000u) body += moved ? std::format("r.i = vu::loi(code, {}); ", addr(pc)) : std::format("r.i = {}u; ", lo);
             else if (!l.kick) body += lcode;
             if (any_exit && !(hi & 0x80000000u)) {
                 if (const std::uint32_t plat = ps2::vu::p_unit_latency(lo, hi)) body += std::format("fl.p_ready = fl.t + {}u; ", plat - 1u);
@@ -1712,7 +1716,8 @@ namespace ps2::vurecomp {
 // 28: the packet of an XGKICK is taken after the stores that follow it in a row (kick_delay, #127).
 // 29: Preserve live 4-cycle FlagPipe across VU1 JR/JALR hops via vu::interpret_pipe (#274).
 // 31: keep PATH1 packets live for VU1 stores until the GIF reaches each quadword (#196).
-const char *const kGeneratorVersion = "vurecomp 31";
+// 32: VU1 programs read their float constants (pairs with the I bit) from the code memory; their key does not hold them (#310).
+const char *const kGeneratorVersion = "vurecomp 32";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

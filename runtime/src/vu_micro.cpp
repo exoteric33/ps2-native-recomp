@@ -960,6 +960,8 @@ struct EarlyReads {
 
 // A program seen at an entry before: the instruction pairs it can reach (as runs of addresses) and their code. When the code is
 // uploaded again and those pairs hold the same code, reachable() would find the same pairs and program_key() the same key.
+// The float constants of a VU1 program (the lower word of a pair with the I bit) are left out here as in its key: no function that looks at the
+// code of a program looks at them, so everything a candidate holds is right for the program with other constants too.
 struct Candidate {
     std::vector<std::uint32_t> runs;
     std::vector<std::uint8_t> code;
@@ -979,16 +981,17 @@ bool candidate_matches(const Candidate &c, const std::uint8_t *unit_code) {
     return true;
 }
 
-Candidate make_candidate(std::vector<std::uint32_t> pcs, const std::uint8_t *unit_code) {
+Candidate make_candidate(std::vector<std::uint32_t> pcs, const std::uint8_t *unit_code, bool constants) {
     std::sort(pcs.begin(), pcs.end());
     Candidate c;
     for (std::uint32_t pc : pcs) {
-        if (!c.runs.empty() && c.runs[c.runs.size() - 2] + c.runs.back() == pc) c.runs.back() += 8;
+        const std::uint32_t skip = !constants && (unit_code[pc + 7] & 0x80u) ? 4u : 0u;
+        if (!skip && !c.runs.empty() && c.runs[c.runs.size() - 2] + c.runs.back() == pc) c.runs.back() += 8;
         else {
-            c.runs.push_back(pc);
-            c.runs.push_back(8);
+            c.runs.push_back(pc + skip);
+            c.runs.push_back(8u - skip);
         }
-        c.code.insert(c.code.end(), unit_code + pc, unit_code + pc + 8);
+        c.code.insert(c.code.end(), unit_code + pc + skip, unit_code + pc + 8);
     }
     return c;
 }
@@ -1023,7 +1026,7 @@ ProgramFn lookup_vu0(std::uint32_t address) {
         std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, address);
         e.key = program_key(g_vu0_code, pcs, address);
         if (!snapshot::speculating()) {
-            Candidate c = make_candidate(std::move(pcs), g_vu0_code);
+            Candidate c = make_candidate(std::move(pcs), g_vu0_code, true);
             c.key = e.key;
             if (e.candidates.size() < 4) e.candidates.push_back(std::move(c));
             else e.candidates[e.next++ % 4] = std::move(c);
@@ -2133,7 +2136,7 @@ ProgramFn lookup(std::uint32_t address) {
     // Let the first committed encounter trigger compilation and recording. A cached speculative miss would short-circuit both on the next
     // lookup. (packet_waits needs the two lines above for this program, speculating or not.)
     if (snapshot::speculating()) return e.function;
-    Candidate c = make_candidate(pcs, g_vu1_code);
+    Candidate c = make_candidate(pcs, g_vu1_code, false);
     c.key = key;
     c.function = e.function;
     c.jit = e.jit;

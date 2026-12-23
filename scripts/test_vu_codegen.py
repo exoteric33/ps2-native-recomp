@@ -481,6 +481,7 @@ int main(int argc, char **argv) {
     const fs::path out = argv[1];
     std::ofstream native(out / "native.cpp");
     native << "#include <stdexcept>\n#include <chrono>\n#include <cstdio>\n#include <cstdlib>\n#include \"cases.h\"\n"
+              "namespace ps2 { std::uint8_t g_vu1_code[16384]; }\n"
               "namespace ps2::vu { void kick(Kick &, std::uint32_t) { std::abort(); } void late_stores(Kick &, std::uint32_t, const StoreNote *, std::uint32_t) { std::abort(); } Entry g_entry_obj; Entry *g_entry = &g_entry_obj; void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
               "using namespace ps2; using namespace ps2::vuops;\n";
     constexpr std::uint32_t nop = 0x8000033C, unop = 0x000002FF, end = 0x40000000;
@@ -725,6 +726,16 @@ int main(int argc, char **argv) {
         }
         return p;
     };
+    // The function a table holds for a program. One with float constants (pairs with the I bit) reads them from the code memory, so it gets a
+    // small function around it that points the unit at the program's own code.
+    const auto callable = [&](const Program &p, const std::string &name) {
+        const auto pcs = ps2::vu::reachable(p.code.data(), kMask, 0);
+        if (std::none_of(pcs.begin(), pcs.end(), [&](std::uint32_t pc) { return (word(p.code, pc + 4) & 0x80000000u) != 0; })) return name;
+        native << "static void " << name << "_k(Vu0Regs &r, std::uint8_t *mem) {\n    static const std::uint32_t code[] = {";
+        for (std::uint32_t pc = 0; pc <= pcs.back(); pc += 8) native << word(p.code, pc) << "u, " << word(p.code, pc + 4) << "u, ";
+        native << "};\n    vu::g_entry->code = reinterpret_cast<const std::uint8_t *>(code);\n    " << name << "(r, mem);\n}\n";
+        return name + "_k";
+    };
     const std::vector<tc::Case> cases = tc::cases();
     std::string case_table = "static void (*const kCaseFns[])(Vu0Regs &, std::uint8_t *) = {\n", rand_table = "static void (*const kRandFns[])(Vu0Regs &, std::uint8_t *) = {\n";
     std::ofstream json(out / "cases.json");
@@ -734,7 +745,8 @@ int main(int argc, char **argv) {
         std::string name;
         native << generate(p, name);
         if (name.empty()) { std::fprintf(stderr, "case %zu: no plan\n", i); return 1; }
-        case_table += "    " + name + ",\n";
+        case_table += "    " + callable(p, name) + ",\n";
+        std::ofstream(out / std::format("case{}.bin", i), std::ios::binary).write(reinterpret_cast<const char *>(p.code.data()), p.code.size());
         std::vector<std::uint8_t> wasm;
         const bool jit = ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm);
         if (jit != cases[i].jit) { std::fprintf(stderr, "case %zu: Wasm translation %d, expected %d\n", i, jit, cases[i].jit); return 1; }
@@ -748,7 +760,7 @@ int main(int argc, char **argv) {
         std::string name;
         native << generate(p, name);
         if (name.empty()) { std::fprintf(stderr, "random program %u: no plan\n", i); return 1; }
-        rand_table += "    " + name + ",\n";
+        rand_table += "    " + callable(p, name) + ",\n";
         const auto pcs = ps2::vu::reachable(p.code.data(), kMask, 0);
         if (ps2::vu::stall_plan(p.code.data(), kMask, pcs, 0).any_tracked) ++tracked;
     }
@@ -768,11 +780,11 @@ int main(int argc, char **argv) {
         if (name.empty()) { std::fprintf(stderr, "MAC-only random program %u: no plan\n", j); return 1; }
         (j < RANDOM_PROGRAMS ? late : late_low) += text.find("FlagPipeV fl;") != std::string::npos;
         native << text;
-        late_table += "    " + name + ",\n";
+        late_table += "    " + callable(programs(pairs, 300000 + j), name) + ",\n";
         g_eager_flags = true;
         native << generate(programs(pairs, 400000 + j), name);
         g_eager_flags = false;
-        eager_table += "    " + name + ",\n";
+        eager_table += "    " + callable(programs(pairs, 400000 + j), name) + ",\n";
     }
     if (late < RANDOM_PROGRAMS / 2) { std::fprintf(stderr, "only %u MAC-only random programs work out their flags late\n", late); return 1; }
     std::fprintf(stderr, "%u of %u MAC-only random programs work out their flags late\n", late, static_cast<unsigned>(RANDOM_PROGRAMS));
@@ -789,7 +801,7 @@ int main(int argc, char **argv) {
         if (name.empty()) { std::fprintf(stderr, "flagless random program %u: no plan\n", i); return 1; }
         ends += text.find("fl.push_last<") != std::string::npos;
         native << text;
-        end_table += "    " + name + ",\n";
+        end_table += "    " + callable(programs(tc::no_flags(tc::random_program(i)), 500000 + i), name) + ",\n";
     }
     if (ends < RANDOM_PROGRAMS / 2) { std::fprintf(stderr, "only %u flagless random programs keep their last flags\n", ends); return 1; }
     std::fprintf(stderr, "%u of %u random programs reading no flags keep the flags of their last results\n", ends, static_cast<unsigned>(RANDOM_PROGRAMS));
@@ -916,8 +928,8 @@ static void bench() {
     native << "std::puts(\"2 native VU runaway programs gave up\");\n";
     native << "std::puts(\"8 native VU regressions passed\"); }\n";
     std::ofstream offsets(out / "offsets.json");
-    offsets << std::format("{{\"vi\":{},\"vf\":{},\"clip\":{},\"mac\":{},\"status\":{},\"tpc\":{},\"fl_t\":{},\"fl_ch\":{},\"fl_clip_ts\":{},\"fl_clip_v\":{}}}", offsetof(ps2::Vu0Regs, vi), offsetof(ps2::Vu0Regs, vf), offsetof(ps2::Vu0Regs, clip), offsetof(ps2::Vu0Regs, mac), offsetof(ps2::Vu0Regs, status), offsetof(ps2::Vu0Regs, tpc),
-                          offsetof(ps2::vuops::FlagPipe, t), offsetof(ps2::vuops::FlagPipe, ch), offsetof(ps2::vuops::FlagPipe, clip_ts), offsetof(ps2::vuops::FlagPipe, clip_v));
+    offsets << std::format("{{\"vi\":{},\"vf\":{},\"clip\":{},\"mac\":{},\"status\":{},\"tpc\":{},\"fl_t\":{},\"fl_ch\":{},\"fl_clip_ts\":{},\"fl_clip_v\":{},\"entry_code\":{}}}", offsetof(ps2::Vu0Regs, vi), offsetof(ps2::Vu0Regs, vf), offsetof(ps2::Vu0Regs, clip), offsetof(ps2::Vu0Regs, mac), offsetof(ps2::Vu0Regs, status), offsetof(ps2::Vu0Regs, tpc),
+                          offsetof(ps2::vuops::FlagPipe, t), offsetof(ps2::vuops::FlagPipe, ch), offsetof(ps2::vuops::FlagPipe, clip_ts), offsetof(ps2::vuops::FlagPipe, clip_v), offsetof(ps2::vu::Entry, code));
 }
 '''
 
@@ -1091,6 +1103,8 @@ for (const c of cases) {
   for (let k = 0; k < 4; ++k) view.setUint32(r + off.vf + 4 * k, k === 3 ? 0x3F800000 : 0, true);
   view.setUint32(r + off.clip, 0x2A, true);
   view.setUint16(r + off.vi + 2, c.vi1, true);
+  new Uint8Array(memory.buffer).set(fs.readFileSync(path.join(dir, c.file.replace('.wasm', '.bin'))), 0x8000);  // the code memory, for the float constants
+  view.setUint32(0x2000 + off.entry_code, 0x8000, true);
   const mod = new WebAssembly.Module(fs.readFileSync(path.join(dir, c.file)));
   const env = {memory};
   for (const imp of WebAssembly.Module.imports(mod)) {

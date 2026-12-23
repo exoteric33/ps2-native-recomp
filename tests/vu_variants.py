@@ -122,6 +122,21 @@ def key_of(code, pcs, entry, level=0, relative=False):
     return h
 
 
+def runner_key(code, pcs, entry, kind=0):
+    """the key in a recording's file name. 0: now (program_key_moved: no entry address, no constants of I-bit pairs), 1: vurecomp 16 to 31
+    (the constants counted), 2: before (program_key: the address counted too)"""
+    if kind == 2:
+        return key_of(code, pcs, entry)
+    h = 0xCBF29CE484222325 ^ 0x4D4F564544
+    for pc in sorted(pcs, key=lambda pc: (pc - entry) & MASK):
+        lo, hi = word(code, pc), word(code, pc + 4)
+        steps = [(((pc - entry) & MASK) >> (8 * i)) & 0xFF for i in range(4)]
+        steps += [0x100] if kind == 0 and hi & 0x80000000 else [(lo >> (8 * i)) & 0xFF for i in range(4)]
+        for b in steps + [(hi >> (8 * i)) & 0xFF for i in range(4)]:
+            h = ((h ^ b) * FNV) & M64
+    return h
+
+
 def build_pairs(code, pcs):
     """the pairs a build reads from a recording: reachable from the entry and from its jump targets (generate_files in vurecomp_gen.cpp)"""
     have = set(pcs)
@@ -186,11 +201,12 @@ def analyse(files, entry):
     vs, keys_ok, runs, run_set = [], 0, 0, set()
     fell = wrap = far = 0
     far_max = zero_v = zero_max = sum_pairs = sum_build = 0
-    ticks, rel0, rel2 = [], set(), set()
+    ticks, rel0, rel2, now = [], set(), set(), set()
     for path, key in files:
         code = Path(path).read_bytes()
         pcs, f, w = reach(code, entry)
-        keys_ok += key_of(code, pcs, entry) == key
+        keys_ok += any(runner_key(code, pcs, entry, kind) == key for kind in range(3))
+        now.add(runner_key(code, pcs, entry))
         vs.append((code, set(pcs)))
         sum_pairs += len(pcs)
         sum_build += build_pairs(code, pcs)
@@ -223,7 +239,7 @@ def analyse(files, entry):
         if label:
             labels[label] = labels.get(label, 0) + 1
     left = [len({key_of(c, sorted(p), entry, level) for c, p in vs}) for level in range(5)]
-    return dict(n=n, keys_ok=keys_ok, lo=sizes[0], mid=sizes[n // 2], hi=sizes[-1], union=len(union), common=len(common),
+    return dict(n=n, keys_ok=keys_ok, now=len(now), lo=sizes[0], mid=sizes[n // 2], hi=sizes[-1], union=len(union), common=len(common),
                 differing=sum(labels.values()), labels=labels, left=left, runs=runs, runs_distinct=len(run_set), fell=fell, wrap=wrap,
                 far=far, far_max=far_max, zero_v=zero_v, zero_max=zero_max,
                 build_bytes=sum_build * 8 // n, build_pct=sum_build * 800 // (n * 16384), reach_bytes=sum_pairs * 8 // n, quarters=quarters(ticks),
@@ -252,6 +268,7 @@ def parse(text):
         d = {}
         m = re.search(r'(\d+) of (\d+) keys recomputed', block)
         d['keys_ok'], d['n'] = int(m.group(1)), int(m.group(2))
+        d['now'] = int(re.search(r'as the runner counts them now .*: (\d+)', block).group(1))
         m = re.search(r'per variant: (\d+) to (\d+) \(middle (\d+)\); in the union (\d+), in every variant (\d+)', block)
         d['lo'], d['hi'], d['mid'], d['union'], d['common'] = map(int, m.groups())
         m = re.search(r'pairs that differ between variants: (\d+) of', block)
@@ -321,9 +338,10 @@ def made_up(folder):
     cases = {}
 
     def record(entry, images):
+        kind = {0x100: 1, 0x200: 0, 0x300: 1, 0x400: 2, 0x500: 0, 0x600: 1, 0x700: 2, 0x3FF0: 0}[entry]  # files of every time are around
         for code in images:
             pcs, _, _ = reach(code, entry)
-            (folder / ('%016X_%04X.bin' % (key_of(code, pcs, entry), entry))).write_bytes(code)
+            (folder / ('%016X_%04X.bin' % (runner_key(code, pcs, entry, kind), entry))).write_bytes(code)
 
     def base(entry, count):
         b = {entry + 8 * i: (NOP_LO, NOP_UP) for i in range(count)}
@@ -338,7 +356,7 @@ def made_up(folder):
         p[0x110] = (value, NOP_UP | 0x80000000)
         imgs.append(image(p))
     record(0x100, imgs)
-    cases[0x100] = dict(n=3, labels={'lower LOI constant': 1}, left=[3, 1, 1, 1, 1])
+    cases[0x100] = dict(n=3, now=1, labels={'lower LOI constant': 1}, left=[3, 1, 1, 1, 1])
 
     # 2. immediates of integer instructions: IADDIU (base vi00), LQ offset, FCSET, IADDI, ILW-free
     b = base(0x200, 8)
@@ -435,6 +453,8 @@ def check_made_up():
             else:
                 if g['n'] != want['n'] or g['keys_ok'] != want['n']:
                     problems.append('variants/keys %s/%s want %s' % (g['n'], g['keys_ok'], want['n']))
+                if g['now'] != want.get('now', want['n']):
+                    problems.append('programs now %s want %s' % (g['now'], want.get('now', want['n'])))
                 if g['labels'] != want['labels']:
                     problems.append('kinds %s want %s' % (g['labels'], want['labels']))
                 if g['left'] != want['left']:
@@ -446,7 +466,7 @@ def check_made_up():
                 # the Python version must agree on everything too
                 files = [(p, int(p.name.split('_')[0], 16)) for p in sorted(folder.glob('*_%04X.bin' % entry))]
                 mine = analyse(files, entry)
-                for k in ('n', 'keys_ok', 'labels', 'left', 'union', 'common', 'differing', 'runs', 'runs_distinct', 'zero_v', 'zero_max', 'build_bytes', 'build_pct', 'reach_bytes', 'quarters'):
+                for k in ('n', 'keys_ok', 'now', 'labels', 'left', 'union', 'common', 'differing', 'runs', 'runs_distinct', 'zero_v', 'zero_max', 'build_bytes', 'build_pct', 'reach_bytes', 'quarters'):
                     if g[k] != mine[k]:
                         problems.append('python %s=%s script %s' % (k, mine[k], g[k]))
             print('%s made-up entry %04X: %s' % ('PASS' if not problems else 'FAIL', entry, '; '.join(problems) or 'ok'))
@@ -480,13 +500,15 @@ def check_recorded(games, top):
             if g is None:
                 problems.append('entry missing')
             else:
-                for k in ('n', 'keys_ok', 'lo', 'mid', 'hi', 'union', 'common', 'differing', 'labels', 'left', 'runs', 'runs_distinct',
+                for k in ('n', 'keys_ok', 'now', 'lo', 'mid', 'hi', 'union', 'common', 'differing', 'labels', 'left', 'runs', 'runs_distinct',
                           'fell', 'wrap', 'far', 'far_max', 'zero_v', 'zero_max', 'build_bytes', 'build_pct', 'reach_bytes', 'quarters'):
                     if g[k] != mine[k]:
                         problems.append('%s: script %s python %s' % (k, g[k], mine[k]))
-            if mine['keys_ok'] != mine['n']:
+            # A few names may be older than the walk of today (since 2026-12-13 it follows delay slots that are branch targets, which makes other keys).
+            if mine['keys_ok'] < 0.9 * mine['n']:
                 problems.append('python keys %d of %d' % (mine['keys_ok'], mine['n']))
-            print('%s %s entry %04X: %d variants%s' % ('PASS' if not problems else 'FAIL', game.name, entry, mine['n'], ' ' + '; '.join(problems) if problems else ', same numbers, all keys equal the file names'))
+            keys = 'all keys' if mine['keys_ok'] == mine['n'] else '%d of %d keys' % (mine['keys_ok'], mine['n'])
+            print('%s %s entry %04X: %d variants%s' % ('PASS' if not problems else 'FAIL', game.name, entry, mine['n'], ' ' + '; '.join(problems) if problems else ', same numbers, %s equal the file names' % keys))
             ok = ok and not problems
         if len(busiest) >= 2:
             want = (total, len(rel0), len(rel2))

@@ -25,6 +25,10 @@
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
 
+namespace ps2 {
+extern std::uint8_t g_vu1_code[16384];
+}
+
 namespace ps2::vuops {
 struct FlagPipe;
 }
@@ -70,14 +74,22 @@ struct Entry {
     Kick packet;
     std::uint8_t q_wait = 0, p_wait = 0;
     alignas(8) const std::uint8_t *pending = nullptr;
+    // The code memory. A compiled VU1 program reads its float constants (the lower word of a pair with the I bit) from it when it gets to
+    // them (loi): its key does not hold them (program_key_moved), so it stands for the code with whatever constants the game puts there.
+    const std::uint8_t *code = g_vu1_code;
 };
+inline std::uint32_t loi(const std::uint8_t *code, std::uint32_t pc) {
+    std::uint32_t v;
+    std::memcpy(&v, code + pc, 4);
+    return v;
+}
 static_assert(offsetof(Entry, pc) == 0);
 static_assert(offsetof(Entry, cycle) == 4);
 static_assert(offsetof(Entry, packet) == 8);
 static_assert(offsetof(Entry, q_wait) == 32);
 static_assert(offsetof(Entry, p_wait) == 33);
 static_assert(offsetof(Entry, pending) == 40);
-static_assert(sizeof(Entry) == 48);
+static_assert(offsetof(Entry, code) == 40 + sizeof(void *));
 
 // One store of a run of stores that share a check (vurecomp_gen.cpp, store groups): how many quadwords from the first store of the run,
 // how many cycles after it, and the lanes it writes (8 = x). A note without lanes ends the list.
@@ -1026,6 +1038,9 @@ inline QRead q_read_kind(const std::uint8_t *code, std::uint32_t mask, const std
 // pieces laid one after another, so one piece stands at hundreds of addresses), and the old key made every place its own program, hundreds
 // of compiles for one piece of code. Code that holds an address in its words (a constant that is a jump target) differs in those words and so
 // keeps a key of its own per place. The start value differs from program_key's so that no key of the old kind is ever taken for a new one.
+// The lower word of a pair with the I bit is a float constant, not an instruction, and it does not count either: some games write new
+// constants into the same small program for everything they draw (Crash Tag Team Racing: 82,000 sets of them on one PC, #310). The program
+// reads them when it runs (Entry::code). The upper word stays in the key, so a pair that gains or loses its I bit makes another program.
 inline std::uint64_t program_key_moved(const std::uint8_t *code, const std::vector<std::uint32_t> &pcs, std::uint32_t entry, std::uint32_t mask) {
     std::uint64_t h = 0xCBF29CE484222325ull ^ 0x4D4F564544ull;
     const auto mix = [&](std::uint32_t v) {
@@ -1043,7 +1058,14 @@ inline std::uint64_t program_key_moved(const std::uint8_t *code, const std::vect
         std::memcpy(&lo, code + pc, 4);
         std::memcpy(&hi, code + pc + 4, 4);
         mix((pc - entry) & mask);
-        mix(lo);
+        if (hi & 0x80000000u) {
+            // In place of the word a step that no word makes, so that the program with some constant does not have the key it had while
+            // the constants still counted.
+            h ^= 0x100u;
+            h *= 0x100000001B3ull;
+        } else {
+            mix(lo);
+        }
         mix(hi);
     }
     return h;

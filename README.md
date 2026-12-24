@@ -191,6 +191,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | NHL Hitz 2002 (USA) | plays, not played through yet: the menus and a match, with the players and the rink drawn right since the update of 2026-12-22; on an M1 MacBook Pro between 10 and 60 fps (macOS, a game controller; [#308](https://github.com/exoteric33/ps2-native-recomp/issues/308)) | nbonfire, AsuraSerph |
 | Unreal Tournament (USA) | plays well, not played through yet: through the 6th deathmatch map without problems, as fast as on a PS2 (Windows 11, an RTX 3070, a game controller; [#91](https://github.com/exoteric33/ps2-native-recomp/issues/91)) | m3tabolic |
 | Ghosthunter (Europe) | runs, not played through yet: the first level played, at about 50 fps with drops around glow and water, on my own (slower) renderer (Windows 11, a laptop with an Intel HD 530, a game controller; [#318](https://github.com/exoteric33/ps2-native-recomp/issues/318)) | phantasmabvs |
+| Atelier Iris: Eternal Mana (USA) | runs, not played through yet: up to the first town; the videos run at 59 to 61 fps since the update of 2026-12-24 (29 to 31 on my own older renderer), only the one before the opening still stutters; a fix for spoken lines that repeated their last syllable is in, not confirmed yet (Linux, a Steam Deck, a game controller; [#296](https://github.com/exoteric33/ps2-native-recomp/issues/296)) | Zero3K20 |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

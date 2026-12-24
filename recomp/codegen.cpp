@@ -1311,7 +1311,10 @@ private:
             else
                 line(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
             break;
-        case Break: line(std::format("breakpoint(c, {});", pc(i.pc))); break;
+        case Break:
+            flush();
+            line(std::format("c.pc = {}; breakpoint(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
+            break;
         case Sync: case Cache: case Pref: break;
         case Mfhi: set_d(rd, "c.hi.d[0]"); break;
         case Mflo: set_d(rd, "c.lo.d[0]"); break;

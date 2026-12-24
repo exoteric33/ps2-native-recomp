@@ -5,6 +5,8 @@
 // 2. cdvdman #64 sceCdRM(name, status) gives the console's model name (ps2sdk libcdvd-common.h), status 0, returns 1.
 // 3. The i.LINK link chip (0x1F808400) as a driver starts it with no cable (ps2sdk iLinkman, AFL-2.0): SOK follows LPSEn in ctrl2,
 //    the ctrl0 resets clear, a PHY read finishes with PhyRRx in intr0, the interrupt registers clear the bits written as 1.
+// 4. The search compares the first 12 characters of a file's name (cdvdman_cmpname, same source): \BG\IOPRP214.IMG.IMG;1 is
+//    \BG\IOPRP214.IMG (issue #321).
 #include "iop/hw.hpp"
 #include "iop/kernel.hpp"
 #include "ps2/disc.hpp"
@@ -60,7 +62,12 @@ void layer(std::vector<std::uint8_t> &img, std::uint32_t base, std::uint32_t vol
     at = record(img, at, 21, disc::kSector, true, "BG");
     record(img, at, own_lba, 100, false, own_file + ";1");
     at = dir(21, 20);
-    record(img, at, 22, disc::kSector, true, "DATA");
+    at = record(img, at, 22, disc::kSector, true, "DATA");
+    if (!base) {
+        at = record(img, at, 31, 100, false, "IOPRP214.IMG;1");
+        record(img, at, 23, disc::kSector, true, "LONGFOLDER12");
+        dir(23, 21);
+    }
     dir(22, 21);
 }
 
@@ -133,6 +140,11 @@ int main() {
     // 1a. the disc index: layer 0's entry for the plain search, layer 1's for a layer 1 search
     open_two_layers();
     check(disc::layer1_start() == kLayer1, "the second layer is found at sector 40");
+    check(sector_of("cdrom0:\\BG\\IOPRP214.IMG;1") == 31, "the 8.3 name is found");
+    check(sector_of("cdrom0:\\BG\\IOPRP214.IMG.IMG;1") == 31, "a longer name finds the file with the same first 12 characters");
+    check(sector_of("\\BG\\IOPRP215.IMG.IMG;1") == 0xFFFFFFFFu, "another name of the same length does not");
+    check(sector_of("\\BG\\IOPRP214.IM;1") == 0xFFFFFFFFu, "a shorter name does not");
+    check(sector_of("\\BG\\LONGFOLDER123") == 0xFFFFFFFFu, "a folder's name is compared whole");
     check(sector_of("cdrom0:\\BG\\DATA;1") == 22, "plain search: \\BG\\DATA of layer 0 (sector 22), not of layer 1");
     check(sector_of("\\BG\\DATA", 0) == 22, "layer 0 search: sector 22");
     check(sector_of("\\BG\\DATA", 1) == kLayer1 + 22, "layer 1 search: sector 40 + 22 (layer 1 counts from its start)");

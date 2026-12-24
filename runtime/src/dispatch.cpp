@@ -1,4 +1,5 @@
 #include "interp.hpp"
+#include "hw.hpp"
 #include "ee_tier1.hpp"
 
 #include "ps2/ee_live.hpp"
@@ -694,6 +695,7 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
         for (bool translated = false;; translated = true) {
             if (const Resolved r = resolve_instance(pc, true); r.instance) {
                 c.base = r.instance->base;
+                hw::g_store_probe.changed = true;  // its stores may not be seen (memory.hpp)
                 // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
                 // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
                 // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,

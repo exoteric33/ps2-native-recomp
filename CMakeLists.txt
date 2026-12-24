@@ -714,6 +714,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2timergatetest PRIVATE synchronization)
     endif()
+    # threads that wait by yielding are skipped without a trace (issue 296, Atelier Iris' film player, no game needed): ninja ps2yieldskiptest
+    add_executable(ps2yieldskiptest EXCLUDE_FROM_ALL tests/yield_skip.cpp)
+    target_include_directories(ps2yieldskiptest PRIVATE runtime/src)
+    target_link_libraries(ps2yieldskiptest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2yieldskiptest PRIVATE synchronization)
+    endif()
     # the waiting-loop skip on a timer's count reads every count on its own turn (Digital Devil Saga's disc stream, no game needed):
     # ninja ps2timerspintest && ./ps2timerspintest
     add_executable(ps2timerspintest EXCLUDE_FROM_ALL tests/timer_spin.cpp)

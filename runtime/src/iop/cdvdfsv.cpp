@@ -48,7 +48,10 @@ std::string ee_text(std::uint32_t a, std::size_t limit) {
 }
 
 std::uint32_t ee32(std::uint32_t a) { return load<std::uint32_t>(ps2::g_ram + (a & (ps2::kRamSize - 1))); }
-void set_ee32(std::uint32_t a, std::uint32_t v) { store<std::uint32_t>(ps2::g_ram + (a & (ps2::kRamSize - 1)), v); }
+void set_ee32(std::uint32_t a, std::uint32_t v) {
+    store<std::uint32_t>(ps2::g_ram + (a & (ps2::kRamSize - 1)), v);
+    ps2::watch_span(a, 4, "cdvd:result");
+}
 
 std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
 

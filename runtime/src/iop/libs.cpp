@@ -75,9 +75,6 @@ constexpr int kErrorWaitDelete = -425;
 constexpr int kErrorSemaZero = -419;
 constexpr int kErrorEventCondition = -421;
 constexpr int kErrorMbxNone = -424;
-constexpr int kErrorNoMemory = -400;
-constexpr int kErrorUnknownModule = -202;
-constexpr int kErrorIllegalObject = -201;
 
 std::uint32_t arg(const Cpu &c, int i) { return i < 4 ? c.r[4 + i] : read32(c.r[29] + 16u + static_cast<std::uint32_t>(i - 4) * 4u); }
 
@@ -1386,6 +1383,11 @@ void install_modload() {
         Thread *caller = current();
         if (!caller) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
         const int id = static_cast<int>(arg(c, 0));
+        if (const auto m = modules().find(id); m != modules().end()) {
+            const unsigned state = m->second.flags & kModuleStateMask;  // 0: not known (an older save state)
+            if (m->second.flags & kModuleLeft) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
+            if (state && state != kModuleLoaded) { c.r[2] = static_cast<std::uint32_t>(kErrorAlreadyStarted); return; }
+        }
         const std::uint32_t result_at = arg(c, 4);
         const std::string text = module_args(arg(c, 2), arg(c, 3));
         const int waiter = caller->id;
@@ -1398,24 +1400,68 @@ void install_modload() {
     });
     // #9 and #10 (rules from ps2sdk's modload, AFL-2.0: iop/system/modload/src/exports.tab and modload.c): LoadModuleBufferAddress(buffer,
     // addr, offset) links the module image that lies in IOP memory at `buffer` and returns its id; it does not start it (StartModule, #8,
-    // does). LoadModuleBuffer(buffer) is the same call with addr 0 and offset 0. A non-zero `addr` is a block the caller got from
-    // AllocLoadMemory (#28, not here) to place the module in; here a module is always linked into memory of its own, which a
-    // relocatable module cannot tell apart, so `addr` and `offset` are only noted in the log.
-    const auto load_buffer = [](Cpu &c, std::uint32_t buffer) {
+    // does). LoadModuleBuffer(buffer) is the same call with addr 0 and offset 0. A non-zero `addr` with an offset is a block the caller got
+    // from AllocLoadMemory (#28), and the module goes to that place in it; with offset 0 it is the address of free memory.
+    const auto load_buffer = [](Cpu &c, std::uint32_t buffer, const Placement *place) {
         const std::uint32_t at = phys(buffer);
-        if (at >= kRamSize) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalObject); return; }
-        const std::uint8_t *p = ram_ptr(at);
-        const std::int32_t id = link_module(std::vector<std::uint8_t>(p, p + (kRamSize - at)), "buffer");
-        c.r[2] = static_cast<std::uint32_t>(id < 0 ? kErrorIllegalObject : id);
+        std::int32_t id = kErrorIllegalObject;
+        if (at < kRamSize) id = link_module(std::vector<std::uint8_t>(ram_ptr(at), g_ram + kRamSize), "buffer", place);
+        // Such a call was linked into other memory until 2026-12-24 and went on, so a refusal has to be seen in a player's log.
+        if (id < 0 && place) std::fprintf(stderr, "[iop] modload LoadModuleBufferAddress(buffer 0x%08X, address 0x%08X, offset 0x%X) refused: error %d\n", buffer, place->addr, place->offset, id);
+        c.r[2] = static_cast<std::uint32_t>(id < 0 && !place ? static_cast<std::int32_t>(kErrorIllegalObject) : id);
     };
     def("modload", 9, "LoadModuleBufferAddress", [load_buffer](Cpu &c) {
-        if (arg(c, 1) || arg(c, 2)) std::fprintf(stderr, "[iop] modload LoadModuleBufferAddress: destination 0x%08X offset 0x%X ignored, the module is linked elsewhere\n", arg(c, 1), arg(c, 2));
-        load_buffer(c, arg(c, 0));
+        const Placement place{2, arg(c, 1), arg(c, 2)};
+        load_buffer(c, arg(c, 0), place.addr ? &place : nullptr);
     });
-    def("modload", 10, "LoadModuleBuffer", [load_buffer](Cpu &c) { load_buffer(c, arg(c, 0)); });
+    def("modload", 10, "LoadModuleBuffer", [load_buffer](Cpu &c) { load_buffer(c, arg(c, 0), nullptr); });
+    // #19 LoadModuleWithOption(name, option): LoadModule (no start) with { char position, access; char unused[2]; void *addr; int offset;
+    // file functions; their argument } (ps2sdk iop/system/modload/include/xmodload.h). `access` says how the file is read (1 whole, 2 with
+    // seeks, 4 in a stream), which makes no difference here. Dirge of Cerberus asks for 0x82 and, when that fails, 0x84, and tries for ever
+    // when both do, so the console has to take the 0x80 that ps2sdk does not know. The game's own file functions are not called.
+    def("modload", 19, "LoadModuleWithOption", [](Cpu &c) {
+        const std::uint32_t option = arg(c, 1);
+        const std::uint32_t position = read8(option), access = read8(option + 1) & 0x7Fu;
+        std::int32_t id = 0;
+        if (in_interrupt()) id = kErrorIllegalContext;
+        else if (position >= 3) id = kErrorIllegalPosition;
+        else if (access != 1 && access != 2 && access != 4) id = kErrorIllegalAccess;
+        else if (!arg(c, 0)) id = kErrorIllegalObject;
+        else {
+            const std::string path = ram_string(arg(c, 0), 256);
+            if (read32(option + 12)) std::fprintf(stderr, "[iop] modload LoadModuleWithOption: the game's own file functions are not used for %s\n", path.c_str());
+            const std::vector<std::uint8_t> file = read_disc_file(path);
+            if (file.empty()) std::fprintf(stderr, "[iop] cannot read module %s: no such file on the disc, or an empty one\n", path.c_str());
+            const Placement place{position, read32(option + 4), read32(option + 8)};
+            id = file.empty() ? static_cast<std::int32_t>(kErrorNoFile) : link_module(file, path, &place);
+            if (id < 0) std::fprintf(stderr, "[iop] modload LoadModuleWithOption(%s, position %u, address 0x%08X, offset 0x%X) refused: error %d\n", path.c_str(), position, place.addr, place.offset, id);
+        }
+        c.r[2] = static_cast<std::uint32_t>(id);
+    });
+    // #20 StopModule(id, length, arguments, result): only for a module whose start routine returned 2 ("may be removed"). Its entry runs
+    // again with the negative number of arguments; the caller waits, and gets the id when the module agreed (it returned 1).
+    def("modload", 20, "StopModule", [](Cpu &c) {
+        Thread *caller = current();
+        if (!caller || in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalContext); return; }
+        const int from = module_at(c.r[31]);
+        if (!from) { c.r[2] = static_cast<std::uint32_t>(kErrorCannotStop); return; }
+        const std::uint32_t result_at = arg(c, 3);
+        const int waiter = caller->id;
+        const std::int32_t error = stop_module(static_cast<int>(arg(c, 0)), from, module_args(arg(c, 1), arg(c, 2)), [waiter, result_at](int answer, int result) {
+            if (result_at) write32(result_at, static_cast<std::uint32_t>(result));
+            if (Thread *t = thread(waiter)) wake(*t, static_cast<std::uint32_t>(answer));
+        });
+        if (error) { c.r[2] = static_cast<std::uint32_t>(error); return; }
+        block(c, kWaitHle, 0);
+    });
+    // #21 UnloadModule(id): a stopped module, or one that was never started, goes
+    def("modload", 21, "UnloadModule", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(in_interrupt() ? static_cast<std::int32_t>(kErrorIllegalContext) : unload_module(static_cast<int>(arg(c, 0)))); });
+    // #28 AllocLoadMemory(type, size, addr) is AllocSysMemory for a block that modules are placed in (#9, #19); #29 FreeLoadMemory(area)
+    def("modload", 28, "AllocLoadMemory", [](Cpu &c) { c.r[2] = alloc_load_memory(arg(c, 1), static_cast<int>(arg(c, 0)), arg(c, 2)); });
+    def("modload", 29, "FreeLoadMemory", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(free_load_memory(arg(c, 0))); });
     def("modload", 13, "SetCheckKelfPathCallback", [](Cpu &c) { c.r[2] = 0; });
     // #30 takes a module id (from SearchModuleByName) and a flag word (Tekken 5's module 0x22B00 passes 0x40 for two modules); a call that
-    // changes nothing here, since modules are never unloaded behind a game's back.
+    // changes nothing here: on the console 0x40 only wipes a module's memory when it is unloaded.
     def("modload", 30, "SetModuleFlags", [](Cpu &c) { c.r[2] = 0; });
     def("modload", 16, "GetModuleIdList", [](Cpu &c) {
         std::uint32_t n = 0;

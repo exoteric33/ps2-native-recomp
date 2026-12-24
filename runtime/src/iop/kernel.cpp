@@ -95,6 +95,7 @@ std::uint64_t g_switch_count = 0;  // thread switches so far (statistics for Ref
 
 std::map<std::uint32_t, std::uint32_t> g_used;
 std::uint32_t g_kernel_top = kKernelBase;
+std::set<std::uint32_t> g_load_blocks;  // the blocks of g_used that came from modload's AllocLoadMemory: modules are placed inside them
 
 std::priority_queue<Event, std::vector<Event>, std::greater<Event>> g_events;
 std::uint64_t g_event_seq = 0;
@@ -574,7 +575,10 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
     return chosen;
 }
 
-void free(std::uint32_t address) { g_used.erase(phys(address)); }
+void free(std::uint32_t address) {
+    g_used.erase(phys(address));
+    if (!g_load_blocks.empty()) g_load_blocks.erase(phys(address));
+}
 
 std::uint32_t free_total() {
     std::uint32_t used = 0;
@@ -655,6 +659,86 @@ bool library_exists(const std::string &name) { return g_libraries.count(name) ||
 
 const std::map<int, Module> &modules() { return g_modules; }
 
+int module_at(std::uint32_t address) {
+    for (const auto &[id, m] : g_modules)
+        if (m.size && !(m.flags & kModuleLeft) && phys(address) >= m.base && phys(address) - m.base < m.size) return id;
+    return 0;
+}
+
+// ---- modload's load memory, stopping and unloading. Rules from ps2sdk (AFL-2.0): iop/system/modload/src/modload.c. ----
+
+// Every module in a block has 0x40 bytes in front of it (16 for the block's list, 0x30 for loadcore's record of the module). The block's own
+// list head takes its first 0x20 bytes. The console keeps the list in the block; here it follows from g_modules, and the bytes stay as they are.
+constexpr std::uint32_t kBlockHead = 0x20, kModuleHead = 0x40, kModuleRecord = 0x30;
+
+std::uint32_t module_end(const Module &m) { return m.base + ((m.size + 15u) & ~15u); }
+
+bool in_block(const Module &m, std::uint32_t block) {
+    const auto it = g_used.find(block);
+    return (m.flags & kModuleInBlock) && it != g_used.end() && m.base > block && m.base - block < it->second;
+}
+
+std::uint32_t alloc_load_memory(std::uint32_t size, int mode, std::uint32_t at) {
+    const std::uint32_t block = alloc(size, mode, at);
+    if (block) g_load_blocks.insert(block);
+    return block;
+}
+
+std::int32_t free_load_memory(std::uint32_t address) {
+    const std::uint32_t block = phys(address);
+    if (!g_load_blocks.count(block)) return kErrorGeneral;
+    for (const auto &[id, m] : g_modules)
+        if (in_block(m, block)) return kErrorMemInUse;
+    free(block);
+    return 0;
+}
+
+// Where a module of `size` bytes goes in the block at `addr` (load_memory_helper there); a negative error when it cannot.
+std::int64_t place_in_block(std::uint32_t addr, std::uint32_t offset, std::uint32_t size) {
+    const std::uint32_t block = phys(addr);
+    if (!g_load_blocks.count(block)) return kErrorNoMemory;
+    std::uint64_t at = std::uint64_t{block} + offset;
+    if (offset == 1) {
+        at = block + kBlockHead;
+        for (const auto &[id, m] : g_modules)
+            if (in_block(m, block)) at = std::max<std::uint64_t>(at, module_end(m));
+    } else if (offset < kBlockHead || (offset & 15u)) {
+        return kErrorIllegalOffset;
+    }
+    const std::uint64_t end = at + kModuleHead + size;
+    if (end > kRamSize) return kErrorNoMemory;
+    for (const auto &[id, m] : g_modules)
+        if (in_block(m, block) && at < module_end(m) && end > m.base - kModuleHead) return kErrorMemInUse;
+    // modload does not compare with the end of the block either: the game that places a module there has to know its size
+    if (end > std::uint64_t{block} + g_used[block])
+        std::fprintf(stderr, "[iop] a module placed at 0x%08X goes past the end of its block (0x%08X, 0x%X bytes)\n", static_cast<std::uint32_t>(at) + kModuleHead, block, g_used[block]);
+    return static_cast<std::int64_t>(at + kModuleHead);
+}
+
+// A module goes: its libraries can no longer be linked against, its memory (or its place in a block) is free. Other modules' stubs that were
+// linked to it stay as they are, as on the console. Its code needs no hook: the interpreter and the compiled blocks compare every block
+// with RAM after a call into the kernel (cpu.cpp).
+void remove_module(int id) {
+    const auto it = g_modules.find(id);
+    if (it == g_modules.end()) return;
+    const Module m = it->second;
+    std::erase_if(g_libraries, [&m](const auto &library) { return phys(library.second) >= m.base && phys(library.second) - m.base < m.size; });
+    if (!(m.flags & kModuleInBlock)) free(m.base & ~0xFFu);
+    g_modules.erase(it);
+    g_module_paths.erase(id);
+    if (g_trace_modules) std::fprintf(stderr, "[iop] module %d %s unloaded from 0x%08X\n", id, m.name.c_str(), m.base);
+}
+
+std::int32_t unload_module(int id) {
+    const auto it = g_modules.find(id);
+    if (it == g_modules.end() || (it->second.flags & kModuleLeft)) return kErrorUnknownModule;
+    const unsigned state = it->second.flags & kModuleStateMask;
+    if (!(it->second.flags & kModuleRemovable) && state != kModuleLoaded) return kErrorNotRemovable;
+    if (state != kModuleLoaded && state != kModuleStopped) return kErrorNotStopped;
+    remove_module(id);
+    return id;
+}
+
 void register_hle_module(const std::string &name, HleModuleStart start) {
     before_registry_write();
     g_hle_modules[name] = std::move(start);
@@ -704,6 +788,7 @@ void boot() {
     g_hle_modules.clear();
     g_modules.clear();
     g_module_paths.clear();
+    g_load_blocks.clear();
     g_threads.clear();
     set_current(0);
     g_used.clear();
@@ -952,18 +1037,19 @@ std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std
     return id;
 }
 
-// Link a module into IOP memory without running it (modload's LoadModuleBuffer links, StartModule runs it later); -1 when it is refused.
-std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::string &path) {
+// Link a module into IOP memory without running it (modload's LoadModuleBuffer links, StartModule runs it later).
+std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::string &path, const Placement *place) {
     using namespace kernel;
+    const std::int32_t not_a_module = place ? kErrorIllegalObject : -1;
     const std::string name = module_name_of(path);
     if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) {
         std::fprintf(stderr, "[iop] %s is not an ELF module\n", path.c_str());
-        return -1;
+        return not_a_module;
     }
     const Elf elf{data};
     const auto refuse = [&](const char *why) {
         std::fprintf(stderr, "[iop] %s is damaged: %s (module refused)\n", path.c_str(), why);
-        return -1;
+        return not_a_module;
     };
     const std::uint16_t type = elf.u16(16);
     const std::uint32_t phoff = elf.u32(28);
@@ -982,7 +1068,7 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
     if (elf.bad) return refuse("a program header lies past the end of the file");
     if (!iopmod || !load_size) {
         std::fprintf(stderr, "[iop] %s has no iopmod/load segment (type 0x%X)\n", path.c_str(), type);
-        return -1;
+        return not_a_module;
     }
     const std::uint32_t entry = elf.u32(std::uint64_t{iopmod} + 4), gp = elf.u32(std::uint64_t{iopmod} + 8);
     const std::uint64_t sizes = std::uint64_t{elf.u32(std::uint64_t{iopmod} + 12)} + elf.u32(std::uint64_t{iopmod} + 16) + elf.u32(std::uint64_t{iopmod} + 20);
@@ -994,13 +1080,24 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
     if (whole >= kRamSize) return refuse("it is larger than the IOP's memory");
     if (load_size > whole) return refuse("its contents are larger than its memory");
     const std::uint32_t total = static_cast<std::uint32_t>(whole);
-    const std::uint32_t base = alloc(total + 0x40u);
-    if (!base) return -1;
+    const bool at_address = place && place->position == 2, placed = at_address && place->offset;
+    std::uint32_t base = 0;
+    if (placed) {
+        const std::int64_t at = place_in_block(place->addr, place->offset, total);
+        if (at < 0) return static_cast<std::int32_t>(at);
+        base = static_cast<std::uint32_t>(at);
+    } else if (at_address) {
+        base = alloc(total + kModuleRecord, 2, phys(place->addr));
+        if (base) base += kModuleRecord;
+    } else {
+        base = alloc(total + 0x40u, place ? static_cast<int>(place->position) : 0);
+    }
+    if (!base) return place ? static_cast<std::int32_t>(kErrorNoMemory) : -1;
     std::memset(ram_ptr(base), 0, total);
     std::memcpy(ram_ptr(base), data.data() + load_off, load_size);
     relocate(elf, base, total, type == 0xFF81u);
     if (elf.bad) {
-        kernel::free(base);
+        if (!placed) kernel::free(base & ~0xFFu);
         return refuse("a section header or relocation table lies past the end of the file");
     }
     link_imports(base, total);
@@ -1013,21 +1110,22 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
         module_name.assign(text, strnlen(text, std::min<std::size_t>(data.size() - iopmod - 26, 56)));
     }
     const int id = g_next_module++;
-    g_modules[id] = Module{id, module_name, base, total, base + entry, base + gp};
+    g_modules[id] = Module{id, module_name, base, total, base + entry, base + gp, static_cast<std::uint16_t>(kModuleLoaded | (placed ? kModuleInBlock : 0))};
     g_module_paths[id] = path;
     if (g_trace_modules) std::fprintf(stderr, "[iop] module %d %s at 0x%08X size 0x%X entry 0x%08X\n", id, module_name.c_str(), base, total, base + entry);
     return id;
 }
 
-// Run the start routine of a linked module on a thread of its own; `done(module, result)` is called when it returns. False when there
-// is no such module or it has nothing to run (a module handled natively).
-bool start_module(int id, const std::string &args, std::function<void(int, int)> done) {
+namespace {
+
+// Run a module's entry on a thread of its own, with `argv[0]` and the arguments behind it (one after the other, each with its 0). To stop a
+// module modload calls the same entry with the negative number of arguments. `done` is called when it returns, `after` when its stack and
+// arguments are free again; both get what it returned.
+void run_entry(int id, const std::string &name, const std::string &args, bool stop, std::function<void(std::uint32_t)> done,
+               std::function<void(std::uint32_t)> after) {
     using namespace kernel;
-    const auto found = g_modules.find(id);
-    if (found == g_modules.end() || !found->second.entry) return false;
-    const std::uint32_t entry = found->second.entry, gp = found->second.gp;
-    const auto known = g_module_paths.find(id);
-    std::vector<std::string> argv{known != g_module_paths.end() ? known->second : found->second.name};
+    const Module &module = g_modules.at(id);
+    std::vector<std::string> argv{name};
     std::size_t start = 0;
     while (start < args.size()) {
         const auto end = args.find('\0', start);
@@ -1048,11 +1146,11 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
 
     // Real IOP LOADCORE runs module _start on a small temporary stack (4 KiB); keeping it at 4 KiB
     // avoids overflowing tight IOP heap reservations (e.g. Ratchet: Deadlocked reserving top IOP RAM).
-    const int tid = create_thread(entry, 0x1000u, kDefaultModulePriority, gp, 0x02000000u, 0);
+    const int tid = create_thread(module.entry, 0x1000u, kDefaultModulePriority, module.gp, 0x02000000u, 0);
     Thread *t = thread(tid);
-    t->on_exit = [id, tid, argv_at, done]() {
+    t->on_exit = [tid, argv_at, done = std::move(done), after = std::move(after)]() {
         const std::uint32_t result = thread(tid)->context.r[2];
-        if (done) done(id, static_cast<int>(result));
+        done(result);
         free(argv_at);
         // Free the temporary module-start thread stack once _start returns so loading multiple
         // modules does not leak IOP RAM (e.g. Ratchet: Deadlocked reserving top IOP RAM).
@@ -1060,14 +1158,72 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
             free(mt->stack);
             mt->stack = 0;
         }
-        if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
-        if ((result & 3u) == 1u) {
-            const Module &m = g_modules[id];
-            free(m.base);
-        }
+        after(result);
     };
-    start_thread(tid, static_cast<std::uint32_t>(argv.size()), argv_at);
+    const auto argc = static_cast<std::uint32_t>(argv.size());
+    start_thread(tid, stop ? 0u - argc : argc, argv_at);
+}
+
+void set_module_state(int id, unsigned state) {
+    if (const auto it = kernel::g_modules.find(id); it != kernel::g_modules.end())
+        it->second.flags = static_cast<std::uint16_t>((it->second.flags & ~kernel::kModuleStateMask) | state);
+}
+
+}
+
+// Run the start routine of a linked module on a thread of its own; `done(module, result)` is called when it returns. False when there
+// is no such module or it has nothing to run (a module handled natively).
+bool start_module(int id, const std::string &args, std::function<void(int, int)> done) {
+    using namespace kernel;
+    const auto found = g_modules.find(id);
+    if (found == g_modules.end() || !found->second.entry) return false;
+    const auto known = g_module_paths.find(id);
+    set_module_state(id, kModuleStarting);
+    const auto finished = [id, done = std::move(done)](std::uint32_t result) {
+        if ((result & 3u) == 0) set_module_state(id, kModuleStarted);
+        else if ((result & 3u) == 2) set_module_state(id, kModuleStarted | kModuleRemovable);
+        if (done) done(id, static_cast<int>(result));
+    };
+    run_entry(id, known != g_module_paths.end() ? known->second : found->second.name, args, false, finished, [id](std::uint32_t result) {
+        if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
+        const auto it = g_modules.find(id);
+        if ((result & 3u) != 1u || it == g_modules.end()) return;
+        // It does not stay. Its place in a block has to be free for the next module; one with memory of its own stays in the list, as before.
+        if (it->second.flags & kModuleInBlock) {
+            remove_module(id);
+        } else {
+            free(it->second.base & ~0xFFu);
+            it->second.flags |= kModuleLeft;
+        }
+    });
     return true;
+}
+
+namespace kernel {
+
+std::int32_t stop_module(int id, int caller, const std::string &args, std::function<void(int, int)> done) {
+    const auto it = g_modules.find(id);
+    if (it == g_modules.end() || (it->second.flags & kModuleLeft)) return kErrorUnknownModule;
+    switch (it->second.flags & kModuleStateMask) {
+    case 1: case 2: return kErrorNotStarted;
+    case 4: case 5: return kErrorAlreadyStopping;
+    case 6: case 7: return kErrorAlreadyStopped;
+    default: break;
+    }
+    if (!(it->second.flags & kModuleRemovable)) return kErrorNotRemovable;
+    if (caller == id) return kErrorCannotStop;
+    set_module_state(id, kModuleStopping);
+    run_entry(id, "other", args, true, [id, done = std::move(done)](std::uint32_t result) {
+        // 1: stopped. 0 and 2: it stays, and with 0 modload leaves the "may be stopped" flag as it was.
+        const unsigned kind = result & 3u;
+        set_module_state(id, kind == 1 ? kModuleStopped : kind == 3 ? 0u : static_cast<unsigned>(kModuleStarted));
+        done(kind == 0 || kind == 2 ? static_cast<int>(kErrorCannotStop) : id, static_cast<int>(result));
+    }, [id](std::uint32_t result) {
+        if (g_trace_modules) std::fprintf(stderr, "[iop] module %d asked to stop, result %d\n", id, static_cast<std::int32_t>(result));
+    });
+    return 0;
+}
+
 }
 
 void set_trace(bool modules_on, bool hle_on) {
@@ -1123,16 +1279,32 @@ static void disk_objects(ps2::state::Stream &s) {
     } else {
         s.map(g_threads, thread_fields);
     }
+    // The flags lie in the upper half of the module's id, which a state always had as 0 there: the layout is the same, and a module of an
+    // older state has flags 0 (not known).
     s.map(g_modules, [&s](Module &m) {
-        s.pod(m.id);
+        std::uint32_t id = (static_cast<std::uint32_t>(m.id) & 0xFFFFu) | static_cast<std::uint32_t>(m.flags) << 16;
+        s.pod(id);
+        m.flags = static_cast<std::uint16_t>(id >> 16);
         s.str(m.name);
         s.pod(m.base);
         s.pod(m.size);
         s.pod(m.entry);
         s.pod(m.gp);
     });
+    if (s.loading())
+        for (auto &[id, m] : g_modules) m.id = id;
     s.string_map(g_libraries, [&s](std::uint32_t &table) { s.pod(table); });
-    s.map(g_used);
+    // A block's size is a multiple of 0x100: its lowest bit says that the block came from AllocLoadMemory. Older states have it 0.
+    if (s.saving()) {
+        auto used = g_used;
+        for (const std::uint32_t block : g_load_blocks) if (const auto it = used.find(block); it != used.end()) it->second |= 1u;
+        s.map(used);
+    } else {
+        s.map(g_used);
+        g_load_blocks.clear();
+        for (auto &[at, size] : g_used)
+            if (size & 1u) { size &= ~1u; g_load_blocks.insert(at); }
+    }
     s.map(g_interrupts);
     std::vector<Event> events;
     if (s.saving()) {
@@ -1163,6 +1335,7 @@ void state(ps2::state::Stream &s) {
         checkpoint_object<g_module_paths>(s);
         checkpoint_object<g_libraries>(s);
         checkpoint_object<g_used>(s);
+        checkpoint_object<g_load_blocks>(s);
         checkpoint_object<g_interrupts>(s);
         checkpoint_object<g_events>(s);
         s.pod(g_recent_calls);

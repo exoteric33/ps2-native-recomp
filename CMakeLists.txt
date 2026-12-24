@@ -620,6 +620,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2talestest PRIVATE synchronization)
     endif()
+    # modload's load memory, LoadModuleWithOption, StopModule and UnloadModule (Dirge of Cerberus, no game needed): ninja ps2iopmodloadtest
+    add_executable(ps2iopmodloadtest EXCLUDE_FROM_ALL tests/iop_modload.cpp)
+    target_include_directories(ps2iopmodloadtest PRIVATE runtime/src)
+    target_link_libraries(ps2iopmodloadtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iopmodloadtest PRIVATE synchronization)
+    endif()
     # ADMA sound on core 0 and what a second sceSdInit does to it (issue 51, no game needed): ninja ps2spu2core0test
     add_executable(ps2spu2core0test EXCLUDE_FROM_ALL tests/spu2_core0.cpp)
     target_include_directories(ps2spu2core0test PRIVATE runtime/src)

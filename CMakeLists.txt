@@ -721,6 +721,12 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2timergatetest PRIVATE synchronization)
     endif()
+    # the runner gives translated code the console's rounding, in the program and in interrupt handlers, and takes it back for its own code (no game needed): ninja ps2guestfloatstest
+    add_executable(ps2guestfloatstest EXCLUDE_FROM_ALL tests/guest_floats.cpp)
+    target_link_libraries(ps2guestfloatstest PRIVATE ps2runtime Threads::Threads)
+    if(WIN32)
+        target_link_libraries(ps2guestfloatstest PRIVATE synchronization)
+    endif()
     # threads that wait by yielding are skipped without a trace (issue 296, Atelier Iris' film player, no game needed): ninja ps2yieldskiptest
     add_executable(ps2yieldskiptest EXCLUDE_FROM_ALL tests/yield_skip.cpp)
     target_include_directories(ps2yieldskiptest PRIVATE runtime/src)

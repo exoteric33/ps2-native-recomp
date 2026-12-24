@@ -1,11 +1,15 @@
 // Three ways through the same EE code, no disc. Build ps2eetier1test and run it with an optional seed,
 // or with --long [comparisons] [seed] (interpreter against tier 1, below) or --fault (only the crash report).
 // The test runs in a child so the parent can remove the temporary live library even on Windows.
+// All three run with the float settings the runner gives the game's code (fp::GuestFloats, ps2/fpu.hpp), as step() in system.cpp does.
+// Tier 2 needs them: its VU0 macro instructions and ADD.S are one add of the processor's, and without the settings the last bit is the
+// nearest one instead of the console's. That the runner gives them is tests/guest_floats.cpp's part.
 #include "../host/crash.hpp"
 #include "ee_tier1.hpp"
 #include "hw.hpp"
 #include "interp.hpp"
 #include "ps2/ee_live.hpp"
+#include "ps2/fpu.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "r5900.hpp"
@@ -221,11 +225,22 @@ void reset(Word seed, Word index) {
     fill(g_vu0_mem, sizeof g_vu0_mem);
 }
 
+// The register a byte of Cpu belongs to
+std::string field(std::size_t off) {
+    const std::size_t vf = offsetof(Cpu, vu0) + offsetof(Vu0Regs, vf), acc = offsetof(Cpu, vu0) + offsetof(Vu0Regs, acc);
+    const auto lane = [](std::size_t b) { return std::string(".") + "xyzw"[b % 16 / 4]; };
+    if (off < offsetof(Cpu, hi)) return "r" + std::to_string(off / 16);
+    if (off >= offsetof(Cpu, f) && off < offsetof(Cpu, facc)) return "f" + std::to_string((off - offsetof(Cpu, f)) / 4);
+    if (off >= vf && off < vf + sizeof Vu0Regs::vf) return "vf" + std::to_string((off - vf) / 16) + lane(off - vf);
+    if (off >= acc && off < acc + 16) return "vu0 acc" + lane(off - acc);
+    return "another register";
+}
+
 bool same(const char *what, const void *expected, const void *got, std::size_t n) {
     if (!std::memcmp(expected, got, n)) return true;
     const auto *a = static_cast<const std::uint8_t *>(expected), *b = static_cast<const std::uint8_t *>(got);
     const auto off = std::mismatch(a, a + n, b).first - a;
-    std::fprintf(stderr, "%s byte %td: expected %02X, got %02X\n", what, off, a[off], b[off]);
+    std::fprintf(stderr, "%s byte %td%s: expected %02X, got %02X\n", what, off, n == sizeof(Cpu) ? (" (" + field(static_cast<std::size_t>(off)) + ")").c_str() : "", a[off], b[off]);
     return false;
 }
 
@@ -235,6 +250,7 @@ bool run(Mode mode, Result &saved, const std::uint8_t *ram) {
     const auto runs = tier1::stats().runs;
     const auto interpreted = interp_instructions();
     const auto pc = g_cpu.pc;
+    const fp::GuestFloats guest;
     if (mode == Tier2) {
         if (serving_rank(pc) != 1) { std::fprintf(stderr, "missing rank 1 library\n"); return false; }
         dispatch(g_cpu, 0, 1);
@@ -642,6 +658,7 @@ struct Stress {
 
     bool compare(std::uint64_t input, Word n) {
         ++progress;
+        const fp::GuestFloats guest;
         for (const bool native : {false, true}) {
             set(input, n);
             tier1::set_enabled(native);

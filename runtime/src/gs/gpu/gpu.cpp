@@ -1441,12 +1441,17 @@ struct TexMemo {
     bool picture = false;
     std::vector<std::uint16_t> pages;
 };
-std::unordered_map<std::uint64_t, TexMemo> g_tex_memo;
+std::unordered_map<std::uint64_t, TexMemo> g_tex_memo, g_cover_ids;  // whole textures, and the parts replacements are named by (covered_id)
 
-bool texture_id_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t tw, std::uint32_t th, const std::uint32_t *f, std::uint64_t &ident) {
-    const std::uint64_t key = mix64(mix64(mix64(bp, bw), psm), tw | (th << 8));
-    auto it = g_tex_memo.find(key);
-    if (it != g_tex_memo.end()) {
+// With `cw` and `ch` only the texels (0, 0) to (cw - 1, ch - 1) count.
+bool texture_id_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t tw, std::uint32_t th, const std::uint32_t *f, std::uint64_t &ident, std::uint32_t cw = 0,
+                   std::uint32_t ch = 0) {
+    std::uint64_t key = mix64(mix64(mix64(bp, bw), psm), tw | (th << 8));
+    auto &memo = cw ? g_cover_ids : g_tex_memo;
+    if (cw) key = mix64(key, cw | (static_cast<std::uint64_t>(ch) << 32));
+    else cw = 1u << tw, ch = 1u << th;
+    auto it = memo.find(key);
+    if (it != memo.end()) {
         const TexMemo &m = it->second;
         bool valid = true;
         for (std::uint16_t p : m.pages) {
@@ -1458,15 +1463,15 @@ bool texture_id_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::u
             return !m.picture;
         }
     } else {
-        if (g_tex_memo.size() >= 4096) g_tex_memo.clear();
-        it = g_tex_memo.emplace(key, TexMemo{}).first;
+        if (memo.size() >= (&memo == &g_tex_memo ? 4096u : 16384u)) memo.clear();
+        it = memo.emplace(key, TexMemo{}).first;
     }
     TexMemo &m = it->second;
     m.pages.clear();
     m.seq = g_id.seq;
     std::uint64_t h = key;
     bool drawn = false;
-    for_cells(f, 0, 0, (1u << tw) - 1, (1u << th) - 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+    for_cells(f, 0, 0, cw - 1, ch - 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
         h = mix64(h, block_id(b, drawn));
         const std::uint16_t p = static_cast<std::uint16_t>(b >> 5);
         if (m.pages.empty() || m.pages.back() != p) m.pages.push_back(p);
@@ -1477,7 +1482,7 @@ bool texture_id_of(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::u
     m.picture = drawn;
     ++g_dec_count.walks;
     g_dec_count.picture_walks += drawn;
-    g_dec_count.cells += (1ull << (tw + th)) * 32 / ((1ull << (f[3] & 15u)) << ((f[3] >> 4) & 15u));
+    g_dec_count.cells += static_cast<std::uint64_t>(cw) * ch * 32 / ((1ull << (f[3] & 15u)) << ((f[3] >> 4) & 15u));
     return !drawn;
 }
 
@@ -1561,6 +1566,7 @@ void dec_reset() {
     for (auto &list : g_space) list.clear();
     g_space[kCachedOrder].push_back(0);
     g_tex_memo.clear();
+    g_cover_ids.clear();
     g_pack_hash_memo.clear();  // the texture names, keyed by an identity this reset retires
     if (g_id.slot.empty()) g_id.slot.assign(kClutSlots, {});
     everything_fresh();
@@ -2668,28 +2674,11 @@ bool tex_strict() {
     return strict;
 }
 
-// The number of the texels (0, 0) to (cw - 1, ch - 1) of a texture alone, and whether the GS drew into the page of one of their blocks after that
-// block was last sent (block_id). The padding of a texture does not matter to its name. A drawn block has no name: the copy of memory that names are
-// read from (g_state_vram_1x) follows the uploads only, so it still holds the texture that lay there before the game drew over it.
-std::uint64_t covered_id(const std::uint32_t *w, std::uint32_t cw, std::uint32_t ch, bool &drawn) {
-    std::uint64_t h = mix64(mix64(w[12], w[13]), mix64(w[14], cw | (static_cast<std::uint64_t>(ch) << 32)));
-    drawn = false;
-    for_cells(w + 25, 0, 0, cw - 1, ch - 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { h = mix64(h, block_id(b, drawn)); });
-    return h;
-}
-
-// The name of a texture that fills its whole region, from its bytes in memory, when all of its blocks were sent after the last draw into their pages.
-// 0 when it has none.
-std::uint64_t full_tex_name(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
-    if (tex_strict() || !g_dec_on || g_state_vram_1x.size() < kMemorySize || base_w > 1024 || base_h > 1024) return 0;
-    static std::unordered_map<std::uint64_t, std::uint64_t> memo;
-    bool drawn = false;
-    const std::uint64_t id = covered_id(w, base_w, base_h, drawn);
-    if (drawn) return 0;
-    if (const auto it = memo.find(id); it != memo.end()) return it->second;
-    if (memo.size() >= 16384) memo.clear();
-    const std::uint64_t key = recover_state_vram_tex_key(w, base_w, base_h);
-    return memo[id] = key == 1ull ? 0 : key;
+// The number of the texels (0, 0) to (cw - 1, ch - 1) of a texture alone: its padding does not matter to its name. False when the GS drew into the page
+// of one of their blocks after that block was last sent. Such a texture has no name: the copy of memory that names are read from (g_state_vram_1x)
+// follows the uploads only, so it still holds what lay there before the game drew over it.
+bool covered_id(const std::uint32_t *w, std::uint32_t cw, std::uint32_t ch, std::uint64_t &ident) {
+    return texture_id_of(w[12], w[13], w[14], w[15] & 0xFFu, w[15] >> 8, w + 25, ident, cw, ch);
 }
 
 PaddedName padded_tex_name(const std::uint32_t *w) {
@@ -2734,9 +2723,7 @@ PaddedName padded_tex_name(const std::uint32_t *w) {
     for (const UploadShape &s : learned->second) {
         cover = covered_texels(w, s);
         if (!cover.first) continue;
-        bool drawn = false;
-        if (by_cover) ident = covered_id(w, cover.first, cover.second, drawn);
-        if (drawn) continue;
+        if (by_cover && !covered_id(w, cover.first, cover.second, ident)) continue;
         const std::uint64_t key = name_as(s);
         if (key && (have(clut_tex_key(w, key)) || have(key))) return {key, cover.first, cover.second, s};
     }
@@ -3253,8 +3240,9 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
     if (!g_tex_overrides_enabled) return 0xFFFFFFFFu;
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     if (tw > 10 || th > 10 || !g_tex_size_in_index[tw][th]) return 0xFFFFFFFFu;
-    const bool was_rendered = rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1));
-    if (was_rendered && tex_strict()) return 0xFFFFFFFFu;
+    // A page that was drawn once stays "rendered" until an upload covers all of it. Whether the blocks of this texture were sent since is known better by
+    // their numbers: padded_tex_name and lookup_drawn_tex_key give no name when they were not.
+    if ((tex_strict() || !g_dec_on) && rendered(pages(w[12], w[13], w[14], 0, 0, static_cast<int>(base_w) - 1, static_cast<int>(base_h) - 1))) return 0xFFFFFFFFu;
     auto it = g_tex_index.end();
     const auto usable = [&](std::uint64_t base_key) {
         if (!base_key || base_key == 1ull) return false;
@@ -3271,8 +3259,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
         return e.modified && base_w == e.orig_w && base_h == e.orig_h;
     };
     // The name of the texture's own bytes goes first (dumps are written under it); then the name of the whole region, which folders made before have.
-    // A page that was drawn once stays "rendered" until an upload covers it, so there the blocks decide (covered_id).
-    if (!usable(padded.key) && (was_rendered || !usable(lookup_drawn_tex_key(w, base_w, base_h))) && !usable(full_tex_name(w, base_w, base_h))) return 0xFFFFFFFFu;
+    if (!usable(padded.key) && !usable(lookup_drawn_tex_key(w, base_w, base_h))) return 0xFFFFFFFFu;
     TexIndexEntry &e = it->second;
     if (!e.dirty && e.cached_dec != 0xFFFFFFFFu) {
         if (e.alloc) e.alloc->last_frame = g_frame_no;

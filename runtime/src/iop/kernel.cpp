@@ -469,8 +469,21 @@ void start_thread(int id, std::uint32_t a0, std::uint32_t a1) {
 
 void ready(Thread &t) {
     t.status = kReady;
-    t.order = ++g_order;
+    to_back(t);
     g_switch = true;
+}
+
+// Among threads of one priority the smallest order runs. A thread keeps its order while it runs, so when something better or an interrupt
+// takes the processor away it is in front of its equals again, as on the console (ps2sdk thcommon.c, readyq_insert_front, AFL-2.0).
+void to_back(Thread &t) { t.order = ++g_order; }
+
+Thread *first_ready(int priority) {
+    Thread *first = nullptr;
+    for (auto &[id, t] : g_threads) {
+        if (t.status != kReady || (priority && t.priority != priority)) continue;
+        if (!first || t.priority < first->priority || (t.priority == first->priority && t.order < first->order)) first = &t;
+    }
+    return first;
 }
 
 void block(Cpu &c, WaitKind kind, int id) {
@@ -1354,6 +1367,9 @@ void state(ps2::state::Stream &s) {
     s.pod(g_next_thread);
     s.pod(g_next_module);
     s.pod(g_order);
+    // A state of an older build counts the places of rotated threads from 2^40, apart from the others: go on behind them.
+    if (s.loading())
+        for (const auto &[id, t] : g_threads) g_order = std::max(g_order, t.order);
     s.pod(g_switch);
     s.pod(g_kernel_top);
     s.pod(g_event_seq);

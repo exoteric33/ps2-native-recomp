@@ -66,6 +66,10 @@ constexpr std::uint64_t kDelayWakeCycles = 1500;
 
 constexpr int kErrorUnknownThread = -407;
 constexpr int kErrorNotDormant = -414;
+constexpr int kErrorIllegalPriority = -403;
+constexpr int kErrorIllegalThread = -406;
+constexpr int kErrorDormant = -413;
+constexpr int kErrorNotWait = -416;
 constexpr int kErrorUnknownSema = -408;
 constexpr int kErrorUnknownEvent = -409;
 constexpr int kErrorUnknownMbx = -410;
@@ -187,7 +191,6 @@ std::vector<int> g_vblank_start_waiters, g_vblank_end_waiters;
 std::map<std::uint64_t, Alarm> g_alarms;
 std::uint64_t g_next_alarm = 1;
 int g_next_object = 1;
-std::uint64_t g_rotate_order = 1ull << 40;
 std::uint32_t g_strtok_next = 0;
 std::uint32_t g_next_hard_timer = 1;
 
@@ -472,6 +475,40 @@ int sdk_wait_type(WaitKind kind) {
     }
 }
 
+// Semaphores, message boxes and pools made with SA_THPRI (bit 0) keep their waiting threads in the order of their priorities, equals as they
+// came; the others in the order they came (ps2sdk threadman, thcommon.c, waitlist_insert, AFL-2.0). Event flags have no such order.
+int waiter_id(int id) { return id; }
+int waiter_id(const VplWaiter &w) { return w.thread; }
+
+template <typename Waiter>
+void join_waiters(std::deque<Waiter> &waiters, std::uint32_t attr, const Waiter &w) {
+    auto at = waiters.end();
+    if (const Thread *t = waiter_id(w) ? thread(waiter_id(w)) : nullptr; t && (attr & 1u))
+        at = std::find_if(waiters.begin(), waiters.end(), [t](const Waiter &other) {
+            const Thread *o = thread(waiter_id(other));
+            return o && t->priority < o->priority;
+        });
+    waiters.insert(at, w);
+}
+
+// a waiting thread got another priority: its place in such a list is a new one
+void rejoin_waiters(const Thread &t) {
+    const auto move = [&t](auto &objects) {
+        const auto it = objects.find(t.wait_id);
+        if (it == objects.end() || !(it->second.attr & 1u)) return;
+        auto &waiters = it->second.waiters;
+        const auto at = std::find_if(waiters.begin(), waiters.end(), [&t](const auto &w) { return waiter_id(w) == t.id; });
+        if (at == waiters.end()) return;
+        const auto w = *at;
+        waiters.erase(at);
+        join_waiters(waiters, it->second.attr, w);
+    };
+    if (t.wait == kWaitSema) move(g_semas);
+    if (t.wait == kWaitMbx) move(g_mbxs);
+    if (t.wait == kWaitFpl) move(g_fpls);
+    if (t.wait == kWaitVpl) move(g_vpls);
+}
+
 bool waiting(const Thread &t) { return t.status == kWait || t.status == kWaitSuspend; }
 
 // Takes a thread whose wait is ended from outside (terminated, deleted, released) out of every list it can stand in, and drops the end
@@ -565,35 +602,58 @@ void install_thbase() {
     def("thbase", 11, "iTerminateThread", terminate);
     def("thbase", 12, "DisableDispatchThread", [](Cpu &c) { c.r[2] = 0; });
     def("thbase", 13, "EnableDispatchThread", [](Cpu &c) { c.r[2] = 0; });
-    auto change_priority = [](Cpu &c) {
-        Thread *t = thread(static_cast<int>(arg(c, 0)));
+    const auto change_priority = [](Cpu &c, bool handler) {
+        const int id = static_cast<int>(arg(c, 0));
+        if (handler && id == 0) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalThread); return; }
+        Thread *t = thread(id);
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (t->status == kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorDormant); return; }
+        // 0 is the number the running (or interrupted) thread has now, not the one t was made with (ps2sdk threadman, thbase.c, AFL-2.0)
         int prio = static_cast<int>(arg(c, 1));
-        if (prio == 0) prio = t->init_priority;
+        if (prio == 0) prio = current() ? current()->priority : 127;
+        if (prio < 1 || prio > 126) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalPriority); return; }
         t->priority = prio;
+        // A ready thread goes to the end of the line of its new number, the running one too, also when the number stays the same
+        // (ps2sdk threadman, thbase.c, AFL-2.0); it used to keep its place.
+        if (t->status == kReady || t->status == kRun) to_back(*t);
+        else if (waiting(*t)) rejoin_waiters(*t);
         reschedule();
         c.r[2] = 0;
     };
-    def("thbase", 14, "ChangeThreadPriority", change_priority);
-    def("thbase", 15, "iChangeThreadPriority", change_priority);
-    auto rotate = [](Cpu &c) {
-        Thread *t = current();
-        if (t && (arg(c, 0) == 0 || static_cast<int>(arg(c, 0)) == t->priority)) {
-            t->order = ++g_rotate_order;
-            reschedule();
-        }
+    def("thbase", 14, "ChangeThreadPriority", [change_priority](Cpu &c) { change_priority(c, false); });
+    def("thbase", 15, "iChangeThreadPriority", [change_priority](Cpu &c) { change_priority(c, true); });
+    // The first thread of the line goes to its end (ps2sdk threadman, thbase.c, AFL-2.0). In the running thread's own line that is the
+    // running thread, and only when somebody else stands there. 0 is the running thread's line; from a handler it is the best line that
+    // has a ready thread, or the interrupted thread's if that is better. The two limits differ in ps2sdk too.
+    const auto rotate = [](Cpu &c, bool handler) {
+        const std::uint32_t wanted = arg(c, 0);
+        if (wanted >= (handler ? 126u : 127u)) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalPriority); return; }
         c.r[2] = 0;
+        Thread *t = current();
+        if (t && t->status != kRun) t = nullptr;
+        int priority = static_cast<int>(wanted);
+        if (!priority && t) priority = t->priority;
+        if (!wanted && handler)
+            if (const Thread *best = first_ready(); best && (!t || best->priority < priority)) priority = best->priority;
+        Thread *first = priority ? first_ready(priority) : nullptr;
+        if (!first) return;
+        to_back(t && t->priority == priority ? *t : *first);
+        reschedule();
     };
-    def("thbase", 16, "RotateThreadReadyQueue", rotate);
-    def("thbase", 17, "iRotateThreadReadyQueue", rotate);
-    auto release_wait = [](Cpu &c) {
+    def("thbase", 16, "RotateThreadReadyQueue", [rotate](Cpu &c) { rotate(c, false); });
+    def("thbase", 17, "iRotateThreadReadyQueue", [rotate](Cpu &c) { rotate(c, true); });
+    // Neither ReleaseWaitThread nor WakeupThread takes 0 or the calling thread; a handler may name the thread it interrupted
+    // (ps2sdk threadman, thbase.c, AFL-2.0). A WakeupThread of the caller used to be counted, and its next SleepThread did not sleep.
+    const auto other_thread = [](std::uint32_t id) { return id != 0 && (in_interrupt() || thread(static_cast<int>(id)) != current()); };
+    auto release_wait = [other_thread](Cpu &c) {
+        if (arg(c, 0) && !thread(static_cast<int>(arg(c, 0)))) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (!other_thread(arg(c, 0))) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalThread); return; }
         Thread *t = thread(static_cast<int>(arg(c, 0)));
-        if (t) {
-            leave_waits(*t);
-            wake(*t, static_cast<std::uint32_t>(-418));
-            reschedule();
-        }
-        c.r[2] = t ? 0u : static_cast<std::uint32_t>(kErrorUnknownThread);
+        if (!waiting(*t)) { c.r[2] = static_cast<std::uint32_t>(kErrorNotWait); return; }
+        leave_waits(*t);
+        wake(*t, static_cast<std::uint32_t>(-418));
+        reschedule();
+        c.r[2] = 0;
     };
     def("thbase", 18, "ReleaseWaitThread", release_wait);
     def("thbase", 19, "iReleaseWaitThread", release_wait);
@@ -627,9 +687,11 @@ void install_thbase() {
         if (t && t->wakeups > 0) { --t->wakeups; return; }
         block(c, kWaitSleep, 0);
     });
-    auto wakeup = [](Cpu &c) {
+    auto wakeup = [other_thread](Cpu &c) {
+        if (arg(c, 0) && !thread(static_cast<int>(arg(c, 0)))) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (!other_thread(arg(c, 0))) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalThread); return; }
         Thread *t = thread(static_cast<int>(arg(c, 0)));
-        if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (t->status == kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorDormant); return; }
         if (waiting(*t) && t->wait == kWaitSleep) {
             wake(*t, 0);
             reschedule();
@@ -857,7 +919,7 @@ void install_thsemap() {
         if (it == g_semas.end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownSema); return; }
         c.r[2] = 0;
         if (it->second.count > 0) { --it->second.count; return; }
-        it->second.waiters.push_back(current() ? current()->id : 0);
+        join_waiters(it->second.waiters, it->second.attr, current() ? current()->id : 0);
         block(c, kWaitSema, it->first);
     });
     def("thsemap", 9, "PollSema", [](Cpu &c) {
@@ -975,7 +1037,7 @@ void install_thmsgbx() {
         Thread *t = current();
         if (!t) return;
         t->message_out = arg(c, 0);
-        it->second.waiters.push_back(t->id);
+        join_waiters(it->second.waiters, it->second.attr, t->id);
         block(c, kWaitMbx, it->first);
     });
     def("thmsgbx", 9, "PollMbx", [](Cpu &c) {
@@ -1024,7 +1086,7 @@ void install_thfpool() {
         auto it = g_fpls.find(static_cast<int>(arg(c, 0)));
         if (it == g_fpls.end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownFpl); return; }
         if (!it->second.free.empty()) { c.r[2] = it->second.free.back(); it->second.free.pop_back(); return; }
-        it->second.waiters.push_back(current() ? current()->id : 0);
+        join_waiters(it->second.waiters, it->second.attr, current() ? current()->id : 0);
         block(c, kWaitFpl, it->first);
     });
     auto poll = [](Cpu &c) {
@@ -1098,7 +1160,7 @@ void install_thvpool() {
         auto it = g_vpls.find(static_cast<int>(arg(c, 0)));
         if (it == g_vpls.end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownVpl); return; }
         if (const std::uint32_t at = vpl_take(it->second, arg(c, 1))) { c.r[2] = at; return; }
-        it->second.waiters.push_back(VplWaiter{current() ? current()->id : 0, arg(c, 1)});
+        join_waiters(it->second.waiters, it->second.attr, VplWaiter{current() ? current()->id : 0, arg(c, 1)});
         block(c, kWaitVpl, it->first);
     });
     auto poll = [](Cpu &c) {
@@ -1714,7 +1776,6 @@ void install_libraries() {
     g_vpls.clear();
     g_next_object = 1;
     g_next_alarm = 1;
-    g_rotate_order = 1ull << 40;
     g_strtok_next = 0;
     g_next_hard_timer = 1;
     register_job(kJobHardTimer, [](const Job &j) { fire_hard_timer(j.a, j.b | (static_cast<std::uint64_t>(j.c) << 32)); });
@@ -1809,7 +1870,8 @@ void libs_state(ps2::state::Stream &s) {
     else if (s.loading()) g_hard_timer_start.clear();
     s.pod(g_next_alarm);
     s.pod(g_next_object);
-    s.pod(g_rotate_order);
+    std::uint64_t old_rotate_order = 1ull << 40;  // older builds counted rotations here; the word stays in the layout
+    s.pod(old_rotate_order);
     s.pod(g_strtok_next);
     s.pod(g_next_hard_timer);
     s.pod(g_dma_direction);

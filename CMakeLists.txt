@@ -322,6 +322,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2iopthreadstest PRIVATE synchronization)
     endif()
+    # the order of the IOP's threads: new priorities, rotation, interrupts, no game needed: ninja ps2ioprioritytest
+    add_executable(ps2ioprioritytest EXCLUDE_FROM_ALL tests/iop_priority.cpp)
+    target_include_directories(ps2ioprioritytest PRIVATE runtime/src)
+    target_link_libraries(ps2ioprioritytest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2ioprioritytest PRIVATE synchronization)
+    endif()
     # the IOP's clock as a driver reads it: it moves inside a slice and never goes back, no game needed: ninja ps2iopclocktest
     add_executable(ps2iopclocktest EXCLUDE_FROM_ALL tests/iop_clock.cpp)
     target_include_directories(ps2iopclocktest PRIVATE runtime/src)

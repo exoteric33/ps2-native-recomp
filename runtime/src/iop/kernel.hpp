@@ -93,6 +93,8 @@ void start_thread(int id, std::uint32_t a0, std::uint32_t a1 = 0);
 bool delete_thread(int id);
 void drop_current();                // the running thread has ended: nothing of it is kept at the next thread switch
 void ready(Thread &t);
+void to_back(Thread &t);  // the end of the line of its priority
+Thread *first_ready(int priority = 0);  // the first thread of a line, or of the best line; the running thread is in none
 void block(Cpu &c, WaitKind kind, int id);
 void wake(Thread &t, std::uint32_t result);
 void reschedule();

@@ -190,6 +190,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Crash Tag Team Racing (USA) | plays, not played through yet: the first world and some side missions, between 30 and 60 fps; the many slow moments came from new vector programs and are fixed since the update of 2026-12-23, and so is the slow Driving Games menu; not tried again by the tester yet (Windows 11, an RTX 5060 Ti, a game controller; [#310](https://github.com/exoteric33/ps2-native-recomp/issues/310)) | BleedWeed |
 | NHL Hitz 2002 (USA) | plays, not played through yet: the menus and a match, with the players and the rink drawn right since the update of 2026-12-22; on an M1 MacBook Pro between 10 and 60 fps (macOS, a game controller; [#308](https://github.com/exoteric33/ps2-native-recomp/issues/308)) | nbonfire, AsuraSerph |
 | Unreal Tournament (USA) | plays well, not played through yet: through the 6th deathmatch map without problems, as fast as on a PS2 (Windows 11, an RTX 3070, a game controller; [#91](https://github.com/exoteric33/ps2-native-recomp/issues/91)) | m3tabolic |
+| Ghosthunter (Europe) | runs, not played through yet: the first level played, at about 50 fps with drops around glow and water, on my own (slower) renderer (Windows 11, a laptop with an Intel HD 530, a game controller; [#318](https://github.com/exoteric33/ps2-native-recomp/issues/318)) | phantasmabvs |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

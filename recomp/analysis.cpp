@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <map>
 
 namespace recomp {
 
@@ -430,6 +431,153 @@ std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> loop_tables(co
     return found;
 }
 
+// The register of the main processor that an instruction may write. A store or a move to a coprocessor counts its source as written: the two
+// readers below only lose a value by that, they never keep a wrong one. A branch writes none of the registers they follow.
+std::uint32_t written_register(const Insn &insn) {
+    const std::uint32_t major = insn.word >> 26;
+    if (has_direct_target(flow(insn.op))) return 0;
+    return major == 0u || major == 0x1Cu ? insn.rd() : insn.rt();
+}
+
+// `move rd,rs`, in the forms compilers write it: the source register, or 32 when the instruction is something else.
+std::uint32_t move_source(const Insn &insn) {
+    if (insn.op != Op::Daddu && insn.op != Op::Addu && insn.op != Op::Or) return 32;
+    if (insn.rt() == 0) return insn.rs();
+    return insn.rs() == 0 ? insn.rt() : 32;
+}
+
+bool saved_register(std::uint32_t reg) { return (reg >= 16 && reg <= 23) || reg == 30; }
+
+// Is the function at `entry` the loop `for (p = first; p < last; ++p) (*p)();`, with first and last its two arguments? CodeWarrior's start-up
+// code runs the constructors with it. Read in a straight line from the first instruction: the two arguments are moved to saved registers P
+// and E, then `lw X,0(P)`, `jalr X`, `addiu P,P,4`, `sltu C,P,E` (or none), and `bne C,zero` (or `bne P,E`) back to the load. Every part has to
+// be there, and nothing else may jump, call or write P, E or X in between.
+bool runs_argument_range(const Program &p, const Image &image, std::uint32_t entry) {
+    std::uint32_t origin[32] = {}, set_at[32] = {};   // which argument (4 or 5) a register holds, and since where
+    origin[4] = 4, origin[5] = 5;
+    std::uint32_t load = 0, pointer = 0, target = 0, compare = 0, compared = 0, call = 0;   // compared: E of the comparison in C
+    bool stepped = false;
+    const auto after_call = [&] {   // a called function keeps the saved registers only
+        for (std::uint32_t r = 0; r < 32; ++r)
+            if (!saved_register(r)) origin[r] = 0;
+        if (!saved_register(compare)) compare = 0;
+    };
+    std::uint32_t slot_of_call = 0;
+    for (std::uint32_t pc = entry; pc < entry + 4 * 48 && p.is_code(pc); pc += 4) {
+        const Insn insn = decode(*image.word(pc), pc);
+        const Flow f = flow(insn.op);
+        if (f != Flow::None) {
+            if (slot_of_call == pc) return false;
+            if (f == Flow::CallRegister) {
+                if (!load || call || !target || insn.rs() != target || insn.rd() != 31) return false;
+                call = pc, slot_of_call = pc + 4;
+            } else if (f == Flow::Call) {
+                if (load) return false;
+                slot_of_call = pc + 4;
+            } else if (f == Flow::Branch) {
+                const std::uint32_t to = insn.branch_target_of();
+                if (!load) {
+                    if (to <= pc) return false;   // some other loop comes first
+                    continue;
+                }
+                if (insn.op != Op::Bne || !call || !stepped || to > load || to < entry) return false;
+                const std::uint32_t a = insn.rs(), b = insn.rt();
+                std::uint32_t end = 0;
+                if (compare && ((a == compare && b == 0) || (b == compare && a == 0))) end = compared;
+                else if (a == pointer && origin[b] == 5 && saved_register(b)) end = b;
+                else if (b == pointer && origin[a] == 5 && saved_register(a)) end = a;
+                // Back to the load, not to the moves in front of it, and the delay slot leaves both registers alone.
+                if (!end || set_at[pointer] >= to || set_at[end] >= to || !p.is_code(pc + 4)) return false;
+                const std::uint32_t slot = written_register(decode(*image.word(pc + 4), pc + 4));
+                return slot != pointer && slot != end;
+            } else {
+                return false;
+            }
+            continue;
+        }
+        const std::uint32_t reg = written_register(insn);
+        if (!load && insn.op == Op::Lw && insn.simm() == 0 && origin[insn.rs()] == 4 && saved_register(insn.rs()) && insn.rt() != insn.rs() && insn.rt()) {
+            load = pc, pointer = insn.rs(), target = insn.rt();
+            origin[target] = 0;
+        } else if (load && insn.op == Op::Addiu && insn.rt() == pointer && insn.rs() == pointer && insn.simm() == 4 && !stepped) {
+            stepped = true;
+        } else if (load && insn.op == Op::Sltu && stepped && insn.rs() == pointer && origin[insn.rt()] == 5 && saved_register(insn.rt()) &&
+                   insn.rd() && insn.rd() != pointer && insn.rd() != insn.rt()) {
+            compare = insn.rd(), compared = insn.rt(), origin[compare] = 0;
+        } else if (reg) {
+            if (load && reg == pointer) return false;
+            if (reg == target) target = 0;
+            if (reg == compare) compare = 0;
+            const std::uint32_t from = move_source(insn);
+            origin[reg] = from < 32 ? origin[from] : 0;
+            set_at[reg] = pc;
+        }
+        if (slot_of_call == pc) after_call(), slot_of_call = 0;
+    }
+    return false;
+}
+
+// The arguments a0 and a1 of the call or jump at `site`, when the code right in front of it (back to the last branch) and its delay slot
+// set both to constants.
+bool constant_arguments(const Image &image, const Program &p, std::uint32_t site, std::uint32_t &a0, std::uint32_t &a1) {
+    std::uint32_t begin = site;
+    for (int n = 0; n < 32 && p.is_code(begin - 4); ++n) {
+        if (p.is_code(begin - 8) && has_delay_slot(decode(*image.word(begin - 8), begin - 8).op)) break;   // the word in front is a delay slot
+        begin -= 4;
+    }
+    bool known[32] = {true};
+    std::uint32_t value[32] = {};
+    for (std::uint32_t pc = begin; pc <= site + 4; pc += 4) {
+        if (pc == site) continue;
+        if (!p.is_code(pc)) return false;
+        const Insn insn = decode(*image.word(pc), pc);
+        const std::uint32_t reg = written_register(insn), from = move_source(insn);
+        if (!reg) continue;
+        bool have = false;
+        std::uint32_t result = 0;
+        if (insn.op == Op::Lui) have = true, result = insn.uimm() << 16;
+        else if (insn.op == Op::Addiu) have = known[insn.rs()], result = value[insn.rs()] + static_cast<std::uint32_t>(insn.simm());
+        else if (insn.op == Op::Ori) have = known[insn.rs()], result = value[insn.rs()] | insn.uimm();
+        else if (from < 32) have = known[from], result = value[from];
+        known[reg] = have, value[reg] = result;
+    }
+    a0 = value[4], a1 = value[5];
+    return known[4] && known[5];
+}
+
+// The tables of games built with CodeWarrior (issue #290; GTA: Vice City is one): plain function pointers with no count, no -1 and no 0
+// around them. Only the code says where the list begins and ends: a stub loads both addresses and jumps to the loop above. So three things
+// have to agree: the function called is that loop, the caller passes two constants, and every word between them is the address of a function
+// (a 0 is none: this loop does not test for it and would call address 0). What is taken is what the program itself is going to call.
+// The functions may lie behind all the code walked so far: CodeWarrior puts them after the rest, and without a .text section nothing says
+// how far the code goes. Such a pointer has to pass the check of a guess (Explorer::tentative) as well: all it leads to decodes as code.
+void argument_tables(const Image &image, const Program &p, Explorer &explorer, std::uint32_t range_begin, std::uint32_t range_end,
+                     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> &found) {
+    constexpr std::uint32_t kMaxEntries = 8192;
+    std::map<std::uint32_t, bool> loops;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> done;
+    for (std::uint32_t pc = p.base; pc < p.end; pc += 4) {
+        if (!p.is_code(pc) || p.dynamic.count(pc)) continue;
+        const Insn insn = decode(*image.word(pc), pc);
+        const Flow f = flow(insn.op);
+        if ((f != Flow::Call && f != Flow::Jump) || !p.is_code(insn.branch_target_of())) continue;
+        const std::uint32_t entry = insn.branch_target_of();
+        auto loop = loops.find(entry);
+        if (loop == loops.end()) loop = loops.emplace(entry, runs_argument_range(p, image, entry)).first;
+        std::uint32_t begin = 0, end = 0;
+        if (!loop->second || !constant_arguments(image, p, pc, begin, end)) continue;
+        if (((begin | end) & 3u) || begin >= end || end - begin > 4 * kMaxEntries || !done.emplace(begin, end).second) continue;
+        std::vector<std::uint32_t> pointers;
+        for (std::uint32_t at = begin; at < end; at += 4) {
+            const std::uint32_t target = p.is_code(at) ? 0u : image.word(at).value_or(0);
+            if (!code_pointer(image, explorer, target) || !*image.word(target)) break;
+            if ((target < range_begin || target >= range_end) && !explorer.tentative(target)) break;
+            pointers.push_back(target);
+        }
+        if (pointers.size() == (end - begin) / 4) found.emplace_back(begin, std::move(pointers));
+    }
+}
+
 }
 
 Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entries, const std::set<std::uint32_t> &dynamic, const Search &search) {
@@ -508,7 +656,9 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
         std::vector<std::uint32_t> pointers;
         std::uint32_t range_begin = 0, range_end = 0;
         text_range(range_begin, range_end);
-        for (const auto &[at, list] : loop_tables(image, p, explorer, range_begin, range_end)) {
+        auto tables = loop_tables(image, p, explorer, range_begin, range_end);
+        argument_tables(image, p, explorer, range_begin, range_end, tables);
+        for (const auto &[at, list] : tables) {
             char name[48];
             std::snprintf(name, sizeof name, "code table 0x%X", at);
             loops.push_back(name);

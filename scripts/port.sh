@@ -370,6 +370,7 @@ EOF
     [ "$added" -gt 0 ] || [ "$captured" -gt 0 ] || [ "${started:-0}" -gt 0 ] || break
     translate
   done
+  [ "$round" -le "$rounds" ] || echo "[port] the last of $rounds testing rounds still found something new: parts of the game may be missing, build it again to go on"
   echo "frames of the last run are in games/$name/shots, its log in games/$name/explore.log"
 else
   echo "skipped"

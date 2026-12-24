@@ -152,4 +152,76 @@ with tempfile.TemporaryDirectory(prefix='ps2-init-tables-test-') as temp:
     # A pointer outside the code span (here: no .text section, so the span is what the walk reached) is not taken from a loop.
     code, line = run(work, build([('.data', 1, [3, A, B, C])], sections=False, main=LOOP))
     assert code == LOOP_CODE and 'seeded' not in line, (code, line)
+    # CodeWarrior (issue #290): plain pointers with nothing around them. A stub loads the first and the last address and calls or jumps to
+    # a loop that gets them as arguments. The code is laid out like the real one: main at 0x100000 calls the stub, the loop follows.
+    LUI_A0, LUI_A1 = 0x3C040010, 0x3C050010
+    def a0(low): return 0x24840000 | low
+    def a1(low): return 0x24A50000 | low
+    def to(address, op): return op << 26 | address >> 2
+    J, JAL, RUN = 2, 3, BASE + 0x80
+    SW = 0xAFBF0000                    # sw ra,0(sp)
+    # addiu sp; sw ra; s1 = a1; at = a0 < s1; beqz at,end; s0 = a0; L: lw v0,0(s0); jalr v0; nop; addiu s0,s0,4; v1 = s0 < s1; bnez v1,L; nop; end: jr ra; nop
+    RUNNER = [0x27BDFFF0, SW, 0x00A0882D, 0x0091082B, 0x10200008, 0x0080802D, 0x8E020000, 0x0040F809, NOP, 0x26100004, 0x0211182B, 0x1460FFFA, NOP, JR, NOP]
+    PLAIN = [0x00000000, C, A, B, 0x00300000]     # the word after the list is no pointer to code; nor is the 0 in front
+    FIRST, LAST = 0x104, 0x110
+
+    def codewarrior(stub, table=PLAIN, runner=RUNNER, **env):
+        """main: jal stub; nop; jr ra; nop. The stub is at 0x1000C8, the loop at 0x100080, the table at 0x100100."""
+        elf = bytearray(build([('.data', 1, table)], main=[to(BASE + 0xC8, JAL), NOP, JR, NOP]))
+        struct.pack_into(f'<{len(runner)}I', elf, 0x100 + 0x80, *runner)
+        struct.pack_into(f'<{len(stub)}I', elf, 0x100 + 0xC8, *stub)
+        return run(work, bytes(elf), **env)
+
+    seeded = '3 table entries seeded from code table 0x100104, 3 of them not reached'
+    stubs = {'j': [LUI_A0, LUI_A1, a0(FIRST), a1(LAST), to(RUN, J), NOP],
+             'jal': [LUI_A0, LUI_A1, a0(FIRST), a1(LAST), to(RUN, JAL), NOP, JR, NOP],
+             'j, end in the delay slot': [LUI_A0, a0(FIRST), LUI_A1, to(RUN, J), a1(LAST)],
+             'jal, start in the delay slot': [LUI_A1, a1(LAST), LUI_A0, to(RUN, JAL), a0(FIRST), JR, NOP]}
+    for name, stub in stubs.items():
+        code, line = codewarrior(stub)
+        assert seeded in line, (name, code, line)
+        code, line = codewarrior(stub, PS2_NO_INIT_TABLES='1')
+        assert 'seeding off: 3 table entries (code table 0x100104), 2 of them found anyway' in line, (name, code, line)
+    # Functions behind all the code walked so far, in a file that does not say where its code ends (GTA: Vice City; what the tester's rounds
+    # found one by one). They are taken when all they lead to is code, and C, whose delay slot is none, makes the list no list.
+    FAR = BASE + 0x140
+    def far(table, words=(ADDI, JR, NOP, NOP, ADDI, JR, NOP)):
+        elf = bytearray(build([('.data', 1, table)], main=[to(BASE + 0xC8, JAL), NOP, JR, NOP], sections=False))
+        struct.pack_into(f'<{len(RUNNER)}I', elf, 0x100 + 0x80, *RUNNER)
+        struct.pack_into('<6I', elf, 0x100 + 0xC8, *stubs['j'])
+        struct.pack_into(f'<{len(words)}I', elf, 0x100 + 0x140, *words)
+        return run(work, bytes(elf))
+    code, line = far([0, FAR, FAR + 0x10, A, 0x00300000])
+    assert seeded in line, (code, line)
+    code, line = far([0, FAR, FAR + 0x10, A, 0x00300000], (ADDI, JR, NOP, NOP, ADDI, JR, BAD))
+    assert 'no constructor table found' in line, (code, line)
+    # No list: a word that is no address of code, an unaligned one, a 0 (this loop would call it), one that points at zeros.
+    for word in (0x00300000, A + 1, 0, 0xFFFFFFFF, 3, BASE + 0x1C0):
+        for at in (1, 2, 3):
+            table = list(PLAIN)
+            table[at] = word
+            code, line = codewarrior(stubs['j'], table)
+            assert 'no constructor table found' in line, (hex(word), at, code, line)
+    # No range: empty, backwards, unaligned, only one of the two addresses known, an address changed on the way, one set in front of another call,
+    # far too long, outside the program.
+    for stub in ([LUI_A0, LUI_A1, a0(FIRST), a1(FIRST), to(RUN, J), NOP], [LUI_A0, LUI_A1, a0(LAST), a1(FIRST), to(RUN, J), NOP],
+                 [LUI_A0, LUI_A1, a0(FIRST + 2), a1(LAST), to(RUN, J), NOP], [LUI_A0, LUI_A1, a0(FIRST), a1(LAST + 2), to(RUN, J), NOP],
+                 [LUI_A0, a0(FIRST), to(RUN, J), NOP], [LUI_A0, LUI_A1, a0(FIRST), a1(LAST), to(RUN, J), 0x8CA50000],
+                 [LUI_A0, LUI_A1, a0(FIRST), a1(LAST), to(A, JAL), NOP, to(RUN, J), NOP],
+                 [LUI_A0, LUI_A1 + 1, a0(FIRST), a1(LAST), to(RUN, J), NOP], [LUI_A0 + 0x100, LUI_A1 + 0x100, a0(FIRST), a1(LAST), to(RUN, J), NOP]):
+        code, line = codewarrior(stub)
+        assert 'no constructor table found' in line, ([hex(w) for w in stub], code, line)
+    # Not the loop: each part of it missing or different.
+    for at, word, why in ((2, 0x00C0882D, 'the end is a2'), (5, 0x00C0802D, 'the start is a2'), (6, 0x8E020004, 'reads the word after'), (7, 0x0060F809, 'calls something else'),
+                          (7, NOP, 'calls nothing'), (9, 0x26100008, 'every second word'), (10, 0x0230182B, 'compares the other way round'), (11, 0x1060FFFA, 'goes back when done'),
+                          (11, 0x1460FFF9, 'starts over'), (11, 0x14600001, 'does not go back'), (12, 0x26100004, 'one more step in the delay slot'), (8, 0x26310004, 'moves the end')):
+        runner = list(RUNNER)
+        runner[at] = word
+        code, line = codewarrior(stubs['j'], runner=runner)
+        assert 'no constructor table found' in line, (why, code, line)
+    # The step in the delay slot of the call, as in issue #290, and a loop that compares the two pointers themselves.
+    for runner in ([0x27BDFFF0, SW, 0x0080802D, 0x00A0882D, 0x8E020000, 0x0040F809, 0x26100004, 0x0211182B, 0x1460FFFB, NOP, JR, NOP],
+                   [0x27BDFFF0, SW, 0x0080802D, 0x00A0882D, 0x8E020000, 0x0040F809, NOP, 0x26100004, 0x1611FFFB, NOP, JR, NOP]):
+        code, line = codewarrior(stubs['j'], runner=runner)
+        assert seeded in line, (code, line)
 print('Constructor and destructor table seeding regression passed')

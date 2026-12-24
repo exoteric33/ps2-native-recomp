@@ -93,6 +93,7 @@ enum : std::uint32_t { kFuncRead = 1, kFuncSeek = 4, kFuncStandby = 5, kFuncStop
 
 constexpr std::uint32_t kErrorAbort = 1;      // SCECdErABRT, a command that sceCdBreak ended
 constexpr std::uint32_t kBreakMark = 0x100;   // in g_cd.error, which is saved: a command runs and sceCdBreak was called for it
+constexpr std::uint32_t kEeBreakMark = 0x200; // the same for a read of the EE (cdvdfsv.cpp), which runs beside g_cd's own command
 
 const char *command_name(std::uint32_t reason) {
     switch (reason) {
@@ -117,7 +118,7 @@ void finish_command(std::uint32_t reason) {
         std::fprintf(stderr, " %s\n", broken ? "broken off" : "done");
     }
     if (broken) {
-        g_cd.error = kErrorAbort;
+        g_cd.error = kErrorAbort | (g_cd.error & kEeBreakMark);
         reason = kFuncBreak;
     }
     g_cd.busy = false;
@@ -196,7 +197,7 @@ bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, 
     sectors = iop_sectors("sceCdRead", buffer, sectors);
     g_cd.command = kFuncRead;
     g_cd.busy = true;
-    g_cd.error = 0;
+    g_cd.error &= kEeBreakMark;
     g_cd.read_start = now() + seek_cycles(lsn);
     g_cd.read_sectors = sectors;
     g_cd.read_lsn = lsn;
@@ -216,7 +217,7 @@ void drive_command(Cpu &c, const char *name, std::uint32_t reason, std::uint64_t
     const int running_thread = g_cd.read_thread;
     if (!was_busy) {
         g_cd.busy = true;
-        g_cd.error = 0;
+        g_cd.error &= kEeBreakMark;
         g_cd.read_start = now();
         g_cd.read_sectors = 0;
         g_cd.read_thread = trace_thread();
@@ -282,7 +283,7 @@ void install_cdvd() {
         } else {
             const std::uint64_t far = seek_cycles(lsn);  // before read_next moves to lsn, or the test switch PS2_CD_SEEK_MS never applies to a seek
             g_cd.busy = true;
-            g_cd.error = 0;
+            g_cd.error &= kEeBreakMark;
             g_cd.read_start = now();
             g_cd.read_sectors = 0;
             g_cd.read_lsn = lsn;
@@ -386,7 +387,7 @@ void install_cdvd() {
             c.r[2] = g_cd.stream_flag;
             break;
         case 0xFFFFFFFEu:  // set the last error from the byte at *param
-            if (param) { c.r[2] = read8(param); g_cd.error = (g_cd.error & kBreakMark) | c.r[2]; }
+            if (param) { c.r[2] = read8(param); g_cd.error = (g_cd.error & (kBreakMark | kEeBreakMark)) | c.r[2]; }
             break;
         case 0xFFFFFFFDu: c.r[2] = g_cd.busy ? 1u : 0u; break;  // a read is running
         case 0xFFFFFFFCu: c.r[2] = 0; break;                    // the disc's key is not set (no copy-protected disc here)
@@ -435,7 +436,7 @@ void install_cdvd() {
     // gets 8 in place of the command's own reason, once. With the drive free it only sets the error, there is no callback (ps2sdk
     // cdvdman.c, AFL-2.0: the drive's break register is written only while a command runs; PCSX2 CDVD.cpp cdvdWrite07).
     def("cdvdman", 39, "sceCdBreak", [](Cpu &c) {
-        g_cd.error = kErrorAbort | (g_cd.busy ? kBreakMark : 0u);
+        cd_break();
         c.r[2] = 1;
         if (!trace_cd()) return;
         std::fprintf(stderr, "[cd] %.3f s Break by thread %d (ra 0x%08X): ", trace_seconds(), trace_thread(), c.r[31]);
@@ -520,9 +521,22 @@ std::uint32_t cd_status() {
 
 std::uint32_t cd_error() { return g_cd.error & 0xFFu; }
 
-void cd_break() { g_cd.error = kErrorAbort | (g_cd.busy ? kBreakMark : 0u); }
+// sceCdBreak of either side: one drive, so it ends what the IOP's own library runs and a read the EE waits for.
+void cd_break() {
+    const auto method = sif::held_method(0x80000595u);
+    const bool ee_read = method == 0x01 || method == 0x0D;
+    g_cd.error = kErrorAbort | (g_cd.busy ? kBreakMark : 0u) | (ee_read ? kEeBreakMark : 0u);
+}
 
-void cd_clear_error() { g_cd.error = 0; }
+// A command of the EE starts: no error yet. A break of the IOP's own command that has not ended stays noted.
+void cd_clear_error() { g_cd.error &= kBreakMark; }
+
+// Asked once at the end of an EE read: was it broken off? Its error stays 1 (aborted) until the next command.
+bool cd_ee_read_broken() {
+    const bool broken = (g_cd.error & kEeBreakMark) != 0;
+    if (broken) g_cd.error = kErrorAbort | (g_cd.error & kBreakMark);
+    return broken;
+}
 
 std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors) {
     const std::uint64_t far = seek_cycles(lsn);

@@ -94,7 +94,7 @@ void install_cdvdfsv() {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
-        if (cd_error() != 1u) read_to_ee(j.a, j.b, j.c);
+        if (!cd_ee_read_broken()) read_to_ee(j.a, j.b, j.c);
         sif::complete_call(0x80000595u);
     });
     register_job(kJobFsvComplete, [](const Job &) { sif::complete_call(0x80000595u); });
@@ -103,7 +103,7 @@ void install_cdvdfsv() {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
-        if (cd_error() != 1u) {
+        if (!cd_ee_read_broken()) {
             std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
             disc::read(j.a, j.b, data.data());
             for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
@@ -165,9 +165,12 @@ void install_cdvdfsv() {
         const std::uint32_t sector = ee32(args), dst = ee32(args + 8);
         std::uint32_t count = ee32(args + 4);
         if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] N 0x%X sector %u count %u to 0x%08X\n", method, sector, count, dst);
+        // Every command that reaches the drive starts with no error (ps2sdk cdvdman.c, cdvdman_send_ncmd, AFL-2.0): all but "is the disc
+        // ready" (0xE) and the stream's calls that only look, stop or set up its buffer. A stream read is served from sectors the IOP has
+        // already, so a sceCdBreak meanwhile does not take them away; the reads (1, 0xD) then write nothing, and still get their end.
+        if (const std::uint32_t cmd = method == 0x09 ? ee32(args + 12) : 1u; method != 0x0E && cmd != 3 && cmd != 5 && cmd != 6) cd_clear_error();
         switch (method) {
         case 0x01:
-            cd_clear_error();
             if (ret_size >= 4) set_ee32(ret, 0);
             count = ee_sectors(dst, count);
             disc::ready(sector, count);
@@ -176,7 +179,6 @@ void install_cdvdfsv() {
         case 0x04: set_ee32(ret, 1); return true;
         case 0x05: return true;
         case 0x08:
-            cd_clear_error();
             schedule(now() + delay(0), Job{kJobFsvComplete});
             return false;
         case 0x09: {
@@ -185,7 +187,6 @@ void install_cdvdfsv() {
             switch (cmd) {
             case 1: g_stream_pos = sector; g_streaming = true; set_ee32(ret, 1); return true;
             case 2: {
-                cd_clear_error();
                 count = ee_sectors(dst, count);
                 const std::uint32_t pos = g_stream_pos;
                 g_stream_pos += count;
@@ -205,7 +206,6 @@ void install_cdvdfsv() {
             }
         }
         case 0x0D:
-            cd_clear_error();
             if (ret_size >= 4) set_ee32(ret, 0);
             count = iop_sectors(dst, count);
             disc::ready(sector, count);

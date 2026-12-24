@@ -747,15 +747,14 @@ void probe(Cpu &c, std::uint32_t pc) {
 }
 
 void breakpoint(Cpu &c, std::uint32_t pc) {
-    // Sony ERX import stubs live in static .text as `break 1; addiu $0, $0, <index>` and are patched in RAM at
-    // runtime (e.g. to `j <target>; addiu $v1, $0, <index>`). When the word in RAM at `pc` is no longer a `break`
-    // instruction, run from `pc` in the interpreter so the patched jump and its delay slot execute instead of
-    // falling through the dead static stub (issue #314, Mana Khemia 2).
-    if ((pc & 3u) == 0 && pc < kRamSize) {
+    // Sony ERX import stubs lie in the program's text as `break 1; addiu $0, $0, <index>` and the loader turns them into `j <target>;
+    // addiu $v1, $0, <index>` in memory (issue #314, Mana Khemia 2), where this unit does not look. When the word in memory is no break
+    // any more, c.pc goes to it, and the translated code, which passed c.pc = pc + 4, goes on there in the interpreter (codegen.cpp). A
+    // break in a delay slot (the compilers' check for a division by zero) does not pass that and stays as it was.
+    if (c.pc == pc + 4u && (pc & 3u) == 0 && pc < kRamSize) {
         const std::uint32_t insn = ld32(pc);
         if ((insn >> 26) != 0u || (insn & 0x3Fu) != 0x0Du) {
             c.pc = pc;
-            interpret(c, 0u, 0u);
             return;
         }
     }

@@ -110,7 +110,12 @@ std::vector<Handler> g_dmac_handlers;
 std::map<int, Alarm> g_alarms;
 int g_current = 0;
 int g_next_handler = 1;
-int g_next_tid = 2;
+// The thread ids nobody has, in the order CreateThread gives them out. The console's kernel keeps its free thread blocks in a line: a new
+// thread gets the one at the front, a deleted thread's goes to the back (_CreateThread, releaseTCB, LL_unlink and LL_add in the kernel source
+// rebuilt by [RO]man and zerofrog, github.com/AKuHAK/fps2bios kernel/eeload/eekernel.c). So an id comes back only after all the others were
+// used. Heroes of Might and Magic (issue #321) asks for the state of a thread that is gone until the answer is 0 (none), and waited
+// for ever when a new thread had got its id at once.
+std::deque<int> g_free_threads;
 std::uint64_t g_order = 0;
 bool g_in_handler = false;
 // The game routines the kernel is running to the end right now (run_guest), innermost last: what each is, where, and since when.
@@ -155,6 +160,20 @@ std::uint64_t g_pace_vblank = 0;
 std::uint64_t g_copy_where[4] = {};  // in the running thread, in an interrupt handler, while no thread ran, at the vertical blank
 std::uint64_t g_pace_asked = 0;
 pace::Count g_vif1_count;  // refreshes in which a VIF1 transfer ended (a drawing list the game sent): the frames the game itself submits, whatever the sign says
+
+// The line after a state was loaded, which does not keep it: the ids behind the highest one in use, then the ones below it. With no thread
+// but the main one that is the order at a program's start.
+void line_up_free_threads() {
+    const int last = g_threads.empty() ? 1 : g_threads.rbegin()->first;
+    g_free_threads.clear();
+    for (int step = 1; step <= 255; ++step)
+        if (const int id = 1 + (last - 1 + step) % 255; !g_threads.count(id)) g_free_threads.push_back(id);
+}
+
+void delete_thread(int id) {
+    g_threads.erase(id);
+    g_free_threads.push_back(id);
+}
 
 template <typename Map>
 int lowest_free(const Map &map, int limit, int first = 1) {
@@ -690,21 +709,9 @@ void run_alarms(Cpu &c) {
 int create_thread(Cpu &c) {
     const std::uint32_t p = arg(c, 0);
     Thread t;
-    // Match the PS2 EE kernel's roving thread-ID allocator instead of immediately reusing the lowest freed slot.
-    // Games that poll ReferThreadStatus(old_tid, NULL) on a thread that already exited/deleted itself (issue #321,
-    // Heroes of Might and Magic: Quest for the DragonBone Staff) deadlock if a newly created thread immediately
-    // reuses old_tid.
-    int id = -1;
-    for (int step = 0; step < 255; ++step) {
-        const int cand = 1 + ((g_next_tid - 1 + step) % 255);
-        if (!g_threads.count(cand)) {
-            id = cand;
-            g_next_tid = 1 + (cand % 255);
-            break;
-        }
-    }
-    if (id < 0) return -1;
-    t.id = id;
+    if (g_free_threads.empty()) return -1;
+    t.id = g_free_threads.front();
+    g_free_threads.pop_front();
     t.status = kDormant;
     t.entry = ld32(p + 4);
     t.stack = ld32(p + 8);
@@ -748,7 +755,7 @@ void exit_current(Cpu &c, bool remove) {
     if (!t) return;
     make_dormant(*t);
     if (remove) {
-        g_threads.erase(t->id);
+        delete_thread(t->id);
         g_current = 0;
     }
     // With no thread left that is not dormant, nothing can run again (a handler cannot start a thread), and the
@@ -841,7 +848,6 @@ void reset() {
     g_alarms.clear();
     g_current = 0;
     g_next_handler = 1;
-    g_next_tid = 2;
     g_in_handler = g_reschedule = false;
     g_pending_alarms.clear();
     g_pace.have_last = false;
@@ -877,6 +883,7 @@ void start_main_thread(std::uint32_t entry, std::uint32_t gp, std::uint32_t argc
     t.entry = entry;
     t.gp = gp;
     g_threads[t.id] = t;
+    line_up_free_threads();
     g_current = t.id;
     Cpu &c = g_cpu;
     std::memset(&c, 0, sizeof c);
@@ -1452,7 +1459,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t || t->status != kDormant) { ret(c, -1); break; }
         ret(c, t->id);
-        g_threads.erase(t->id);
+        delete_thread(t->id);
         break;
     }
     case 0x22: {
@@ -1922,7 +1929,7 @@ void state(ps2::state::Stream &s) {
         g_pace_thread = 0;
     }
     if (s.transient()) {
-        s.pod(g_next_tid);
+        s.deque(g_free_threads);
         s.pod(g_pace.film_until);
         s.pod(g_pace_busy);
         s.pod(g_pace_count);
@@ -1933,7 +1940,7 @@ void state(ps2::state::Stream &s) {
         s.pod(g_pace_held);
         s.pod(g_pace_decoded);
     } else if (s.loading()) {
-        g_next_tid = g_threads.empty() ? 2 : 1 + (g_threads.rbegin()->first % 255);
+        line_up_free_threads();
         g_pace_busy = {};  // not saved (pace.hpp, Busy): the first copy hold after a load goes to the thread that runs next
         g_pace_vblank = frame_count();
         g_pace_held = 0;

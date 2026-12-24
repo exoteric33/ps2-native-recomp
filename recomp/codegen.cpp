@@ -1312,8 +1312,15 @@ private:
                 line(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
             break;
         case Break:
-            flush();
-            line(std::format("c.pc = {}; breakpoint(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
+            if (in_slot) {
+                line(std::format("breakpoint(c, {});", pc(i.pc)));
+                break;
+            }
+            // breakpoint() leaves c.pc at the break when memory holds another instruction there by now. The interpreter goes on from it and
+            // charges this block's instructions so far; one more, given back here, because it looks for translated code again at the next
+            // branch only when it takes over a block that has begun (interp.hpp, interpret_from).
+            line(std::format("c.pc = {0}; breakpoint(c, {1}); if (c.pc != {0}) [[unlikely]] {{ ++c.budget; [[clang::musttail]] return dispatch(c, {2}u, depth); }}",
+                             pc(i.pc + 4), pc(i.pc), ((pending_ + 1u) << 2) | 1u));
             break;
         case Sync: case Cache: case Pref: break;
         case Mfhi: set_d(rd, "c.hi.d[0]"); break;

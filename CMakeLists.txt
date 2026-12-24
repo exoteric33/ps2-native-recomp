@@ -656,6 +656,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2spustoppedtest PRIVATE synchronization)
     endif()
+    # a running thread whose priority is set goes behind its equals (issue #320, Rule of Rose, no game needed): ninja ps2threadprioritytest
+    add_executable(ps2threadprioritytest EXCLUDE_FROM_ALL tests/thread_priority.cpp)
+    target_include_directories(ps2threadprioritytest PRIVATE runtime/src)
+    target_link_libraries(ps2threadprioritytest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2threadprioritytest PRIVATE synchronization)
+    endif()
     # the thread lists of the F9 problem report, no game needed: ninja ps2threadreporttest
     add_executable(ps2threadreporttest EXCLUDE_FROM_ALL tests/thread_report.cpp)
     target_include_directories(ps2threadreporttest PRIVATE runtime/src)

@@ -1452,7 +1452,9 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
         if (!t) { ret(c, -1); break; }
         ret(c, t->priority);
         t->priority = static_cast<int>(arg(c, 1)) & (kMaxPriority - 1);
-        if (t->status == kReady) t->order = ++g_order;
+        // It goes to the end of the line of its new priority, the running thread too and also with the number it had: Rule of Rose's alarm
+        // handler hands the processor over by moving the running thread away and back (issue #320).
+        if (t->status == kReady || t->status == kRun) t->order = ++g_order;
         if (n == 0x29) reschedule(c);
         else g_reschedule = true;
         break;

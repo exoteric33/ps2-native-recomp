@@ -39,6 +39,13 @@ bool dead();  // the device is beyond help: only save and close may still be cal
 void next_loss_run();  // a renderer is opened: what the last one lost counts no more
 void count_vsync();  // for PS2_GS_LOSE
 
+// Triangle strips go into PCSX2's vertex queue by our own loop (strips.hpp); PS2_GS_STRIPS=0 or use_strips(false): by PCSX2's handlers. The other two
+// are for the test (ps2pcsx2wiretest <api> strips): a sum over what the messages since the last call left in the queue, and how many vertices
+// went our own way so far.
+void use_strips(bool own);
+std::uint64_t queue_sum();
+std::uint64_t own_vertices();
+
 // The library's messages go to stderr as "[gs] ...": 0 none, 1 errors, 2 warnings, 3 information (the default), 4 more.
 void set_log_level(int level);
 

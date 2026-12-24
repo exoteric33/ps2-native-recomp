@@ -2,8 +2,12 @@
 // No game data: PCSX2's renderer behind our own GIF and GS registers (runtime/src/gs/backend.hpp). Sends packets through
 // the three paths as the emulation does, reads the pixels back as a DMA would, and checks the shown picture and save states, and goes from one
 // renderer to the other with a shape, a transfer or a colour table under way.
-//     ninja ps2pcsx2wiretest; ps2pcsx2wiretest [auto|d3d11|d3d12|vulkan] [threads|pack]
+//     ninja ps2pcsx2wiretest; ps2pcsx2wiretest [auto|d3d11|d3d12|vulkan] [threads|pack|strips|wild]
 // pack: a texture pack's file that is loaded while its texture is on the screen in every frame.
+// strips: random packets through our own way into the vertex queue and through PCSX2's (gs/pcsx2/strips.hpp). PS2_GS_FIXES=autoFlush=2 (or
+// drawBuffering=1, limit24BitDepth=1, 2) and PS2_SCALE=2 before it: the same with that setting.
+// wild: the same with textures that lie on the targets, every kind of tag, registers hardly any game sets, states and resolutions that change on
+// the way (both: a number behind it for other messages). The draws are left out once the queue is taken: some of them are more than PCSX2's texture cache stands.
 #include "gs/backend.hpp"
 #include "gs/gif.hpp"
 #include "gs/gpu/pcsx2tex.hpp"
@@ -23,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -472,6 +477,235 @@ void pack() {
     half_red("pack: after it was off the screen for 10 frames", frame(true));
 }
 
+// `strips`: the same random packets with our own way for triangle strips on, off and on again. After every message the vertex queue, its indices,
+// the current vertex, the draw's rectangle and the least and greatest values of the last draw have to be the same bits.
+struct Packets {
+    std::mt19937 random{20261224};
+    bool wild = false;  // also: textures that lie on the targets, every kind of tag, registers that hardly any game sets
+    int x = 2000, y = 2000;
+    std::uint32_t below(std::uint32_t n) { return static_cast<std::uint32_t>(random() % n); }  // the same everywhere, which a distribution is not
+    bool one_in(std::uint32_t n) { return below(n) == 0; }
+
+    // Where the picture, the depth and the textures start, and one in the middle of the picture.
+    std::uint64_t place() {
+        static constexpr std::uint64_t places[] = {0, 140 * 32, 0x3000, 0x3100, 10 * 32, 0x3000};
+        return places[below(std::size(places))];
+    }
+
+    void wild_register(Data &p, std::uint32_t context) {
+        static constexpr std::uint64_t colours[] = {0, 0, 1, 2, 10}, depths[] = {0, 0, 1, 2, 10}, textures[] = {0, 0, 1, 2, 10, 0x13, 0x14, 0x1B, 0x30, 0x31, 0x32};
+        const auto any = [&](auto &list) { return list[below(static_cast<std::uint32_t>(std::size(list)))]; };
+        const auto bits = [&](std::uint32_t n, int at) { return static_cast<std::uint64_t>(below(1u << n)) << at; };
+        switch (below(16)) {
+            case 0:
+            case 1:
+            case 2: ad(p, 0x06 + context, place() | (one_in(3) ? 2ull : 10ull) << 14 | any(textures) << 20 | static_cast<std::uint64_t>(5 + below(5)) << 26 | static_cast<std::uint64_t>(5 + below(5)) << 30 | bits(1, 34) | bits(2, 35) | 0x3400ull << 37 | bits(3, 61)); break;
+            case 3: ad(p, 0x14 + context, bits(1, 0) | bits(3, 2) | bits(1, 5) | static_cast<std::uint64_t>(below(6)) << 6 | bits(2, 19) | static_cast<std::uint64_t>(below(128)) << 32); break;
+            case 4: ad(p, 0x34 + context, place() | 10ull << 14 | place() << 20 | 5ull << 34 | place() << 40 | 2ull << 54); break;
+            case 5: ad(p, 0x36 + context, place() | 10ull << 14 | place() << 20 | 5ull << 34 | place() << 40 | 2ull << 54); break;
+            case 6: ad(p, 0x3F, 0); break;
+            case 7: ad(p, 0x1A, !one_in(3)); break;
+            case 8: ad(p, 0x1B, bits(8, 3)); break;
+            case 9: ad(p, 0x4C + context, (one_in(4) ? 140ull : 0ull) | 10ull << 16 | any(colours) << 24 | (one_in(3) ? 0xFFFFFFFFull : one_in(3) ? 0x00FFFFFFull : one_in(3) ? 0xFF000000ull : 0ull) << 32); break;
+            case 10: ad(p, 0x4E + context, (one_in(6) ? 0ull : 140ull) | any(depths) << 24 | bits(1, 32)); break;
+            case 11: ad(p, 0x47 + context, bits(1, 0) | (one_in(3) ? 0 : bits(3, 1)) | bits(8, 4) | bits(2, 12) | bits(2, 14) | 1ull << 16 | bits(2, 17)); break;
+            case 12: ad(p, 0x08 + context, bits(2, 0) | bits(2, 2) | bits(10, 4) | bits(10, 14) | bits(10, 24) | bits(10, 34)); break;
+            case 13: ad(p, 0x40 + context, one_in(3) ? 300ull | 200ull << 16 | 100ull << 32 | 300ull << 48 : 639ull << 16 | 447ull << 48); break;  // empty
+            case 14: ad(p, 0x22, one_in(3) ? 2 + below(2) : 0); break;
+            default: ad(p, 0x46, one_in(3) ? 0 : 1); break;
+        }
+    }
+
+    void wild_tag(Data &q) {
+        const std::uint32_t loops = below(12);
+        const auto quads = [&](std::uint32_t n) { while (n--) q.push_back({{random() & 0x3FFF3FFFull | static_cast<std::uint64_t>(random() & 0x3FFF3FFF) << 32, random() & 0x3FFF3FFFull | static_cast<std::uint64_t>(random() & 0x3FFF3FFF) << 32}}); };
+        const std::uint64_t start = loops | static_cast<std::uint64_t>(below(2)) << 15;
+        switch (below(4)) {
+            case 0: q.push_back({{start & 0x8000 | static_cast<std::uint64_t>(below(2)) << 46 | static_cast<std::uint64_t>(prim()) << 47 | static_cast<std::uint64_t>(below(16)) << 60, 0x512}}); break;  // no loops: nothing in it counts
+            case 1: q.push_back({{start | static_cast<std::uint64_t>(below(2)) << 46 | static_cast<std::uint64_t>(prim()) << 47 | 1ull << 58 | 3ull << 60, 0x512}}), quads((loops * 3 + 1) / 2); break;  // REGLIST
+            case 2: q.push_back({{start | static_cast<std::uint64_t>(2 + below(2)) << 58, 0}}), quads(loops); break;  // IMAGE, no transfer waits for it
+            default: q.push_back({{start | 1ull << 46 | static_cast<std::uint64_t>(prim()) << 47, 0x5125125125125125}}), quads(loops * 16); break;  // sixteen registers
+        }
+    }
+
+    void registers(Data &q) {
+        Data p;
+        const std::uint32_t context = below(2);
+        if (wild)
+            for (std::uint32_t n = below(3); n; --n) wild_register(p, context);
+        for (std::uint32_t n = 1 + below(3); n; --n) switch (below(12)) {
+                case 0: ad(p, 0x40 + context, below(64) | static_cast<std::uint64_t>(100 + below(500)) << 16 | static_cast<std::uint64_t>(below(64)) << 32 | static_cast<std::uint64_t>(100 + below(340)) << 48); break;
+                case 1: ad(p, 0x18 + context, (1000 + below(3) * 16 + below(16)) | static_cast<std::uint64_t>(1000 + below(40)) << 32); break;
+                case 2: ad(p, 0x06 + context, (one_in(8) ? 0 : 0x3000 + below(2) * 64) | 1ull << 14 | static_cast<std::uint64_t>(3 + below(4)) << 26 | 6ull << 30 | static_cast<std::uint64_t>(below(8)) << 34); break;
+                case 3: ad(p, 0x47 + context, 0x30000 | below(2) << 17); break;
+                case 4: ad(p, 0x42 + context, 0x44 + below(2) * 4); break;
+                case 5: ad(p, 0x03, below(1 << 14) | below(1 << 14) << 16); break;
+                case 6: ad(p, 0x0A, static_cast<std::uint64_t>(below(256)) << 56); break;
+                case 7: ad(p, 0x01, below(1u << 31) | static_cast<std::uint64_t>(0x3F000000 + below(1 << 24)) << 32); break;
+                case 8: ad(p, 0x14 + context, below(3) << 2 | static_cast<std::uint64_t>(below(6)) << 6); break;
+                case 9: ad(p, 0x34 + context, (0x3100 + below(2)) | 1ull << 14); break;
+                case 10: ad(p, 0x00, prim()); break;
+                default: ad(p, 0x4E + context, 140 | 1ull << 24 | static_cast<std::uint64_t>(below(2)) << 32); break;
+            }
+        const Data one = packet(p);
+        q.insert(q.end(), one.begin(), one.end());
+    }
+
+    std::uint32_t prim() { return (one_in(6) ? below(7) : 4) | below(16) << 3 | (one_in(12) ? 0x80 : 0) | below(2) << 8 | below(2) << 9; }
+
+    std::uint32_t q_bits() {
+        switch (below(24)) {
+            case 0: return 0;
+            case 1: return 0x7FC00000;  // not a number
+            case 2: return 0x80000000;
+            default: return 0x3E000000 + below(0x03000000);
+        }
+    }
+
+    std::uint32_t st_bits() {
+        if (wild) switch (below(60)) {
+                case 0: return 0;
+                case 1: return 0x80000000;
+                case 2: return 0x7FC00000;
+                case 3: return 0x7F800000;
+                case 4: return 0xBF000000 + below(1 << 24);
+                default: break;
+            }
+        return 0x3F000000 + below(1 << 25);
+    }
+
+    void tag(Data &q) {
+        static constexpr struct { std::uint64_t regs; std::uint32_t count; } shapes[] = {{0x512, 3}, {0x51F2, 4}, {0x5, 1}, {0x52, 2}, {0x51, 2}, {0x51F, 3}, {0x412, 3}, {0x4F12, 4}, {0x41F2, 4}, {0x4, 1}, {0x42, 2}, {0x41, 2},
+                                                                                            {0x5F12, 4}, {0x521, 3}, {0x513, 3}, {0x5353, 4}, {0xD12, 3}, {0x535353531, 9}, {0x412412412, 9}, {0x51FF, 4}, {0x5F, 2}, {0x5122, 4}, {0x4A12, 4}};
+        const auto &s = shapes[one_in(3) ? below(std::size(shapes)) : below(12)];
+        const std::uint32_t loops = one_in(150) ? 9000 + below(20000) : one_in(20) ? 200 + below(800) : one_in(4) ? below(6) : 4 + below(80);
+        q.push_back({{loops | 1u << 15 | static_cast<std::uint64_t>(!one_in(4)) << 46 | static_cast<std::uint64_t>(prim()) << 47 | static_cast<std::uint64_t>(s.count) << 60, s.regs}});
+        const bool far = one_in(5), all_seen = one_in(3);
+        for (std::uint32_t i = 0; i < loops; ++i)
+            for (std::uint32_t r = 0; r < s.count; ++r) switch (s.regs >> (4 * r) & 15) {
+                    case 1: q.push_back({{below(256) | static_cast<std::uint64_t>(random()) << 32, random() | static_cast<std::uint64_t>(below(256)) << 32}}); break;
+                    case 2: q.push_back({{static_cast<std::uint64_t>(st_bits()) << 32 | st_bits(), q_bits() | static_cast<std::uint64_t>(random()) << 32}}); break;
+                    case 3: q.push_back({{below(1 << 14) | static_cast<std::uint64_t>(below(1 << 14)) << 32, random()}}); break;
+                    case 4:
+                    case 5:
+                    case 13:
+                        if (!one_in(9)) {  // or the last point once more
+                            const int wide = far ? 40000 : 900;
+                            x = static_cast<int>(below(3) ? static_cast<std::uint32_t>(x) + below(400) - 200 : static_cast<std::uint32_t>(1000) + below(static_cast<std::uint32_t>(wide) * 8)) & 0xFFFF;
+                            y = static_cast<int>(below(3) ? static_cast<std::uint32_t>(y) + below(300) - 150 : static_cast<std::uint32_t>(1000) + below(static_cast<std::uint32_t>(wide) * 6)) & 0xFFFF;
+                        }
+                        q.push_back({{static_cast<std::uint64_t>(static_cast<std::uint32_t>(y) | below(4) << 16) << 32 | static_cast<std::uint32_t>(x) | below(4) << 16,
+                                      static_cast<std::uint32_t>(random()) | static_cast<std::uint64_t>((!all_seen && one_in(3) ? 0x8000u : 0u) | below(4096)) << 32}});
+                        break;
+                    default: q.push_back({{random(), random()}}); break;
+                }
+    }
+
+    Data message() {
+        Data q;
+        for (std::uint32_t n = 1 + below(3); n; --n) one_in(wild ? 3 : 4) ? registers(q) : wild && one_in(5) ? wild_tag(q) : tag(q);
+        return q;
+    }
+};
+
+void strips(bool with_wild, unsigned more) {
+    constexpr int kMessages = 6000;
+    // `wild`: a draw that reads its own target; PCSX2 leaves it and the following ones out (skipDrawEnd, see main), until the next frame.
+    const auto leave_out = [] {
+        send(3, sprite(0, 0, 640, 448, 0x80000000));
+        Data p;
+        ad(p, 0x3F, 0);
+        ad(p, 0x06, 10ull << 14 | 10ull << 26 | 9ull << 30 | 1ull << 34);
+        ad(p, 0x00, 6 | 0x10);
+        ad(p, 0x05, 100 | 100ull << 16);
+        ad(p, 0x05, 900 | 900ull << 16);
+        ad(p, 0x00, 4);
+        ad(p, 0x05, 100 | 100ull << 16);
+        ad(p, 0x06, 0x3000 | 1ull << 14 | 6ull << 26 | 6ull << 30 | 1ull << 34);
+        send(3, packet(p));
+        send(3, sprite(0, 0, 640, 448, 0x80000000));
+    };
+    const auto pass = [&](bool own, bool wild) {
+        gs::pcsx2::use_strips(own);
+        send(3, sprite(0, 0, 640, 448, 0x80000000));
+        if (wild) leave_out();
+        Data p;
+        for (const std::uint32_t context : {0u, 1u}) {
+            ad(p, 0x4C + context, 10ull << 16);
+            ad(p, 0x4E + context, 140 | 1ull << 24 | static_cast<std::uint64_t>(context) << 32);
+            ad(p, 0x40 + context, 639ull << 16 | 447ull << 48);
+            ad(p, 0x18 + context, 1000 | 1000ull << 32);
+            ad(p, 0x06 + context, 0x3000 | 1ull << 14 | 6ull << 26 | 6ull << 30 | 1ull << 34);
+            ad(p, 0x14 + context, 0);
+            ad(p, 0x08 + context, 0);
+            ad(p, 0x34 + context, 0x3100 | 1ull << 14);
+            ad(p, 0x36 + context, 0x3100 | 1ull << 14);
+            ad(p, 0x42 + context, 0x44);
+            ad(p, 0x47 + context, 0x30000);
+        }
+        ad(p, 0x02, 0);
+        ad(p, 0x03, 0);
+        ad(p, 0x0A, 0);
+        ad(p, 0x00, 4 | 0x18);
+        for (const std::uint64_t at : {16000u, 17000u, 18000u, 16000u, 19000u}) ad(p, 0x05, at | (32000 - at) << 16);
+        send(3, packet(p));
+        send(3, packet(p));  // the change of PRIM draws the first ones
+        gs::pcsx2::queue_sum();
+        Packets packets;
+        packets.wild = wild;
+        packets.random.seed(20261224 + more);
+        std::vector<std::uint64_t> sums;
+        for (int i = 0; i < kMessages; ++i) {
+            if (wild && i % 200 == 199) {  // between frames: another resolution, or a state that is saved and loaded
+                send(3, sprite(0, 0, 640, 448, 0x80000000));  // the next frame draws again: nothing of the wild ones may be left for it
+                gs::vblank(true);
+                if (i % 600 == 599) {
+                    const std::uint32_t scale = gs::pcsx2::backend().set_scale(1 + i / 600 % 2);
+                    sums.push_back(scale);
+                } else if (i % 600 == 399) {
+                    state::Writer saved;
+                    saved.set_version(11);
+                    gs::state(saved);
+                    gif::state(saved);
+                    state::Reader reader(saved.out.data(), saved.out.size());
+                    reader.set_version(11);
+                    gs::state(reader);
+                    gif::state(reader);
+                }
+                leave_out();
+            }
+            const Data q = packets.message();
+            const std::size_t cut = packets.one_in(5) ? 1 + packets.below(static_cast<std::uint32_t>(q.size())) : q.size();
+            const int path = 1 + static_cast<int>(packets.below(3));
+            send(path, q, 0, cut);
+            sums.push_back(gs::pcsx2::queue_sum());
+            if (cut < q.size()) {
+                send(path, q, cut);
+                sums.push_back(gs::pcsx2::queue_sum());
+            }
+        }
+        return sums;
+    };
+    const auto compare = [&](const char *what, const std::vector<std::uint64_t> &a, const std::vector<std::uint64_t> &theirs) {
+        constexpr int kStart = 10;  // the program's own start is still in the first pass's first messages (the last draw's values)
+        const auto at = std::mismatch(a.begin() + kStart, a.end(), theirs.begin() + kStart, theirs.end()).first - a.begin();
+        check(what, a.size() == theirs.size() && at == static_cast<std::ptrdiff_t>(a.size()), "message " + std::to_string(at) + " of " + std::to_string(theirs.size()));
+    };
+    if (with_wild) {
+        pass(false, true);
+        const auto theirs = pass(false, true), theirs_again = pass(false, true), own = pass(true, true);
+        compare("wild: PCSX2's way twice", theirs_again, theirs);
+        compare("wild: our own way", own, theirs);
+        std::printf("     %llu vertices went our own way\n", static_cast<unsigned long long>(gs::pcsx2::own_vertices()));
+        return;
+    }
+    const auto first = pass(true, false), theirs = pass(false, false), again = pass(true, false);  // the first one also makes the queue grow
+    compare("strips: the queue after every message, first time", first, theirs);
+    compare("strips: the queue after every message, again", again, theirs);
+    std::printf("     %llu vertices went our own way\n", static_cast<unsigned long long>(gs::pcsx2::own_vertices()));
+    check("strips: most vertices went our own way", gs::pcsx2::own_vertices() > 200000, std::to_string(gs::pcsx2::own_vertices()));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -479,6 +713,12 @@ int main(int argc, char **argv) {
     const bool threads = argc > 2 && std::string(argv[2]) == "threads";
     os::set_env("PS2_GS", "pcsx2");
     os::set_env("PS2_GS_API", api);
+    const unsigned more = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 0;
+    const bool wild = argc > 2 && std::string(argv[2]) == "wild";
+    if (wild) {
+        const std::string fixes = os::env("PS2_GS_FIXES");
+        os::set_env("PS2_GS_FIXES", fixes + (fixes.empty() ? "" : ",") + "skipDrawStart=1,skipDrawEnd=1000000000");
+    }
     const bool with_pack = argc > 2 && std::string(argv[2]) == "pack";
     std::filesystem::path folder;
     if (with_pack) os::set_env("PS2_TEX_PACK", (folder = make_pack()).string());
@@ -498,6 +738,8 @@ int main(int argc, char **argv) {
     gs::reset();
     if (argc > 2 && std::string(argv[2]) == "shapes") shapes();
     else if (with_pack) pack();
+    else if (argc > 2 && std::string(argv[2]) == "strips") strips(false, more);
+    else if (wild) strips(true, more);
     else run(threads);
     if (threads) {
         stop.store(true);

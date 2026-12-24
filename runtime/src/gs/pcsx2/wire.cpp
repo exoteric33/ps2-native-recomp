@@ -51,6 +51,10 @@ struct TripCopy
 // round trip.
 struct PS2GSStateAccess
 {
+	struct Strips; // strips.hpp
+	struct Extent;
+	struct Sum;
+
 	using Target = GSTextureCache::Target;
 
 	static u32 psm_of(const Target& t) { return t.m_32_bits_fmt && t.m_TEX0.PSM > PSMZ24 ? static_cast<u32>(PSMZ32) : t.m_TEX0.PSM; }
@@ -421,6 +425,8 @@ struct PS2GSStateAccess
 	}
 };
 
+#include "gs/pcsx2/strips.hpp"
+
 namespace ps2::gs::pcsx2 {
 
 namespace {
@@ -494,6 +500,12 @@ void switch_pack(bool on)
 	GSUpdateConfig(next);
 }
 
+// PS2_GS_STRIPS=0: every register through PCSX2's own handlers, as before (strips.hpp).
+bool g_own_strips = [] {
+	const char* e = std::getenv("PS2_GS_STRIPS");
+	return !e || std::strcmp(e, "0") != 0;
+}();
+
 bool open(const BackendOptions& options)
 {
 	next_loss_run();
@@ -522,6 +534,7 @@ bool open(const BackendOptions& options)
 		set_cache_folder(options.cache_folder);
 	if (!ps2_pcsx2_gs_open(options.api.c_str(), g_registers))
 		return false;
+	PS2GSStateAccess::Extent::install(*g_gs_renderer, g_own_strips);
 	if (!pack.empty())
 	{
 		const u32 files = GSTextureReplacements::GetReplacementFileCount();
@@ -614,7 +627,14 @@ void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 		std::memcpy(aligned.data(), data, static_cast<std::size_t>(qwc) * 16);
 		data = reinterpret_cast<const std::uint8_t*>(aligned.data());
 	}
-	switch (path)
+	if (g_own_strips)
+		switch (path)
+		{
+			case 2: PS2GSStateAccess::Strips::transfer<1>(*g_gs_renderer, data, qwc); break;
+			case 3: PS2GSStateAccess::Strips::transfer<2>(*g_gs_renderer, data, qwc); break;
+			default: PS2GSStateAccess::Strips::transfer<3>(*g_gs_renderer, data, qwc); break;
+		}
+	else switch (path)
 	{
 		case 2: g_gs_renderer->Transfer<1>(data, qwc); break;
 		case 3: g_gs_renderer->Transfer<2>(data, qwc); break;
@@ -996,6 +1016,21 @@ void close()
 }
 
 } // namespace
+
+void use_strips(bool own)
+{
+	g_own_strips = own;
+	if (g_gs_renderer)
+		PS2GSStateAccess::Extent::install(*g_gs_renderer, own);
+}
+
+std::uint64_t queue_sum()
+{
+	static u32 vertex = 0, index = 0;
+	return g_gs_renderer ? PS2GSStateAccess::Sum::add(*g_gs_renderer, 0, vertex, index) : 0;
+}
+
+std::uint64_t own_vertices() { return PS2GSStateAccess::Strips::taken; }
 
 const Backend& backend()
 {

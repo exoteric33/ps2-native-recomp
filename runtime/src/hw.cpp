@@ -293,6 +293,7 @@ void dmac_raise(unsigned channel) {
 }
 
 std::uint64_t g_slow_seq = 0;
+std::uint64_t g_span_seq = 0;
 
 namespace {
 

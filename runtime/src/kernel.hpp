@@ -32,6 +32,7 @@ bool interruptible();
 void take_pending(Cpu &c);
 int current_thread();
 void on_vblank_start();
+std::uint64_t yield_skipped_cycles();  // cycles of threads that wait by yielding skipped so far (yield_watch)
 void on_hblank();
 void wake_idle();
 void dump();
@@ -69,6 +70,8 @@ std::uint64_t pace_copies();
 }
 
 namespace ps2 {
+
+bool event_due();  // an event of the schedule is due now (system.cpp)
 
 // LoadExecPS2 and ExecPS2 (EE system calls 0x06 and 0x07, runtime/src/system.cpp). Both end the running program and
 // start another: exec_file reads `path` (cdrom0:\...) from the disc, clears user memory and loads it; exec_entry starts code already in

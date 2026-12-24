@@ -64,6 +64,17 @@ std::uint32_t read_intc_stat();
 // Counts the memory accesses that went the slow way (hardware registers, scratch memory of the vector units, ...) and system calls: a
 // waiting loop is only skipped when none happened between two of its reads
 extern std::uint64_t g_slow_seq;
+// Moves on with every span of main memory that something other than the EE wrote (memory.cpp, watch_span) and every event that ran
+extern std::uint64_t g_span_seq;
+// Looking at the program's stores for a short while (kernel.cpp, yield_watch): from store_probe(true) to store_probe(false) every guest
+// store takes st*_other (memory.cpp), which notes one that changes memory. Code compiled while the game runs has a store path of its
+// own, so running it counts as a change too (dispatch.cpp).
+struct StoreProbe {
+    bool on = false;
+    bool changed = false;
+};
+extern StoreProbe g_store_probe;
+void store_probe(bool on);
 // Cycles of waiting loops skipped so far (for the line at the end of a run)
 std::uint64_t spin_skipped_cycles();
 void write32(std::uint32_t a, std::uint32_t v);

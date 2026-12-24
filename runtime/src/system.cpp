@@ -159,12 +159,14 @@ void run_due_events() {
         if (it == g_events.end() || it->at > t) return;
         auto action = std::move(it->action);
         g_events.erase(it);
+        ++hw::g_span_seq;  // the action may write to main memory
         action();
         if (g_prediction_done) return;
     }
 }
 
 void refill(Cpu &c) {
+    if (hw::g_store_probe.on) [[unlikely]] hw::store_probe(false);
     const std::uint64_t t = now(), next = next_event_time();
     std::int64_t slice = kMaxSlice;
     if (next != UINT64_MAX) slice = std::clamp<std::int64_t>(static_cast<std::int64_t>(next - std::min(next, t)), 1, kMaxSlice);
@@ -591,6 +593,8 @@ void schedule(int event, std::uint64_t at, std::function<void()> action) {
     g_events.erase(std::remove_if(g_events.begin(), g_events.end(), [&](const Event &e) { return e.id == event; }), g_events.end());
     g_events.push_back({event, at, std::move(action)});
 }
+
+bool event_due() { return next_event_time() <= now(); }
 
 std::uint64_t scheduled_at(int event) {
     for (const Event &e : g_events)
@@ -1434,6 +1438,9 @@ int run() {
     dmac::stats();
     gif::stats();
     vif::stats();
+    if (const std::uint64_t skipped = kernel::yield_skipped_cycles())
+        std::fprintf(stderr, "[spin] %llu cycles of threads that wait by yielding skipped (%.1f %% of the time since this run started)\n",
+                     static_cast<unsigned long long>(skipped), 100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(1, now() - started_at)));
     if (const std::uint64_t skipped = hw::spin_skipped_cycles())
         std::fprintf(stderr, "[spin] %llu cycles of waiting loops skipped (%.1f %% of the time since this run started)\n", static_cast<unsigned long long>(skipped),
                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));

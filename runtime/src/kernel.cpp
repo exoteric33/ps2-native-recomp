@@ -241,6 +241,150 @@ void release(Thread &t, std::int64_t result) {
 
 const char *irq_name(bool dmac, unsigned n);
 
+// Skipping threads that wait by yielding. Sony's sample film player (its reading, decoding and idle threads share one priority) waits
+// with RotateThreadReadyQueue: while the reading thread waits for the disc or the sound driver, the others only hand the processor to
+// each other. On the console that burns the time; here every hand-over leaves the translated code, looks for events, brings the IOP up
+// to date and swaps two register sets, up to 200,000 times a refresh (Atelier Iris, #296: the waiting cost more than the decoding).
+// When a round is a fixed point (the same threads yield in the same order, each with the registers and after the number of cycles of
+// the round before, and in between there was no other system call, hardware access, interrupt handler or write to main memory from
+// outside) and one round is seen to store nothing new, every further round would do the same, so the clock moves on from yield to
+// yield without running the threads, as for the waiting loops of hw.cpp. The IOP is still brought up to date at every yield, as the
+// hand-over does, and the skip ends at the first one where anything happened, with the thread running that would run there. The slice
+// never goes past the next event. So the result is the same, cycle for cycle, as without the skip. PS2_NO_SPIN_SKIP=1 switches it off
+// too.
+constexpr std::uint32_t kYieldAfter = 4;  // rounds before the registers are looked at
+constexpr std::size_t kYieldThreads = 8;  // a round of more threads than this is not looked at
+
+struct YieldWatch {
+    int thread = 0;            // the thread a round begins and ends with; 0: none
+    std::uint32_t streak = 0;  // whole rounds
+    std::size_t place = 0;     // of the last yield in the round
+    std::uint64_t seq = 0, span = 0, routines = 0, slice = 0;
+    std::int64_t at = 0;
+    std::int64_t turn[kYieldThreads] = {};  // cycles from the yield before to the yield at this place
+    // the round to compare with
+    std::size_t count = 0;
+    std::int64_t old_turn[kYieldThreads] = {};
+    int ids[kYieldThreads] = {};
+    ThreadContext context[kYieldThreads];
+    Vu0Regs vu0;
+};
+YieldWatch g_yield;
+std::uint64_t g_yield_skipped = 0;
+std::uint64_t g_routine_runs = 0;  // game routines the kernel has run (run_guest)
+
+// The yielding thread `t` and the ready threads of its priority behind it, in the order they run in. 0: more than fit.
+std::size_t yield_queue(Thread &t, Thread *(&queue)[kYieldThreads]) {
+    std::size_t count = 0;
+    queue[count++] = &t;
+    for (auto &[id, x] : g_threads) {
+        if (x.status != kReady || x.priority != t.priority) continue;
+        if (count == kYieldThreads) return 0;
+        std::size_t i = count++;
+        for (; i > 1 && queue[i - 1]->order > x.order; --i) queue[i] = queue[i - 1];
+        queue[i] = &x;
+    }
+    return count;
+}
+
+// The running thread `t` yields to the others of its own priority (before the queue is turned). Returns the thread that yields now:
+// another one when the skip ended at its yield.
+Thread *yield_watch(Cpu &c, Thread *t) {
+    static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;
+    if (off || !interruptible() || g_pace_busy_on) return t;
+    YieldWatch &w = g_yield;
+    const std::int64_t at = slice_used();
+    // this call itself moved g_slow_seq by one
+    const bool quiet = w.thread && hw::g_slow_seq == w.seq + 1 && hw::g_span_seq == w.span && g_routine_runs == w.routines && slice_number() == w.slice;
+    const auto start_with = [&w](int id) {
+        if (hw::g_store_probe.on) hw::store_probe(false);
+        w.thread = id;
+        w.streak = 0;
+        w.place = 0;
+        w.seq = hw::g_slow_seq;
+        w.span = hw::g_span_seq;
+        w.routines = g_routine_runs;
+        w.slice = slice_number();
+        w.at = slice_used();
+    };
+    if (!quiet) {
+        start_with(t->id);
+        return t;
+    }
+    const std::int64_t turn = at - w.at;
+    w.seq = hw::g_slow_seq;
+    w.at = at;
+    if (t->id != w.thread) {
+        if (++w.place == kYieldThreads) start_with(t->id);
+        else w.turn[w.place] = turn;
+        return t;
+    }
+    w.turn[0] = turn;
+    const std::size_t yields = w.place + 1;
+    w.place = 0;
+    if (++w.streak < kYieldAfter) return t;
+
+    Thread *queue[kYieldThreads];
+    const std::size_t count = yield_queue(*t, queue);
+    ThreadContext own;
+    save_context(c, own);
+    const auto context = [&](std::size_t i) -> const ThreadContext & { return i ? queue[i]->context : own; };
+    bool same = count && count == yields && w.streak > kYieldAfter && count == w.count && std::memcmp(&c.vu0, &w.vu0, sizeof c.vu0) == 0;
+    for (std::size_t i = 0; same && i < count; ++i)
+        same = queue[i]->id == w.ids[i] && w.turn[i] == w.old_turn[i] && w.turn[i] > 0 && std::memcmp(&context(i), &w.context[i], sizeof own) == 0;
+    if (!same) {
+        if (hw::g_store_probe.on) hw::store_probe(false);
+        std::memcpy(&w.vu0, &c.vu0, sizeof w.vu0);
+        w.count = count == yields ? count : 0;
+        for (std::size_t i = 0; i < w.count; ++i) {
+            w.ids[i] = queue[i]->id;
+            w.old_turn[i] = w.turn[i];
+            w.context[i] = context(i);
+        }
+        w.streak = kYieldAfter;
+        return t;
+    }
+    if (!hw::g_store_probe.on) {  // two rounds in a row looked the same: look at the stores of the next one
+        hw::store_probe(true);
+        return t;
+    }
+    if (hw::g_store_probe.changed) {  // a round that counts in memory, say: not a fixed point
+        start_with(t->id);
+        return t;
+    }
+
+    std::uint64_t passed = 0;  // yields skipped; the one the skip ends at goes the usual way
+    std::size_t place = 0;     // of the thread that yields at this moment
+    for (;;) {
+        if (count > 1) {  // a hand-over: what step() and service() do before the next thread runs
+            sync_iop();
+            if (event_due() || must_unwind() || g_pace_until || hw::g_span_seq != w.span || slice_number() != w.slice) break;
+        }
+        const std::size_t next = place + 1 == count ? 0 : place + 1;
+        if (c.budget <= w.turn[next]) break;  // the slice ends in this turn
+        c.budget -= static_cast<std::int32_t>(w.turn[next]);
+        g_yield_skipped += static_cast<std::uint64_t>(w.turn[next]);
+        place = next;
+        ++passed;
+    }
+    if (passed) {
+        for (std::size_t i = 0; i < count && i < passed; ++i) queue[i]->order = g_order + 1 + i + (passed - 1 - i) / count * count;
+        g_order += passed;
+        hw::g_slow_seq += passed;
+        if (place) {
+            ret(c, t->priority);
+            save_context(c, t->context);
+            t->status = kReady;
+            t = queue[place];
+            t->status = kRun;
+            g_current = t->id;
+            load_context(c, t->context);
+        }
+    }
+    start_with(t->id);
+    return t;
+}
+
 // "INTC 2 (VBLANK start) handler", "alarm 3 callback", "system call 0x40 (set by the game)"
 std::string routine_words(Routine kind, std::uint32_t number) {
     char b[64];
@@ -268,6 +412,7 @@ std::uint32_t run_guest(Cpu &c, Routine kind, std::uint32_t number, std::uint32_
                         std::uint32_t gp, std::uint32_t a3 = 0) {
     ThreadContext saved;
     save_context(c, saved);
+    ++g_routine_runs;
     const bool nested = g_in_handler;
     g_in_handler = true;
     const std::uint32_t status = c.cop0[12];
@@ -826,6 +971,8 @@ void on_vblank_start() {
 
 void wake_idle() { g_reschedule = true; }
 
+std::uint64_t yield_skipped_cycles() { return g_yield_skipped; }
+
 void pace_setup(const pace::Setting &set, const char *source) {
     g_pace_set = set;
     g_pace.every = g_pace_set.every = std::max(set.every, 1);
@@ -1300,6 +1447,7 @@ void handle_syscall(Cpu &c, std::uint32_t pc) {
     case 0x2B: case 0x2C: {
         const int prio = static_cast<int>(arg(c, 0)) & (kMaxPriority - 1);
         Thread *t = current();
+        if (n == 0x2B && t && t->priority == prio) t = yield_watch(c, t);
         ret(c, prio);
         if (t && t->priority == prio) {
             t->order = ++g_order;
@@ -1689,6 +1837,7 @@ std::function<void()> alarm_action(int id) {
 
 void state(ps2::state::Stream &s) {
     s.tag("eekern");
+    g_yield = YieldWatch{};  // not in the file: the run that saves and the run that loads both start to look anew
     if (s.saving() && (g_in_handler || !g_guest_calls.empty())) throw std::runtime_error("the EE is inside an interrupt handler");
     s.map(g_threads);
     s.map(g_semas, [&s](Semaphore &v) {

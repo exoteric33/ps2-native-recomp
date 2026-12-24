@@ -2661,15 +2661,16 @@ struct PaddedName {
     UploadShape shape;
 };
 
-// PS2_TEX_STRICT=1 keeps the stricter rules of before for replacements: no name for a texture whose memory counts as drawn by the GS, none for a
-// group of shapes that reads past the sent rectangle, none for a sparse page (issue #288).
+// PS2_TEX_STRICT=1 keeps the stricter rules of before for replacements: no name for a texture with any page of its power-of-two size that counts as
+// drawn by the GS, none for a group of shapes that reads past the sent rectangle, none for a sparse page (issue #288).
 bool tex_strict() {
     static const bool strict = os::env("PS2_TEX_STRICT") == "1";
     return strict;
 }
 
-// The number of the texels (0, 0) to (cw - 1, ch - 1) of a texture alone, and whether a page they lie in counts as drawn by the GS. The padding
-// of a texture does not matter to its name, and "drawn" is kept per 8 KB page.
+// The number of the texels (0, 0) to (cw - 1, ch - 1) of a texture alone, and whether the GS drew into the page of one of their blocks after that
+// block was last sent (block_id). The padding of a texture does not matter to its name. A drawn block has no name: the copy of memory that names are
+// read from (g_state_vram_1x) follows the uploads only, so it still holds the texture that lay there before the game drew over it.
 std::uint64_t covered_id(const std::uint32_t *w, std::uint32_t cw, std::uint32_t ch, bool &drawn) {
     std::uint64_t h = mix64(mix64(w[12], w[13]), mix64(w[14], cw | (static_cast<std::uint64_t>(ch) << 32)));
     drawn = false;
@@ -2677,12 +2678,14 @@ std::uint64_t covered_id(const std::uint32_t *w, std::uint32_t cw, std::uint32_t
     return h;
 }
 
-// The name of a texture that fills its whole region, from its bytes in memory, also where a page of it counts as drawn. 0 when it has none.
+// The name of a texture that fills its whole region, from its bytes in memory, when all of its blocks were sent after the last draw into their pages.
+// 0 when it has none.
 std::uint64_t full_tex_name(const std::uint32_t *w, std::uint32_t base_w, std::uint32_t base_h) {
     if (tex_strict() || !g_dec_on || g_state_vram_1x.size() < kMemorySize || base_w > 1024 || base_h > 1024) return 0;
     static std::unordered_map<std::uint64_t, std::uint64_t> memo;
     bool drawn = false;
     const std::uint64_t id = covered_id(w, base_w, base_h, drawn);
+    if (drawn) return 0;
     if (const auto it = memo.find(id); it != memo.end()) return it->second;
     if (memo.size() >= 16384) memo.clear();
     const std::uint64_t key = recover_state_vram_tex_key(w, base_w, base_h);
@@ -2733,6 +2736,7 @@ PaddedName padded_tex_name(const std::uint32_t *w) {
         if (!cover.first) continue;
         bool drawn = false;
         if (by_cover) ident = covered_id(w, cover.first, cover.second, drawn);
+        if (drawn) continue;
         const std::uint64_t key = name_as(s);
         if (key && (have(clut_tex_key(w, key)) || have(key))) return {key, cover.first, cover.second, s};
     }
@@ -3267,7 +3271,7 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
         return e.modified && base_w == e.orig_w && base_h == e.orig_h;
     };
     // The name of the texture's own bytes goes first (dumps are written under it); then the name of the whole region, which folders made before have.
-    // A page that was drawn once stays "rendered" until an upload covers it; bytes that give a name we have are the texture.
+    // A page that was drawn once stays "rendered" until an upload covers it, so there the blocks decide (covered_id).
     if (!usable(padded.key) && (was_rendered || !usable(lookup_drawn_tex_key(w, base_w, base_h))) && !usable(full_tex_name(w, base_w, base_h))) return 0xFFFFFFFFu;
     TexIndexEntry &e = it->second;
     if (!e.dirty && e.cached_dec != 0xFFFFFFFFu) {
@@ -3349,6 +3353,7 @@ std::vector<Decode> g_assigned;  // every decoded texture a setup of this batch 
 std::vector<double> g_setup_taps;  // per setup of the batch: pixels in the boxes of its shapes (plan_decodes, filled when first asked)
 struct SetupSpan {
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    float last[2] = {-1e30f, -1e30f};  // the largest lower end of a single shape: a shape that starts past a rectangle reads nothing of it
 };
 std::vector<SetupSpan> g_setup_spans;  // per setup of the batch: the texture coordinates its shapes read (setup_reads_inside, filled when first asked)
 
@@ -3395,6 +3400,7 @@ void add_shape_span(const std::uint32_t *rec, const std::uint32_t *w, SetupSpan 
         }
         out.lo[axis] = std::min(out.lo[axis], lo);
         out.hi[axis] = std::max(out.hi[axis], hi);
+        out.last[axis] = std::max(out.last[axis], lo);
     }
 }
 std::vector<SetupRowRange> g_setup_rows;  // per setup of the batch: union of texel row bounds [v0, v1] from read_rect (filled lazily for picture decodes)
@@ -3440,6 +3446,11 @@ void plan_decodes(std::uint32_t prims) {
         }
         const SetupSpan &s = g_setup_spans[idx];
         return s.lo[0] >= -0.5f && s.lo[1] >= -0.5f && s.hi[0] <= static_cast<float>(cw) + 0.5f && s.hi[1] <= static_cast<float>(ch) + 0.5f;
+    };
+    // Whether a shape of a setup reads only what lies beside the texels (0, 0) to (cw - 1, ch - 1): another picture. Asked after setup_reads_inside.
+    const auto setup_reads_beside = [&](std::uint32_t idx, std::uint32_t cw, std::uint32_t ch) {
+        const SetupSpan &s = g_setup_spans[idx];
+        return s.last[0] >= static_cast<float>(cw) || s.last[1] >= static_cast<float>(ch);
     };
     const auto ensure_setup_rows = [&] {
         if (g_setup_rows.empty()) {
@@ -3526,12 +3537,13 @@ void plan_decodes(std::uint32_t prims) {
                     PaddedName padded;
                     if (tw <= 10 && th <= 10 && (g_tex_dump_enabled || g_tex_size_in_index[tw][th])) padded = padded_tex_name(w);
                     // A group of shapes that reads past the sent rectangle still gets its replacement when the folder lists the texture
-                    // (issue #288). Dumps keep the strict rule.
+                    // (issue #288), unless one of the shapes lies wholly outside it. Dumps keep the strict rule.
                     const PaddedName sent_name = padded;
                     const bool reads_past = padded.key && !setup_reads_inside(i, padded.cover_w, padded.cover_h);
                     if (reads_past) padded = {};
                     if (g_tex_dump_enabled && !skip_sparse_page) dump_drawn_texture(w, bw, bh, padded);
-                    const bool listed = reads_past && !tex_strict() && (g_tex_index.count(clut_tex_key(w, sent_name.key)) != 0 || g_tex_index.count(sent_name.key) != 0);
+                    const bool listed = reads_past && !tex_strict() && !setup_reads_beside(i, sent_name.cover_w, sent_name.cover_h) &&
+                                        (g_tex_index.count(clut_tex_key(w, sent_name.key)) != 0 || g_tex_index.count(sent_name.key) != 0);
                     if (listed) padded = sent_name;
                     if (ov == 0xFFFFFFFFu && g_tex_overrides_enabled && region_ok && (g_tex_pack.empty() || ps2::tex_pack_on())) {
                         ov = resolve_tex_override(w, bw, bh, padded);

@@ -194,6 +194,26 @@ std::set<std::uint64_t> files() {
     return out;
 }
 
+// The game paints a flat box (every byte 0x80) into the memory at a page's start, over whatever lies there.
+void paint(std::uint32_t bp, std::uint32_t psm, std::uint32_t fbw, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
+    State s = gs;
+    s.prim = 0x106u;
+    s.prmodecont = 1;
+    s.colclamp = 1;
+    Context &c = s.ctx[0];
+    c = Context{};
+    c.frame = (bp / 32) | (std::uint64_t{fbw} << 16) | (std::uint64_t{psm} << 24);
+    c.zbuf = 0x1F0ull | (1ull << 32);
+    c.scissor = (1023ull << 16) | (1023ull << 48);
+    c.test = (1ull << 16) | (1ull << 17);
+    Vertex v[2] = {};
+    for (Vertex &p : v) p.r = p.g = p.b = p.a = 0x80, p.q = 1.0f;
+    v[0].x = x0 * 16, v[0].y = y0 * 16, v[1].x = x1 * 16, v[1].y = y1 * 16;
+    ++g_setup_generation;
+    gpu::draw(s, v, 2);
+    gpu::flush();
+}
+
 std::string hex(std::uint64_t k) {
     char s[20];
     std::snprintf(s, sizeof s, "%016llx", static_cast<unsigned long long>(k));
@@ -463,7 +483,47 @@ int main(int argc, char **argv) {
         expect(0x2808, sq, true, "a 64x64 texture sent after the game drew in that memory");
         send(C, {PSMCT32, 48, 48, 1}, picture(44, 48 * 48 * 4));
         expect(C, t, false, "other bytes are not replaced");
-        (void)how;
+
+        // The game draws over a texture the folder knows and reads the memory again without sending the texture again: what it drew is shown.
+        // The runtime's own copy of graphics memory still holds the texture then, so its bytes alone say nothing.
+        const auto drawn = [&](std::uint32_t bp, const Tex &x, const char *what) {
+            draw(bp, x);
+            const std::uint32_t got = shown(), want = palette[0x80] & 0xFFFFFFu;
+            check(got == want, std::string(what) + (got == want ? "" : got == 0x0000FFu ? ": the replacement" : ": " + hex(got)));
+        };
+        const auto fresh_face = [&](const char *what) { halves(C); expect(C, t, true, what); };
+        fresh_face("sent again");
+        paint(C & ~31u, PSMCT32, 4, 0, 0, 256, 64);
+        drawn(C, t, "drawn over whole");
+        drawn(C, t, "and read once more");
+        halves(C);
+        expect(C, t, true, "sent again after that");
+        paint(C & ~31u, PSMCT16, 4, 0, 0, 256, 128);
+        expect(C, t, false, "drawn over in another format");
+        fresh_face("sent again after that");
+        paint(C & ~31u, PSMCT32, 1, 24, 8, 32, 16);  // one block of the 36 it lies in
+        expect(C, t, false, "drawn over in one small place");
+        send(C, {PSMCT32, 24, 48, 1}, Bytes(24 * 48 * 4, 0x11));
+        expect(C, t, false, "and other bytes sent to one half of it");
+        fresh_face("sent again after that");
+        paint(0x3400, PSMCT32, 1, 0, 0, 64, 64);
+        gs.bitbltbuf = 0x3400ull | (1ull << 16) | (std::uint64_t{C} << 32) | (1ull << 48);
+        gs.trxpos = 0;
+        gs.trxreg = 48ull | (48ull << 32);
+        gpu::local_copy(gs);
+        drawn(C, t, "a picture copied over it inside graphics memory");
+        fresh_face("sent again after that");
+        send(0x2808, {PSMCT32, 32, 32, 1}, full);
+        expect(0x2808, sq, true, "a 64x64 texture sent again");
+        paint(0x2800, PSMCT32, 1, 0, 0, 64, 64);
+        drawn(0x2808, sq, "the 64x64 texture drawn over");
+        // Another picture in the padding: a group whose shapes lie outside the sent rectangle is not the texture.
+        Tex beside = t;
+        beside.u0 = 100, beside.u1 = 124;
+        expect(C, beside, false, "only the picture right of it is read");
+        beside = t;
+        beside.v0 = 100, beside.v1 = 124;
+        expect(C, beside, false, "only the picture below it is read");
         return failed;
     }
     if (mode == "use") {  // a second session with a folder: the same texture first out of a loaded state, then sent again beside other neighbours

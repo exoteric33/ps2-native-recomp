@@ -342,43 +342,50 @@ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
 }
 
 // The stores that are not a plain write to main memory (memory.hpp). While the watch is on, every store takes st*_watched: the
-// watch check, then main memory or scratchpad, then the slow path, as every store did before g_store_ram_end. With the watch
+// watch check, then main memory or scratchpad, then the slow path, as every store did before g_store_ram_end. The same path serves
+// a store probe (hw.hpp), which also sets g_store_ram_end to 0. With both
 // off an address here is at or above the end of main memory, so what is left of that is the scratchpad test and the slow path.
 namespace {
 
 inline bool scratchpad(std::uint32_t a) { return (a >> 14) == (kScratchpadBase >> 14); }
 inline std::uint8_t *spr_at(std::uint32_t a) { return g_spr + (a & (kScratchpadSize - 1)); }
 
-[[gnu::noinline]] void probe_store(std::uint32_t a, const void *v, std::size_t n) {
+void probe_store(std::uint32_t a, const void *v, std::size_t n) {
+    if (!hw::g_store_probe.on) return;
     if (const auto *p = fast<std::uint8_t>(a); p && std::memcmp(p, v, n) != 0) hw::g_store_probe.changed = true;
 }
 
 [[gnu::noinline]] void st8_watched(std::uint32_t a, std::uint8_t v) {
     watched<std::uint8_t>(a, v);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { *p = v; return; }
     slow_st8(a, v);
 }
 
 [[gnu::noinline]] void st16_watched(std::uint32_t a, std::uint16_t v) {
     watched<std::uint16_t>(a, v);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
     slow_st16(a, v);
 }
 
 [[gnu::noinline]] void st32_watched(std::uint32_t a, std::uint32_t v) {
     watched<std::uint32_t>(a, v);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
     slow_st32(a, v);
 }
 
 [[gnu::noinline]] void st64_watched(std::uint32_t a, std::uint64_t v) {
     watched<std::uint32_t>(a, static_cast<std::uint32_t>(v));
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
     slow_st64(a, v);
 }
 
 [[gnu::noinline]] void st128_watched(std::uint32_t a, const Reg128 &v) {
     watched<std::uint32_t>(a, v.w[0]);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(p, &v, 16); return; }
     slow_st128(a, v);
 }
@@ -388,41 +395,37 @@ inline std::uint8_t *spr_at(std::uint32_t a) { return g_spr + (a & (kScratchpadS
 hw::StoreProbe hw::g_store_probe;
 
 void hw::store_probe(bool on) {
-    g_store_probe = {on, false};
+    g_store_probe.on = on;
+    g_store_probe.changed = false;
     g_store_ram_end = on || g_watch_on ? 0 : kRamSize;
 }
 
 void st8_other(std::uint32_t a, std::uint8_t v) {
-    if (hw::g_store_probe.on) [[unlikely]] probe_store(a, &v, sizeof v);
-    if (g_watch_on || hw::g_store_probe.on) [[unlikely]] return st8_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st8_watched(a, v);
     if (scratchpad(a)) { *spr_at(a) = v; return; }
     slow_st8(a, v);
 }
 
 void st16_other(std::uint32_t a, std::uint16_t v) {
-    if (hw::g_store_probe.on) [[unlikely]] probe_store(a, &v, sizeof v);
-    if (g_watch_on || hw::g_store_probe.on) [[unlikely]] return st16_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st16_watched(a, v);
     if (scratchpad(a)) { store(spr_at(a), v); return; }
     slow_st16(a, v);
 }
 
 void st32_other(std::uint32_t a, std::uint32_t v) {
-    if (hw::g_store_probe.on) [[unlikely]] probe_store(a, &v, sizeof v);
-    if (g_watch_on || hw::g_store_probe.on) [[unlikely]] return st32_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st32_watched(a, v);
     if (scratchpad(a)) { store(spr_at(a), v); return; }
     slow_st32(a, v);
 }
 
 void st64_other(std::uint32_t a, std::uint64_t v) {
-    if (hw::g_store_probe.on) [[unlikely]] probe_store(a, &v, sizeof v);
-    if (g_watch_on || hw::g_store_probe.on) [[unlikely]] return st64_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st64_watched(a, v);
     if (scratchpad(a)) { store(spr_at(a), v); return; }
     slow_st64(a, v);
 }
 
 void st128_other(std::uint32_t a, const Reg128 &v) {
-    if (hw::g_store_probe.on) [[unlikely]] probe_store(a, &v, sizeof v);
-    if (g_watch_on || hw::g_store_probe.on) [[unlikely]] return st128_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st128_watched(a, v);
     if (scratchpad(a)) { std::memcpy(spr_at(a), &v, 16); return; }
     slow_st128(a, v);
 }

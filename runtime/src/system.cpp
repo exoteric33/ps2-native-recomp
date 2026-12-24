@@ -1352,6 +1352,7 @@ void step(Cpu &c) {
     if (c.budget <= 0) refill(c);
     const fp::GuestFloats guest;  // the float settings translated code runs with (ps2/fpu.hpp)
     for (;;) {
+        hw::g_store_probe.live = false;
         dispatch(c, 0, 0);
         if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
             halted() || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind())

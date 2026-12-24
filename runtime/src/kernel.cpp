@@ -247,9 +247,9 @@ const char *irq_name(bool dmac, unsigned n);
 // to date and swaps two register sets, up to 200,000 times a refresh (Atelier Iris, #296: the waiting cost more than the decoding).
 // When a round is a fixed point (the same threads yield in the same order, each with the registers and after the number of cycles of
 // the round before, and in between there was no other system call, hardware access, interrupt handler or write to main memory from
-// outside) and one round is seen to store nothing new, every further round would do the same, so the clock moves on from yield to
-// yield without running the threads, as for the waiting loops of hw.cpp. The IOP is still brought up to date at every yield, as the
-// hand-over does, and the skip ends at the first one where anything happened, with the thread running that would run there. The slice
+// outside) and one round is seen to store nothing new and not to read the clock, every further round would do the same, so the clock
+// moves on from yield to yield without running the threads, as for the waiting loops of hw.cpp. The IOP is still brought up to date at
+// every yield, as the hand-over does, and the skip ends at the first one where anything happened, with the thread running that would run there. The slice
 // never goes past the next event. So the result is the same, cycle for cycle, as without the skip. PS2_NO_SPIN_SKIP=1 switches it off
 // too.
 constexpr std::uint32_t kYieldAfter = 4;  // rounds before the registers are looked at
@@ -268,6 +268,10 @@ struct YieldWatch {
     int ids[kYieldThreads] = {};
     ThreadContext context[kYieldThreads];
     Vu0Regs vu0;
+    // at the start of the probed round: what else a thread can change without a store or a slow access
+    std::uint32_t cop0[32] = {}, pcr[2] = {};
+    std::uint64_t pcr_at = 0;  // moves on with every read of a performance counter
+    std::uint8_t vu0_mem[sizeof g_vu0_mem] = {};
 };
 YieldWatch g_yield;
 std::uint64_t g_yield_skipped = 0;
@@ -346,9 +350,16 @@ Thread *yield_watch(Cpu &c, Thread *t) {
     }
     if (!hw::g_store_probe.on) {  // two rounds in a row looked the same: look at the stores of the next one
         hw::store_probe(true);
+        // A thread that yields alone goes on without a turn of the scheduler, so code entered before the probe may still be running
+        if (count == 1 && hw::g_store_probe.live) hw::g_store_probe.changed = true;
+        std::memcpy(w.cop0, c.cop0, sizeof w.cop0);
+        std::memcpy(w.pcr, c.pcr, sizeof w.pcr);
+        w.pcr_at = c.pcr_at;
+        std::memcpy(w.vu0_mem, g_vu0_mem, sizeof w.vu0_mem);
         return t;
     }
-    if (hw::g_store_probe.changed) {  // a round that counts in memory, say: not a fixed point
+    if (hw::g_store_probe.changed || w.pcr_at != c.pcr_at || std::memcmp(w.pcr, c.pcr, sizeof w.pcr) || std::memcmp(w.cop0, c.cop0, sizeof w.cop0) ||
+        std::memcmp(w.vu0_mem, g_vu0_mem, sizeof w.vu0_mem)) {  // a round that counts in memory, say: not a fixed point
         start_with(t->id);
         return t;
     }
@@ -1799,7 +1810,9 @@ void syscall(Cpu &c, std::uint32_t pc) {
 
 std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
     switch (reg) {
-    case 9: return static_cast<std::uint32_t>(now()) + c.cop0[9];
+    case 9:
+        hw::g_store_probe.changed = true;  // the time decides what comes next, even when no register keeps it (yield_watch)
+        return static_cast<std::uint32_t>(now()) + c.cop0[9];
     case 12: return c.cop0[12];
     case 15: return 0x2E20u;
     default: return c.cop0[reg];

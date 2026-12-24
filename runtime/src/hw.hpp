@@ -68,10 +68,12 @@ extern std::uint64_t g_slow_seq;
 extern std::uint64_t g_span_seq;
 // Looking at the program's stores for a short while (kernel.cpp, yield_watch): from store_probe(true) to store_probe(false) every guest
 // store takes st*_other (memory.cpp), which notes one that changes memory. Code compiled while the game runs has a store path of its
-// own, so running it counts as a change too (dispatch.cpp).
+// own, so running it counts as a change too (dispatch.cpp), and so does a read of the Count register (kernel.cpp, mfc0): what the
+// program does next may depend on the time.
 struct StoreProbe {
     bool on = false;
     bool changed = false;
+    bool live = false;  // code compiled while the game runs was entered since the last turn of the scheduler (system.cpp, step): it may still run
 };
 extern StoreProbe g_store_probe;
 void store_probe(bool on);

@@ -641,6 +641,7 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
         if (const std::uint16_t id = u ? u->entries[(target - u->base) >> 2] : 0) [[clang::musttail]] return u->function(c, id, depth);
         if (const Resolved r = resolve_instance(target, true); r.instance) {
             c.base = r.instance->base;
+            hw::g_store_probe.changed = hw::g_store_probe.live = true;  // as in dispatch()
             [[clang::musttail]] return r.unit->function(c, r.entry, depth);
         }
         // Keep c.pc unchanged on a quiet call, including when a worker starts translating the target.
@@ -695,7 +696,7 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
         for (bool translated = false;; translated = true) {
             if (const Resolved r = resolve_instance(pc, true); r.instance) {
                 c.base = r.instance->base;
-                hw::g_store_probe.changed = true;  // its stores may not be seen (memory.hpp)
+                hw::g_store_probe.changed = hw::g_store_probe.live = true;  // its stores may not be seen (memory.hpp)
                 // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
                 // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
                 // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,

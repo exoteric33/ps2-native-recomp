@@ -4,11 +4,16 @@
 //   2. as a DMA chain cut at random places (cnt, next, ref, end; with and without the tag's own two words; data in main memory, over its end, in the
 //      scratchpad, over its end), on one thread;
 //   3. the same chain with the vector thread on, and the list overwritten in memory as soon as the chain has ended.
-// Compared: VU1's data memory, the program's counter, every VIF1 register, the DMA channel, SIGLBLID.
+// Compared: VU1's data memory, the program's counter, every VIF1 register, the DMA channel, SIGLBLID; with the vector thread also what DIRECT sends
+//    to the drawing thread, in order. That thread's queue is there whenever the vector thread is, as in every program that runs a game: without it
+//    the vector thread carried the LABELs out a second time, beside the emulation thread, and once in many runs one came out wrong.
 // 4. A chain whose second half lies in VU1's own memory, where its first half has just put it: the vector thread must have done the first half before
 //    the channel reads on (vif::Batch keeps back what a chain sends; it hung or read old data when the wait did not show that first).
+// 5. SIGNAL, FINISH and LABEL in DIRECT data happen once, when the channel sends them, however late the vector thread gets to the data: a program
+//    that has already answered them must not see them again.
 // The hash printed at the end is over all results: the same number from two builds means the same behaviour.
 // ninja ps2vifstreamtest && ./ps2vifstreamtest [lists] [seed]
+#include "gs/queue.hpp"
 #include "hw.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
@@ -22,6 +27,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
@@ -35,7 +42,7 @@ using Words = std::vector<u32>;
 constexpr u32 kVif1 = 0x10003C00u, kFbrst = kVif1 + 0x10u;
 constexpr u32 kChcr = 0x10009000u, kQwc = 0x10009020u, kTadr = 0x10009030u;
 constexpr u32 kStr = 0x100u, kChain = 0x5u, kTte = 0x40u;
-constexpr u32 kSiglblid = 0x12001080u, kVu1Memory = 0x1100C000u;
+constexpr u32 kCsr = 0x12001000u, kSiglblid = 0x12001080u, kVu1Memory = 0x1100C000u;
 constexpr u32 kTags = 0x00200000u, kData = 0x00400000u;
 
 std::mt19937 g_rng;
@@ -53,7 +60,7 @@ void load_program() {
 }
 
 struct Maker {
-    Words w;
+    Words w, direct;  // the list; what its DIRECTs hand to the GIF
     u32 cl = 4, wl = 4;
 
     void command(u32 code, u32 num, u32 imm) { w.push_back((code | (pick(60) ? 0u : 0x80u)) << 24 | (num & 0xFFu) << 16 | (imm & 0xFFFFu)); }
@@ -86,6 +93,7 @@ struct Maker {
         case 20: case 21: {                                                               // DIRECT: a tag and LABEL
             command(pick(2) ? 0x50 : 0x51, 0, 2);
             w.insert(w.end(), {0x8001u, 1u << 28, 0xEu, 0u, any(), any(), 0x62u, 0u});
+            direct.insert(direct.end(), w.end() - 8, w.end());
             break;
         }
         default:
@@ -102,13 +110,14 @@ struct Maker {
     }
 };
 
-Words make_list() {
+Maker make_list() {
     Maker m;
     m.w = {0x01000404u, 0x05000000u, 0x20000000u, 0u, 0x30000000u, 1u, 2u, 3u, 4u, 0x31000000u, 5u, 6u, 7u, 8u, 0x03000000u, 0x02000000u, 0x04000000u, 0x07000000u, 0x06000000u,
            0x50000002u, 0x8001u, 1u << 28, 0xEu, 0u, 0u, 0xFFFFFFFFu, 0x62u, 0u};  // every register these lists use, LABEL too: a list starts from the same state everywhere
+    m.direct.assign(m.w.end() - 8, m.w.end());
     for (u32 n = 10 + pick(120); n; --n) m.one();
     m.w.insert(m.w.end(), {0x10000000u, 0x06000000u, 0u, 0u});  // FLUSHE starts a program that still waits; the mask is up again
-    return m.w;
+    return m;
 }
 
 struct Result {
@@ -239,6 +248,8 @@ void compare(const Result &want, const Result &got, u32 list, const char *how) {
 // 4. The first tag writes, by UNPACK, quadwords into VU1's memory that are themselves VIF commands; the second tag reads its data there.
 bool chain_through_vu1_memory(u32 round) {
     fresh();
+    const u32 stmod = 0x05000000u;  // the list before this one may have left a mode that changes what UNPACK writes
+    ps2::vif::transfer_words(1, &stmod, 1);
     const u32 value = 0x1000u + round;
     const u32 list[8 * 4] = {
         4u | 1u << 28, 0, 0x01000404u, 0x6C000020u | 3u << 16,  // CNT, 4 quadwords; STCYCL 4/4, UNPACK V4-32 of 3 quadwords to 0x20
@@ -259,6 +270,76 @@ bool chain_through_vu1_memory(u32 round) {
     return true;
 }
 
+void advance(int cycles) {
+    ps2::set_budget(ps2::g_cpu, cycles);
+    ps2::g_cpu.budget = 0;
+    ps2::preempt(ps2::g_cpu);
+}
+
+// 5. `vector_thread` is called when the program has answered everything: the vector thread sees the data only then.
+bool signals_happen_once(const std::function<void()> &vector_thread) {
+    const u32 list[6 * 4] = {
+        5u | 7u << 28, 0u, 0u, 0u,               // END, 5 quadwords
+        0u, 0u, 0u, 0x50000004u,                 // NOP x 3, DIRECT of 4 quadwords
+        0x8003u, 1u << 28, 0xEu, 0u,             // a tag for three registers by address
+        0x51u, 0xFFFFFFFFu, 0x60u, 0u,           // SIGNAL
+        0u, 0u, 0x61u, 0u,                       // FINISH
+        0x1ABE1u, 0xFFFFFFFFu, 0x62u, 0u,        // LABEL
+    };
+    const u64 answer = 0x1234567889ABCDEFull;
+    std::memcpy(ps2::g_ram + kTags, list, sizeof list);
+    advance(20000);  // a FINISH of the lists before this is through
+    hw::write64(kCsr, 3);
+    hw::write64(kSiglblid, 0);
+    hw::write32(kQwc, 0);
+    hw::write32(kTadr, kTags);
+    hw::write32(kChcr, kChain | kStr);
+    bool ok = hw::read64(kSiglblid) == 0x0001ABE100000051ull && (hw::read64(kCsr) & 1);
+    for (u32 i = 0; i < 100 && !(hw::read64(kCsr) & 2); ++i) advance(200);
+    ok = ok && (hw::read64(kCsr) & 2);
+    hw::write64(kCsr, 3);
+    hw::write64(kSiglblid, answer);
+    vector_thread();
+    ps2::drain_vu_thread();
+    advance(20000);
+    const u64 csr = hw::read64(kCsr) & 3, siglblid = hw::read64(kSiglblid);
+    hw::write64(kSiglblid, 0);  // as the lists expect it
+    if (csr || siglblid != answer)
+        std::printf("  a second time: SIGNAL %s, FINISH %s, SIGLBLID %016llX\n", csr & 1 ? "yes" : "no", csr & 2 ? "yes" : "no", static_cast<unsigned long long>(siglblid));
+    return ok && !csr && siglblid == answer;
+}
+
+// In place of the drawing thread: takes what the vector thread hands on, and keeps what came from DIRECT.
+std::mutex g_drawn_lock;
+Words g_drawn;
+void drawing_thread() {
+    namespace queue = ps2::gs::queue;
+    queue::role() = queue::Role::Render;
+    for (;;) {
+        queue::Header h;
+        const std::uint8_t *data = nullptr;
+        while (queue::render().peek(h, data)) {
+            if (h.type == queue::kGif && h.arg0 == 2) {
+                const std::lock_guard<std::mutex> lock(g_drawn_lock);
+                const std::size_t at = g_drawn.size();
+                g_drawn.resize(at + h.arg1 * 4);
+                std::memcpy(g_drawn.data() + at, data, h.arg1 * 16);
+            }
+            queue::render().pop(h);
+        }
+        queue::render().wait_for_work(4);
+    }
+}
+Words drawn(std::size_t words) {  // the last messages may still be on the way
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);;) {
+        {
+            const std::lock_guard<std::mutex> lock(g_drawn_lock);
+            if (g_drawn.size() >= words || std::chrono::steady_clock::now() > until) return std::move(g_drawn);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 }
 
 int main(int argc, char **argv) {
@@ -270,7 +351,7 @@ int main(int argc, char **argv) {
     std::vector<Result> want(lists);
     u64 words = 0;
     for (u32 i = 0; i < lists; ++i) {
-        const Words w = list_of(i);
+        const Words w = list_of(i).w;
         words += w.size();
         want[i] = a_word_at_a_time(w);
         want[i].registers.push_back(1);  // the channel has ended
@@ -278,6 +359,7 @@ int main(int argc, char **argv) {
         compare(want[i], as_a_chain(lay_out(w), false), i, "as a chain, one thread");
     }
     if (!chain_through_vu1_memory(0)) ++g_failed, std::printf("FAIL: a chain through VU1 memory, one thread\n");
+    if (!signals_happen_once([] {})) ++g_failed, std::printf("FAIL: SIGNAL, FINISH and LABEL by DIRECT, one thread\n");
 
     std::thread([] {  // a wait that never ends is a failure, not a test that hangs
         std::this_thread::sleep_for(std::chrono::seconds(300));
@@ -285,12 +367,21 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
         std::_Exit(1);
     }).detach();
+    ps2::start_render_thread();
+    std::thread(drawing_thread).detach();
     ps2::start_vu_thread();
-    std::thread(ps2::run_vu_thread).detach();
+    if (!signals_happen_once([] { std::thread(ps2::run_vu_thread).detach(); })) ++g_failed, std::printf("FAIL: SIGNAL, FINISH and LABEL by DIRECT, with a late vector thread\n");
+    drawn(16);
     u32 stale = 0;
     for (u32 i = 0; i < 200; ++i) stale += !chain_through_vu1_memory(i);
     if (stale) ++g_failed, std::printf("FAIL: a chain through VU1 memory read old data in %u of 200 rounds\n", stale);
-    for (u32 i = 0; i < lists; ++i) compare(want[i], as_a_chain(lay_out(list_of(i)), true), i, "as a chain, with the vector thread");
+    Words direct;
+    for (u32 i = 0; i < lists; ++i) {
+        const Maker m = list_of(i);
+        direct.insert(direct.end(), m.direct.begin(), m.direct.end());
+        compare(want[i], as_a_chain(lay_out(m.w), true), i, "as a chain, with the vector thread");
+    }
+    if (drawn(direct.size()) != direct) ++g_failed, std::printf("FAIL: DIRECT's data reached the drawing thread changed or in another order\n");
 
     std::printf("vif stream: %u lists, %llu words, hash %016llx, %d failed\n", lists, static_cast<unsigned long long>(words), static_cast<unsigned long long>(g_hash), g_failed);
     std::fflush(stdout);

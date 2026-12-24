@@ -94,7 +94,7 @@ void install_cdvdfsv() {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
-        read_to_ee(j.a, j.b, j.c);
+        if (cd_error() != 1u) read_to_ee(j.a, j.b, j.c);
         sif::complete_call(0x80000595u);
     });
     register_job(kJobFsvComplete, [](const Job &) { sif::complete_call(0x80000595u); });
@@ -103,9 +103,11 @@ void install_cdvdfsv() {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
-        disc::read(j.a, j.b, data.data());
-        for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
+        if (cd_error() != 1u) {
+            std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
+            disc::read(j.a, j.b, data.data());
+            for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
+        }
         sif::complete_call(0x80000595u);
     });
     // cdvdfsv's RPC threads (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, AFL-2.0): one serves init (0x80000592), sceCdDiskReady (0x8000059A) and
@@ -135,7 +137,7 @@ void install_cdvdfsv() {
             break;
         }
         case 0x03: set_ee32(ret, 0x14); break;
-        case 0x04: set_ee32(ret, 0); break;
+        case 0x04: set_ee32(ret, cd_error()); break;
         // sceCdTrayReq(mode, &traychk): EE sends `mode` at args+0 (SCECdTrayCheck = 2) and receives {result, traychk}.
         // Share cdvdman's tray_check flag so whichever side checks first after boot/reset observes 1 once, then 0.
         case 0x05: {
@@ -145,7 +147,7 @@ void install_cdvdfsv() {
             break;
         }
         case 0x0C: set_ee32(ret, cd_status()); break;
-        case 0x16: set_ee32(ret, 1); break;
+        case 0x16: cd_break(); set_ee32(ret, 1); break;
         case 0x22: set_ee32(ret, 1); break;
         case 0x27:
             set_ee32(ret, 1);
@@ -165,6 +167,7 @@ void install_cdvdfsv() {
         if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] N 0x%X sector %u count %u to 0x%08X\n", method, sector, count, dst);
         switch (method) {
         case 0x01:
+            cd_clear_error();
             if (ret_size >= 4) set_ee32(ret, 0);
             count = ee_sectors(dst, count);
             disc::ready(sector, count);
@@ -173,6 +176,7 @@ void install_cdvdfsv() {
         case 0x04: set_ee32(ret, 1); return true;
         case 0x05: return true;
         case 0x08:
+            cd_clear_error();
             schedule(now() + delay(0), Job{kJobFsvComplete});
             return false;
         case 0x09: {
@@ -181,6 +185,7 @@ void install_cdvdfsv() {
             switch (cmd) {
             case 1: g_stream_pos = sector; g_streaming = true; set_ee32(ret, 1); return true;
             case 2: {
+                cd_clear_error();
                 count = ee_sectors(dst, count);
                 const std::uint32_t pos = g_stream_pos;
                 g_stream_pos += count;
@@ -200,6 +205,7 @@ void install_cdvdfsv() {
             }
         }
         case 0x0D:
+            cd_clear_error();
             if (ret_size >= 4) set_ee32(ret, 0);
             count = iop_sectors(dst, count);
             disc::ready(sector, count);

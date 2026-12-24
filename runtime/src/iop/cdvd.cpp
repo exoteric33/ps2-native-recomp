@@ -518,6 +518,12 @@ std::uint32_t cd_status() {
     return reading ? 0x06u : 0x0Au;  // SCECdStatRead / SCECdStatPause
 }
 
+std::uint32_t cd_error() { return g_cd.error & 0xFFu; }
+
+void cd_break() { g_cd.error = kErrorAbort | (g_cd.busy ? kBreakMark : 0u); }
+
+void cd_clear_error() { g_cd.error = 0; }
+
 std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors) {
     const std::uint64_t far = seek_cycles(lsn);
     g_cd.read_next = lsn + sectors;

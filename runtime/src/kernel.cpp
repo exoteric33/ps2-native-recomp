@@ -110,6 +110,7 @@ std::vector<Handler> g_dmac_handlers;
 std::map<int, Alarm> g_alarms;
 int g_current = 0;
 int g_next_handler = 1;
+int g_next_tid = 2;
 std::uint64_t g_order = 0;
 bool g_in_handler = false;
 // The game routines the kernel is running to the end right now (run_guest), innermost last: what each is, where, and since when.
@@ -689,8 +690,21 @@ void run_alarms(Cpu &c) {
 int create_thread(Cpu &c) {
     const std::uint32_t p = arg(c, 0);
     Thread t;
-    t.id = lowest_free(g_threads, 256);
-    if (t.id < 0) return -1;
+    // Match the PS2 EE kernel's roving thread-ID allocator instead of immediately reusing the lowest freed slot.
+    // Games that poll ReferThreadStatus(old_tid, NULL) on a thread that already exited/deleted itself (issue #321,
+    // Heroes of Might and Magic: Quest for the DragonBone Staff) deadlock if a newly created thread immediately
+    // reuses old_tid.
+    int id = -1;
+    for (int step = 0; step < 255; ++step) {
+        const int cand = 1 + ((g_next_tid - 1 + step) % 255);
+        if (!g_threads.count(cand)) {
+            id = cand;
+            g_next_tid = 1 + (cand % 255);
+            break;
+        }
+    }
+    if (id < 0) return -1;
+    t.id = id;
     t.status = kDormant;
     t.entry = ld32(p + 4);
     t.stack = ld32(p + 8);
@@ -827,6 +841,7 @@ void reset() {
     g_alarms.clear();
     g_current = 0;
     g_next_handler = 1;
+    g_next_tid = 2;
     g_in_handler = g_reschedule = false;
     g_pending_alarms.clear();
     g_pace.have_last = false;
@@ -1907,6 +1922,7 @@ void state(ps2::state::Stream &s) {
         g_pace_thread = 0;
     }
     if (s.transient()) {
+        s.pod(g_next_tid);
         s.pod(g_pace.film_until);
         s.pod(g_pace_busy);
         s.pod(g_pace_count);
@@ -1917,6 +1933,7 @@ void state(ps2::state::Stream &s) {
         s.pod(g_pace_held);
         s.pod(g_pace_decoded);
     } else if (s.loading()) {
+        g_next_tid = g_threads.empty() ? 2 : 1 + (g_threads.rbegin()->first % 255);
         g_pace_busy = {};  // not saved (pace.hpp, Busy): the first copy hold after a load goes to the thread that runs next
         g_pace_vblank = frame_count();
         g_pace_held = 0;

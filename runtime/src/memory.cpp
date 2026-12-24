@@ -351,8 +351,19 @@ inline bool scratchpad(std::uint32_t a) { return (a >> 14) == (kScratchpadBase >
 inline std::uint8_t *spr_at(std::uint32_t a) { return g_spr + (a & (kScratchpadSize - 1)); }
 
 void probe_store(std::uint32_t a, const void *v, std::size_t n) {
-    if (!hw::g_store_probe.on) return;
-    if (const auto *p = fast<std::uint8_t>(a); p && std::memcmp(p, v, n) != 0) hw::g_store_probe.changed = true;
+    hw::StoreProbe &w = hw::g_store_probe;
+    if (!w.on || w.changed) return;
+    const auto *p = fast<std::uint8_t>(a);
+    if (!p || std::memcmp(p, v, n) == 0) return;
+    const std::uint32_t in = a & 15u, at = a - in;
+    for (std::size_t i = 0; i < w.blocks; ++i)
+        if (w.block[i].at == at && in + n <= 16) return;
+    if (w.blocks == w.kBlocks || in + n > 16) {
+        w.changed = true;
+        return;
+    }
+    w.block[w.blocks].at = at;
+    std::memcpy(w.block[w.blocks++].old, p - in, 16);
 }
 
 [[gnu::noinline]] void st8_watched(std::uint32_t a, std::uint8_t v) {
@@ -397,7 +408,16 @@ hw::StoreProbe hw::g_store_probe;
 void hw::store_probe(bool on) {
     g_store_probe.on = on;
     g_store_probe.changed = false;
+    g_store_probe.blocks = 0;
     g_store_ram_end = on || g_watch_on ? 0 : kRamSize;
+}
+
+bool hw::store_probe_same() {
+    const StoreProbe &w = g_store_probe;
+    if (w.changed) return false;
+    for (std::size_t i = 0; i < w.blocks; ++i)
+        if (std::memcmp(fast<std::uint8_t>(w.block[i].at), w.block[i].old, 16) != 0) return false;
+    return true;
 }
 
 void st8_other(std::uint32_t a, std::uint8_t v) {

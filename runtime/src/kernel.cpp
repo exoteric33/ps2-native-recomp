@@ -247,11 +247,16 @@ const char *irq_name(bool dmac, unsigned n);
 // to date and swaps two register sets, up to 200,000 times a refresh (Atelier Iris, #296: the waiting cost more than the decoding).
 // When a round is a fixed point (the same threads yield in the same order, each with the registers and after the number of cycles of
 // the round before, and in between there was no other system call, hardware access, interrupt handler or write to main memory from
-// outside) and one round is seen to store nothing new and not to read the clock, every further round would do the same, so the clock
-// moves on from yield to yield without running the threads, as for the waiting loops of hw.cpp. The IOP is still brought up to date at
-// every yield, as the hand-over does, and the skip ends at the first one where anything happened, with the thread running that would run there. The slice
-// never goes past the next event. So the result is the same, cycle for cycle, as without the skip. PS2_NO_SPIN_SKIP=1 switches it off
-// too.
+// outside) and one round is seen to have the same memory at each of its yields and not to read the clock, every further round would do
+// the same, so the clock moves on from yield to yield without running the threads, as for the waiting loops of hw.cpp. The IOP is still
+// brought up to date at every yield, as the hand-over does, and the skip ends at the first one where anything happened, with the thread
+// running that would run there. The slice never goes past the next event. So the result is the same, cycle for cycle, as without the
+// skip. PS2_NO_SPIN_SKIP=1 switches it off too.
+// Between two yields memory may change and change back: a thread that calls two functions in its waiting loop saves two return addresses
+// in the same place of its stack (Silent Hill 2's film). Only the thread itself could see the values in between, and it sees the same
+// ones in every round: interrupt handlers, events and the IOP run at a yield or when the slice is over, and a skip begins and ends at a
+// yield, so the turn in which the slice ends is really run. It is not enough that memory is back at the end of the round: the IOP and the
+// thread the skip ends with look at it at every yield.
 constexpr std::uint32_t kYieldAfter = 4;  // rounds before the registers are looked at
 constexpr std::size_t kYieldThreads = 8;  // a round of more threads than this is not looked at
 
@@ -268,12 +273,20 @@ struct YieldWatch {
     int ids[kYieldThreads] = {};
     ThreadContext context[kYieldThreads];
     Vu0Regs vu0;
-    // at the start of the probed round: what else a thread can change without a store or a slow access
+    // at the start of the probed round: what else a thread can change without a slow access
     std::uint32_t cop0[32] = {}, pcr[2] = {};
     std::uint64_t pcr_at = 0;  // moves on with every read of a performance counter
     std::uint8_t vu0_mem[sizeof g_vu0_mem] = {};
 };
 YieldWatch g_yield;
+
+// At a yield of the probed round: everything but the registers of the threads is as it was at its start
+bool yield_same(const Cpu &c) {
+    const YieldWatch &w = g_yield;
+    return hw::store_probe_same() && w.pcr_at == c.pcr_at && !std::memcmp(w.pcr, c.pcr, sizeof w.pcr) && !std::memcmp(w.cop0, c.cop0, sizeof w.cop0) &&
+           !std::memcmp(&w.vu0, &c.vu0, sizeof w.vu0) && !std::memcmp(w.vu0_mem, g_vu0_mem, sizeof w.vu0_mem);
+}
+
 std::uint64_t g_yield_skipped = 0;
 std::uint64_t g_routine_runs = 0;  // game routines the kernel has run (run_guest)
 
@@ -319,6 +332,7 @@ Thread *yield_watch(Cpu &c, Thread *t) {
     w.seq = hw::g_slow_seq;
     w.at = at;
     if (t->id != w.thread) {
+        if (hw::g_store_probe.on && !yield_same(c)) hw::g_store_probe.changed = true;
         if (++w.place == kYieldThreads) start_with(t->id);
         else w.turn[w.place] = turn;
         return t;
@@ -358,8 +372,7 @@ Thread *yield_watch(Cpu &c, Thread *t) {
         std::memcpy(w.vu0_mem, g_vu0_mem, sizeof w.vu0_mem);
         return t;
     }
-    if (hw::g_store_probe.changed || w.pcr_at != c.pcr_at || std::memcmp(w.pcr, c.pcr, sizeof w.pcr) || std::memcmp(w.cop0, c.cop0, sizeof w.cop0) ||
-        std::memcmp(w.vu0_mem, g_vu0_mem, sizeof w.vu0_mem)) {  // a round that counts in memory, say: not a fixed point
+    if (!yield_same(c)) {  // a round that counts in memory, say: not a fixed point
         start_with(t->id);
         return t;
     }

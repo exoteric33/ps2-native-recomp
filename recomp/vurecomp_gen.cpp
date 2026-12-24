@@ -293,7 +293,7 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         // too, so after it the site always does its sticky work.
         const auto lane_flags = [&]() {
             if (flags_live || late_flags) return set_flags("uv", d);
-            return std::format("if (__builtin_expect(uslow || (r.status & 0xC0u) != 0xC0u, 0)) {}", set_flags("uv", d));
+            return std::format("if (__builtin_expect(uslow || (kSticky && (r.status & 0xC0u) != 0xC0u), 0)) {}", set_flags("uv", d));
         };
         if (target == 0) {
             u.post = "{ " + lane_flags() + "} ";
@@ -616,7 +616,9 @@ std::string local_vi(std::string o) {
         declare += std::format("    std::uint16_t i{} = r.vi[{}];\n", n, n);
         if (written) sync += std::format("r.vi[{}] = i{}; ", n, n);
     }
-    const std::size_t body = o.find("    goto L_");
+    const std::size_t goto_pos = o.find("    goto L_");
+    const std::size_t switch_pos = o.find("    switch (r.tpc)");
+    const std::size_t body = std::min(goto_pos, switch_pos);
     o.insert(body, declare);
     if (!sync.empty()) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
@@ -1103,12 +1105,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // (give_up), which writes the registers back like every other way out.
     const auto back = [&](std::uint32_t pc) {
         const std::uint32_t prev = (pc - 8u) & kMask;
-        return p.unit == 1 && !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
-               in.count(lowers[prev].target & kMask) && (lowers[prev].target & kMask) <= pc;
+        return !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
+               in.count(lowers[prev].target & kMask) && (lowers[prev].target & kMask) <= pc && !poll_back.count(pc);
     };
     const bool wrap_cycle = [&]() {
         const std::uint32_t last = kMask - 7u;
-        if (p.unit != 1 || !in.count(last) || hops_interp(last) || !in.count(0u)) return false;
+        if (!in.count(last) || hops_interp(last) || !in.count(0u)) return false;
         const auto falls_through = [&](std::uint32_t u, bool from_prev) {
             if (!from_prev) return true;
             const std::uint32_t pr = (u - 8u) & kMask;
@@ -1155,9 +1157,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     const auto wrap_back = [&](std::uint32_t pc) {
         return wrap_cycle && ((pc + 8u) & kMask) < pc;
     };
-    bool any_back = false;
+    bool any_back = dyn;
     for (std::uint32_t pc : pcs) any_back = any_back || back(pc) || wrap_back(pc);
-    if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
+    const bool vu0_loop = p.unit == 0 && any_back;
+    if (any_back) o += "    std::uint32_t steps = 0;\n";
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
@@ -1390,7 +1393,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
         }
         std::string stop;
-        if (p.unit == 0) {
+        if (vu0_loop) {
             stop = std::format("if (steps >= 1000000u) {{ std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\"); return; }} ", p.entry);
             stop += "if (!(steps & 255u) && vu::stopped()) return; ++steps; ";
         }
@@ -1414,6 +1417,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
         }
         const auto back_check = [&]() -> std::string {
+            if (p.unit == 0) return {};
             return "if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) goto give_up; ";
         };
         const std::uint32_t next_pc = (pc + 8u) & kMask;
@@ -1515,15 +1519,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         else if (const std::string e = edge(next); !e.empty()) o += "    " + e + "\n";
     }
     if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
-    if (any_back) {
+    if (p.unit != 0 && any_back) {
         o += "give_up:\n";
         if (moved) o += "    vu::abort_kick(packet);\n";
-        o += std::format("    vu::give_up(1, {}, steps);\n    return;\n", addr(p.entry & kMask));
+        o += std::format("    vu::give_up({}, {}, steps);\n    return;\n", p.unit, addr(p.entry & kMask));
     }
     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
-    // A FlagPipeV program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is called
-    // through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
-    const bool sticky_split = late_flags && o.find(", kSticky>(") != std::string::npos;
+    // A FlagPipeV or VU0 program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is
+    // called through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
+    const bool sticky_split = (late_flags && o.find(", kSticky>(") != std::string::npos) || o.find("kSticky &&") != std::string::npos;
     if (late_flags) {
         // every way out: the end of the program, a hop to the interpreter (an unknown jump, an unsupported instruction, code
         // outside the program) leaves the MAC and status in the registers
@@ -1546,9 +1550,14 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         replace_all(o, "store_at(", "qword(mem, ");
         replace_all(o, "qword(mem,", "qword<255u>(mem,");
         replace_all(o, "vu::interpret(1,", "vu::interpret(0,");
+        if (!vu0_loop) o = local_vi(o);
+        if (sticky_split) {
+            o.replace(0, head.size(), std::format("template <bool kSticky>\nstatic void {}_s(Vu0Regs &r, std::uint8_t *mem) {{\n", name));
+            o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem) {{ {0}_s<true>(r, mem); }}\n\n", name);
+            o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    if ((r.status & 0xC0u) == 0xC0u) {0}_s<false>(r, mem);\n    else {0}_c(r, mem);\n}}\n\n", name);
+        }
+        return o;
     }
-    // Keep VI state in the register file for VU0 early-stop/budget exits.
-    if (p.unit == 0) return o;
     if (!lazy) {
         // no float arithmetic (see `lazy` above): every operand and every result goes through the whole vfix
         for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{

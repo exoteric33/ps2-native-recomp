@@ -50,7 +50,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 80
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
-yet, and some still stop at a black screen or crash. 54 of the 55 programs of a free PS2 test suite print exactly what a
+yet, and some still stop at a black screen or crash. All 55 programs of a free PS2 test suite print exactly what a
 real console prints. Since v0.1.0 there is a new, much faster way to draw the picture: see [*Two ways to draw*](#two-ways-to-draw).
 
 ## Why recompile instead of emulate
@@ -197,7 +197,7 @@ Known not to work yet (reported by playtesters, on my list to fix):
 |---|---|---|
 | Ben 10: Alien Force - Vilgax Attacks | first stopped at "Checking memory card"; now the first level plays to its end, then the loading before the second level never ends; an "error reading disc" message shows up while playing, and the sound in films is out of step ([#80](https://github.com/exoteric33/ps2-native-recomp/issues/80)) | Travani, spideythewebster |
 
-54 of the 55 programs of the free [ps2autotests](https://github.com/unknownbrackets/ps2autotests) suite print exactly
+All 55 programs of the free [ps2autotests](https://github.com/unknownbrackets/ps2autotests) suite print exactly
 what the console prints (`python scripts/autotests.py`).
 
 Not checked yet: most games from start to end, and most PS2 games in general.
@@ -249,7 +249,8 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
   changed there or in `keys.ini`.
 - Keyboard and mouse: **W A S D** is the left stick, the mouse buttons, **Space**, **E**, **Q**, **F** and **Shift** are the
   game's buttons (the F1 card shows which is which), **Esc** is Start.
-- A game controller works too (any controller SDL knows).
+- A game controller works too (any controller SDL knows). In the quick menu under **Change keys** you can choose which
+  controller is player 1 and remap its buttons.
 - **F5** quick save, **F8** quick load, **F11** full screen, **F2** switches between picture styles.
 - Twice the resolution: set `PS2_SCALE=2` before starting the game (for a strong graphics card).
 - A game that also slows down on a real console (a heavy scene, or a 60 fps patch from *Choose extras*): `PS2_EE_SPEED=200`
@@ -257,6 +258,8 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
   upset games that count on the console's timing.
 - Widescreen and other patches: in the app, *Choose extras...* looks up PCSX2's community patches for the game when you
   ask it to. On the command line: `port.sh --pnach FILE --pnach-section "Widescreen 16:9"`.
+- HD texture packs made for PCSX2 can be used: in the app under **Customize**, then **Choose pack...**. Both renderers read
+  `.dds` and `.png` files.
 - Parts of a game that the first build did not see are translated while you play and kept for the next start. The first
   time, they can run slowly for a few seconds.
 
@@ -460,7 +463,9 @@ runs the same build steps as the command line.
 - **Exact pictures.** The drawing follows the chip's rules as far as they are known and tested, but wrong pictures happen.
 - **Faults.** There is no memory protection or fault handling like on the console. A game that depends on it does not work.
 - **Patches written into memory while the game runs** have no effect on translated code.
-- **Some hardware.** There is nothing yet for the network adapter, USB devices, a multitap, light guns or the camera.
+- **Some hardware.** There is nothing yet for the network adapter, light guns or the camera. The only USB device is the
+  SingStar microphone converter, off unless asked for: `PS2_MIC1=<part of a microphone's name>` for player 1, `PS2_MIC2=...`
+  for player 2, `PS2_MIC_LIST=1` lists them. Singing with a real voice is not checked yet.
 - **Most games** have not been tried. A game is only known to work if somebody played it (see [*What runs*](#what-runs)).
 
 ## Credits and license

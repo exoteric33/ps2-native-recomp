@@ -1,4 +1,5 @@
 #include "netplay.hpp"
+#include "netplay_args.hpp"
 #include "lobby.hpp"
 
 #include <chrono>
@@ -27,7 +28,67 @@ int fail(const char *message, const std::string &host_error = {}, const std::str
 }
 }  // namespace
 
-int main() {
+int direct_test(const std::filesystem::path &root) {
+    using namespace ps2::host;
+    static_assert(!NetplaySession::valid_epoch(UINT64_MAX) && !NetplaySession::valid_epoch(0));
+    static_assert(NetplaySession::valid_epoch(1700000000));
+    if (quote_windows_arg(L"") != L"\"\"" ||
+        quote_windows_arg(LR"(C:\My Games\)") != LR"("C:\My Games\\")" ||
+        quote_windows_arg(L"a\"b") != L"\"a\\\"b\"") return fail("Windows argument quoting");
+
+    NetplaySession host, client;
+    std::string he, ce;
+    std::atomic<bool> waiting{true}, listening{false};
+    int approvals = 0;
+    constexpr std::uint16_t port = 38961;
+    bool ok = false;
+    std::thread accept([&] {
+        ok = host.open(NetplaySession::Role::Host, "", port, false, 4, 1700000000, he, false,
+                       [&] { return waiting.load(); }, [&] { listening = true; }, "TEST", "",
+                       (root / "host").string(), [&](const auto &id) { ++approvals; return id.size() == 64; });
+        listening = true;
+    });
+    while (!listening) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool joined = client.open(NetplaySession::Role::Client, "127.0.0.1", port, false, 4, 0, ce,
+                                    false, {}, {}, "TEST", "", (root / "client").string());
+    if (!joined) waiting = false;
+    accept.join();
+    if (!ok || !joined || approvals != 1 || client.rtc_epoch() != 1700000000)
+        return fail("direct handshake", he, ce);
+    std::thread verify([&] { ok = host.verify_initial_state(1234, he); });
+    const bool verified = client.verify_initial_state(1234, ce);
+    verify.join();
+    if (!ok || !verified) return fail("verification", he, ce);
+
+    auto play = [](NetplaySession &s, bool slow, std::string &error) {
+        ps2::NetplayPad local, remote;
+        std::uint64_t from;
+        for (unsigned first = 1; first <= 60; first += 4) {
+            if (slow && (first == 5 || first == 29))
+                std::this_thread::sleep_for(std::chrono::milliseconds(first == 5 ? 500 : 1500));
+            for (unsigned n = first; n < first + 4; ++n) {
+                local.buttons = n + (slow ? 100 : 0);
+                if (!s.frame(n, false, local, remote, from, error)) return false;
+            }
+            bool changed = false;
+            if (!s.confirm(first, first + 3, changed, error)) return false;
+            for (unsigned n = first; n < first + 4; ++n) {
+                if (!s.frame(n, true, local, remote, from, error) ||
+                    remote.buttons != n + (slow ? 0 : 100)) return false;
+            }
+            if (first == 17 && !s.check(20, 1234, error)) return false;
+        }
+        return !s.check(60, slow ? 42 : 43, error) && error.find("desync") != std::string::npos;
+    };
+    std::thread fast([&] { ok = play(host, false, he); });
+    const bool slow = play(client, true, ce);
+    fast.join();
+    if (!ok || !slow) return fail("confirmed input or hash mismatch handling", he, ce);
+    std::puts("PASS: direct handshake, stalled peers, confirmed inputs and desync detection");
+    return 0;
+}
+
+int main(int argc, char **argv) {
     using ps2::NetplayPad;
     using ps2::host::LobbyBrowser;
     using ps2::host::NetplaySession;
@@ -38,6 +99,11 @@ int main() {
     const std::string host_dir = (root / "host").string();
     const std::string client_dir = (root / "client").string();
     std::filesystem::create_directories(root);
+    if (argc == 2 && std::string(argv[1]) == "--direct") {
+        const int result = direct_test(root);
+        std::filesystem::remove_all(root);
+        return result;
+    }
     set_data_dir(browser_dir);
 
     NetplaySession host, client;

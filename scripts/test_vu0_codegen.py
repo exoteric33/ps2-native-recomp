@@ -410,7 +410,19 @@ int main(int argc, char **argv) {
     compare({{tc::sq(15, 1, 0, 256), tc::add(3, 1, 2) | tc::kEnd}, {tc::lq(15, 4, 0, 256), tc::kUnop}}, 7, 4088);
     compare({{tc::kLnop, tc::fmac(0x28, 0, 3, 1, 2) | tc::kEnd}, tc::kNop}, 17);
     compare({{(0x24u << 25) | (1u << 11), tc::kUnop | tc::kEnd}, tc::kNop}, 17);
-    compare({{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop}, 17);
+    // Runaway VU0 loop: compiled code counts backward branches (like VU1) and stops at 1,000,000 rounds rather than exact instruction 1,000,000.
+    // Skip under negative-control where PS2_VU0_CHECK=1 diffs every call against the interpreter's 1,000,000-instruction cap.
+    if (argc <= 1 || std::string(argv[1]) != "negative-control") {
+        std::memset(g_vu0_code, 0, sizeof g_vu0_code);
+        const std::vector<tc::Pair> runaway = {{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop};
+        for (std::size_t k = 0; k < runaway.size(); ++k) std::memcpy(g_vu0_code + k * 8u, runaway[k].data(), 8);
+        vu::code_changed(0);
+        auto &r = vu::regs(0);
+        tc::random_init(r, g_vu0_mem, 17);
+        const std::uint16_t start_vi1 = r.vi[1];
+        vu::run(0, 0);
+        if (r.vi[1] == start_vi1) { std::fprintf(stderr, "VU0 runaway loop did not execute\n"); std::exit(1); }
+    }
     compare({{tc::kLnop, tc::add(3, 1, 2)}, {tc::kLnop, tc::add(4, 5, 5)}, tc::kNop, tc::kNop, tc::kNop, {tc::kLnop, tc::kUnop | tc::kEnd}, tc::kNop}, 0, 0, 0, true, [](Vu0Regs &v, std::uint8_t *) {
         v.vf[0].w[3] = 0x3F800000u;
         for (int i = 0; i < 4; ++i) v.vf[1].w[i] = v.vf[2].w[i] = 0x7F900000u, v.vf[5].w[i] = 0x3F800000u;

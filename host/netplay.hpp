@@ -39,6 +39,8 @@ public:
     bool frame(std::uint64_t frame, bool replay, NetplayPad &local, NetplayPad &remote,
                std::uint64_t &rollback_from, std::string &error);
 
+    bool confirm(std::uint64_t first, std::uint64_t last, bool &changed, std::string &error);
+    bool check(std::uint64_t frame, std::uint64_t digest, std::string &error);
     void close();
 
 private:

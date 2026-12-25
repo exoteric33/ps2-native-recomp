@@ -27,10 +27,9 @@ constexpr char kProtocol[] = "ps2-native-recomp/netplay/1";
 constexpr char kNetplayChannel[] = "ps2-native-recomp/netplay-v1";
 constexpr char kLobbyChannel[] = "ps2-native-recomp/lobby-v1";
 constexpr std::array<std::uint8_t, 8> kMagic{'P', 'S', '2', 'R', 'N', 'P', '0', '2'};
-constexpr std::uint8_t kVersion = 2;
-constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7;
+constexpr std::uint8_t kVersion = 3;
+constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7, kDigest = 8;
 constexpr std::size_t kControlSize = 36, kInputHeaderSize = 16, kInputEntrySize = 17, kRedundancy = 8;
-constexpr auto kInputLifetime = std::chrono::milliseconds(100);
 constexpr auto kHandshakeRetry = std::chrono::milliseconds(300);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(45);
 constexpr std::array<std::uint8_t, 8> kLobbyMagic{'P', 'S', '2', 'L', 'B', 'R', '0', '2'};
@@ -159,6 +158,10 @@ struct NetplaySession::Impl {
     std::optional<librats::PeerId> requested_peer;
     mutable std::mutex inbox_mutex;
     std::deque<Inbound> inbox;
+    std::atomic<bool> overflow{false};
+    std::map<std::uint64_t, std::uint64_t> digests;
+    std::function<void()> pump;
+    std::function<bool()> running;
     std::vector<std::uint8_t> lobby_advert_legacy;
     std::vector<std::uint8_t> lobby_advert_global;
     std::mutex lobby_advert_mutex;
@@ -168,14 +171,13 @@ struct NetplaySession::Impl {
     Role role = Role::Host;
     std::uint64_t epoch = 0, current_frame = 0, rollback_pending = UINT64_MAX;
     std::uint32_t window = 8, sequence = 0;
-    std::chrono::steady_clock::time_point last_input_received{};
     bool pal = true, opened = false, verified = false, failed = false;
     std::string game_id;
     std::map<std::uint64_t, NetplayPad> local_inputs, remote_inputs, used_remote;
 
     void queue(const librats::PeerId &source, librats::ByteView bytes) {
         std::lock_guard<std::mutex> lock(inbox_mutex);
-        if (inbox.size() >= 2048) inbox.pop_front();
+        if (inbox.size() >= 2048) { overflow = true; return; }
         inbox.push_back({source, bytes.to_bytes()});
     }
     std::vector<Inbound> take_inbox() {
@@ -209,6 +211,7 @@ struct NetplaySession::Impl {
         {
             std::lock_guard<std::mutex> lock(inbox_mutex);
             inbox.clear();
+            overflow = false;
         }
         peer.reset();
         requested_peer.reset();
@@ -218,6 +221,7 @@ struct NetplaySession::Impl {
             lobby_advert_global.clear();
         }
         opened = verified = failed = false;
+        digests.clear();
         local_inputs.clear();
         remote_inputs.clear();
         used_remote.clear();
@@ -225,7 +229,6 @@ struct NetplaySession::Impl {
         current_frame = 0;
         sequence = 0;
         epoch = 0;
-        last_input_received = {};
         game_id.clear();
     }
     NetplayPad predict_remote(std::uint64_t frame) const {
@@ -249,21 +252,29 @@ struct NetplaySession::Impl {
             if (!peer || message.peer != *peer) continue;
             const auto &buffer = message.bytes;
             const std::size_t size = buffer.size();
+            if (size == kControlSize && valid_packet(buffer.data(), size) && buffer[8] == kDigest) {
+                const auto at = get_u64(buffer.data() + 16);
+                if (at < current_frame || at - current_frame > window || !digests.emplace(at, get_u64(buffer.data() + 24)).second)
+                    failed = true;
+                continue;
+            }
             if (size < kInputHeaderSize || !valid_packet(buffer.data(), size) || buffer[8] != kInput) continue;
             const std::uint8_t count = buffer[10];
             if (count > kRedundancy || size != kInputHeaderSize + count * kInputEntrySize) continue;
-            last_input_received = std::chrono::steady_clock::now();
             for (std::uint8_t i = 0; i < count; ++i) {
                 const std::uint8_t *entry = buffer.data() + kInputHeaderSize + i * kInputEntrySize;
                 const std::uint64_t frame = get_u64(entry);
                 const NetplayPad sample = decode_pad(entry + 8);
-                if (frame > current_frame && frame - current_frame > 120) continue;
-                if (current_frame > frame && current_frame - frame > std::uint64_t(window) + kRedundancy) continue;
+                if (frame > current_frame && frame - current_frame > window) { failed = true; return; }
+                if (current_frame > frame && current_frame - frame > window + kRedundancy) { failed = true; return; }
                 const auto prior = remote_inputs.find(frame);
-                if (prior != remote_inputs.end() && same_pad(prior->second, sample)) continue;
+                if (prior != remote_inputs.end()) {
+                    if (!same_pad(prior->second, sample)) failed = true;
+                    continue;
+                }
                 remote_inputs[frame] = sample;
                 const auto used = used_remote.find(frame);
-                if (used != used_remote.end() && frame < current_frame && !same_pad(used->second, sample)) {
+                if (used != used_remote.end() && frame <= current_frame && !same_pad(used->second, sample)) {
                     if (current_frame - frame > window) {
                         failed = true;
                         std::fprintf(stderr, "[netplay] remote input for frame %llu arrived outside the %u-frame rollback window\n",
@@ -273,6 +284,24 @@ struct NetplaySession::Impl {
                     rollback_pending = std::min(rollback_pending, frame);
                 }
             }
+        }
+    }
+    template<class Ready>
+    bool wait_for(Ready ready, std::string &error) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (;;) {
+            receive_inputs();
+            if (failed || overflow) error = "invalid input history or netplay queue overflow";
+            else if (ready()) return true;
+            else if (running && !running()) error = "netplay wait cancelled";
+            else if (std::chrono::steady_clock::now() >= deadline) error = "peer confirmation timed out";
+            else {
+                if (pump) pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            failed = true;
+            return false;
         }
     }
     bool send_inputs(std::uint64_t frame) {
@@ -296,9 +325,8 @@ struct NetplaySession::Impl {
             put_u64(entry, samples[i].first);
             encode_pad(entry + 8, samples[i].second);
         }
-        librats::SendOptions options;
-        options.lifetime = kInputLifetime;
-        return send_to(*peer, packet.data(), packet.size(), options);
+        // Default delivery is reliable. Live packets expire during ordinary stalls.
+        return send_to(*peer, packet.data(), packet.size());
     }
 };
 
@@ -313,6 +341,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     close();
     Impl &p = *impl_;
     p.role = role;
+    p.pump = pump_events;
+    p.running = cancel_wait;
     p.pal = pal;
     p.window = std::clamp<std::uint32_t>(rollback_frames, 2, 8);
     p.game_id = game_id;
@@ -514,6 +544,11 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
         for (const auto &message : p.take_inbox()) {
             if (message.peer != *p.peer) continue;
             const auto &packet = message.bytes;
+            // The first sample can share the same receive batch as the start ACK.
+            if (packet.size() >= kInputHeaderSize && valid_packet(packet.data(), packet.size()) && packet[8] == kInput) {
+                p.queue(message.peer, librats::ByteView(packet));
+                continue;
+            }
             if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
             if (p.role == Role::Host) {
                 if (packet[8] == kHello) {
@@ -559,7 +594,6 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
         p.reset();
         return false;
     }
-    p.last_input_received = std::chrono::steady_clock::now();
     p.verified = true;
     std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
     return true;
@@ -578,15 +612,10 @@ bool NetplaySession::frame(std::uint64_t frame_number, bool replay, NetplayPad &
         error = "the librats netplay connection is no longer usable";
         return false;
     }
-    p.current_frame = frame_number;
     if (!replay) {
+        p.current_frame = frame_number;
         p.receive_inputs();
-        if (p.failed) { error = "a remote input arrived too late for the configured rollback window"; return false; }
-        if (std::chrono::steady_clock::now() - p.last_input_received > std::chrono::seconds(3)) {
-            error = "the peer has not sent controller input for 3 seconds";
-            p.failed = true;
-            return false;
-        }
+        if (p.failed || p.overflow) { error = "invalid input history or netplay queue overflow"; return false; }
         p.local_inputs[frame_number] = local;
         if (!p.send_inputs(frame_number)) {
             error = "the librats peer send queue is not writable; netplay stopped to avoid unbounded input backlog";
@@ -605,6 +634,39 @@ bool NetplaySession::frame(std::uint64_t frame_number, bool replay, NetplayPad &
     p.used_remote[frame_number] = remote;
     if (!replay) { rollback_from = p.rollback_pending; p.rollback_pending = UINT64_MAX; }
     p.prune(frame_number);
+    return true;
+}
+
+bool NetplaySession::confirm(std::uint64_t first, std::uint64_t last, bool &changed, std::string &error) {
+    auto &p = *impl_;
+    if (!p.verified || !first || last < first || last - first >= p.window || last != p.current_frame) {
+        error = "invalid input confirmation window";
+        return false;
+    }
+    if (!p.wait_for([&] {
+        for (auto n = first; ; ++n) {
+            if (!p.remote_inputs.count(n)) return false;
+            if (n == last) return true;
+        }
+    }, error)) return false;
+    changed = p.rollback_pending != UINT64_MAX;
+    p.rollback_pending = UINT64_MAX;
+    return true;
+}
+
+bool NetplaySession::check(std::uint64_t frame, std::uint64_t digest, std::string &error) {
+    auto &p = *impl_;
+    const auto packet = control_packet(kDigest, p.pal, p.window, frame, digest);
+    if (!p.verified || !p.peer || !p.send_to(*p.peer, packet.data(), packet.size())) {
+        error = "could not send netplay state hash";
+        return false;
+    }
+    if (!p.wait_for([&] { return p.digests.count(frame); }, error)) return false;
+    if (p.digests.extract(frame).mapped() != digest) {
+        error = "desync at confirmed frame " + std::to_string(frame) + ": machine hashes differ";
+        p.failed = true;
+        return false;
+    }
     return true;
 }
 

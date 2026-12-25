@@ -1300,6 +1300,18 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "[netplay] %s\n", why.c_str());
                 return 1;
             }
+            ps2::g_options.netplay_confirm = [&netplay](auto first, auto last, bool &changed) {
+                std::string error;
+                if (netplay.confirm(first, last, changed, error)) return true;
+                std::fprintf(stderr, "[netplay] %s\n", error.c_str());
+                return false;
+            };
+            ps2::g_options.netplay_check = [&netplay](auto frame, auto digest) {
+                std::string error;
+                if (netplay.check(frame, digest, error)) return true;
+                std::fprintf(stderr, "[netplay] %s\n", error.c_str());
+                return false;
+            };
             ps2::g_options.netplay_frame = [&netplay](std::uint64_t frame, bool replay, ps2::NetplayPad &local,
                                                        ps2::NetplayPad &remote, std::uint64_t &rollback_from) {
                 std::string error;
@@ -1323,6 +1335,8 @@ int main(int argc, char **argv) {
         if (profile) start_profile(profile_from ? std::strtoull(profile_from, nullptr, 10) : 0);
         const int result = ps2::run();
         ps2::g_options.netplay_frame = {};
+        ps2::g_options.netplay_confirm = {};
+        ps2::g_options.netplay_check = {};
         if (profile) write_profile(profile);
         ps2::flush_memory_card();
         if (ps2::replay_active()) return ps2::replay_status();
@@ -1331,6 +1345,8 @@ int main(int argc, char **argv) {
         // run() ends however the game ends: the window was closed, --frames was reached, the program quit or stopped (halt)
         const int result = ps2::run();
         ps2::g_options.netplay_frame = {};
+        ps2::g_options.netplay_confirm = {};
+        ps2::g_options.netplay_check = {};
         ps2::flush_memory_card();  // a save in the last 50 frames is not written by the usual timer yet
         if (ps2::replay_active()) return ps2::replay_status();  // 0 same to the end, 3 another way, 4 the game ended early, 5 wrong start
         return result;

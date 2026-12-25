@@ -2,11 +2,15 @@
 // STMOD (none, offset, difference, keep row) and write cycle (normal, skipping, filling), fed through the VIF and compared with a plain
 // lane-by-lane model of the unpack rules, on both units. The VIF has fast forms for the common cases; this checks they write exactly
 // what the lane-by-lane rules write, the row registers included (a later UNPACK in offset mode shows them).
+// Three parts: random streams; every form with every mask of a write cycle, every STMOD and fifteen relations of CL and WL; and the
+// time, because an UNPACK with the write mask must be a fast form too. Final Fantasy X sends more than half of its vertex data that
+// way, and one lane at a time that took a quarter of the vector unit thread.
 // Build and run: ninja ps2vifunpacktest && build/<dir>/ps2vifunpacktest
 #include "hw.hpp"
 #include "vif.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -93,13 +97,82 @@ std::uint32_t data_words(std::uint32_t cmd, const Model &m) {
     return (d * bits + 31) / 32;
 }
 
+// Every form, signed and unsigned, with and without the mask, under every STMOD, with every one of the 256 masks a write cycle can
+// have in each of the four places of STMASK, and CL and WL equal, skipping and filling. The start in the memory moves on all the time and
+// wraps, and the data starts at every word of a quadword. Returns the number of the first UNPACK that differs, or 0.
+long every_form(int unit, long &count) {
+    static const std::uint8_t cycles[][2] = {{1, 1}, {4, 4}, {3, 3}, {6, 6}, {0, 0}, {2, 1}, {4, 2}, {7, 5}, {9, 4}, {255, 1},   // CL, WL: equal, then skipping
+                                             {1, 4}, {2, 3}, {0, 2}, {3, 7}, {5, 6}};                                            // filling
+    static const char *const kBits[] = {"32", "16", "8", "5 or 16"};
+    std::mt19937 rng(20261225);
+    ps2::vif::reset();
+    Model m;
+    m.mem.resize(vu_qwords(unit) * 16);
+    for (std::uint8_t &b : m.mem) b = static_cast<std::uint8_t>(rng());
+    std::memcpy(vu_mem(unit), m.mem.data(), m.mem.size());
+    std::vector<std::uint32_t> d(1024), w;
+    for (std::uint32_t &x : d) x = static_cast<std::uint32_t>(rng());
+    for (const auto &c : cycles)
+        for (std::uint32_t form = 0; form < 64; ++form)   // VN, VL, USN, masked
+            for (std::uint32_t pattern = 0; pattern < (form & 32u ? 256u : 4u); ++pattern) {
+                w.assign(rng() % 4, 0);   // NOPs: the data starts at another word of the quadword
+                m.cycle = c[0] | (static_cast<std::uint32_t>(c[1]) << 8);
+                m.mask = pattern | ((pattern + 85) & 255u) << 8 | ((pattern * 7 + 3) & 255u) << 16 | (pattern ^ 0xB4u) << 24;
+                w.insert(w.end(), {0x01000000u | m.cycle, 0x20000000u, m.mask, 0x31000000u});
+                for (std::uint32_t &x : m.col) w.push_back(x = static_cast<std::uint32_t>(rng()));
+                if (pattern % 8 == 0) {   // the row registers are left to run on in between, so a wrong one stays wrong
+                    w.push_back(0x30000000u);
+                    for (std::uint32_t &x : m.row) w.push_back(x = static_cast<std::uint32_t>(rng()));
+                }
+                for (const std::uint32_t mode : {2u, 1u, 3u, 1u, 0u}) {   // offset mode shows what the other two left in the row registers
+                    const std::uint32_t num = 1 + rng() % 11, addr = static_cast<std::uint32_t>(count * 13) & 1023u;
+                    const std::uint32_t cmd = (0x60u | (form & 32u ? 0x10u : 0u) | (form & 15u)) << 24 | (num << 16) | ((form >> 4) & 1u) << 14 | addr;
+                    m.mode = mode;
+                    const std::uint32_t *from = d.data() + rng() % 900;
+                    w.insert(w.end(), {0x05000000u | mode, cmd});
+                    w.insert(w.end(), from, from + data_words(cmd, m));
+                    m.unpack(cmd, from);
+                    ++count;
+                }
+                ps2::vif::transfer_words(unit, w.data(), static_cast<std::uint32_t>(w.size()));
+                if (std::memcmp(vu_mem(unit), m.mem.data(), m.mem.size()) != 0) {
+                    std::fprintf(stderr, "FAIL VIF%d: V%u-%s%s%s, CL %u WL %u, mask %08X\n", unit, ((form >> 2) & 3u) + 1, kBits[form & 3u],
+                                 form & 16u ? " unsigned" : "", form & 32u ? " masked" : "", c[0], c[1], m.mask);
+                    return count;
+                }
+            }
+    return 0;
+}
+
+// Nanoseconds per element of one UNPACK form, the best of many short runs (a paused run does not count).
+double element_ns(std::uint32_t form, bool masked, std::uint32_t mask) {
+    Model m;
+    m.cycle = 0x0101u;
+    const std::uint32_t cmd = (0x60u | (masked ? 0x10u : 0u) | form) << 24 | (64u << 16) | 16u;
+    std::vector<std::uint32_t> w;
+    for (int k = 0; k < 64; ++k) {
+        w.push_back(cmd);
+        w.resize(w.size() + data_words(cmd, m), 0x3F812345u);
+    }
+    const std::uint32_t set[] = {0x01000101u, 0x05000000u, 0x20000000u, mask};
+    ps2::vif::reset();
+    ps2::vif::transfer_words(1, set, 4);
+    double best = 1e9;
+    for (int run = 0; run < 400; ++run) {
+        const auto start = std::chrono::steady_clock::now();
+        ps2::vif::transfer_words(1, w.data(), static_cast<std::uint32_t>(w.size()));
+        best = std::min(best, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / (64 * 64));
+    }
+    return best;
+}
+
 }  // namespace
 
 int main() {
     std::mt19937 rng(20261111);
     auto rnd = [&](std::uint32_t n) { return static_cast<std::uint32_t>(rng() % n); };
     int failed = 0;
-    long unpacks = 0, fast_like = 0;
+    long unpacks = 0, fast_like = 0, with_mask = 0;
     for (int round = 0; round < 6000 && failed < 10; ++round) {
         const int unit = static_cast<int>(rnd(2));
         ps2::vif::reset();
@@ -126,8 +199,8 @@ int main() {
                 w.push_back(0x31000000u);
                 for (std::uint32_t &c : m.col) { c = static_cast<std::uint32_t>(rng()); w.push_back(c); }
                 break;
-            default: {  // UNPACK, mostly without the mask (the fast forms)
-                const bool masked = rnd(4) == 0;
+            default: {  // UNPACK, every second one with the mask
+                const bool masked = rnd(2) == 0;
                 const std::uint32_t vn = rnd(4), vl = rnd(4), usn = rnd(2);
                 const std::uint32_t num = rnd(16) == 0 ? 0u : 1u + rnd(40);
                 const std::uint32_t addr = rnd(1024);
@@ -139,7 +212,7 @@ int main() {
                 w.insert(w.end(), d.begin(), d.begin() + words);
                 m.unpack(cmd, d.data());
                 ++unpacks;
-                if (!masked && !(m.wl() > m.cl()) && !(vn == 3 && vl == 3)) ++fast_like;
+                if (!(m.wl() > m.cl()) && !(vn == 3 && vl == 3)) ++(masked ? with_mask : fast_like);
                 break;
             }
             }
@@ -159,6 +232,21 @@ int main() {
             ++failed;
         }
     }
-    std::printf("%ld UNPACKs (%ld of a fast form) in 6000 streams: %s\n", unpacks, fast_like, failed ? "FAIL" : "all equal to the lane-by-lane rules");
+    std::printf("%ld UNPACKs (%ld of a fast form without the mask, %ld with it) in 6000 streams: %s\n", unpacks, fast_like, with_mask,
+                failed ? "FAIL" : "all equal to the lane-by-lane rules");
+    for (const int unit : {1, 0}) {
+        long count = 0;
+        const long bad = every_form(unit, count);
+        std::printf("VIF%d, every form, mask, mode and cycle: %ld UNPACKs, %s\n", unit, count, bad ? "FAIL at the last" : "all equal");
+        failed += bad != 0;
+    }
+    // V3-32 with W from the row and V2-16 with Z and W from the row, as in Final Fantasy X; V4-8 with a column, a row and a kept lane.
+    const struct { const char *name; std::uint32_t form, mask; } timed[] = {{"V3-32", 0x8u, 0x40u}, {"V2-16", 0x5u, 0x50u}, {"V4-8", 0xEu, 0x6Cu}};
+    for (const auto &f : timed) {
+        const double plain = element_ns(f.form, false, 0), mask = element_ns(f.form, true, f.mask);
+        const bool slow = mask > 4 * plain;
+        std::printf("%s: %.2f ns an element without the mask, %.2f ns with it%s\n", f.name, plain, mask, slow ? ": FAIL, more than 4 times as much" : "");
+        failed += slow;
+    }
     return failed ? 1 : 0;
 }

@@ -38,6 +38,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 - **Windows and Linux**, drawing through Direct3D 12 or Vulkan.
 - **Keyboard and mouse or a game controller**, with a quick menu (F1) and keys you can change.
 - **Saving:** quick saves (F5 and F8) and the game's own memory card saves.
+- **Rollback netplay (experimental):** two players can connect over librats P2P transport; the in-game quick menu includes a no-API-key LAN/Internet session browser for discovering, hosting and joining rooms. See [Netplay](docs/netplay.md).
 - **A clearer picture:** sharper text and HUD, smoother edges, picture styles to switch between (F2), and twice the
   resolution on a strong graphics card.
 - **Widescreen and other patches** from PCSX2's community, picked in the app.
@@ -419,6 +420,17 @@ Your PC runs three main threads, joined by queues:
 
 The game may run up to two pictures ahead of the drawing. The sound device sets the pace: the game waits when more than about
 80 ms of sound is queued. Input is taken once per frame, so the same input gives the same game, however fast your PC is.
+
+### Rollback netplay (experimental)
+
+The native runner supports two-player rollback netplay. One player hosts and uses controller 1; the connecting player uses
+controller 2. Both peers must use the same game build, disc, boot arguments, region and initial memory-card contents. The
+connection checks that the initial machine states match before starting. The host's clock is shared with the client.
+
+Start the host and client with `--window` and either `--netplay-host` or `--netplay-connect HOST`, or use `F1` → **Active netplay sessions** in the running game to browse discovered sessions. Every host automatically advertises its session; the lobby lists discovered sessions across game serials and PAL/NTSC regions, labels compatible waiting sessions as `JOIN`, full sessions as `FULL`, and incompatible sessions as `OTHER`. It uses librats mDNS on a LAN and Mainline DHT for Internet discovery; it requires no API key, account or project-operated matchmaking server. Netplay uses encrypted, authenticated librats UDP/TCP peer connections on port 28960 by default; see [the netplay guide](docs/netplay.md) for setup, NAT traversal and limitations. The rollback window defaults to
+8 frames and can be reduced with `--netplay-rollback 2..8`. Every rollback frame captures the complete emulated machine, so
+larger windows use more memory and may slow down demanding games; retained snapshots have a 512 MiB budget. Netplay is
+experimental; librats encrypts and authenticates the peer transport, but this is not an anti-cheat system. The first native CMake configure fetches the pinned librats 3.0.8 source release from GitHub (no API key or token); later builds use the CMake dependency cache. See [the netplay guide](docs/netplay.md) for setup and NAT traversal details.
 
 ### Sound and films
 

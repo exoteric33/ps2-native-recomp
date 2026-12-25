@@ -38,6 +38,15 @@ struct AxisPress {
     std::uint8_t value;
 };
 
+// One controller sample exchanged by rollback netplay. The byte layout is deliberately
+// independent of SDL and is also used by the network packet codec.
+struct NetplayPad {
+    std::uint16_t buttons = 0;
+    std::uint8_t axes[4] = {0x80, 0x80, 0x80, 0x80};
+    std::uint8_t l2 = 0xFF, r2 = 0xFF;
+    bool connected = false;
+};
+
 struct Options {
     bool trace_syscalls = false;
     bool trace_io = false;
@@ -69,6 +78,21 @@ struct Options {
     // right in either mode. set_widescreen() switches the picture's 16:9 stretch and these words together, at a frame boundary.
     std::vector<Patch> wide_patches;
     std::function<void()> on_vblank;
+    // Called at each video-frame boundary. On a live frame, `local` is the current host pad sample and the callback supplies
+    // the remote sample. On a replay frame, the callback must return the saved local and remote samples for that frame.
+    // `rollback_from` is UINT64_MAX when no older input changed; otherwise it is the earliest frame that must be replayed.
+    std::function<bool(std::uint64_t frame, bool replay, NetplayPad &local, NetplayPad &remote, std::uint64_t &rollback_from)> netplay_frame;
+    bool netplay_enabled = false;           // set before opening the window, so local pause/menu actions cannot desynchronize peers
+    int netplay_player = 1;                 // host is player 1, connecting peer is player 2
+    std::uint32_t netplay_rollback_frames = 8;
+    std::uint16_t netplay_port = 28960;
+    bool netplay_lobby_advertise = false;  // keep a lobby host waiting up to three hours for a peer
+    std::function<bool()> netplay_cancel_wait;  // window close while waiting for a peer
+    std::string netplay_game_id;          // used to keep incompatible games out of the same lobby list
+    // Restart the current game from its normal boot state with rollback netplay enabled. The host layer
+    // supplies this callback so the quick-menu lobby can use the same command-line startup path.
+    std::function<bool(bool host, const std::string &address, std::uint16_t port, std::string &error)> netplay_relaunch;
+    std::function<void()> on_rollback;      // drop host audio queued from the now-invalid speculative timeline
     // Called about every 20 ms by the game's own thread while it waits for something long (a live translation, ee_live.cpp). Set by a window run
     // that has the game on the window thread (--frames-dir, PS2_ONE_THREAD): that thread must go on taking window messages, or Windows marks the
     // window "not responding" after 5 s and ends the program when the player closes it (no crash line: nothing crashed). Empty when the window has a thread of its own.
@@ -149,6 +173,7 @@ void halt(const std::string &reason);
 bool save_state(const std::string &path);
 bool load_state(const std::string &path);
 bool load_state(const std::uint8_t *data, std::size_t size);
+bool capture_state(std::vector<std::uint8_t> &data);
 bool halted();
 const std::string &halt_reason();
 std::uint64_t frame_count();

@@ -100,6 +100,33 @@ if(NOT EMSCRIPTEN)
     # chdunpack: unpacks a .chd disc image on all cores (recomp/chdunpack/). scripts/port.sh uses it when it is built and
     # falls back to scripts/chd.py when it is not. Plain C++20, no libraries; on Windows linked static so it needs no DLL of the compiler.
     find_package(Threads REQUIRED)
+
+    # Netplay room discovery and peer transport use librats: encrypted/authenticated
+    # P2P channels, mDNS on a LAN, and Mainline DHT across the Internet. Pin a
+    # known release so the build does not silently change when upstream master moves.
+    include(FetchContent)
+    set(RATS_BUILD_CLIENT OFF CACHE BOOL "" FORCE)
+    set(RATS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(RATS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(RATS_BINDINGS OFF CACHE BOOL "" FORCE)
+    set(RATS_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(RATS_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
+    set(RATS_STORAGE OFF CACHE BOOL "" FORCE)
+    set(RATS_INSTALL OFF CACHE BOOL "" FORCE)
+    set(RATS_VERSION_OVERRIDE 3.0.8 CACHE STRING "" FORCE)
+    FetchContent_Declare(librats
+        GIT_REPOSITORY https://github.com/librats/librats.git
+        GIT_TAG 3.0.8
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(librats)
+
+    function(ps2_link_librats target)
+        target_link_libraries(${target} PRIVATE rats)
+        if(WIN32)
+            target_link_libraries(${target} PRIVATE ws2_32 iphlpapi bcrypt advapi32)
+        endif()
+    endfunction()
+
     add_executable(chdunpack recomp/chdunpack/chdunpack.cpp recomp/chdunpack/codecs.cpp recomp/chdunpack/flac.cpp recomp/chdunpack/zstd.cpp
         runtime/src/inflate.cpp)
     target_include_directories(chdunpack PRIVATE runtime/include)  # ps2/inflate.hpp: the deflate decoder it shares with the runner
@@ -190,6 +217,28 @@ endif()
 target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 
 if(NOT EMSCRIPTEN)
+    # Peer-to-peer handshake, lobby discovery, input history and rollback replay; no game or generated code needed.
+    add_executable(ps2netplaytest EXCLUDE_FROM_ALL tests/netplay.cpp host/netplay.cpp host/lobby.cpp)
+    target_include_directories(ps2netplaytest PRIVATE runtime/include host)
+    target_link_libraries(ps2netplaytest PRIVATE Threads::Threads)
+    ps2_link_librats(ps2netplaytest)
+    add_executable(ps2lobbytest EXCLUDE_FROM_ALL tests/lobby.cpp host/netplay.cpp host/lobby.cpp)
+    target_include_directories(ps2lobbytest PRIVATE runtime/include host)
+    target_link_libraries(ps2lobbytest PRIVATE Threads::Threads)
+    ps2_link_librats(ps2lobbytest)
+
+    # The quick-menu session browser is independent of SDL and librats; exercise selection and pagination directly.
+    add_executable(ps2lobbyuitest EXCLUDE_FROM_ALL tests/lobby_ui.cpp host/quickmenu.cpp)
+    target_include_directories(ps2lobbyuitest PRIVATE host)
+
+    # Rollback state must restore the memory card and controller pressure state along with the machine.
+    add_executable(ps2rollbackstatetest EXCLUDE_FROM_ALL tests/rollback_state.cpp)
+    target_include_directories(ps2rollbackstatetest PRIVATE runtime/src)
+    target_link_libraries(ps2rollbackstatetest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2rollbackstatetest PRIVATE synchronization)
+    endif()
+
     # Rewritten EE instructions after FlushCache/iFlushCache, no game needed.
     add_executable(ps2icachetest EXCLUDE_FROM_ALL tests/ee_icache.cpp)
     target_link_libraries(ps2icachetest PRIVATE ps2runtime)
@@ -968,8 +1017,9 @@ if(PS2_GENERATED)
         return()
     endif()
 
-    add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
-    target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp host/netplay.cpp host/lobby.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
+    target_link_libraries(ps2run PRIVATE ps2game ps2runtime Threads::Threads)
+    ps2_link_librats(ps2run)
     if(PS2_GS_PCSX2)
         ps2_link_pcsx2_gs(ps2run)
         target_compile_definitions(ps2run PRIVATE PS2_GS_PCSX2)  # host/main.cpp offers it to the runtime; PS2_GS=pcsx2 takes it
@@ -994,6 +1044,7 @@ if(PS2_GENERATED)
         target_link_libraries(ps2run PRIVATE winmm)
     endif()
     if(WIN32)
+        target_link_libraries(ps2run PRIVATE ws2_32)
         # The main thread of a headless run (and the window thread) get 1 MB on Windows, 8 MB on Linux; the emulation thread's own
         # size is set in host/big_stack_thread.hpp. Untested on Windows (no Windows build on the Linux PC): the llvm-mingw linker
         # (lld) takes --stack,<bytes> as the stack reserve of the executable.
@@ -1052,9 +1103,10 @@ if(PS2_GENERATED)
             set_target_properties(ps2run PROPERTIES WIN32_EXECUTABLE ON)
         endif()
         # the game controller path tested with SDL's virtual controllers, no game needed: ninja -C build/native-<game> ps2padtest
-        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        add_executable(ps2padtest EXCLUDE_FROM_ALL host/pad_test.cpp host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp host/lobby.cpp)
         target_include_directories(ps2padtest PRIVATE runtime/src)
-        target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2)
+        target_link_libraries(ps2padtest PRIVATE ps2runtime SDL2::SDL2 Threads::Threads)
+        ps2_link_librats(ps2padtest)
         # the keys.ini widescreen line, no game and no window needed: ninja -C build/native-<game> ps2keymapwidescreentest
         add_executable(ps2keymapwidescreentest EXCLUDE_FROM_ALL tests/keymap_widescreen.cpp host/keymap.cpp)
         target_include_directories(ps2keymapwidescreentest PRIVATE runtime/src host)

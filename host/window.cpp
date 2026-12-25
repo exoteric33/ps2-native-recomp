@@ -47,6 +47,7 @@
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
+#include "lobby.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
 #include "ps2/os.hpp"
@@ -154,6 +155,10 @@ bool g_beep_on = true;
 // drawing the last picture with the panel over it. The game's controller ports get nothing while it is open, and after it a port gets
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
+ps2::host::LobbyBrowser g_lobby_browser;
+std::string g_lobby_override_status;
+Uint32 g_lobby_last_paint = 0;
+std::atomic<bool> g_window_closing{false};
 std::atomic<bool> g_menu_hold{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
@@ -805,22 +810,27 @@ void poll_port(int port) {
         // Select, then Start opens the quick menu, and the game must get neither. So the game gets this Select late: once it has been
         // held for 300 ms without Start, or as a short press when it is let go without Start. (Start first and then Select would
         // already have reached the game: the way is Select first.) A Select of the keyboard (Tab) is not held back.
-        static Uint32 select_since[4] = {}, select_tap_until[4] = {};
-        static bool select_combo[4] = {};
-        const bool sel = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK), st = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
-        const Uint32 now = SDL_GetTicks();
-        bool select_to_game = false;
-        if (sel) {
-            if (!select_since[port]) select_since[port] = now ? now : 1;
-            if (st) select_combo[port] = true;
-            select_to_game = !select_combo[port] && now - select_since[port] >= 300;
+        const bool sel = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK);
+        const bool st = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
+        if (ps2::g_options.netplay_enabled) {
+            if (sel) pressed |= kSelect;
         } else {
-            if (select_since[port] && !select_combo[port]) select_tap_until[port] = now + 80;
-            select_since[port] = 0;
-            select_combo[port] = false;
+            static Uint32 select_since[4] = {}, select_tap_until[4] = {};
+            static bool select_combo[4] = {};
+            const Uint32 now = SDL_GetTicks();
+            bool select_to_game = false;
+            if (sel) {
+                if (!select_since[port]) select_since[port] = now ? now : 1;
+                if (st) select_combo[port] = true;
+                select_to_game = !select_combo[port] && now - select_since[port] >= 300;
+            } else {
+                if (select_since[port] && !select_combo[port]) select_tap_until[port] = now + 80;
+                select_since[port] = 0;
+                select_combo[port] = false;
+            }
+            if (select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0) pressed |= kSelect;
+            if (sel && st) pressed &= ~kStart;
         }
-        if (select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0) pressed |= kSelect;
-        if (sel && st) pressed &= ~kStart;
         const auto trigger = [&](SDL_GameControllerAxis a, std::uint16_t bit, std::uint8_t &pressure) {
             const int v = SDL_GameControllerGetAxis(pad, a);
             if (v <= 2000 || (pressed & bit)) return;
@@ -975,6 +985,17 @@ void menu_paint(bool show_again = true) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
         }
+        if (g_menu.on_lobby_page()) {
+            g_lobby_browser.poll();
+            v.lobby_game_id = ps2::g_options.netplay_game_id;
+            v.lobby_pal = ps2::g_options.pal;
+            v.lobby_status = g_lobby_override_status.empty() ? g_lobby_browser.status() : g_lobby_override_status;
+            for (const auto &room : g_lobby_browser.rooms())
+                v.lobby_rooms.push_back({room.title, room.address, room.game_id, room.port,
+                                         static_cast<int>(room.rollback_frames), room.pal,
+                                         room.compatible, room.in_progress});
+            g_menu.set_lobby_rooms(static_cast<int>(v.lobby_rooms.size()));
+        }
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
@@ -1025,7 +1046,7 @@ void menu_show_again() {
 }
 
 void open_menu(const char *why) {
-    if (g_menu.is_open()) return;
+    if (ps2::g_options.netplay_enabled || g_menu.is_open()) return;
     reload_keys_if_changed();
     g_note_text.clear();
     g_key_note.clear();
@@ -1047,6 +1068,8 @@ void open_menu(const char *why) {
 
 void close_menu(const char *why) {
     if (!g_menu.is_open()) return;
+    g_lobby_browser.stop();
+    g_lobby_override_status.clear();
     g_menu.close();
     for (bool &blocked : g_block_input) blocked = true;
     menu_paint();  // takes the panel away (shown at once, before the game's next picture)
@@ -1134,6 +1157,83 @@ void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
     switch (c) {
     case Command::none: menu_paint(); return;  // (Quit asked once: the entry shows the question)
+    case Command::lobby: {
+        g_lobby_override_status.clear();
+        std::string error;
+        if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, error))
+            g_lobby_override_status = error;
+        else
+            g_lobby_override_status.clear();
+        g_lobby_last_paint = SDL_GetTicks();
+        menu_paint();
+        return;
+    }
+    case Command::lobby_refresh:
+        g_lobby_override_status.clear();
+        g_lobby_browser.refresh();
+        menu_paint();
+        return;
+    case Command::lobby_back:
+        g_lobby_browser.stop();
+        g_lobby_override_status.clear();
+        menu_paint();
+        return;
+    case Command::lobby_incompatible:
+        g_lobby_override_status = "That session uses a different game serial or PAL/NTSC region. Open that game to join it.";
+        menu_paint();
+        return;
+    case Command::lobby_full:
+        g_lobby_override_status = "That session is already playing and has no open player slot.";
+        menu_paint();
+        return;
+    case Command::lobby_host: {
+        std::string error;
+        ps2::flush_memory_card();
+        // Stop discovery before replacing this process with the netplay runner. The new image
+        // reopens the same persistent librats identity and DHT cache directory.
+        g_lobby_browser.stop();
+        const bool launched = ps2::g_options.netplay_relaunch &&
+            ps2::g_options.netplay_relaunch(true, {}, ps2::g_options.netplay_port, error);
+        if (!launched) {
+            std::string restart_error;
+            g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, restart_error);
+            g_lobby_override_status = error.empty() ? "Could not restart this game as a netplay host." : error;
+            if (!restart_error.empty()) g_lobby_override_status += " (Lobby restart failed: " + restart_error + ")";
+            menu_paint();
+            return;
+        }
+        close_menu("Starting netplay host");
+        ps2::halt("restarting as rollback netplay host");
+        return;
+    }
+    case Command::lobby_join: {
+        ps2::flush_memory_card();
+        const int room_index = g_menu.lobby_room_index();
+        const auto &rooms = g_lobby_browser.rooms();
+        if (room_index < 0 || static_cast<std::size_t>(room_index) >= rooms.size()) {
+            g_lobby_override_status = "Select a room from the list first.";
+            menu_paint();
+            return;
+        }
+        const auto room = rooms[static_cast<std::size_t>(room_index)];
+        std::string error;
+        // Release the discovery node before the replacement runner reuses the stored
+        // identity and DHT cache.
+        g_lobby_browser.stop();
+        const bool launched = ps2::g_options.netplay_relaunch &&
+            ps2::g_options.netplay_relaunch(false, room.address, room.port, error);
+        if (!launched) {
+            std::string restart_error;
+            g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, restart_error);
+            g_lobby_override_status = error.empty() ? "Could not restart this game as the joining player." : error;
+            if (!restart_error.empty()) g_lobby_override_status += " (Lobby restart failed: " + restart_error + ")";
+            menu_paint();
+            return;
+        }
+        close_menu("Joining netplay room");
+        ps2::halt("restarting as rollback netplay client");
+        return;
+    }
     case Command::resume: close_menu("Resume"); return;
     case Command::save:
         close_menu("Quick save");
@@ -1240,6 +1340,7 @@ bool menu_pointer_select() {
 // Keys, buttons and the mouse for the menu. True when the event was the menu's (while it is open every key and button is).
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
+    if (ps2::g_options.netplay_enabled) return false;
     if (!g_menu.is_open()) {
         if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
@@ -1264,8 +1365,11 @@ bool menu_event(const SDL_Event &e) {
     };
     // Esc, Circle, the right mouse button: one page back on the keys page, else the menu closes
     const auto back = [](const char *why) {
-        if (g_menu.back()) menu_paint();
-        else close_menu(why);
+        const bool was_lobby = g_menu.on_lobby_page();
+        if (g_menu.back()) {
+            if (was_lobby) { g_lobby_browser.stop(); g_lobby_override_status.clear(); }
+            menu_paint();
+        } else close_menu(why);
     };
     if (g_menu.capturing()) return capture_event(e);
     switch (e.type) {
@@ -1411,7 +1515,9 @@ void poll() {
         window_stage("handling a window event");
         const EventTimer event_timer{e.type};
         if (e.type == SDL_QUIT) {
-            ps2::flush_memory_card();  // right away: a save made a moment ago must not wait for the emulation to wind down
+            g_window_closing.store(true, std::memory_order_release);
+            if (!ps2::g_options.netplay_enabled)
+                ps2::flush_memory_card();  // netplay flushes once the emulation thread has stopped, after its final replay
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
@@ -1419,7 +1525,7 @@ void poll() {
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
         // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
         // host/keymap.cpp); a help key of the player's own shows the key card at once
-        if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+        if (!ps2::g_options.netplay_enabled && e.type == SDL_KEYDOWN && !e.key.repeat) {
             if (is_help_key(e.key.keysym.scancode))
                 show_key_card((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode) + " went down").c_str());
             if (e.key.keysym.scancode == SDL_SCANCODE_F2) cycle_look();
@@ -1459,6 +1565,10 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
+    if (g_menu.is_open() && g_menu.on_lobby_page() && SDL_GetTicks() - g_lobby_last_paint >= 400) {
+        g_lobby_last_paint = SDL_GetTicks();
+        menu_paint();
+    }
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
         std::fprintf(stderr, "[hitch] reading the controllers and the notice took %.1f ms%s", ps2::hitch::ms_since(after_events), "\n");
@@ -2077,15 +2187,21 @@ bool open_window(bool fullscreen) {
                                                           : "stretching is off: the sound is played as it comes, with silence where the game was too slow");
         SDL_PauseAudioDevice(g_audio, 0);
         ps2::set_audio_sink(queue_audio);
+        ps2::g_options.on_rollback = [] { if (g_pipe) g_pipe->flush(); };
     } else {
         std::fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
     }
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
-    g_notice_text = kStartNotice;
-    std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
-                 g_keys.inputs[keymap::Menu].empty() ? "" : (" or " + keymap::input_name(g_keys.inputs[keymap::Menu][0])).c_str());
+    if (ps2::g_options.netplay_enabled) {
+        g_notice_text = "Rollback netplay: local pause and quick saves are disabled";
+        std::fprintf(stderr, "[netplay] quick menu and local save/load hotkeys are disabled during the session\n");
+    } else {
+        g_notice_text = kStartNotice;
+        std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
+                     g_keys.inputs[keymap::Menu].empty() ? "" : (" or " + keymap::input_name(g_keys.inputs[keymap::Menu][0])).c_str());
+    }
     g_notice_until = SDL_GetTicks() + 30000;
     refresh_title();
     apply_mouse_mode();
@@ -2193,6 +2309,8 @@ void watchdog() {
 #endif
 
 int run_window(const std::function<int()> &emulate) {
+    g_window_closing.store(false, std::memory_order_release);
+    ps2::g_options.netplay_cancel_wait = [] { return !g_window_closing.load(std::memory_order_acquire); };
 #ifdef _WIN32
     // The graphics start compiles the shaders: about 4 s with DXC on the test laptop (7 s without an answer from the window), 37 s with FXC
     // on a weak PC (Tekken 5's log). Windows marks a window "not responding" after 5 s, so it runs as the cache loading does

@@ -925,7 +925,7 @@ int save_card_after_crash(const char **where) {
 
 // A copy of the card as the game sees it now: the file is written 50 frames after a change, so it can be behind. With wait false the
 // card is given up after a moment when a card command holds it (the report of a hanging game must not hang too).
-bool card_image(std::vector<std::uint8_t> &out, bool wait) {
+bool card_image(std::vector<std::uint8_t> &out, bool wait, bool *dirty) {
     Card &c = g_card;
     if (!c.present) return false;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
@@ -934,6 +934,18 @@ bool card_image(std::vector<std::uint8_t> &out, bool wait) {
         for (int i = 0; i < 40 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return false;
     out = c.data;
+    if (dirty) *dirty = c.dirty.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool restore_card_image(const std::vector<std::uint8_t> &image, bool dirty) {
+    Card &c = g_card;
+    if (!c.present) return image.empty();
+    if (image.size() != c.data.size()) return false;
+    std::lock_guard<std::mutex> hold(c.lock);
+    c.data = image;
+    c.dirty.store(dirty, std::memory_order_relaxed);
+    c.quiet.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -1033,6 +1045,9 @@ void state(ps2::state::Stream &s) {
         g_pads[3] = Pad{};
         g_mtap[0] = Multitap{};
         g_mtap[1] = Multitap{};
+    }
+    if (s.version() >= 14) {
+        for (Feel &f : g_feel) s.pod(f.pressure);
     }
     if (s.loading()) {
         for (int p = 0; p < kHostPads; ++p) g_pads[p].connected = g_plugged[p];

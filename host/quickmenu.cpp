@@ -107,12 +107,12 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 13;
+constexpr int kEntries = 14;
 constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,     Command::load,       Command::look,       Command::renderer, Command::scale,
                                          Command::sharp_2d, Command::overscan, Command::widescreen, Command::fullscreen, Command::keys,
-                                         Command::change_keys, Command::quit};
+                                         Command::change_keys, Command::quit, Command::lobby};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "", "F11", "", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -176,6 +176,7 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
     case Command::quit: return quit_armed ? "Really quit?  Enter / Cross again" : "Quit the game";
+    case Command::lobby: return "Active netplay sessions";
     default: return "";
     }
 }
@@ -183,8 +184,18 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
 }  // namespace
 
 bool Menu::usable(int entry) const { return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]); }
+int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : page_ == Page::lobby ? lobby_rooms_ + 3 : kEntries; }
 
-int Menu::count() const { return page_ == Page::keys ? key_rows_ + 2 : kEntries; }
+void Menu::fit_lobby() {
+    constexpr int kMaxVisibleRooms = 8;
+    const int visible = std::min(lobby_rooms_, kMaxVisibleRooms);
+    if (selected_ >= 2 && selected_ < lobby_rooms_ + 2) {
+        const int room = selected_ - 2;
+        if (room < lobby_top_) lobby_top_ = room;
+        if (room >= lobby_top_ + kMaxVisibleRooms) lobby_top_ = room - kMaxVisibleRooms + 1;
+    }
+    lobby_top_ = std::clamp(lobby_top_, 0, std::max(0, lobby_rooms_ - visible));
+}
 
 void Menu::fit() {
     const int shown = std::min(key_rows_, kVisibleRows);
@@ -196,7 +207,7 @@ void Menu::fit() {
 }
 
 bool Menu::back() {
-    if (page_ != Page::keys) return false;
+    if (page_ == Page::main) return false;
     page_ = Page::main;
     selected_ = main_selected_;
     capturing_ = false;
@@ -221,9 +232,22 @@ void Menu::move(int delta) {
     selected_ = (selected_ + delta % n + n) % n;
     while (page_ == Page::main && !usable(selected_)) selected_ = (selected_ + (delta < 0 ? n - 1 : 1)) % n;
     if (page_ == Page::keys) fit();
+    if (page_ == Page::lobby) fit_lobby();
 }
 
 Command Menu::choose() {
+    if (page_ == Page::lobby) {
+        if (selected_ == 0) return Command::lobby_host;
+        if (selected_ == 1) return Command::lobby_refresh;
+        if (selected_ == lobby_rooms_ + 2) { back(); return Command::lobby_back; }
+        const int room = selected_ - 2;
+        if (room < 0 || room >= lobby_rooms_) return Command::none;
+        if (static_cast<std::size_t>(room) < lobby_in_progress_.size() && lobby_in_progress_[static_cast<std::size_t>(room)])
+            return Command::lobby_full;
+        if (static_cast<std::size_t>(room) < lobby_compatible_.size() && !lobby_compatible_[static_cast<std::size_t>(room)])
+            return Command::lobby_incompatible;
+        return Command::lobby_join;
+    }
     if (page_ == Page::keys) {
         if (selected_ < key_rows_) {
             capturing_ = true;
@@ -250,6 +274,17 @@ Command Menu::choose() {
         defaults_armed_ = false;
         return c;
     }
+    if (c == Command::lobby) {
+        main_selected_ = selected_;
+        page_ = Page::lobby;
+        selected_ = 0;
+        lobby_rooms_ = 0;
+        lobby_top_ = 0;
+        lobby_shown_ = 0;
+        lobby_compatible_.clear();
+        lobby_in_progress_.clear();
+        return c;
+    }
     if (c != Command::quit) return c;
     if (quit_armed_) return c;
     quit_armed_ = true;  // asks once
@@ -257,7 +292,7 @@ Command Menu::choose() {
 }
 
 Command Menu::side() const {
-    if (page_ == Page::keys) return Command::none;
+    if (page_ != Page::main) return Command::none;
     const Command c = kCommands[selected_];
     return c == Command::look || c == Command::renderer || c == Command::scale || c == Command::sharp_2d || c == Command::overscan ||
                    c == Command::widescreen || c == Command::fullscreen
@@ -274,6 +309,16 @@ bool Menu::select_at(int x, int y) {
         if (now < 0) return false;
         if (now != selected_) defaults_armed_ = false;
         selected_ = now;
+        return true;
+    }
+    if (page_ == Page::lobby) {
+        if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_ ||
+            y < entry_y_ || y >= entry_y_ + (lobby_shown_ + 3) * entry_h_) return false;
+        const int row = (y - entry_y_) / entry_h_;
+        if (row < 2) selected_ = row;
+        else if (row < lobby_shown_ + 2) selected_ = 2 + lobby_top_ + row - 2;
+        else selected_ = lobby_rooms_ + 2;
+        fit_lobby();
         return true;
     }
     if (entry_h_ <= 0 || x < entry_x_ || x >= entry_x_ + entry_w_ || y < entry_y_ || y >= entry_y_ + kEntries * entry_h_) return false;
@@ -349,9 +394,106 @@ void Menu::draw_keys(int window_width, int window_height, const Values &values, 
     c.text(text_x, y, s, kFixed, kDim);
 }
 
+
+void Menu::draw_lobby(int window_width, int window_height, const Values &values, Picture &out) {
+    static const std::string title = "Active netplay sessions - DHT + LAN";
+    static const std::string hint = "Enter / Cross: select     Esc / Circle: back";
+    constexpr int kMaxVisibleRooms = 8;
+    lobby_rooms_ = static_cast<int>(values.lobby_rooms.size());
+    selected_ = std::clamp(selected_, 0, lobby_rooms_ + 2);
+    fit_lobby();
+    lobby_shown_ = std::min(lobby_rooms_, kMaxVisibleRooms);
+    lobby_compatible_.clear();
+    lobby_in_progress_.clear();
+    lobby_compatible_.reserve(values.lobby_rooms.size());
+    lobby_in_progress_.reserve(values.lobby_rooms.size());
+    for (const auto &room : values.lobby_rooms) {
+        lobby_compatible_.push_back(room.compatible);
+        lobby_in_progress_.push_back(room.in_progress);
+    }
+
+    std::vector<std::string> lines;
+    lines.reserve(static_cast<std::size_t>(lobby_shown_) + 3);
+    lines.emplace_back("Host this game (wait for player 2)");
+    lines.emplace_back("Refresh all discovered sessions");
+    for (int i = 0; i < lobby_shown_; ++i) {
+        const auto &room = values.lobby_rooms[static_cast<std::size_t>(lobby_top_ + i)];
+        const bool compatible = room.compatible;
+        const bool full = room.in_progress;
+        const std::string region = room.pal ? "PAL" : "NTSC";
+        const std::string state = !compatible ? (full ? "OTHER/FULL" : "OTHER") : full ? "FULL" : "JOIN";
+        const std::string peer = room.address.size() > 8 ? room.address.substr(0, 8) : room.address;
+        const std::string short_title = room.title.size() > 30 ? room.title.substr(0, 27) + "..." : room.title;
+        lines.push_back(state + "  " + room.game_id + " " + region + "  " + short_title +
+                        "  RB:" + std::to_string(room.rollback_frames) + "  " + peer);
+    }
+    lines.emplace_back("Back");
+
+    std::size_t chars = std::max(title.size(), hint.size());
+    chars = std::max(chars, values.lobby_status.size());
+    chars = std::max(chars, values.lobby_game_id.size() + 24);
+    for (const auto &line : lines) chars = std::max(chars, line.size());
+    const int pad = 8, bar_h = 14, bar_pad = 5;
+    const int units_w = 2 * pad + 2 * bar_pad + static_cast<int>(chars) * 6;
+    const int units_h = pad + 8 + 12 + 8 + 12 + static_cast<int>(lines.size()) * bar_h + 11 + 8 + 8 + 8 + pad;
+    const int scale = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);
+    out.width = units_w * scale;
+    out.height = units_h * scale;
+    out.x = std::max(0, (window_width - out.width) / 2);
+    out.y = std::max(0, (window_height - out.height) / 2);
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
+    Canvas c{out};
+    const int frame = std::max(1, scale / 2);
+    c.fill(0, 0, out.width, frame, kFrame);
+    c.fill(0, out.height - frame, out.width, frame, kFrame);
+    c.fill(0, 0, frame, out.height, kFrame);
+    c.fill(out.width - frame, 0, frame, out.height, kFrame);
+    const int text_x = (pad + bar_pad) * scale;
+    const int inner_w = out.width - 2 * pad * scale;
+    int y = pad * scale;
+    c.text(text_x, y, scale, title, kTitle);
+    y += 8 * scale + 6 * scale;
+    c.fill(pad * scale, y, inner_w, std::max(1, scale / 2), kFrame);
+    y += 5 * scale;
+    const std::string game = "Current: " + values.lobby_game_id + " " + (values.lobby_pal ? "PAL" : "NTSC") +
+                             " | discovered: " + std::to_string(values.lobby_rooms.size());
+    c.text(text_x, y, scale, game, kDim);
+    y += 12 * scale;
+    entry_x_ = out.x + pad * scale;
+    entry_y_ = out.y + y;
+    entry_w_ = inner_w;
+    entry_h_ = bar_h * scale;
+    const auto trim = [&](const std::string &text) {
+        const std::size_t max_chars = static_cast<std::size_t>(chars);
+        return text.size() <= max_chars ? text : text.substr(0, max_chars > 3 ? max_chars - 3 : 0) + "...";
+    };
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        bool lit = false;
+        if (i < 2) lit = selected_ == static_cast<int>(i);
+        else if (i == lines.size() - 1) lit = selected_ == lobby_rooms_ + 2;
+        else lit = selected_ == 2 + lobby_top_ + static_cast<int>(i) - 2;
+        if (lit) c.fill(pad * scale, y, inner_w, bar_h * scale, kBar);
+        c.text(text_x, y + 3 * scale, scale, trim(lines[i]), lit ? kBarText : kText);
+        y += bar_h * scale;
+    }
+    y += 5 * scale;
+    c.fill(pad * scale, y, inner_w, std::max(1, scale / 2), kFrame);
+    y += 5 * scale;
+    const std::string status = values.lobby_status.empty()
+        ? "JOIN = waiting; FULL = two players; OTHER = different game/region"
+        : values.lobby_status;
+    c.text(text_x, y, scale, trim(status), kTitle);
+    y += 12 * scale;
+    c.text(text_x, y, scale, hint, kDim);
+}
+
 void Menu::draw(int window_width, int window_height, const Values &values, Picture &out) {
     if (page_ == Page::keys) {
         draw_keys(window_width, window_height, values, out);
+        return;
+    }
+    if (page_ == Page::lobby) {
+        draw_lobby(window_width, window_height, values, out);
         return;
     }
     static const std::string kTitleText = "Quick menu - the game waits", kHint = "Enter / Cross: OK     F1 / Esc / Circle: back",

@@ -26,5 +26,6 @@ void dump_voices();
 // one-line reading. Safe to call from any thread; it only reads counters the emulation thread keeps (not part of a save state).
 std::string summary();
 void set_sink(std::function<void(const std::int16_t *samples, std::size_t frames)> sink);
+void set_output_suppressed(bool suppressed);
 
 }

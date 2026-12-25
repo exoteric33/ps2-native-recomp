@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <memory>
 #include <vector>
 
 #if defined(__AVX2__)
@@ -60,9 +62,13 @@ struct DctEntry {
     std::int16_t level = 0;
 };
 
+constexpr unsigned kShortCode = 9;
 struct DctLookup {
     unsigned bits = 0;
     std::vector<DctEntry> entries;
+    // The same by the first nine bits alone, 2 KB where `entries` (16 bits) takes 256; a length of 255 says that the code is longer (or
+    // undefined, for some of the bits behind). Those codes all start with six zeros, so they stay within the first few KB of `entries`.
+    DctEntry short_codes[1u << kShortCode];
 };
 
 template <std::size_t N>
@@ -86,6 +92,13 @@ DctLookup build(const Dct (&table)[N]) {
         const unsigned shift = l.bits - e.length;
         for (std::uint32_t i = 0; i < (1u << shift); ++i) l.entries[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.run, e.level};
     }
+    const std::size_t rest = std::size_t{1} << (l.bits - kShortCode);
+    for (std::size_t i = 0; i < std::size(l.short_codes); ++i) {
+        const DctEntry *all = l.entries.data() + i * rest;
+        l.short_codes[i] = all[0];
+        for (std::size_t k = 0; k < rest; ++k)
+            if (all[k].length > kShortCode || all[k].length != all[0].length) l.short_codes[i] = {255, 0, 0};
+    }
     return l;
 }
 
@@ -103,9 +116,71 @@ const Tables &tables() {
 
 enum Command { kBclr, kIdec, kBdec, kVdec, kFdec, kSetiq, kSetvq, kCsc, kPack, kSetth };
 
-std::vector<std::uint8_t> g_in;
+// The bytes that have arrived and are not used up yet. They lie in one piece that moves through a larger buffer, so taking a quadword in
+// is a copy of 16 bytes and dropping the used ones moves nothing (every command does both; a film gives thousands of commands a picture).
+class Input {
+public:
+    std::size_t size() const { return static_cast<std::size_t>(end_ - begin_); }
+    const std::uint8_t *data() const { return begin_; }
+    std::uint8_t operator[](std::size_t i) const { return begin_[i]; }
+    void clear() { begin_ = end_ = buffer_.data(); }
+    void push(const std::uint8_t *bytes, std::size_t n) {
+        std::memcpy(room(n), bytes, n);
+        end_ += n;
+    }
+    // Room for n bytes at the end; took() says how many of them were written.
+    std::uint8_t *room(std::size_t n) {
+        if (static_cast<std::size_t>(buffer_.data() + buffer_.size() - end_) < n) [[unlikely]] make_room(n);
+        return end_;
+    }
+    void took(std::size_t n) { end_ += n; }
+    void drop(std::size_t n) { begin_ += n; }
+
+private:
+    __attribute__((noinline)) void make_room(std::size_t n) {
+        const std::size_t have = size();
+        std::vector<std::uint8_t> larger;
+        if (have + n > buffer_.size() / 2) larger.resize((have + n) * 4);
+        std::uint8_t *to = larger.empty() ? buffer_.data() : larger.data();
+        if (have) std::memmove(to, begin_, have);
+        if (!larger.empty()) buffer_.swap(larger);
+        begin_ = buffer_.data();
+        end_ = begin_ + have;
+    }
+    std::vector<std::uint8_t> buffer_ = std::vector<std::uint8_t>(4096);
+    std::uint8_t *begin_ = buffer_.data(), *end_ = buffer_.data();
+};
+
+Input g_in;
 std::size_t g_bit = 0;
-std::vector<std::uint8_t> g_out;
+
+// What the decoder has made and fromIPU has not taken yet, from g_out_pos on. New bytes are handed out unwritten: a picture is a megabyte here.
+class Output {
+public:
+    std::size_t size() const { return size_; }
+    bool empty() const { return !size_; }
+    const std::uint8_t *data() const { return buffer_.get(); }
+    void clear() { size_ = 0; }
+    void cut(std::size_t size) { size_ = size; }  // back to a size it had
+    std::uint8_t *add(std::size_t n) {
+        if (size_ + n > room_) [[unlikely]] {
+            const std::size_t room = (size_ + n) * 2;
+            std::unique_ptr<std::uint8_t[]> larger(new std::uint8_t[room]);
+            if (size_) std::memcpy(larger.get(), buffer_.get(), size_);
+            buffer_ = std::move(larger);
+            room_ = room;
+        }
+        std::uint8_t *at = buffer_.get() + size_;
+        size_ += n;
+        return at;
+    }
+
+private:
+    std::unique_ptr<std::uint8_t[]> buffer_;
+    std::size_t size_ = 0, room_ = 0;
+};
+
+Output g_out;
 std::size_t g_out_pos = 0;
 
 std::uint32_t g_ctrl = 0, g_result = 0, g_command = 0;
@@ -138,18 +213,18 @@ bool g_csc_active = false;
 std::size_t g_dump_pos = 0;
 void dump_bits_to(std::size_t end);
 
-bool pull() {
-    std::uint8_t q[16];
-    if (!dmac::ipu_pull(q)) return false;
-    dump_input(q, 16);
-    g_in.insert(g_in.end(), q, q + 16);
-    return true;
+// As many quadwords as it takes for `n` more bytes; false when the DMA has no more (what came until then stays).
+bool fetch(std::size_t n) {
+    const std::size_t quadwords = (n + 15) / 16;
+    std::uint8_t *const at = g_in.room(quadwords * 16);
+    const std::size_t got = dmac::ipu_pull_many(at, quadwords);
+    if (got) dump_input(at, got * 16);
+    g_in.took(got * 16);
+    return got == quadwords;
 }
 
-bool have_slow(std::size_t bits) {
-    while (g_in.size() * 8 < g_bit + bits)
-        if (!pull()) return false;
-    return true;
+__attribute__((noinline)) bool have_slow(std::size_t bits) {
+    return fetch((g_bit + bits + 7) / 8 - g_in.size());
 }
 
 // Read many times per macroblock: the check is inline, the refill from the DMA is not
@@ -158,7 +233,7 @@ inline bool have(std::size_t bits) {
     return have_slow(bits);
 }
 
-std::size_t available() { return g_in.size() * 8 > g_bit ? g_in.size() * 8 - g_bit : 0; }
+inline std::size_t available() { return g_in.size() * 8 > g_bit ? g_in.size() * 8 - g_bit : 0; }
 
 __attribute__((always_inline)) inline std::uint32_t bits_at(std::size_t bit, unsigned n) {
     if (!n) return 0;
@@ -174,29 +249,30 @@ __attribute__((always_inline)) inline std::uint32_t bits_at(std::size_t bit, uns
     return static_cast<std::uint32_t>((v << (bit & 7u)) >> (64 - n));
 }
 
-std::uint32_t peek(unsigned n) {
+#define PS2_IPU_INLINE __attribute__((always_inline)) inline  // the small commands are nothing but these
+PS2_IPU_INLINE std::uint32_t peek(unsigned n) {
     if (!have(n)) throw NeedData{};
     return bits_at(g_bit, n);
 }
 
-std::uint32_t get(unsigned n) {
+PS2_IPU_INLINE std::uint32_t get(unsigned n) {
     const std::uint32_t v = peek(n);
     g_bit += n;
     return v;
 }
 
-void skip(unsigned n) {
+PS2_IPU_INLINE void skip(unsigned n) {
     if (!have(n)) throw NeedData{};
     g_bit += n;
 }
 
-std::uint32_t peek_soft(unsigned n, std::size_t &avail) {
+PS2_IPU_INLINE std::uint32_t peek_soft(unsigned n, std::size_t &avail) {
     have(n);
     avail = available();
     return bits_at(g_bit, n);
 }
 
-std::uint32_t decode(const Lookup &l) {
+PS2_IPU_INLINE std::uint32_t decode(const Lookup &l) {
     std::size_t avail;
     const Entry &e = l.entries[peek_soft(l.bits, avail)];
     if (!e.length) {
@@ -228,12 +304,12 @@ void commit() {
     if (!drop) return;  // nothing to drop: the rest below would do nothing (most commands use only a few bits)
     if (!g_csc_active) dump_bits_to(drop);
     g_dump_pos = g_dump_pos > drop ? g_dump_pos - drop : 0;
-    g_in.erase(g_in.begin(), g_in.begin() + static_cast<std::ptrdiff_t>(drop));
+    g_in.drop(drop);
     g_bit -= drop * 8;
 }
 
 void top_up() {
-    while (g_in.size() < kFifoBytes && pull()) {}
+    if (g_in.size() < kFifoBytes) fetch(kFifoBytes - g_in.size());
 }
 
 unsigned dc_precision() { return (g_ctrl >> 16) & 3u; }
@@ -250,7 +326,7 @@ int read_dc_diff(int channel) {
     return v < (1 << (size - 1)) ? v + 1 - (1 << size) : v;
 }
 
-bool read_coefficient(const DctLookup &l, int &run, int &level) {
+__attribute__((noinline)) bool read_coefficient(const DctLookup &l, int &run, int &level) {
     std::size_t avail;
     const DctEntry &e = l.entries[peek_soft(l.bits, avail)];
     if (!e.length) {
@@ -304,7 +380,14 @@ inline std::size_t bits_left() { return g_in.size() * 8 > g_bit ? g_in.size() * 
 // input are taken in one go (get(8) would fetch for none of them), and only a byte that needs a fetch goes through get(), which fetches,
 // waits for data or fails exactly as the plain loop does at that byte. CSC reads its 384-byte macroblocks this way (the God of War II
 // film converts millions of them; one get() per byte was about a tenth of the emulation thread).
-void get_bytes(std::uint8_t *out, std::size_t n) {
+// When they start on a byte (always, for CSC) `out` is not needed: they are used where they lie. Returns where they are.
+const std::uint8_t *get_bytes(std::uint8_t *out, std::size_t n) {
+    if (!(g_bit & 7u)) {
+        const std::size_t at = g_bit / 8;
+        if (g_in.size() < at + n && !fetch(at + n - g_in.size())) throw NeedData{};
+        g_bit += n * 8;
+        return g_in.data() + at;
+    }
     std::size_t i = 0;
     while (i < n) {
         const std::size_t ready = std::min(n - i, bits_left() / 8);
@@ -318,6 +401,7 @@ void get_bytes(std::uint8_t *out, std::size_t n) {
         i += ready;
         if (i < n) out[i++] = static_cast<std::uint8_t>(get(8));
     }
+    return out;
 }
 
 void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc) {
@@ -354,18 +438,27 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
         index = 1;
     }
     for (;;) {
-        const std::size_t left = bits_left();
-        if (left >= std::max<std::size_t>(table.bits, 4)) {
-            const std::uint64_t w = window(g_bit);
+        // One load of the input gives 57 bits, which is two to ten symbols; the longest takes 28.
+        const std::size_t left = bits_left(), look = std::max<std::size_t>(table.bits, 4);
+        const std::uint64_t loaded = window(g_bit);
+        unsigned spent = 0;
+        bool over = false;
+        while (spent <= 29 && left - spent >= look) {
+            const std::uint64_t w = loaded << spent;
             if (index && (table_one ? (w >> 60) == 6u : (w >> 62) == 2u)) {
-                g_bit += table_one ? 4 : 2;
+                spent += table_one ? 4 : 2;
+                over = true;
                 break;
             }
-            const DctEntry &e = table.entries[w >> (64 - table.bits)];
-            if (!e.length) throw BadCode{};
+            DctEntry e = table.short_codes[w >> (64 - kShortCode)];
+            if (e.length > kShortCode) e = table.entries[w >> (64 - table.bits)];
+            if (!e.length) {
+                g_bit += spent;
+                throw BadCode{};
+            }
             unsigned used = e.length;
             int run, level;
-            if (e.run == kEscape) {
+            if (e.run == kEscape) [[unlikely]] {
                 run = static_cast<int>((w << used) >> 58);
                 used += 6;
                 if (mp1) {
@@ -388,17 +481,22 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
                 }
             } else {
                 run = e.run;
-                level = (w << used) >> 63 ? -e.level : e.level;
+                const int sign = -static_cast<int>((w << used) >> 63);
+                level = (e.level ^ sign) - sign;
                 used += 1;
             }
-            if (used <= left) {
-                g_bit += used;
-                index += run;
-                if (index >= 64) throw BadCode{};
-                put(index++, level);
-                continue;
+            if (spent + used > left) break;  // it needs more than has arrived: the plain calls below, from its start
+            spent += used;
+            index += run;
+            if (index >= 64) {
+                g_bit += spent;
+                throw BadCode{};
             }
+            put(index++, level);
         }
+        g_bit += spent;
+        if (over) break;
+        if (spent) continue;
         if (index) {
             if (table_one ? peek(4) == 6u : peek(2) == 2u) {
                 skip(table_one ? 4 : 2);
@@ -418,18 +516,16 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
 void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset, std::uint32_t qsc) {
     const unsigned cbp = intra ? 0x3Fu : decode(tables().cbp) & 0xFFu;
     if (dc_reset) g_dc[0] = g_dc[1] = g_dc[2] = static_cast<std::int16_t>(128 << dc_precision());
-    std::int16_t blocks[6][64] = {};
-    for (int b = 0; b < 6; ++b)
-        if (cbp & (32u >> b)) decode_block(blocks[b], b < 4 ? 0 : b - 3, intra, qsc);
-    for (int i = 0; i < 8; ++i) {
-        const int top = field ? 2 * i : i, bottom = field ? 2 * i + 1 : i + 8;
-        std::memcpy(raw + top * 16, blocks[0] + i * 8, 16);
-        std::memcpy(raw + top * 16 + 8, blocks[1] + i * 8, 16);
-        std::memcpy(raw + bottom * 16, blocks[2] + i * 8, 16);
-        std::memcpy(raw + bottom * 16 + 8, blocks[3] + i * 8, 16);
+    for (int b = 0; b < 6; ++b) {
+        // The four luma blocks lie side by side in 16 pixels a row (every other row of both fields with the field transform), then Cb and Cr
+        alignas(32) std::int16_t block[64];
+        const bool coded = cbp & (32u >> b);
+        if (coded) decode_block(block, b < 4 ? 0 : b - 3, intra, qsc);
+        std::int16_t *to = b < 4 ? raw + (b & 1) * 8 + (b & 2 ? (field ? 16 : 128) : 0) : raw + 256 + (b - 4) * 64;
+        const std::ptrdiff_t row = b < 4 ? (field ? 32 : 16) : 8;
+        if (coded) for (int i = 0; i < 8; ++i) std::memcpy(to + i * row, block + i * 8, 16);
+        else for (int i = 0; i < 8; ++i) std::memset(to + i * row, 0, 16);
     }
-    std::memcpy(raw + 256, blocks[4], 128);
-    std::memcpy(raw + 320, blocks[5], 128);
 }
 
 // The colour conversion of one 16 x 16 macroblock (4:2:0 in, RGB32 or RGB16 out), written straight to the output. The formulas are the
@@ -518,20 +614,18 @@ void convert_block_avx2(const std::uint8_t *raw, std::uint8_t *dst) {
 #endif
 
 void convert(const std::uint8_t *raw, bool rgb16) {
-    const std::size_t at = g_out.size();
-    g_out.resize(at + (rgb16 ? 512 : 1024));
+    std::uint8_t *const out = g_out.add(rgb16 ? 512 : 1024);
 #if defined(__AVX2__)
-    if (rgb16) convert_block_avx2<true>(raw, g_out.data() + at);
-    else convert_block_avx2<false>(raw, g_out.data() + at);
+    if (rgb16) convert_block_avx2<true>(raw, out);
+    else convert_block_avx2<false>(raw, out);
 #else
-    if (rgb16) convert_block<true>(raw, g_out.data() + at);
-    else convert_block<false>(raw, g_out.data() + at);
+    if (rgb16) convert_block<true>(raw, out);
+    else convert_block<false>(raw, out);
 #endif
 }
 
 void emit_raw16(const std::int16_t *raw) {
-    const auto *bytes = reinterpret_cast<const std::uint8_t *>(raw);
-    g_out.insert(g_out.end(), bytes, bytes + 768);
+    std::memcpy(g_out.add(768), raw, 768);
 }
 
 bool start_code_follows() {
@@ -553,7 +647,7 @@ bool atomic(F &&body) {
         ++g_stalls;
         g_bit = bit;
         std::memcpy(g_dc, dc, sizeof dc);
-        g_out.resize(out);
+        g_out.cut(out);
         return false;
     }
 }
@@ -722,8 +816,7 @@ bool run_command() {
         while (g_count) {
             std::uint8_t raw[384];
             const bool ok = atomic([&] {
-                get_bytes(raw, sizeof raw);
-                convert(raw, (cmd >> 27) & 1u);
+                convert(get_bytes(raw, sizeof raw), (cmd >> 27) & 1u);
             });
             if (!ok) {
                 g_csc_active = false;
@@ -936,7 +1029,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
         if (a >= 0x10007010u && a < 0x10007020u) {
             const std::uint8_t *bytes = reinterpret_cast<const std::uint8_t *>(&v);
             dump_input(bytes, 4);
-            g_in.insert(g_in.end(), bytes, bytes + 4);
+            g_in.push(bytes, 4);
             step();
         }
         break;
@@ -945,7 +1038,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
 
 void write_fifo(const std::uint8_t *qword) {
     dump_input(qword, 16);
-    g_in.insert(g_in.end(), qword, qword + 16);
+    g_in.push(qword, 16);
     step();
 }
 
@@ -985,9 +1078,19 @@ namespace ps2::ipu {
 
 void state(ps2::state::Stream &s) {
     s.tag("ipu");
-    s.vec(g_in);
+    std::vector<std::uint8_t> in(g_in.data(), g_in.data() + g_in.size());
+    s.vec(in);
+    if (s.loading()) {
+        g_in.clear();
+        g_in.push(in.data(), in.size());
+    }
     s.size(g_bit);
-    s.vec(g_out);
+    std::vector<std::uint8_t> out(g_out.data(), g_out.data() + g_out.size());
+    s.vec(out);
+    if (s.loading()) {
+        g_out.clear();
+        if (!out.empty()) std::memcpy(g_out.add(out.size()), out.data(), out.size());
+    }
     s.size(g_out_pos);
     s.pod(g_ctrl);
     s.pod(g_result);

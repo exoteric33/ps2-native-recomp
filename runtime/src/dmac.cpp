@@ -711,6 +711,43 @@ bool ipu_pull(std::uint8_t *qword) {
 
 namespace {
 
+// `qwc` quadwords from `address` on that lie in one piece of main memory or of the scratchpad: where, or null (a vector unit's window, the end
+// of either memory, a mirror of main memory).
+std::uint8_t *one_piece(std::uint32_t address, std::size_t qwc) {
+    if (address & 0x80000000u) {
+        const std::uint32_t at = address & (kScratchpadSize - 1);
+        return at + qwc * 16 <= kScratchpadSize ? g_spr + at : nullptr;
+    }
+    return static_cast<std::uint64_t>(address) + qwc * 16 <= kRamSize ? g_ram + (address & (kRamSize - 16)) : nullptr;
+}
+
+}
+
+// Up to `count` quadwords in a row, the same as that many ipu_pull calls: returns how many came before one would return false. What is left of
+// the current piece of the list is copied at once; the rest (the next tag, the end of the channel) goes through ipu_pull.
+std::size_t ipu_pull_many(std::uint8_t *qwords, std::size_t count) {
+    Channel &c = g_ch[4];
+    std::size_t done = 0;
+    while (done < count) {
+        if ((c.chcr & 0x100u) && c.qwc) {
+            const std::size_t n = std::min<std::size_t>(count - done, c.qwc);
+            if (const std::uint8_t *from = one_piece(c.madr, n)) {
+                std::memcpy(qwords + done * 16, from, n * 16);
+                c.madr += static_cast<std::uint32_t>(n * 16);
+                c.qwc -= static_cast<std::uint32_t>(n);
+                done += n;
+                if (!c.qwc && (!chain_mode(c) || c.tag_end)) finish(4);
+                continue;
+            }
+        }
+        if (!ipu_pull(qwords + done * 16)) break;
+        ++done;
+    }
+    return done;
+}
+
+namespace {
+
 bool ipu_push_one(const std::uint8_t *qword) {
     Channel &c = g_ch[3];
     if (!(c.chcr & 0x100u) || !c.qwc) return false;
@@ -738,16 +775,16 @@ bool ipu_push(const std::uint8_t *qword) {
 }
 
 // Up to `count` quadwords in a row, the same as that many ipu_push calls (it stops where one would return false). A run that lies
-// whole in the first 32 MB of main memory is copied in one piece; anything else (the scratchpad, a vector unit window, a wrap-around
-// of the address, a watched range) goes one quadword at a time.
+// whole in the first 32 MB of main memory or in the scratchpad (where God of War II has its macroblocks written) is copied in one piece;
+// anything else (a vector unit window, a wrap-around of the address, a watched range) goes one quadword at a time.
 std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count) {
     Channel &c = g_ch[3];
     std::size_t done = 0;
     while (done < count) {
         if (!(c.chcr & 0x100u) || !c.qwc) break;
         const std::size_t n = std::min<std::size_t>(count - done, c.qwc);
-        if (!g_watch_on && static_cast<std::uint64_t>(c.madr) + n * 16 <= kRamSize) {
-            std::memcpy(g_ram + (c.madr & (kRamSize - 16)), qwords + done * 16, n * 16);
+        if (std::uint8_t *to = g_watch_on ? nullptr : one_piece(c.madr, n)) {
+            std::memcpy(to, qwords + done * 16, n * 16);
             c.madr += static_cast<std::uint32_t>(n * 16);
             c.qwc -= static_cast<std::uint32_t>(n);
             done += n;

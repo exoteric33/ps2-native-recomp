@@ -14,6 +14,7 @@
 #include "../runtime/src/gs/pcsx2/pcsx2_gs.hpp"
 #endif
 #include "netplay.hpp"
+#include "netplay_args.hpp"
 #include "lobby.hpp"
 
 #include "big_stack_thread.hpp"
@@ -1128,7 +1129,9 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
             std::vector<std::wstring> wide_storage;
             wide_storage.reserve(child_args.size());
-            for (const std::string &arg : child_args) wide_storage.push_back(ps2::os::path(arg).wstring());
+            const auto executable = ps2::os::path(child_args.front()).wstring();
+            for (const auto &arg : child_args)
+                wide_storage.push_back(ps2::host::quote_windows_arg(ps2::os::path(arg).wstring()));
             std::vector<const wchar_t *> wide_argv;
             wide_argv.reserve(wide_storage.size() + 1);
             for (const std::wstring &arg : wide_storage) wide_argv.push_back(arg.c_str());
@@ -1140,7 +1143,7 @@ int main(int argc, char **argv) {
             // Replace this process instead of spawning a detached child. Game launchers (including Steam)
             // commonly track the original PID and may tear down descendants when that process exits.
             // _wexecv keeps the launcher-visible process alive as the netplay runner and returns only on error.
-            _wexecv(wide_storage[0].c_str(), wide_argv.data());
+            _wexecv(executable.c_str(), wide_argv.data());
             why = "Windows could not restart the netplay runner in-place: " + std::string(std::strerror(errno));
             g_log.start(ps2::os::path(ps2::quick_folder("logs")));
             return false;

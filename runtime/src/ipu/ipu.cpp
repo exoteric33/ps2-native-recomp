@@ -514,6 +514,9 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
 }
 
 void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset, std::uint32_t qsc) {
+    // The transform rounds to nearest (ps2/fpu.hpp). It is the only part of the IPU that calculates with floats, and switching the settings
+    // costs as much as one of the small commands (VDEC, FDEC) that a film is made of, nine of them for each macroblock.
+    const fp::HostFloats host;
     const unsigned cbp = intra ? 0x3Fu : decode(tables().cbp) & 0xFFu;
     if (dc_reset) g_dc[0] = g_dc[1] = g_dc[2] = static_cast<std::int16_t>(128 << dc_precision());
     for (int b = 0; b < 6; ++b) {
@@ -855,7 +858,6 @@ void drain() {
 
 void step() {
     if (g_busy && g_decoding) {
-        const fp::HostFloats host;  // the transform rounds to nearest (ps2/fpu.hpp)
         try {
             g_starved = !run_command();
             if (!g_starved) g_decoding = false;

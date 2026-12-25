@@ -1,5 +1,7 @@
 #include "hw.hpp"
 #include "interp.hpp"
+#include "dmac.hpp"
+#include "gs/gif.hpp"
 #include "iop/sif.hpp"
 #include "ipu/ipu.hpp"
 #include "kernel.hpp"
@@ -633,6 +635,17 @@ inline void ipu_store64(std::uint32_t p, std::uint64_t v) {
     ipu::write32(p + 4, static_cast<std::uint32_t>(v >> 32));
 }
 
+// A few registers whose handler is a handful of whole-number steps: no float arithmetic and no call to anything that could do some (a transfer,
+// a vector unit, the sound processor, drawing). They are answered with the game's float settings left on; every other register goes through
+// read_slow() and write_slow(), which put the normal ones back first (fp::HostFloats), and that costs more than the access itself. God of
+// War II's film asks GIF_STAT 10,000 times a picture: libgraph's sceGsSyncPath waits for the GIF in a loop of seven instructions.
+//  - GIF_STAT (gif::read): the flags and one look at the clock.
+//  - The registers of the DMA channels (dmac::read and dmac::write), but not VIF1's (either may start a transfer that was put off) and not
+//    a write to a CHCR (it starts the transfer).
+// The counter for the waiting-loop skip (hw::g_slow_seq) is moved as resolve() moves it.
+constexpr std::uint32_t kGifStat = 0x10003020u;
+inline bool plain_channel(std::uint32_t a) { return a - 0x10008000u < 0x6000u && (a & 0xFF00u) != 0x9000u; }
+
 template <typename T>
 inline T load_fast(std::uint32_t a) {
     const std::uint32_t p = physical(a);
@@ -691,6 +704,14 @@ std::uint32_t slow_ld32(std::uint32_t a) {
     if (a - kIpuBase < 0x40u) return ipu_load32(a);
     // INTC_STAT is read in a tight loop by every game that waits for the next picture (sceGsSyncV): a short way for it, same value
     if (a == 0x1000F000u || a == 0xB000F000u) return hw::read_intc_stat();
+    if (a == kGifStat) {
+        ++hw::g_slow_seq;
+        return gif::read(a);
+    }
+    if (plain_channel(a) && !(a & 3u)) {
+        ++hw::g_slow_seq;
+        return dmac::read(a);
+    }
     return load_fast<std::uint32_t>(a);
 }
 std::uint64_t slow_ld64(std::uint32_t a) {
@@ -720,6 +741,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
 [[gnu::noinline]] void slow_st16(std::uint32_t a, std::uint16_t v) { store_fast(a, v); }
 [[gnu::noinline]] void slow_st32(std::uint32_t a, std::uint32_t v) {
     if (a - kIpuBase < 0x40u) return ipu_store32(a, v);
+    if (plain_channel(a) && (a & 0xFFu)) {
+        ++hw::g_slow_seq;
+        return dmac::write(a, v);
+    }
     store_fast(a, v);
 }
 [[gnu::noinline]] void slow_st64(std::uint32_t a, std::uint64_t v) {

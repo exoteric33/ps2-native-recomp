@@ -822,6 +822,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2idctexacttest PRIVATE synchronization)
     endif()
+    # the whole film decoder answers and puts out what it did before it was made faster: random commands (IDEC, BDEC, PACK, broken codes, too little input) over a made-up film (no game needed): ninja ps2ipurandomtest
+    add_executable(ps2ipurandomtest EXCLUDE_FROM_ALL tests/ipu_random.cpp)
+    target_include_directories(ps2ipurandomtest PRIVATE runtime/src)
+    target_link_libraries(ps2ipurandomtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2ipurandomtest PRIVATE synchronization)
+    endif()
     # a fromIPU transfer started behind the command ends after its bus time, not inside its start, so an interrupt the program enables right behind it is not lost, and a GIF chain under D_CTRL stall control waits at D_STADR for it (#146, Harry Potter and the Prisoner of Azkaban, no game needed): ninja ps2ipuoutendtest
     add_executable(ps2ipuoutendtest EXCLUDE_FROM_ALL tests/ipu_out_end.cpp)
     target_include_directories(ps2ipuoutendtest PRIVATE runtime/src)

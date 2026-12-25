@@ -737,6 +737,7 @@ if(NOT EMSCRIPTEN)
     endif()
     # the runner gives translated code the console's rounding, in the program and in interrupt handlers, and takes it back for its own code (no game needed): ninja ps2guestfloatstest
     add_executable(ps2guestfloatstest EXCLUDE_FROM_ALL tests/guest_floats.cpp)
+    target_include_directories(ps2guestfloatstest PRIVATE runtime/src)
     target_link_libraries(ps2guestfloatstest PRIVATE ps2runtime Threads::Threads)
     if(WIN32)
         target_link_libraries(ps2guestfloatstest PRIVATE synchronization)

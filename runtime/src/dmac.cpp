@@ -6,6 +6,7 @@
 #include "gs/gs.hpp"
 #include "ipu/ipu.hpp"
 #include "hw.hpp"
+#include "ps2/fpu.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
@@ -723,9 +724,16 @@ bool ipu_push_one(const std::uint8_t *qword) {
 }
 
 // fromIPU as the stall source moves D_STADR after it wrote (and after its end was raised, so the drain's end comes behind it).
+// The store to IPU_CMD that brought the data here left the game's float settings on (memory.cpp, ipu_store32: the decoder needs the normal ones
+// only for its transform), but the drain that goes on now is VIF1 or the GIF: it may run VU1 or draw.
+void ipu_wrote() {
+    const fp::HostFloats host;
+    stall_source_wrote(3);
+}
+
 bool ipu_push(const std::uint8_t *qword) {
     const bool pushed = ipu_push_one(qword);
-    if (pushed && (g_ctrl & 0xF0u)) [[unlikely]] stall_source_wrote(3);
+    if (pushed && (g_ctrl & 0xF0u)) [[unlikely]] ipu_wrote();
     return pushed;
 }
 
@@ -749,7 +757,7 @@ std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count) {
             ++done;
         }
     }
-    if (done && (g_ctrl & 0xF0u)) [[unlikely]] stall_source_wrote(3);
+    if (done && (g_ctrl & 0xF0u)) [[unlikely]] ipu_wrote();
     return done;
 }
 

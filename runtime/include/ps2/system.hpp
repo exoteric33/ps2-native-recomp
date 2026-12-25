@@ -135,6 +135,7 @@ bool has_code(std::uint32_t pc);
 void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served);
 void raise_intc(unsigned cause);
 void request_reschedule();
+void cut_slice(std::int64_t cycles);  // the slice now running ends at most this many cycles from now
 void request_iop_sync();
 void sync_iop();
 void sync_iop_for_read();  // the same, unless the IOP is only a few cycles behind: before an uncached read of main memory

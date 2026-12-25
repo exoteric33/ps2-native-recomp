@@ -836,6 +836,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2ipuoutendtest PRIVATE synchronization)
     endif()
+    # the end of such a transfer is seen at its time by a program that waits for it in a loop, not at the end of the running slice; the program is a small one of the test's own, in real slices (Devil May Cry's castle gate, no game needed): ninja ps2ipuoutslicetest
+    add_executable(ps2ipuoutslicetest EXCLUDE_FROM_ALL tests/ipu_out_slice.cpp)
+    target_include_directories(ps2ipuoutslicetest PRIVATE runtime/src)
+    target_link_libraries(ps2ipuoutslicetest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2ipuoutslicetest PRIVATE synchronization)
+    endif()
     # BDEC saturates an intra macroblock to 0..255 and leaves a non-intra one signed (no game needed): ninja ps2ipubdecintratest
     add_executable(ps2ipubdecintratest EXCLUDE_FROM_ALL tests/ipu_bdec_intra.cpp)
     target_include_directories(ps2ipubdecintratest PRIVATE runtime/src)

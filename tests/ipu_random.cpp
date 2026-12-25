@@ -78,6 +78,7 @@ void intc_raise(unsigned cause) { mix(cause); }
 }
 namespace ps2 {
 void schedule(int, std::uint64_t at, std::function<void()> what) { g_due_at = at, g_due = std::move(what); }
+void cut_slice(std::int64_t) {}  // this test moves its clock by hand, there is no slice to cut
 std::uint64_t scheduled_at(int) { return g_due_at; }
 std::uint64_t now() { return g_clock; }
 std::uint64_t frames_run() { return 0; }

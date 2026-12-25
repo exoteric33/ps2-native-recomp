@@ -915,6 +915,11 @@ void cancel_held_output() {
 // behind it reads what is in memory right away and, under D_CTRL stall control (dmac.cpp), waits at D_STADR for that last
 // quadword and for the second half, so it cannot end before both ends have reached the handler. A transfer the waiting output
 // cannot fill still ends when a later command gives the rest, unchanged.
+// The slice now running is cut to that end, so that a program that waits for it in a loop goes on when it comes. Without the cut it
+// went on at the end of the slice, up to 20,000 cycles later. Devil May Cry's castle gate waits so for each of the 256 macroblocks of a
+// film picture: 5.1 million cycles a picture, more than a refresh has, so one refresh in seven showed no new one
+// (tests/ipu_out_slice.cpp). The 2 cycles a quadword are our plan for the end, not a value measured on a console; PCSX2 estimates 200
+// to 330 cycles for a macroblock of 64 quadwords, and any of these leaves that game most of its refresh.
 void hold_output_end() {
     const std::uint32_t qwc = dmac::read(kD3Qwc);
     const std::size_t waiting = (g_out.size() - g_out_pos) / 16;
@@ -923,7 +928,9 @@ void hold_output_end() {
     g_out_pos += done * 16;
     g_out_qwords += done;
     g_out_held = true;
-    schedule(kOutEvent, now() + 2ull * qwc, release_output);
+    const std::uint32_t cycles = 2 * qwc;
+    schedule(kOutEvent, now() + cycles, release_output);
+    cut_slice(cycles);
 }
 
 }

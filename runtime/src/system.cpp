@@ -977,9 +977,13 @@ void sync_iop_for_read() {
     if (now() > g_iop_synced + kReadLag) sync_iop();
 }
 
-void request_iop_sync() {
-    if (g_cpu.budget > 64) set_budget(g_cpu, 64);
+// The slice in hand was cut to the event that was next when it began. An event the program itself causes in the middle of it is seen
+// at its end, up to kMaxSlice cycles late, unless the slice is cut again. A slice that ends sooner stays as it is.
+void cut_slice(std::int64_t cycles) {
+    if (g_cpu.budget > cycles * g_ee_speed / 100) set_budget(g_cpu, cycles);
 }
+
+void request_iop_sync() { cut_slice(64); }
 
 static void setup_ee_speed() {
     const std::string setting = os::env("PS2_EE_SPEED");

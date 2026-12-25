@@ -9,7 +9,8 @@ the run (vu::late_stores in runtime/src/vu_micro.cpp), so the two reach the same
 Every case is a 16 KiB code image made from a seed: two or three programs of random stores (whole and single lanes, through several
 registers that point into the packet, before it and behind it), kicks, waits and arithmetic, in straight runs, loops and skipped
 pieces, with stores and kicks in delay slots too. The data memory holds a readable GIF tag in every quadword and the stored registers
-hold tags as well, so a store in time or too late changes what is sent and how much. Each case is run from several register and memory states:
+hold tags as well, so a store in time or too late changes what is sent and how much. In one class FCEQ, FCAND and FCOR write the register the
+stores go through. Each case is run from several register and memory states:
   - by the interpreter alone: the reference;
   - with the first program compiled and the rest left to the interpreter (a packet still open at the hand-over);
   - with all of them compiled (a packet still open at a jump into another compiled program).
@@ -55,17 +56,19 @@ inline Word memop(unsigned op, unsigned dest, unsigned it, unsigned is, int imm)
 inline Word branch(unsigned op, unsigned is, unsigned it, int pairs) { return (op << 25) | (it << 16) | (is << 11) | (static_cast<unsigned>(pairs - 1) & 0x7FFu); }
 inline Word divide(unsigned k, unsigned fs, unsigned ft) { return (0x40u << 25) | (3u << 23) | (3u << 21) | (ft << 16) | (fs << 11) | (0xEu << 6) | (0x3Cu + k); }
 
-enum Class { kStraight, kLoops, kSkips, kTwoKicks, kTags, kWaits, kJump, kTwoJumps, kAll, kClasses };
+enum Class { kStraight, kLoops, kSkips, kTwoKicks, kTags, kWaits, kJump, kTwoJumps, kAll, kFlags, kClasses };
 constexpr const char *kClassName[] = {"straight runs", "loops", "branches, stores in slots", "kicks close together", "tags written again", "waits between kick and store",
-                                      "a jump, the packet open", "two jumps", "everything"};
+                                      "a jump, the packet open", "two jumps", "everything", "flag tests that write a pointer"};
 
 struct Case {
     std::vector<std::uint8_t> code;
     std::vector<std::uint32_t> entries;
+    bool low = false;  // the packet goes over the end of the memory to its start
 };
 
 inline Case make(unsigned cls, unsigned n) {
-    std::mt19937 g(n * 2654435761u + cls * 7919u + 11u);
+    // kFlags starts at seed 80: with the wrong register of FCEQ, FCAND and FCOR (vi_written_reg before 2026-12-25) 4 of its first 40 cases differ there, 0 at seed 0.
+    std::mt19937 g((n + (cls == kFlags ? 80u : 0u)) * 2654435761u + cls * 7919u + 11u);
     const auto R = [&](unsigned k) { return static_cast<unsigned>(g() % k); };
     Case c;
     c.code.resize(16384);
@@ -76,7 +79,9 @@ inline Case make(unsigned cls, unsigned n) {
     const unsigned mode = cls == kAll ? R(kAll) : cls;
     std::uint32_t pc = 0;
     // vi1 to vi6 point into the packet or close to it, vi7 at a second one; vi8 is an index for ISW; vi11 to vi14 steer.
-    const auto pointer = [&] { return 1 + R(6); };
+    // FCEQ, FCAND and FCOR write vi1, so in kFlags it is 0 or 1 every now and then, and the packet lies there, too.
+    const auto pointer = [&] { return mode == kFlags && R(2) ? 1u : 1 + R(6); };
+    c.low = mode == kFlags;
     const auto upper = [&]() -> Word {
         const unsigned k = R(12);
         if (k < (mode == kWaits ? 3u : 8u)) return kUnop;
@@ -87,6 +92,7 @@ inline Case make(unsigned cls, unsigned n) {
         const unsigned dest = lanes[R(8)], vf = 1 + R(12), k = R(24);
         const unsigned kicks = mode == kTwoKicks ? 5 : 2;
         if (k < kicks) return low(0x6C, 0, 0, R(3) ? 1 + R(2) : 7);
+        if (mode == kFlags && k < 6) return ((R(3) ? 0x12u + R(2) : 0x10u + R(2)) << 25) | (g() & 0xFFFFFFu);
         if (mode == kTags && k < 9) return R(2) ? memop(0x01, R(2) ? 15 : 12, 1 + R(2), vf, static_cast<int>(R(2))) : memop(0x05, 8, 8, 1 + R(2), static_cast<int>(R(2)));
         if (k < 11) return memop(0x01, dest, pointer(), vf, static_cast<int>(R(16)) - 3);
         if (k < 13) return low(0x35, dest, pointer(), vf);  // SQI
@@ -164,7 +170,7 @@ inline std::uint64_t tag(std::mt19937 &g) {
     return nloop | (eop << 15) | (flg << 58) | (nreg << 60);
 }
 
-inline void init(ps2::Vu0Regs &r, std::uint8_t *mem, unsigned seed) {
+inline void init(ps2::Vu0Regs &r, std::uint8_t *mem, unsigned seed, bool low_packet) {
     std::mt19937 g(seed * 40503u + 17u);
     r = {};
     r.vf[0].w[3] = 0x3F800000u;
@@ -180,7 +186,7 @@ inline void init(ps2::Vu0Regs &r, std::uint8_t *mem, unsigned seed) {
         const std::uint64_t q[2] = {tag(g), (static_cast<std::uint64_t>(g()) << 32) | static_cast<unsigned>(i)};
         std::memcpy(mem + i * 16, q, 16);
     }
-    const unsigned at = g() % 1024;
+    const unsigned at = low_packet ? (1012 + g() % 14) % 1024 : g() % 1024;
     const int near[] = {0, 0, 0, 1, 1, 2, 3, 4, 6, -1, -2, -4, 9, 15, 30, 500};
     r.vi[1] = static_cast<std::uint16_t>(at);
     for (int i = 2; i < 7; ++i) r.vi[i] = static_cast<std::uint16_t>(at + near[g() % 16] + (g() % 8 == 0 ? 1024 : 0));
@@ -310,7 +316,7 @@ struct State {
 void run_one(const ko::Case &c, unsigned seed, State &s) {
     std::memcpy(g_vu1_code, c.code.data(), 16384);
     vu::code_changed(1);
-    ko::init(vu::regs(1), g_vu1_mem, seed);
+    ko::init(vu::regs(1), g_vu1_mem, seed, c.low);
     g_sent.clear();
     vu::run(1, 0);
     s.r = vu::regs(1);

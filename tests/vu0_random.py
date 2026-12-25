@@ -8,6 +8,13 @@ often over the end of the 4 KiB. Every program runs from several states, half of
 the registers, the data memory, the wait mask and the address to go on at must be those of the interpreter, and before the program goes on
 the main processor writes the same random registers and memory in both. Half of the runs start with the float settings translated code has.
 
+The same again with programs that call their own subroutines (BAL, and JR back from several places, a subroutine that calls another, calls in loops), most of
+them with divides that run on over the call and the return. And programs where a JR may go somewhere else than to a return address: those must stay with the
+interpreter.
+
+Then one flag instruction right after an integer register was written and right before a branch reads it: FCSET and FSSET write no register, so the branch
+sees the new value.
+
 After that: programs that never end (a branch back, B to itself, a fall over the end of the memory, a branch forward over it, two subroutines that call each
 other, a loop in a loop that uses most integer registers). The interpreter stops them after 1000000 pairs; compiled code looks once in 256 rounds, and stops
 after 4000000 cycles of the console or when the runner closes. So the interpreter is stopped here after the very pair the compiled program stopped at, and
@@ -58,14 +65,16 @@ struct Prog {
 };
 struct Ins { Word lo, hi; int target = -1; unsigned op = 0, is = 0, it = 0; bool tied = false; };  // target: a label; tied: stays with the pair before
 
-inline Prog make(unsigned seed) {
+inline Prog make(unsigned seed, bool calls = false) {
     std::mt19937 g(seed * 2654435761u + 77u);
     const auto R = [&](unsigned n) { return static_cast<unsigned>(g() % n); };
     const unsigned flags = seed % 4;      // 0: nothing reads the flags, 1: MAC reads, 2: status reads too, 3: FSSET too
     const unsigned shape = seed / 4 % 4;  // 0: no loop at all, 1: poll loops only, 2: counted loops, 3: both
-    const bool divides = R(3) == 0;
+    const bool divides = calls ? R(4) != 0 : R(3) == 0;
     // vi12 and vi13 count the loops and vi1 to vi3 are polled; the random pairs write vi4 to vi11 (SQI and SQD vi1 to vi3, too) and read all of them.
+    static const unsigned with_q[] = {0x1C, 0x20, 0x24, 0x1E, 0x22, 0x26};
     const auto up = [&]() -> Word {
+        if (calls && divides && R(6) == 0) return fmac(with_q[R(3)], 1 + R(15), R(7), R(7), 0);
         const unsigned c = R(20), dest = 1 + R(15), fd = R(7), fs = R(7), ft = R(7), bc = R(4);
         static const unsigned whole[] = {0x28, 0x2C, 0x2A, 0x29, 0x2D}, one[] = {0x00, 0x04, 0x08, 0x0C, 0x18}, acc[] = {0x28, 0x2A, 0x29, 0x2D, 0x2C};
         if (c < 4) return kUnop;
@@ -77,10 +86,14 @@ inline Prog make(unsigned seed) {
         if (c < 17) return special(0x10 + R(8), dest, ft, fs);  // ITOF, FTOI
         if (c < 18) return special(0x1D, dest, ft, fs);         // ABS
         if (c < 19) return fmac(R(2) ? 0x2B : 0x10 + bc, dest, fd, fs, ft);
-        static const unsigned with_q[] = {0x1C, 0x20, 0x24, 0x1E, 0x22, 0x26};
         return fmac(with_q[divides ? R(6) : 3 + R(3)], dest, fd, fs, 0);
     };
+    const auto quotient = [&](unsigned f, unsigned h) -> Word {
+        return R(3) == 0 ? waitq() : R(3) == 0 ? root(R(4), h) : R(2) ? rsqrt(R(4), f, R(4), h) : divide(R(4), f, R(4), h);
+    };
     const auto low = [&]() -> Word {
+        if (calls && divides && R(7) == 0) return quotient(R(7), R(7));
+        if (calls && R(20) == 0) return iaddiu(4 + R(8), 14 + R(2), R(400));  // the return address as a number
         const unsigned c = R(30), dest = 1 + R(15), f = R(7), h = R(7), v = 1 + R(13), w = 1 + R(13), res = 4 + R(8);
         switch (c) {
         case 0: case 1: case 2: case 3: return kLnop;
@@ -98,7 +111,7 @@ inline Prog make(unsigned seed) {
         case 17: return R(2) ? lower_special(0x40 + R(2), dest, f, 0) : lower_special(0x42 + R(2), R(4), 0, f);  // the random number
         case 18: return fcget(res);
         case 19: return lower_special(0x69, 0, res, 0);                                              // XITOP
-        case 20: return !divides ? kLnop : R(3) == 0 ? waitq() : R(3) == 0 ? root(R(4), h) : R(2) ? rsqrt(R(4), f, R(4), h) : divide(R(4), f, R(4), h);
+        case 20: return !divides ? kLnop : quotient(f, h);
         case 21: case 22: return flags >= 1 ? fmflag(R(3) == 0 ? 0x18 : 0x1A + R(2), res, v) : kLnop;
         case 23: case 24: return flags >= 2 ? fsflag(R(3) == 0 ? 0x14 : 0x16 + R(2), res, R(2) ? R(16) : R(4096)) : kLnop;
         case 25: return flags >= 3 ? fsflag(0x15, 0, R(2) ? 0 : R(4096)) : kLnop;
@@ -158,7 +171,21 @@ inline Prog make(unsigned seed) {
         open.push_back(0);
         pair(true);
     };
+    // Subroutines: the outer ones return over vi15 and call the inner ones, which return over vi14. Nothing else writes the two registers.
+    std::vector<int> outer, inner;
+    unsigned level = 0;  // 0: the program itself, 1 and 2: in such a subroutine
+    if (calls) {
+        for (unsigned n = 1 + R(3); n--;) outer.push_back(label());
+        for (unsigned n = R(3); n--;) inner.push_back(label());
+    }
+    const auto call = [&] {
+        const bool in = level == 1 || (!inner.empty() && R(3) == 0);
+        const std::vector<int> &to = in ? inner : outer;
+        jump(0x21, 0, in ? 14 : 15, to[R(static_cast<unsigned>(to.size()))]);
+        pair(true);
+    };
     const auto piece = [&](bool polls) {
+        if ((level == 0 ? !outer.empty() : level == 1 && !inner.empty()) && R(2)) { call(); return; }
         const unsigned c = R(10);
         if (c < 5) run(1 + R(6));
         else if (c < 8) skip();
@@ -166,7 +193,26 @@ inline Prog make(unsigned seed) {
         else if (c == 8) exits();
         else run(2);
     };
-    const bool polls = shape & 1, loops = shape & 2;
+    const auto subroutine = [&](int name, unsigned link) {
+        labels[static_cast<std::size_t>(name)] = p.size();
+        const auto back = [&] { p.push_back({(0x24u << 25) | (link << 11), up()}); pair(true); };
+        run(R(4));
+        for (unsigned n = R(3); n--;) {
+            piece(false);
+            if (R(2)) continue;
+            const int on = static_cast<int>(labels.size());  // a way back in the middle
+            labels.push_back(0);
+            const unsigned op = conditions[R(6)];
+            jump(op, 1 + R(13), op < 0x2C ? R(14) : 0, on);
+            pair(true);
+            run(R(3));
+            back();
+            labels[static_cast<std::size_t>(on)] = p.size();
+        }
+        run(R(3));
+        back();
+    };
+    const bool polls = !calls && (shape & 1), loops = shape & 2;
     run(1 + R(3));
     for (unsigned n = 2 + R(3); n--;) piece(polls);
     if (loops) {
@@ -201,9 +247,12 @@ inline Prog make(unsigned seed) {
         if (R(6) == 0 && !(p.back().hi & kLoi)) p.back().op = 0x28, p.back().is = 1 + R(13), p.back().it = R(14), p.back().target = 0;  // a branch in the pair with the E bit
         pair(true);
     };
-    labels.insert(labels.begin(), 0);  // label 0: the start (every other label moves up by one below)
-    for (std::size_t &l : labels) (void)l;
     end();
+    level = 1;
+    for (int name : outer) subroutine(name, 15);
+    level = 2;
+    for (int name : inner) subroutine(name, 14);
+    labels.insert(labels.begin(), 0);  // label 0: the start (every other label moves up by one below)
     std::vector<std::size_t> ends;
     for (std::size_t i = 0; i < open.size(); ++i) { ends.push_back(p.size()); end(); }
     // Cut into parts that stand in memory in another order, each going on to the next with a B.
@@ -274,6 +323,54 @@ inline std::vector<Prog> entered_again() {
     return all;
 }
 
+// A flag instruction (all of them, each names vi3 where it can) between the write of an integer register and the branch on it, and between two writes
+// before the branch. A branch sees the value from before the pairs right ahead of it that write its register one after the other; a pair that writes
+// none ends the row, a flag test ends it too.
+inline std::vector<Prog> flag_between() {
+    std::vector<Prog> all;
+    const Word flag[] = {fcflag(0x10, 0x030000), fcflag(0x11, 0x030041), fcflag(0x12, 0x030041), fcflag(0x13, 0xF3FFBE), fsflag(0x14, 3, 0x0C0), fsflag(0x15, 3, 0x0C0),
+                         fsflag(0x16, 3, 0x0C3), fsflag(0x17, 3, 0x001), fmflag(0x18, 3, 0), fmflag(0x1A, 3, 5), fmflag(0x1B, 3, 5), fcget(3)};
+    for (const Word f : flag)
+        for (const unsigned reg : {1u, 3u})
+            for (const bool two : {false, true}) {
+                std::vector<Pair> p{{iaddiu(reg, 0, two ? 0 : 1), kUnop}, kNop, kNop, kNop, kNop, {iaddiu(reg, 0, two ? 1 : 0), kUnop}, {f, kUnop}};
+                if (two) p.push_back({iaddiu(reg, 0, 2), kUnop});
+                const unsigned at = static_cast<unsigned>(p.size()) * 8u;
+                p.insert(p.end(), {{branch(0x29, reg, 0, at, at + 40), kUnop}, kNop, {iaddiu(4, 4, 1), kUnop | kEnd}, kNop, kNop, {iaddiu(5, 5, 1), kUnop | kEnd}, kNop});
+                Prog r;
+                r.code.assign(4096, 0);
+                for (std::size_t i = 0; i < p.size(); ++i) std::memcpy(r.code.data() + i * 8, p[i].data(), 8);
+                all.push_back(r);
+            }
+    return all;
+}
+
+// Programs with a JR that may go somewhere else than to a return address. Everything they do not use ends the program.
+inline std::vector<Prog> unsure() {
+    std::vector<Prog> all;
+    const auto add = [&](std::vector<std::pair<unsigned, Pair>> pairs) {
+        Prog r;
+        r.code.assign(4096, 0);
+        const Pair end = {iaddiu(4, 4, 1), kUnop | kEnd};
+        for (unsigned pc = 0; pc < 4096; pc += 8) std::memcpy(r.code.data() + pc, end.data(), 8);
+        for (const auto &[pc, pair] : pairs) std::memcpy(r.code.data() + pc, pair.data(), 8);
+        all.push_back(r);
+    };
+    const auto jr = [](unsigned link) { return Pair{(0x24u << 25) | (link << 11), kUnop}; };
+    const auto bal = [](unsigned from, unsigned to) { return Pair{branch(0x21, 0, 15, from, to), kUnop}; };
+    const Pair work = {iaddiu(5, 5, 3), add_(3)};
+    // one way into the subroutine without a call
+    add({{0, {branch(0x28, 1, 0, 0, 0x80), kUnop}}, {8, work}, {16, bal(16, 0x80)}, {24, work}, {32, work}, {40, {kLnop, kUnop | kEnd}}, {0x80, work}, {0x88, jr(15)}, {0x90, work}});
+    // the subroutine writes the register itself: another address, and the same one put away and brought back
+    add({{0, bal(0, 0x80)}, {8, work}, {0x80, {iaddiu(15, 0, 0x30), kUnop}}, {0x88, work}, {0x90, jr(15)}, {0x98, work}});
+    add({{0, bal(0, 0x80)}, {8, work}, {0x80, {iaddiu(9, 15, 0), kUnop}}, {0x88, {iaddiu(15, 9, 0), kUnop}}, {0x90, work}, {0x98, jr(15)}, {0xA0, work}});
+    // the return goes over a register no call wrote
+    add({{0, bal(0, 0x80)}, {8, work}, {0x80, work}, {0x88, jr(13)}, {0x90, work}});
+    // a float constant that looks like the call
+    add({{0, {bal(0, 0x80)[0], kUnop | kLoi}}, {8, work}, {16, {branch(0x20, 0, 0, 16, 0x80), kUnop}}, {24, work}, {0x80, work}, {0x88, jr(15)}, {0x90, work}});
+    return all;
+}
+
 // Programs that never end.
 inline std::vector<Prog> endless() {
     std::vector<Prog> all;
@@ -339,7 +436,10 @@ int main(int argc, char **argv) {
         inputs.push_back(p);
     };
     for (unsigned i = 0; i < PROGRAMS; ++i) add(rnd::make(SEED * 100000u + i));
+    for (unsigned i = 0; i < PROGRAMS; ++i) add(rnd::make(SEED * 100000u + 50000u + i, true));
     for (const rnd::Prog &p : rnd::entered_again()) add(p);
+    for (const rnd::Prog &p : rnd::unsure()) add(p);
+    for (const rnd::Prog &p : rnd::flag_between()) add(p);
     for (const rnd::Prog &p : rnd::endless()) add(p);
     const auto result = ps2::vurecomp::generate_files(inputs, argv[1], 0, (inputs.size() + 11u) / 12u, false);
     std::printf("%zu of %zu programs compiled\n", static_cast<std::size_t>(result.programs), inputs.size());
@@ -488,8 +588,30 @@ int main() {
         for (unsigned k = 0; k < RUNS; ++k) compiled = compare(p, i, i * 64u + k);
         programs += compiled, polls += compiled && p.polls, loops += compiled && p.loops;
     }
-    unsigned number = 900;
+    unsigned calling = 0;
+    for (unsigned i = 0; i < PROGRAMS; ++i) {
+        const rnd::Prog p = rnd::make(SEED * 100000u + 50000u + i, true);
+        load(p);
+        bool compiled = false;
+        for (unsigned k = 0; k < RUNS; ++k) compiled = compare(p, 100000u + i, i * 64u + k);
+        calling += compiled;
+    }
+    unsigned number = 800;
+    for (const rnd::Prog &p : rnd::unsure()) {
+        load(p);
+        for (unsigned k = 0; k < RUNS; ++k)
+            if (compare(p, number, k)) { std::fprintf(stderr, "program %u was compiled, but where it returns to is not certain\n", number); return 1; }
+        ++number;
+    }
+    number = 900;
     for (const rnd::Prog &p : rnd::entered_again()) {
+        load(p);
+        for (unsigned k = 0; k < 4; ++k)
+            if (!compare(p, number, k)) { std::fprintf(stderr, "program %u was not compiled\n", number); return 1; }
+        ++number;
+    }
+    number = 1000;
+    for (const rnd::Prog &p : rnd::flag_between()) {
         load(p);
         for (unsigned k = 0; k < 4; ++k)
             if (!compare(p, number, k)) { std::fprintf(stderr, "program %u was not compiled\n", number); return 1; }
@@ -498,7 +620,8 @@ int main() {
     if (g_wrong) { std::fprintf(stderr, "%d runs differ\n", g_wrong); return 1; }
     std::printf("%u programs ran compiled (%u with loops, %u that wait for the main processor), %u states each: %llu stops, %llu of them waits, all as in the interpreter\n",
                 programs, loops, polls, RUNS, g_stops, g_waits);
-    if (programs < PROGRAMS * 9 / 10 || polls < PROGRAMS / 4 || loops < PROGRAMS / 4 || g_waits < PROGRAMS) { std::fprintf(stderr, "too few programs of one kind: the test shows little\n"); return 1; }
+    std::printf("%u of %u programs that call their own subroutines ran compiled, %zu with an uncertain return stayed with the interpreter\n", calling, PROGRAMS, rnd::unsure().size());
+    if (programs < PROGRAMS * 9 / 10 || calling < PROGRAMS * 3 / 4 || polls < PROGRAMS / 4 || loops < PROGRAMS / 4 || g_waits < PROGRAMS) { std::fprintf(stderr, "too few programs of one kind: the test shows little\n"); return 1; }
     // The programs that never end: a watch ends the test when one really does not.
     const auto endless = rnd::endless();
     for (unsigned number = 0; number < endless.size(); ++number) {

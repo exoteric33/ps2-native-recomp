@@ -1365,9 +1365,6 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const 
 	if (!src)
 		src = FindSourceInMap(TEX0, TEXA, psm_s, clut, gpu_clut, compare_lod, region, is_fixed_tex0, m_src.m_map[lookup_page], CLAMP, r);
 
-	if (src)
-		src->m_fmv_texture = ps2::pace::film_active && IsVideoTextureSize(TEX0);
-
 	if (src && src->m_from_target && GSConfig.UserHacks_TextureInsideRt >= GSTextureInRtMode::MergeTargets && GSLocalMemory::GetUnwrappedEndBlockAddress(TEX0.TBP0, TEX0.TBW, TEX0.PSM, r) > src->m_from_target->m_end_block)
 	{
 		m_src.RemoveAt(src);
@@ -6629,8 +6626,12 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 		src->m_unscaled_size = GSVector2i(tw, th);
 		src->m_scale = 1.0f;
 
+		// ps2-native-recomp: decided once, and kept while the source lives. film_active changes at any time (the emulation thread sets it),
+		// and a source that changes its way of updating would keep blocks marked valid that memory has overwritten since.
+		src->m_fmv_texture = ps2::pace::film_active && IsVideoTextureSize(TEX0);
+
 		// try the hash cache
-		if ((src->m_from_hash_cache = LookupHashCache(TEX0, TEXA, paltex, clut, lod, region)) != nullptr)
+		if ((src->m_from_hash_cache = LookupHashCache(TEX0, TEXA, paltex, clut, lod, region, src->m_fmv_texture)) != nullptr)
 		{
 			src->m_texture = src->m_from_hash_cache->texture;
 			src->m_alpha_minmax = src->m_from_hash_cache->alpha_minmax;
@@ -6673,8 +6674,6 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 			else if (psm.pal > 0)
 				AttachPaletteToSource(src, psm.pal, false, true);
 		}
-
-		src->m_fmv_texture = ps2::pace::film_active && IsVideoTextureSize(TEX0);
 
 #ifdef PCSX2_DEVBUILD
 		if (GSConfig.UseDebugDevice)
@@ -7007,7 +7006,7 @@ GSTextureCache::Source* GSTextureCache::CreateMergedSource(GIFRegTEX0 TEX0, GIFR
 	return src;
 }
 
-GSTextureCache::HashCacheEntry* GSTextureCache::LookupHashCache(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, bool& paltex, const u32* clut, const GSVector2i* lod, SourceRegion region)
+GSTextureCache::HashCacheEntry* GSTextureCache::LookupHashCache(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, bool& paltex, const u32* clut, const GSVector2i* lod, SourceRegion region, bool fmv_texture)
 {
 	// don't bother hashing if we're not dumping or replacing.
 	const bool dump = GSConfig.DumpReplaceableTextures && (!ps2::pace::film_active || GSConfig.DumpTexturesWithFMVActive) &&
@@ -7016,7 +7015,7 @@ GSTextureCache::HashCacheEntry* GSTextureCache::LookupHashCache(const GIFRegTEX0
 	bool can_cache = (TEX0.PSM >= PSMT8H && TEX0.PSM <= PSMT4HH) ? CanPreloadTextureSize(TEX0.TW, TEX0.TH) : CanCacheTextureSize(TEX0.TW, TEX0.TH);
 	if (!dump && !replace && !can_cache)
 		return nullptr;
-	if (!dump && !replace && ps2::pace::film_active && IsVideoTextureSize(TEX0))
+	if (!dump && !replace && fmv_texture)
 		return nullptr;
 
 	// need the hash either for replacing, dumping or caching.
@@ -7627,6 +7626,14 @@ void GSTextureCache::Source::Update(const GSVector4i& rect, int level)
 
 	u32 blocks = 0;
 
+	// ps2-native-recomp: a region can reach past the texture (Metal Gear Solid 3's film: 513 pixels of 512, for the filter). A block there shares its
+	// place in m_valid with the block one row of pages further down on the left, which would then never be loaded, or it is in no page's list
+	// (m_p2t). So a film's blocks there are loaded each time and not marked.
+	const GSVector2i& pgs = GSLocalMemory::m_psm[m_TEX0.PSM].pgs;
+	const int end_x = !m_fmv_texture ? INT_MAX : m_repeating ? tw : std::max(static_cast<int>(m_TEX0.TBW * 64u) / pgs.x, 1) * pgs.x;
+	const int end_y = m_fmv_texture && m_repeating ? th : INT_MAX;
+	const auto beyond = [end_x, end_y](int x, int y) { return x >= end_x || y >= end_y; };
+
 	if (!m_valid)
 		m_valid = std::make_unique<u32[]>(GS_MAX_PAGES);
 
@@ -7642,9 +7649,10 @@ void GSTextureCache::Source::Update(const GSVector4i& rect, int level)
 				const u32 row = addr >> 5u;
 				const u32 col = 1 << (addr & 31u);
 
-				if ((m_valid[row] & col) == 0)
+				if (beyond(x, y) || (m_valid[row] & col) == 0)
 				{
-					m_valid[row] |= col;
+					if (!beyond(x, y))
+						m_valid[row] |= col;
 
 					Write(GSVector4i(x, y, x + bs.x, y + bs.y), level, off);
 
@@ -7663,9 +7671,10 @@ void GSTextureCache::Source::Update(const GSVector4i& rect, int level)
 				const u32 row = block >> 5u;
 				const u32 col = 1 << (block & 31u);
 
-				if ((m_valid[row] & col) == 0)
+				if (beyond(x, y) || (m_valid[row] & col) == 0)
 				{
-					m_valid[row] |= col;
+					if (!beyond(x, y))
+						m_valid[row] |= col;
 
 					Write(GSVector4i(x, y, x + bs.x, y + bs.y), level, off);
 

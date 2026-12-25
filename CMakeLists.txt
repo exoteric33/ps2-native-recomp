@@ -83,8 +83,11 @@ if(PS2_GS_PCSX2 AND NOT EMSCRIPTEN)
     target_link_libraries(ps2pcsx2losslogtest PRIVATE ps2pcsx2gs_flags)
     ps2_link_pcsx2_gs(ps2pcsx2losslogtest)
     target_compile_options(ps2pcsx2losslogtest PRIVATE ${GSP_TEST_FLAGS})
-    add_executable(ps2pcsx2fmvcachetest EXCLUDE_FROM_ALL tests/pcsx2_fmv_cache.cpp)
+    # big textures while a film plays, drawn from memory that changes (needs a graphics device): ninja ps2pcsx2fmvcachetest
+    add_executable(ps2pcsx2fmvcachetest EXCLUDE_FROM_ALL tests/pcsx2_fmv_cache.cpp tests/pcsx2_alone.cpp)
+    target_include_directories(ps2pcsx2fmvcachetest PRIVATE runtime/src runtime/include)
     target_link_libraries(ps2pcsx2fmvcachetest PRIVATE ps2pcsx2gs_flags)
+    ps2_link_pcsx2_gs(ps2pcsx2fmvcachetest)
     target_compile_options(ps2pcsx2fmvcachetest PRIVATE ${GSP_TEST_FLAGS})
 endif()
 

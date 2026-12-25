@@ -149,6 +149,7 @@ pace::Count g_copy_count;  // refreshes in which the game started drawing into t
 std::uint64_t g_pace_until = 0;
 int g_pace_thread = 0;
 std::uint64_t g_pace_decoded = 0;  // the decoder's commands at the last refresh
+int g_film_left = 0;  // refreshes until the last film counts as over (pace::film_active, for the renderer)
 std::uint64_t g_pace_sectors = 0;  // the disc sectors read at the last refresh
 int g_pace_held = 0;  // threads in kWaitPace (a hint for on_vblank_start, counted again there)
 // The copy sign's hold: which thread ran the most lately (for a sign that comes while no thread runs), the refresh
@@ -853,6 +854,7 @@ void reset() {
     g_pace.have_last = false;
     g_pace.load(0);
     g_pace.film_until = 0;
+    g_film_left = 0;
     pace::film_active = false;
     g_pace_until = 0;
     g_pace_thread = 0;
@@ -995,17 +997,17 @@ void on_vblank_start() {
     g_pace_vblank = frame_count();
     if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
-    const std::uint64_t decoded = ipu::decode_commands();
+    const std::uint64_t decoded = ipu::decode_commands();  // a film is playing while the video decoder is given work
     if (decoded != g_pace_decoded) {
-        if (g_pace_set.on())
-            g_pace.decoder(frame_count());
-        else
-            g_pace.film_until = frame_count() + pace::kFilmRefreshes;
+        if (g_pace_set.on()) g_pace.decoder(frame_count());  // no hold (pace.hpp, kFilmRefreshes)
+        g_film_left = static_cast<int>(pace::kFilmRefreshes);
         if (trace_film) std::fprintf(stderr, "[ipu] f%llu %llu decode commands\n", static_cast<unsigned long long>(frame_count()),
                                      static_cast<unsigned long long>(decoded - g_pace_decoded));
+    } else if (g_film_left) {
+        --g_film_left;
     }
     g_pace_decoded = decoded;
-    pace::film_active = frame_count() < g_pace.film_until;
+    pace::film_active = g_film_left > 0;
     if (g_pace.cap || trace_film) [[unlikely]] {  // the game is loading while it reads the disc again and again: no hold (pace.hpp, kLoadRefreshes)
         const std::uint64_t sectors = disc::sectors_read();
         if (sectors != g_pace_sectors) g_pace.disc(frame_count());

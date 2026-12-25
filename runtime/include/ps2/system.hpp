@@ -83,6 +83,9 @@ struct Options {
     // the remote sample. On a replay frame, the callback must return the saved local and remote samples for that frame.
     // `rollback_from` is UINT64_MAX when no older input changed; otherwise it is the earliest frame that must be replayed.
     std::function<bool(std::uint64_t frame, bool replay, NetplayPad &local, NetplayPad &remote, std::uint64_t &rollback_from)> netplay_frame;
+    // Wait for every sample in [first,last]. Set rewind if any prediction differed.
+    std::function<bool(std::uint64_t first, std::uint64_t last, bool &rewind)> netplay_confirm;
+    std::function<bool(std::uint64_t frame, std::uint64_t digest)> netplay_check;
     bool netplay_enabled = false;           // set before opening the window, so local pause/menu actions cannot desynchronize peers
     int netplay_player = 1;                 // host is player 1, connecting peer is player 2
     std::uint32_t netplay_rollback_frames = 8;

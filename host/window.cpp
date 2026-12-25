@@ -2944,7 +2944,7 @@ int run_window(const std::function<int()> &emulate) {
         refresh_title();
     }
     if (!g_gpu_present && !create_renderer()) return 1;
-    const bool threads = !ps2::g_options.run_ahead && !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
+    const bool threads = !ps2::g_options.netplay_enabled && !ps2::g_options.run_ahead && !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;
         if (ps2::g_options.run_ahead) ps2::g_options.before_latch = poll;

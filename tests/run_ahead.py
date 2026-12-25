@@ -12,6 +12,15 @@ def main(executable):
     subprocess.run([executable], env=env, check=True, timeout=90)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
+        for mode in (0, 1, 2):
+            dump = root / f"memory-{mode}"
+            result = subprocess.run([executable, "rewind", str(mode)], check=True, timeout=90,
+                                    env=dict(env, PS2_DUMP=str(dump)), stdout=subprocess.PIPE)
+            if mode == 0:
+                reference = result.stdout
+            elif result.stdout != reference or not filecmp.cmp(root / "memory-0", dump, shallow=False):
+                raise RuntimeError(f"memory, cycles, registers or picture differ after rewind {mode}")
+        print("Four-frame rewind matches uninterrupted play with identical and corrected inputs.")
         for depth in (0, 1, 2):
             state = root / f"{depth}.state"
             run = subprocess.run([executable, str(depth), root / "pad.inputs", state],

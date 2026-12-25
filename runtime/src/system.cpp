@@ -74,11 +74,6 @@ bool frame_capture_requested(std::uint64_t frame) {
     return std::binary_search(g_options.frame_capture_frames.begin(), g_options.frame_capture_frames.end(), frame);
 }
 
-// Rollback helpers are defined below the private machine-state serializer.
-bool capture_rollback_snapshot();
-bool process_rollback();
-void run_until_frame(std::uint64_t target);
-
 // What the game's controller port gets: the pad state of one port as the host tells it. The host (window thread) writes g_pad_in at any
 // time; the emulation takes it over once per frame (latch_pads), so a run is the same however the host's timing falls. The recording
 // (quick_keys.inc) notes what was taken over.
@@ -130,15 +125,10 @@ std::vector<Event> g_events;
 std::atomic<bool> g_halted{false};  // set by the window thread when it is closed, read by the emulation thread (and the vector unit loops)
 std::string g_halt_reason;
 std::uint64_t g_frames = 0;
-struct RollbackSnapshot {
-    std::uint64_t frame = 0;
-    std::vector<std::uint8_t> bytes, card;
-    bool card_present = false, card_dirty = false;
-};
-std::deque<RollbackSnapshot> g_rollback_states;
 bool g_rollback_replay = false;
-std::uint64_t g_rollback_pending_from = UINT64_MAX;
-std::uint64_t g_rollback_target_frame = 0;
+bool g_rollback_yield = false;
+bool g_rollback_changed = false;
+bool g_rollback_lockstep = false;
 std::uint64_t g_iop_synced = 0;
 bool g_state_request = false;
 bool g_file_state_request = false;  // the request is for --save-state, not (only) for a key
@@ -177,9 +167,7 @@ void run_due_events() {
         g_events.erase(it);
         ++hw::g_span_seq;  // the action may write to main memory
         action();
-        // A late netplay input invalidates the timeline at this boundary. Do not run any
-        // more due events from that timeline before the outer loop restores its snapshot.
-        if (g_rollback_pending_from != UINT64_MAX || g_prediction_done) return;
+        if (g_prediction_done || g_rollback_yield) return;
     }
 }
 
@@ -449,6 +437,7 @@ void start_vblank_interrupts() {
 
 void vblank() {
     ++g_frames;
+    if (g_options.netplay_frame) g_rollback_yield = true;
     if (snapshot::speculating()) {
         // Continue with the pads latched on the real frame. Never consume a
         // future replay input, poll the window, flush a card or tick a recorder.
@@ -472,10 +461,18 @@ void vblank() {
             halt("Netplay disconnected or its input history was exhausted.");
             return;
         }
-        if (!g_rollback_replay && rollback_from < g_frames) {
-            g_rollback_pending_from = rollback_from;
-            g_rollback_target_frame = g_frames;
-            return;  // the outer run loop restores a frame snapshot before continuing
+        if (!g_rollback_replay) {
+            g_rollback_changed |= rollback_from < g_frames;
+            if (g_rollback_lockstep) {
+                // We cannot undo this turn. Wait here, then latch the actual
+                // sample without polling the local controller a second time.
+                bool changed = false;
+                if (!g_options.netplay_confirm(g_frames, g_frames, changed) ||
+                    !g_options.netplay_frame(g_frames, true, local, remote, rollback_from)) {
+                    halt("Netplay input confirmation failed.");
+                    return;
+                }
+            }
         }
         apply_netplay_pads(local, remote);
     }
@@ -584,13 +581,12 @@ void vblank() {
     if (!g_rollback_replay && !g_options.frames_dir.empty() && frame_capture_requested(g_frames)) dump_frame();
     g_preview.ready = false;
     start_vblank_interrupts();
-    if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
+    if (!g_options.netplay_frame && g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     if (!g_options.netplay_frame) {
         if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
         if (quick::vblank_tick()) g_state_request = true;  // F5, F8 or F9 was pressed: served at the same safe point
     }
     schedule(hw::kEventVblank, now() + frame_cycles(g_frames), vblank);
-    if (g_options.netplay_frame && !capture_rollback_snapshot()) halt("Netplay could not capture a rollback state.");
 }
 
 void idle(Cpu &c) {
@@ -673,7 +669,7 @@ bool preempt(Cpu &c) {
     run_due_events();
     g_preempting = outer;
     refill(c);
-    return halted() || g_rollback_pending_from != UINT64_MAX || g_state_request ||
+    return halted() || g_rollback_yield || g_state_request ||
            g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind();
 }
 
@@ -900,136 +896,6 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
         std::fprintf(stderr, "[state] cannot load: %s\n", e.what());
         return false;
     }
-}
-
-bool capture_rollback_snapshot() {
-    try {
-        // g_frames identifies the next guest frame to execute: this checkpoint follows
-        // its input selection and vblank setup, but precedes that frame's EE execution.
-        const std::size_t capacity = static_cast<std::size_t>(std::clamp<std::uint32_t>(g_options.netplay_rollback_frames, 2, 8)) + 1;
-        auto found = std::find_if(g_rollback_states.begin(), g_rollback_states.end(),
-                                  [](const RollbackSnapshot &snapshot) { return snapshot.frame == g_frames; });
-        // Free the oldest state before allocating the next one, keeping peak memory bounded too.
-        if (found == g_rollback_states.end() && g_rollback_states.size() >= capacity) g_rollback_states.pop_front();
-        state::Writer writer;
-        machine_state(writer);
-        std::vector<std::uint8_t> card;
-        bool card_dirty = false;
-        const bool card_present = iop::sio2::card_image(card, true, &card_dirty);
-        constexpr std::size_t kMaxSnapshotBytes = 512ull * 1024ull * 1024ull;
-        if (writer.out.size() > kMaxSnapshotBytes ||
-            (card_present && card.size() > kMaxSnapshotBytes - writer.out.size())) {
-            std::fprintf(stderr, "[netplay] rollback snapshots exceed the 512 MiB memory budget (frame %llu)\n",
-                         static_cast<unsigned long long>(g_frames));
-            return false;
-        }
-        std::size_t retained = writer.out.size() + card.size();
-        bool over_budget = retained > kMaxSnapshotBytes;
-        for (const RollbackSnapshot &snapshot : g_rollback_states) {
-            if (snapshot.frame == g_frames) continue;  // the previous copy is replaced by this one
-            if (snapshot.bytes.size() > kMaxSnapshotBytes ||
-                snapshot.card.size() > kMaxSnapshotBytes - snapshot.bytes.size()) {
-                over_budget = true;
-                break;
-            }
-            const std::size_t snapshot_size = snapshot.bytes.size() + snapshot.card.size();
-            if (over_budget || snapshot_size > kMaxSnapshotBytes - retained) {
-                over_budget = true;
-                break;
-            }
-            retained += snapshot_size;
-        }
-        if (over_budget) {
-            std::fprintf(stderr, "[netplay] rollback snapshots would exceed the 512 MiB memory budget (frame %llu)\n",
-                         static_cast<unsigned long long>(g_frames));
-            return false;
-        }
-        found = std::find_if(g_rollback_states.begin(), g_rollback_states.end(),
-                             [](const RollbackSnapshot &snapshot) { return snapshot.frame == g_frames; });
-        if (found != g_rollback_states.end()) {
-            found->bytes = std::move(writer.out);
-            found->card = std::move(card);
-            found->card_present = card_present;
-            found->card_dirty = card_dirty;
-        } else {
-            g_rollback_states.push_back({g_frames, std::move(writer.out), std::move(card), card_present, card_dirty});
-        }
-        return true;
-    } catch (const std::exception &e) {
-        std::fprintf(stderr, "[netplay] rollback snapshot failed at frame %llu: %s\n",
-                     static_cast<unsigned long long>(g_frames), e.what());
-        return false;
-    }
-}
-
-void run_until_frame(std::uint64_t target) {
-    Cpu &c = g_cpu;
-    while (!g_halted && g_frames < target) {
-        c.pc &= ~kUnwind;
-        run_due_events();
-        if (g_halted || g_frames >= target) break;
-        kernel::service(c);
-        if (g_halted) break;
-        if (c.pc == kIdle) { idle(c); continue; }
-        if (c.budget <= 0) refill(c);
-        for (;;) {
-            dispatch(c, 0, 0);
-            if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
-                g_halted || kernel::must_unwind()) break;
-        }
-        if (g_options.keep_alive) g_options.keep_alive();
-    }
-}
-
-bool process_rollback() {
-    const std::uint64_t from = g_rollback_pending_from;
-    const std::uint64_t target = g_rollback_target_frame;
-    g_rollback_pending_from = UINT64_MAX;
-    const auto snapshot = std::find_if(g_rollback_states.begin(), g_rollback_states.end(),
-                                       [from](const RollbackSnapshot &item) { return item.frame == from; });
-    if (snapshot == g_rollback_states.end()) {
-        std::fprintf(stderr, "[netplay] no rollback snapshot remains for frame %llu\n", static_cast<unsigned long long>(from));
-        return false;
-    }
-    try {
-        state::Reader reader(snapshot->bytes.data(), snapshot->bytes.size());
-        machine_state(reader);
-        const std::vector<std::uint8_t> no_card;
-        const auto &card = snapshot->card_present ? snapshot->card : no_card;
-        if (!iop::sio2::restore_card_image(card, snapshot->card_dirty)) {
-            std::fprintf(stderr, "[netplay] could not restore the memory-card image for frame %llu\n",
-                         static_cast<unsigned long long>(from));
-            return false;
-        }
-        program_after_load();
-        apply_patches(false);
-        g_resumed = true;
-    } catch (const std::exception &e) {
-        std::fprintf(stderr, "[netplay] could not restore frame %llu: %s\n", static_cast<unsigned long long>(from), e.what());
-        return false;
-    }
-
-    g_rollback_replay = true;
-    iop::spu2::set_output_suppressed(true);
-    NetplayPad local, remote;
-    std::uint64_t ignored = UINT64_MAX;
-    if (!g_options.netplay_frame(from, true, local, remote, ignored)) {
-        iop::spu2::set_output_suppressed(false);
-        g_rollback_replay = false;
-        return false;
-    }
-    apply_netplay_pads(local, remote);
-    // Restore at the start of `from`, replace its predicted pad state, and execute
-    // through the original target boundary so every affected guest frame is replayed.
-    std::fprintf(stderr, "[netplay] rollback %llu -> %llu\n", static_cast<unsigned long long>(target - from),
-                 static_cast<unsigned long long>(target));
-    run_until_frame(target);
-    iop::spu2::set_output_suppressed(false);
-    g_rollback_replay = false;
-    if (g_halted || g_frames != target) return false;
-    if (g_options.on_rollback) g_options.on_rollback();
-    if (g_options.on_vblank) g_options.on_vblank();
-    return true;
 }
 
 bool load_state(const std::string &path) {
@@ -1561,9 +1427,10 @@ void core_sample(Who who) {
 
 // One scheduler turn. Both timelines run the same EE, interrupts and IOP.
 void step(Cpu &c) {
+    g_rollback_yield = false;
     c.pc &= ~kUnwind;
     run_due_events();
-    if (g_prediction_done || g_rollback_pending_from != UINT64_MAX) return;
+    if (g_prediction_done || g_rollback_yield) return;
     kernel::service(c);
     if (halted()) return;
     if (c.pc == kIdle) return idle(c);
@@ -1573,9 +1440,55 @@ void step(Cpu &c) {
         hw::g_store_probe.live = false;
         dispatch(c, 0, 0);
         if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
-            halted() || g_rollback_pending_from != UINT64_MAX || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind())
+            halted() || g_rollback_yield || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind())
             return;
     }
+}
+
+// A translated function can straddle vblank. Save only between calls to
+// step(), then replay the same scheduler turns, including the first latch.
+// One reversible window bounds memory independently of the input delay.
+bool run_window_checked() {
+    const auto first = g_frames + 1;
+    const auto rate = g_options.pal ? 50u : 60u;
+    auto last = g_frames + std::min<std::uint64_t>(rate - g_frames % rate,
+        std::clamp(g_options.netplay_rollback_frames, 2u, 8u));
+    if (g_options.max_frames) last = std::min(last, g_options.max_frames);
+    if (!g_options.netplay_confirm || last < first) return false;
+
+    g_rollback_changed = false;
+    g_rollback_lockstep = kernel::in_handler() || g_preempting || !snapshot::save(true);
+    if (g_rollback_lockstep) {
+        while (!g_halted && g_frames < first) step(g_cpu);
+        g_rollback_lockstep = false;
+    } else {
+        static std::vector<std::uint8_t> card;
+        bool dirty = false;
+        if (!iop::sio2::card_image(card, true, &dirty)) card.clear();
+        while (!g_halted && g_frames < last) step(g_cpu);
+        bool changed = false;
+        const bool confirmed = !g_halted && g_options.netplay_confirm(first, last, changed);
+        if (!confirmed || changed || g_rollback_changed) {
+            snapshot::restore();
+            if (!iop::sio2::restore_card_image(card, dirty) || !confirmed) return false;
+            g_rollback_replay = true;
+            iop::spu2::set_output_suppressed(true);
+            while (!g_halted && g_frames < last) step(g_cpu);
+            iop::spu2::set_output_suppressed(false);
+            g_rollback_replay = false;
+            if (g_options.on_rollback) g_options.on_rollback();
+        } else {
+            snapshot::commit();
+        }
+    }
+    if (g_halted) return false;
+    if (g_frames % rate == 0 && g_options.netplay_check) {
+        auto digest = quick::mix(quick::frame_digest(), quick::hash_bytes(g_ram, kRamSize));
+        digest = quick::mix(digest, quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize));
+        if (!g_options.netplay_check(g_frames, digest)) return false;
+    }
+    if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
+    return true;
 }
 
 void predict() {
@@ -1629,8 +1542,8 @@ int run() {
             }
             if (!g_options.netplay_frame) quick::service();
         }
-        if (g_rollback_pending_from != UINT64_MAX) {
-            if (!process_rollback()) halt("Netplay rollback failed; the session cannot continue safely.");
+        if (g_options.netplay_frame) {
+            if (!run_window_checked() && !g_halted) halt("Netplay synchronization failed.");
             continue;
         }
         step(c);

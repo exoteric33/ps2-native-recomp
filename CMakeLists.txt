@@ -1068,6 +1068,10 @@ if(NOT EMSCRIPTEN)
         add_executable(ps2pcsx2losstest EXCLUDE_FROM_ALL tests/pcsx2_loss.cpp)
         target_link_libraries(ps2pcsx2losstest PRIVATE ps2runtime)
         ps2_link_pcsx2_gs(ps2pcsx2losstest)
+        # a film without a window must not fill the memory: ninja ps2pcsx2memorytest, then ps2pcsx2memorytest d3d11|d3d12|vulkan
+        add_executable(ps2pcsx2memorytest EXCLUDE_FROM_ALL tests/pcsx2_memory.cpp)
+        target_link_libraries(ps2pcsx2memorytest PRIVATE ps2runtime)
+        ps2_link_pcsx2_gs(ps2pcsx2memorytest)
         # packets that come in pieces: ninja ps2pcsx2cuttest, then ps2pcsx2cuttest [d3d11|d3d12|vulkan]
         add_executable(ps2pcsx2cuttest EXCLUDE_FROM_ALL tests/pcsx2_cut.cpp)
         target_link_libraries(ps2pcsx2cuttest PRIVATE ps2runtime)

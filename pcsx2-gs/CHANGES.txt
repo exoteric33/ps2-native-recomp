@@ -73,6 +73,8 @@ For a graphics device that is lost (the calls are in runtime/src/gs/pcsx2/includ
                                     removed device alive, so that no new one could be opened
   pcsx2/GS/Renderers/DX11/GSDevice11.cpp
                                     a removed device is noticed at the next present
+                                    without a window the work is handed over at every picture (Flush), as the Direct3D 12 and Vulkan renderers do;
+                                    otherwise every deleted texture stays in memory until the device is lost
   pcsx2/GS/Renderers/DX12/GSDevice12.cpp, GSTexture12.cpp
                                     copies, uploads and readbacks past a texture's edge are cut to fit (Direct3D 12 refuses the whole command
                                     list for one of them) and named in the log

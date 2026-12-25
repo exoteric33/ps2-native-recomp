@@ -259,6 +259,15 @@ struct PS2GSStateAccess
 		c.ready = false;
 	}
 
+	// The buffers pictures are read back through. PCSX2 keeps them when it opens a new device after a loss, but they belong to the old one: a single one
+	// kept a lost Direct3D 11 device alive with all its memory while the classic renderer started.
+	static void downloads_free(GSTextureCache& tc)
+	{
+		tc.m_color_download_texture.reset();
+		tc.m_uint16_download_texture.reset();
+		tc.m_uint32_download_texture.reset();
+	}
+
 	using State = ps2::gs::State;
 	using Extras = ps2::gs::Extras;
 
@@ -461,7 +470,7 @@ void on_loss(const char* why)
 	g_tell_lost(why, refuse_loss);
 }
 
-// The depth copies belong to the device that goes; kept, they would be drawn with on the next one.
+// The depth copies and the read-back buffers belong to the device that goes; kept, they would be used on the next one.
 void on_closing();
 
 // The folder of the texture pack, or nothing: not set, "0", or not there.
@@ -698,6 +707,8 @@ void on_closing()
 {
 	for (TripCopy& c : g_trips)
 		PS2GSStateAccess::trip_free(c);
+	if (g_texture_cache)
+		PS2GSStateAccess::downloads_free(*g_texture_cache);
 }
 
 bool trip_save(std::uint32_t slot, std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_t bytes)

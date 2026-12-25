@@ -27,7 +27,8 @@ public:
               std::uint64_t preferred_epoch, std::string &error, bool wait_for_lobby_peer = false,
               const std::function<bool()> &cancel_wait = {}, const std::function<void()> &pump_events = {},
               const std::string &game_id = {}, const std::string &room_title = {},
-              const std::string &data_dir_override = {});
+              const std::string &data_dir_override = {},
+              const std::function<bool(const std::string &)> &approve_peer = {});
     bool verify_initial_state(std::uint64_t state_hash, std::string &error);
 
     std::uint64_t rtc_epoch() const;

@@ -337,7 +337,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                           std::uint32_t rollback_frames, std::uint64_t preferred_epoch, std::string &error,
                           bool wait_for_lobby_peer, const std::function<bool()> &cancel_wait,
                           const std::function<void()> &pump_events, const std::string &game_id,
-                          const std::string &room_title, const std::string &data_dir_override) {
+                          const std::string &room_title, const std::string &data_dir_override,
+                          const std::function<bool(const std::string &)> &approve_peer) {
     close();
     Impl &p = *impl_;
     p.role = role;
@@ -348,7 +349,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     p.game_id = game_id;
 
     const auto requested_peer = role == Role::Client ? librats::PeerId::from_hex(address) : std::nullopt;
-    const bool use_discovery = role == Role::Host || requested_peer.has_value();
+    const bool advertise = role == Role::Host && wait_for_lobby_peer && !game_id.empty();
+    const bool use_discovery = advertise || requested_peer.has_value();
 
     librats::NodeConfig config;
     config.listen_port = role == Role::Host ? port : 0;
@@ -363,9 +365,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     }
     p.lobby_advert_ready.store(false, std::memory_order_release);
     p.lobby_session_in_progress.store(false, std::memory_order_release);
-    // Every host with a game ID is discoverable. wait_for_lobby_peer controls only how
-    // long the unpaired host remains open (the command-line option extends it to 3 hours).
-    p.advertise_lobby.store(role == Role::Host && !game_id.empty(), std::memory_order_release);
+    p.advertise_lobby.store(advertise, std::memory_order_release);
 
     p.node = std::make_unique<librats::Node>(config);
     // A direct host:port connection must not get confused with unrelated peers
@@ -404,7 +404,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         p.reset();
         return false;
     }
-    if (role == Role::Host && !game_id.empty()) {
+    if (advertise) {
         std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
         const std::string display_title = room_title.empty() ? game_id : room_title;
         p.lobby_advert_legacy = make_lobby_advert(game_id, display_title, pal, p.node->listen_port(),
@@ -428,6 +428,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     const auto deadline = std::chrono::steady_clock::now() +
         (wait_for_lobby_peer && role == Role::Host ? std::chrono::hours(3) : kHandshakeTimeout);
     auto next_retry = std::chrono::steady_clock::time_point{};
+    std::string rejected;
     bool connected = false;
     while (std::chrono::steady_clock::now() < deadline && !connected) {
         if (pump_events) pump_events();
@@ -447,6 +448,12 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 }
                 if (get_u64(packet.data() + 24) != game_id_hash(game_id)) {
                     p.send_control_to(message.peer, kReject, 0, 2);
+                    continue;
+                }
+                const auto id = message.peer.to_hex();
+                if (id == rejected || !approve_peer || !approve_peer(id)) {
+                    rejected = id;  // suppress duplicate Hello retries
+                    p.send_control_to(message.peer, kReject, 0, 3);
                     continue;
                 }
                 p.peer = message.peer;
@@ -486,7 +493,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 const auto &packet = message.bytes;
                 if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
                 if (packet[8] == kReject) {
-                    error = get_u32(packet.data() + 32) == 1 ?
+                    error = get_u32(packet.data() + 32) == 3 ? "the host declined the join request" :
+                        get_u32(packet.data() + 32) == 1 ?
                         "the host uses a different video region (PAL/NTSC)" :
                         "the host selected a different PS2 game serial";
                     p.reset();

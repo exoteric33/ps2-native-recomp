@@ -1289,9 +1289,19 @@ int main(int argc, char **argv) {
             std::string why;
             const std::string room_title = ps2::os::env("PS2_WINDOW_TITLE").empty() ? netplay_game_id : ps2::os::env("PS2_WINDOW_TITLE");
             const auto role = netplay_host ? ps2::host::NetplaySession::Role::Host : ps2::host::NetplaySession::Role::Client;
+            std::function<bool(const std::string &)> approve;
+#ifdef PS2_WINDOW
+            if ((netplay_lobby_advertise || netplay_connect.size() == 64) &&
+                !approve_netplay(netplay_host ?
+                    "Advertise your game, network address and peer ID on the public DHT and LAN?" :
+                    "Find this peer using public DHT and LAN discovery? This shares your address and peer ID.")) return 1;
+            approve = [](const std::string &id) {
+                return approve_netplay("Allow this player to join your game?\n\nPeer ID: " + id);
+            };
+#endif
             if (!netplay.open(role, netplay_connect, netplay_port, ps2::g_options.pal, netplay_rollback,
                               ps2::g_options.rtc_epoch, why, netplay_host && netplay_lobby_advertise, ps2::g_options.netplay_cancel_wait,
-                              ps2::g_options.keep_alive, netplay_game_id, room_title)) {
+                              ps2::g_options.keep_alive, netplay_game_id, room_title, {}, approve)) {
                 std::fprintf(stderr, "[netplay] %s\n", why.c_str());
                 return 1;
             }

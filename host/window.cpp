@@ -1575,6 +1575,12 @@ void menu_command(quickmenu::Command c, int step) {
     case Command::none: menu_paint(); return;  // (Quit asked once: the entry shows the question)
 #ifdef PS2_NETPLAY
     case Command::lobby: {
+        if (!approve_netplay("Search for sessions? This shares your network address and peer ID "
+                             "on the public DHT and local network.")) {
+            g_menu.back();
+            menu_paint();
+            return;
+        }
         g_lobby_override_status.clear();
         std::string error;
         if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, error))
@@ -1651,6 +1657,10 @@ void menu_command(quickmenu::Command c, int step) {
         ps2::halt("restarting as rollback netplay client");
         return;
     }
+#else
+    case Command::lobby: case Command::lobby_host: case Command::lobby_refresh:
+    case Command::lobby_join: case Command::lobby_back: case Command::lobby_full:
+    case Command::lobby_incompatible: return;
 #endif
     case Command::resume: close_menu("Resume"); return;
     case Command::save:
@@ -2932,6 +2942,23 @@ void watchdog() {
     }
 }
 }  // namespace
+#endif
+
+#ifdef PS2_NETPLAY
+bool approve_netplay(const std::string &message) {
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Decline"},
+        {0, 1, "Allow"},
+    };
+    SDL_MessageBoxData box{};
+    box.window = g_window;
+    box.title = "Netplay";
+    box.message = message.c_str();
+    box.buttons = buttons;
+    box.numbuttons = 2;
+    int choice = 0;
+    return SDL_ShowMessageBox(&box, &choice) == 0 && choice == 1;
+}
 #endif
 
 int run_window(const std::function<int()> &emulate) {

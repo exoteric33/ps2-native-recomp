@@ -47,8 +47,8 @@ int main() {
     bool host_open = false, host_verified = false;
     std::thread host_open_thread([&] {
         host_open = host.open(NetplaySession::Role::Host, "", 0, true, 6, 1700000000,
-                             host_error, false, [&] { return !cancel_host.load(); }, {},
-                             "SLUS-20312", "Rollback Test Room", host_dir);
+                             host_error, true, [&] { return !cancel_host.load(); }, {},
+                             "SLUS-20312", "Rollback Test Room", host_dir, [](const auto &id) { return id.size() == 64; });
     });
 
     if (!browser.start("SLUS-20312", true, lobby_error)) {

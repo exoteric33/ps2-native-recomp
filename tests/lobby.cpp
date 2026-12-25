@@ -55,7 +55,7 @@ int main() {
     bool host_open = false;
     std::thread host_thread([&] {
         host_open = host.open(NetplaySession::Role::Host, "", 0, true, 6, 1700000000,
-                              host_error, false, [&] { return !cancel_host.load(); }, {},
+                              host_error, true, [&] { return !cancel_host.load(); }, {},
                               "SLUS-20312", "Test Room", (root / "host").string());
     });
 

@@ -1,6 +1,11 @@
 #pragma once
 
 #include <functional>
+#include <string>
+
+#ifdef PS2_NETPLAY
+bool approve_netplay(const std::string &message);
+#endif
 
 bool open_window(bool fullscreen);
 int run_window(const std::function<int()> &emulate);

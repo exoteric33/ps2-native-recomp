@@ -70,21 +70,42 @@ PS2_LANES(pand, d, 2, s.d[i] & t.d[i])
 PS2_LANES(por, d, 2, s.d[i] | t.d[i])
 PS2_LANES(pxor, d, 2, s.d[i] ^ t.d[i])
 PS2_LANES(pnor, d, 2, ~(s.d[i] | t.d[i]))
-PS2_LANES(pextlw, w, 4, (i & 1) ? s.w[i >> 1] : t.w[i >> 1])
-PS2_LANES(pextuw, w, 4, (i & 1) ? s.w[2 + (i >> 1)] : t.w[2 + (i >> 1)])
-PS2_LANES(pextlh, h, 8, (i & 1) ? s.h[i >> 1] : t.h[i >> 1])
-PS2_LANES(pextuh, h, 8, (i & 1) ? s.h[4 + (i >> 1)] : t.h[4 + (i >> 1)])
-PS2_LANES(pextlb, b, 16, (i & 1) ? s.b[i >> 1] : t.b[i >> 1])
-PS2_LANES(pextub, b, 16, (i & 1) ? s.b[8 + (i >> 1)] : t.b[8 + (i >> 1)])
-PS2_LANES(ppacw, w, 4, i < 2 ? t.w[i * 2] : s.w[(i - 2) * 2])
-PS2_LANES(ppach, h, 8, i < 4 ? t.h[i * 2] : s.h[(i - 4) * 2])
-PS2_LANES(ppacb, b, 16, i < 8 ? t.b[i * 2] : s.b[(i - 8) * 2])
-PS2_LANES(pinth, h, 8, (i & 1) ? s.h[4 + (i >> 1)] : t.h[i >> 1])
-PS2_LANES(pinteh, h, 8, (i & 1) ? s.h[i & ~1] : t.h[i & ~1])
-PS2_LANES(pcpyld, d, 2, i ? s.d[0] : t.d[0])
-PS2_LANES(pcpyud, d, 2, i ? t.d[1] : s.d[1])
 
 #undef PS2_LANES
+
+// The instructions that only move lanes, as one vector each. Written lane by lane, some came out as stores of 4 or 8 bytes, and the next
+// instruction that read all 16 had to wait until they were in the cache: the processor cannot forward a load from several stores. The ones that
+// need half of an operand read only that half, because the operand is often a register that a 64-bit instruction has just written.
+inline u64x2 low_half(const Reg128 &x) { return u64x2{x.d[0], 0}; }
+inline u64x2 high_half(const Reg128 &x) { return u64x2{x.d[1], 0}; }
+
+#define PS2_SHUFFLE(name, T, to, from_s, from_t, ...) \
+    inline void name(Reg128 &d, const Reg128 &s, const Reg128 &t) { d.to = __builtin_shufflevector((T)(from_t), (T)(from_s), __VA_ARGS__); }
+PS2_SHUFFLE(pextlw, u32x4, uw4, low_half(s), low_half(t), 0, 4, 1, 5)
+PS2_SHUFFLE(pextuw, u32x4, uw4, high_half(s), high_half(t), 0, 4, 1, 5)
+PS2_SHUFFLE(pextlh, u16x8, uh8, low_half(s), low_half(t), 0, 8, 1, 9, 2, 10, 3, 11)
+PS2_SHUFFLE(pextuh, u16x8, uh8, high_half(s), high_half(t), 0, 8, 1, 9, 2, 10, 3, 11)
+PS2_SHUFFLE(pextlb, u8x16, ub16, low_half(s), low_half(t), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+PS2_SHUFFLE(pextub, u8x16, ub16, high_half(s), high_half(t), 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+PS2_SHUFFLE(ppacw, u32x4, uw4, s.uw4, t.uw4, 0, 2, 4, 6)
+PS2_SHUFFLE(ppach, u16x8, uh8, s.uh8, t.uh8, 0, 2, 4, 6, 8, 10, 12, 14)
+PS2_SHUFFLE(ppacb, u8x16, ub16, s.ub16, t.ub16, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+PS2_SHUFFLE(pinth, u16x8, uh8, high_half(s), low_half(t), 0, 8, 1, 9, 2, 10, 3, 11)
+PS2_SHUFFLE(pinteh, u16x8, uh8, s.uh8, t.uh8, 0, 8, 2, 10, 4, 12, 6, 14)
+PS2_SHUFFLE(pcpyld, u64x2, ud2, low_half(s), low_half(t), 0, 2)
+PS2_SHUFFLE(pcpyud, u64x2, ud2, high_half(t), high_half(s), 0, 2)
+#undef PS2_SHUFFLE
+
+#define PS2_SHUFFLE(name, T, lanes, ...) \
+    inline void name(Reg128 &d, const Reg128 &t) { d.lanes = __builtin_shufflevector(t.lanes, t.lanes, __VA_ARGS__); }
+PS2_SHUFFLE(pcpyh, u16x8, uh8, 0, 0, 0, 0, 4, 4, 4, 4)
+PS2_SHUFFLE(pexch, u16x8, uh8, 0, 2, 1, 3, 4, 6, 5, 7)
+PS2_SHUFFLE(pexcw, u32x4, uw4, 0, 2, 1, 3)
+PS2_SHUFFLE(pexeh, u16x8, uh8, 2, 1, 0, 3, 6, 5, 4, 7)
+PS2_SHUFFLE(pexew, u32x4, uw4, 2, 1, 0, 3)
+PS2_SHUFFLE(prevh, u16x8, uh8, 3, 2, 1, 0, 7, 6, 5, 4)
+PS2_SHUFFLE(prot3w, u32x4, uw4, 1, 2, 0, 3)
+#undef PS2_SHUFFLE
 
 #define PS2_UNARY(name, field, count, expr) \
     inline void name(Reg128 &d, const Reg128 &t) { \
@@ -95,13 +116,6 @@ PS2_LANES(pcpyud, d, 2, i ? t.d[1] : s.d[1])
 
 PS2_UNARY(pabsw, sw, 4, t.sw[i] == INT32_MIN ? INT32_MAX : (t.sw[i] < 0 ? -t.sw[i] : t.sw[i]))
 PS2_UNARY(pabsh, sh, 8, static_cast<std::int16_t>(t.sh[i] == INT16_MIN ? INT16_MAX : (t.sh[i] < 0 ? -t.sh[i] : t.sh[i])))
-PS2_UNARY(pcpyh, h, 8, t.h[i & 4])
-PS2_UNARY(pexch, h, 8, t.h[(i & 4) | (i & 1 ? (i & 2 ? 3 : 2) : (i & 2 ? 1 : 0))])
-PS2_UNARY(pexcw, w, 4, t.w[i == 1 ? 2 : i == 2 ? 1 : i])
-PS2_UNARY(pexeh, h, 8, t.h[(i & 4) | ((i & 3) == 0 ? 2 : (i & 3) == 2 ? 0 : (i & 3))])
-PS2_UNARY(pexew, w, 4, t.w[i == 0 ? 2 : i == 2 ? 0 : i])
-PS2_UNARY(prevh, h, 8, t.h[(i & 4) | (3 - (i & 3))])
-PS2_UNARY(prot3w, w, 4, t.w[i == 0 ? 1 : i == 1 ? 2 : i == 2 ? 0 : 3])
 PS2_UNARY(pext5, w, 4, ((t.w[i] & 0x1Fu) << 3) | (((t.w[i] >> 5) & 0x1Fu) << 11) |
                            (((t.w[i] >> 10) & 0x1Fu) << 19) | (((t.w[i] >> 15) & 1u) << 31))
 PS2_UNARY(ppac5, w, 4, ((t.w[i] >> 3) & 0x1Fu) | (((t.w[i] >> 11) & 0x1Fu) << 5) |

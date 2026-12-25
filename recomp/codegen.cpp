@@ -1601,7 +1601,7 @@ private:
             break;
         case Qmtc2:
             if (i.word & 1u) line("vu0_wait(c);");
-            if (i.fs()) line(std::format("{} = {};", vf(i.fs()), reg(rt)));
+            if (i.fs()) line(std::format("qmtc2({}, {});", vf(i.fs()), reg(rt)));
             break;
         case Cfc2:
             if (i.fs() < 16) set_w(rt, vi(i.fs()));

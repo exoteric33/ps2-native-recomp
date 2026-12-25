@@ -12,7 +12,7 @@ def main(executable):
     subprocess.run([executable], env=env, check=True, timeout=90)
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
-        for mode in (0, 1, 2):
+        for mode in (0, 1, 2, 3):
             dump = root / f"memory-{mode}"
             result = subprocess.run([executable, "rewind", str(mode)], check=True, timeout=90,
                                     env=dict(env, PS2_DUMP=str(dump)), stdout=subprocess.PIPE)

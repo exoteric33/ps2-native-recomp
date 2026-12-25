@@ -455,7 +455,7 @@ void vblank() {
     }
     crash::test_poll(crash::Thread::Game);
     if (g_options.netplay_frame) {
-        NetplayPad local = host_pad_sample(), remote;
+        NetplayPad local = g_rollback_replay ? NetplayPad{} : host_pad_sample(), remote;
         std::uint64_t rollback_from = UINT64_MAX;
         if (!g_options.netplay_frame(g_frames, g_rollback_replay, local, remote, rollback_from)) {
             halt("Netplay disconnected or its input history was exhausted.");
@@ -1485,6 +1485,8 @@ bool run_window_checked() {
     if (g_frames % rate == 0 && g_options.netplay_check) {
         auto digest = quick::mix(quick::frame_digest(), quick::hash_bytes(g_ram, kRamSize));
         digest = quick::mix(digest, quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize));
+        digest = quick::mix(digest, quick::hash_bytes(gs::memory(), gs::kMemorySize));
+        digest = quick::mix(digest, quick::hash_bytes(iop::spu2::ram(), 2u << 20));
         if (!g_options.netplay_check(g_frames, digest)) return false;
     }
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");

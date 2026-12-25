@@ -130,8 +130,11 @@ int usage() {
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
                  "              [--save-state frame:file] [--load-state file|newest] [--quick-dir dir] [--widescreen] [--widescreen-patches file] [--patches file]\n"
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
+#ifdef PS2_NETPLAY
                  "              [--netplay-host | --netplay-connect host] [--netplay-port n] [--netplay-rollback 2..8]\n"
-                 "              [--netplay-lobby-advertise (wait up to 3 hours)] [--netplay-game-id id]\n");
+                 "              [--netplay-lobby-advertise (wait up to 3 hours)] [--netplay-game-id id]\n"
+#endif
+    );
     return 2;
 }
 

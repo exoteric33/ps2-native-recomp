@@ -290,6 +290,9 @@ void Menu::set_tex_pack_row(bool shown) {
 }
 
 bool Menu::visible(int entry) const {
+#ifndef PS2_NETPLAY
+    if (kCommands[entry] == Command::lobby) return false;
+#endif
     if (kCommands[entry] == Command::tex_pack) return tex_pack_row_;
     return picture_entries_ || !classic_only(kCommands[entry]);
 }

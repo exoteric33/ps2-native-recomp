@@ -183,9 +183,11 @@ constexpr int kBeepVolumeKind = 5;  // the Sound page: how loud it is now
 // drawing the last picture with the panel over it. The game's controller ports get nothing while it is open, and after it a port gets
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
+#ifdef PS2_NETPLAY
 ps2::host::LobbyBrowser g_lobby_browser;
 std::string g_lobby_override_status;
 Uint32 g_lobby_last_paint = 0;
+#endif
 std::atomic<bool> g_window_closing{false};
 std::atomic<bool> g_menu_hold{false};
 std::string g_key_note;  // the keys page's message line: what the last change did
@@ -1207,6 +1209,7 @@ void menu_paint(bool show_again = true) {
                                       keymap::pad_row_refusal(a).empty() ? keymap::pad_bind_name(g_keys.pad_inputs[a]) : "-"});
             v.key_note = g_key_note;
         }
+#ifdef PS2_NETPLAY
         if (g_menu.on_lobby_page()) {
             g_lobby_browser.poll();
             v.lobby_game_id = ps2::g_options.netplay_game_id;
@@ -1218,6 +1221,7 @@ void menu_paint(bool show_again = true) {
                                          room.compatible, room.in_progress});
             g_menu.set_lobby_rooms(static_cast<int>(v.lobby_rooms.size()));
         }
+#endif
         v.volume = g_keys.volume;
         v.mute = g_keys.mute;
         v.mute_background = g_keys.mute_background;
@@ -1307,8 +1311,10 @@ void open_menu(const char *why) {
 
 void close_menu(const char *why) {
     if (!g_menu.is_open()) return;
+#ifdef PS2_NETPLAY
     g_lobby_browser.stop();
     g_lobby_override_status.clear();
+#endif
     g_menu.close();
     g_slow_watch.reset();
     for (bool &blocked : g_block_input) blocked = true;
@@ -1567,6 +1573,7 @@ void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
     switch (c) {
     case Command::none: menu_paint(); return;  // (Quit asked once: the entry shows the question)
+#ifdef PS2_NETPLAY
     case Command::lobby: {
         g_lobby_override_status.clear();
         std::string error;
@@ -1644,6 +1651,7 @@ void menu_command(quickmenu::Command c, int step) {
         ps2::halt("restarting as rollback netplay client");
         return;
     }
+#endif
     case Command::resume: close_menu("Resume"); return;
     case Command::save:
         close_menu("Quick save");
@@ -1895,9 +1903,13 @@ bool menu_event(const SDL_Event &e) {
     };
     // Esc, Circle, the right mouse button: one page back on the keys and the Sound page, else the menu closes
     const auto back = [](const char *why) {
+#ifdef PS2_NETPLAY
         const bool was_lobby = g_menu.on_lobby_page();
+#endif
         if (g_menu.back()) {
+#ifdef PS2_NETPLAY
             if (was_lobby) { g_lobby_browser.stop(); g_lobby_override_status.clear(); }
+#endif
             menu_paint();
         } else close_menu(why);
     };
@@ -2133,10 +2145,12 @@ void poll() {
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
     show_notice();
+#ifdef PS2_NETPLAY
     if (g_menu.is_open() && g_menu.on_lobby_page() && SDL_GetTicks() - g_lobby_last_paint >= 400) {
         g_lobby_last_paint = SDL_GetTicks();
         menu_paint();
     }
+#endif
     g_gain.set(wanted_gain());  // (the window may have come to the front or left it)
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)

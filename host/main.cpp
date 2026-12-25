@@ -985,6 +985,12 @@ int main(int argc, char **argv) {
         return usage();
     }
     const bool netplay_requested = netplay_host || !netplay_connect.empty();
+#ifndef PS2_NETPLAY
+    if (netplay_requested || netplay_lobby_advertise) {
+        std::fprintf(stderr, "Rebuild with -DPS2_NETPLAY=ON to use netplay.\n");
+        return 2;
+    }
+#endif
     if (netplay_lobby_advertise && !netplay_host) {
         std::fprintf(stderr, "[netplay] --netplay-lobby-advertise requires --netplay-host\n");
         return usage();
@@ -1086,6 +1092,7 @@ int main(int argc, char **argv) {
     const std::filesystem::path data_dir = game_dir.empty() ? program_file.parent_path() : game_dir;
 
 #ifdef PS2_WINDOW
+#ifdef PS2_NETPLAY
     if (window && !netplay_requested) {
         const std::vector<std::string> original_args(argv, argv + argc);
         ps2::g_options.netplay_relaunch = [original_args, netplay_game_id, netplay_rollback](bool as_host, const std::string &address, std::uint16_t port, std::string &why) -> bool {
@@ -1168,6 +1175,7 @@ int main(int argc, char **argv) {
 #endif
         };
     }
+#endif
     // Playing records the vector programs that are not compiled into this build into the vu1 and vu0 folders of the game that
     // port.sh made, games/<name>/{vu1,vu0}, so `port.sh <name> <image> --no-explore` can compile them afterwards (docs/gow2.md,
     // docs/vu0-native.md). Without that, a game is slow wherever the exploring runs did not go: unknown programs run in the
@@ -1275,6 +1283,7 @@ int main(int argc, char **argv) {
         }
         if (!load_path.empty() && !ps2::load_state(load_path)) return 1;
         ps2::g_options.load_state_path = load_path;
+#ifdef PS2_NETPLAY
         ps2::host::NetplaySession netplay;
         if (netplay_requested) {
             std::string why;
@@ -1321,6 +1330,7 @@ int main(int argc, char **argv) {
             };
             std::fprintf(stderr, "[netplay] you are player %d\n", ps2::g_options.netplay_player);
         }
+#endif
         // Recording and replay are mutually exclusive with rollback netplay: frame input is exchanged live instead.
         const bool replaying = !ps2::g_options.replay_path.empty();
         ps2::g_options.auto_record = !netplay_requested && window && !no_record && !replaying && ps2::os::env("PS2_RECORD") != "0";

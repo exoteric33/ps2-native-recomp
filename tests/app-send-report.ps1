@@ -172,6 +172,23 @@ try {
     Check "the other game's app.log line is not in it" (-not $t.Contains("'Other'"))
     Check 'the [dma] spam is cut down' (([regex]::Matches($t, '\[dma\] gif tag')).Count -le 3) "($(([regex]::Matches($t, '\[dma\] gif tag')).Count))"
     Check 'the [iop-io] lines in the middle are left out' (-not $t.Contains('[iop-io] read 0x1F80150 ')) ''
+
+    # A crash in a game with many IOP threads (the shape of a player's report): the thread list is longer than the last 80 lines, and
+    # the main thread with its caller fell into the gap right after "[ee] halted".
+    $crash = @(1..60 | ForEach-Object { "[loadfile] cdrom0:\MODULES\M$_.IRX;1" }) +
+        '[ee-live +52.6s f1463] 0x00000000 lies outside the program, its 0 windows and loaded code: no library queued',
+        '[ee] stopped at 0x00000024: Invalid', '[ee] halted: Invalid',
+        '[thread] 1 status 1 prio 64 wait 0/0 pc 0x00000024 ra 0x00123450 (running)', '[thread]   stack: 00123450 00111110',
+        '[thread] 2 status 4 prio 0 wait 2/2 pc 0x00321368 ra 0x00300000 (waits on semaphore 2 (count 0, 1 waiting))', '[thread]   stack:',
+        '[thread] 3 status 4 prio 1 wait 2/16 pc 0x00321368 ra 0x00300010 (waits on semaphore 16 (count 0, 1 waiting))', '[thread]   stack: 00312220' +
+        @(1..77 | ForEach-Object { "[iop] thread $_ status 4 prio 20 wait 8/147072 pc 0x00001020 (the RPC server loop waits for a call)" })
+    $c = Select-LogLines $crash
+    foreach ($line in $crash[60..68]) { Check "crash: the report has '$line'" ($c.Contains($line)) }
+    # the same behind thousands of different warnings: the size limit cuts those, not the crash
+    $long = Select-LogLines (@(1..3000 | ForEach-Object { '[mem] unmapped ' + ('abcdefghij'[$_ % 10]) + ('x' * ($_ % 290)) + ('y' * [int]($_ / 290)) }) + $crash)
+    Check 'crash in a long log: size cap' ($long.Length -le $ReportLogMaxChars + 200) "($($long.Length))"
+    Check 'crash in a long log: the caller is there' ($long.Contains($crash[63]) -and $long.Contains($crash[64]))
+
     Check 'size cap' ($t.Length -le $ReportMaxChars) "($($t.Length))"
     Same 'code' $r.Code 'SLES_530.08'
     Check 'picture found' ($r.Picture -like '*picture.png')

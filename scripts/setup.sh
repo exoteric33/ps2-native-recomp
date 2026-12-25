@@ -166,14 +166,22 @@ case "$(uname -s)" in
       PATH="$PATH:$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
       export PATH
     fi
+    missing=()
+    command -v cmake > /dev/null || missing+=(cmake)
+    command -v ninja > /dev/null || missing+=(ninja)
     # git is needed only for the browser build (it clones emsdk)
-    if ! command -v cmake > /dev/null || ! command -v ninja > /dev/null ||
-       { [ "$web" = 1 ] && ! command -v git > /dev/null; } || ! command -v curl > /dev/null ||
-       ! { python -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 ||
-           py -3 -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1; } ||
-       ! (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1; then
-      echo "== downloading the portable Windows build tools"
-      powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ROOT/scripts/portable.ps1"
+    [ "$web" = 0 ] || command -v git > /dev/null || missing+=(git)
+    command -v curl > /dev/null || missing+=(curl)
+    python -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 ||
+      py -3 -c 'import sys; sys.exit(sys.version_info < (3,))' > /dev/null 2>&1 || missing+=("Python 3")
+    (cxx_tools=1; cxx_reprobe=1; . "$ROOT/scripts/cxx.sh") > /dev/null 2>&1 || missing+=(clang++)
+    if [ ${#missing[@]} -gt 0 ]; then
+      names=$(printf ', %s' "${missing[@]}")
+      echo "== not there or not working: ${names#, }; getting the portable Windows build tools"
+      # The app's PATH (tools/portable/env.ps1) has System32 but not the folder below it that PowerShell is in.
+      powershell=powershell.exe
+      command -v "$powershell" > /dev/null || powershell="${SYSTEMROOT:-C:/Windows}/System32/WindowsPowerShell/v1.0/powershell.exe"
+      "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$ROOT/scripts/portable.ps1"
       PATH="$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python:$PATH:$portable/mingit/cmd:$portable/mingit/usr/bin:$portable/busybox"
       export PATH
       echo "== for future commands, use tools/portable/shell.cmd to put the build tools on PATH"

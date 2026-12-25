@@ -32,39 +32,45 @@ Set-StrictMode -Version 2
 $ProgressPreference = 'SilentlyContinue'
 
 # Every tool is one official zip. Probe is a file that must exist after unpacking; Top is the single folder the zip
-# wraps its files in (empty when the files sit at the top of the zip).
+# wraps its files in (empty when the files sit at the top of the zip). Runs is a command that shows that the tool works.
 $tools = @(
     @{ Name = 'llvm-mingw'; Title = 'llvm-mingw 20260908 (clang 23.1.1, UCRT, x86_64)'
        File = 'llvm-mingw-20260908-ucrt-x86_64.zip'
        Url  = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/llvm-mingw-20260908-ucrt-x86_64.zip'
        Sha256 = '1bcf74d06b724aeecaa6412ca85f5b26fb1da770e7cdcefa9263c9c5c3ad34b6'; Size = 190677197
-       Top = 'llvm-mingw-20260908-ucrt-x86_64'; Probe = 'bin\clang++.exe' },
+       Top = 'llvm-mingw-20260908-ucrt-x86_64'; Probe = 'bin\clang++.exe'
+       Runs = @('bin\clang++.exe', '--version') },
     @{ Name = 'cmake'; Title = 'CMake 4.4.4'
        File = 'cmake-4.4.4-windows-x86_64.zip'
        Url  = 'https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-windows-x86_64.zip'
        Sha256 = 'bace36e94b31c68ab6fa295f26dfa11219e0701cf7c94b0284a7d1cb13dac536'; Size = 54400562
-       Top = 'cmake-4.4.4-windows-x86_64'; Probe = 'bin\cmake.exe' },
+       Top = 'cmake-4.4.4-windows-x86_64'; Probe = 'bin\cmake.exe'
+       Runs = @('bin\cmake.exe', '--version') },
     @{ Name = 'ninja'; Title = 'Ninja 1.13.2'
        File = 'ninja-win.zip'
        Url  = 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip'
        Sha256 = '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65'; Size = 291570
-       Top = ''; Probe = 'ninja.exe' },
+       Top = ''; Probe = 'ninja.exe'
+       Runs = @('ninja.exe', '--version') },
     @{ Name = 'python'; Title = 'Python 3.13.16 (embeddable package, amd64)'
        File = 'python-3.13.16-embed-amd64.zip'
        Url  = 'https://www.python.org/ftp/python/3.13.16/python-3.13.16-embed-amd64.zip'
        Sha256 = '97dae5274cc54867065e8d5a3226e48c35017ed332a0fdb0e27d5b5821961297'; Size = 11439094
-       Top = ''; Probe = 'python.exe' },
+       Top = ''; Probe = 'python.exe'
+       # more than --version, which answers before Python has loaded its library
+       Runs = @('python.exe', '-I', '-c', "import sys, zlib, hashlib, subprocess; print('Python ' + sys.version.split()[0])") },
     @{ Name = 'mingit'; Title = 'MinGit 2.56.0.2 (64-bit): bash and the Unix tools'
        File = 'MinGit-2.56.0.2-64-bit.zip'
        Url  = 'https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.2/MinGit-2.56.0.2-64-bit.zip'
        Sha256 = 'da35e72aa21c005a5a0d298cfbae110bc1609a815730ea0dde84b01a1b3cd3be'; Size = 39806486
-       Top = ''; Probe = 'usr\bin\sh.exe' },
+       Top = ''; Probe = 'usr\bin\sh.exe'
+       Runs = @('usr\bin\bash.exe', '--version') },
     # One exe, not a zip. MinGit lacks a few small commands the scripts use (sleep, tee, cksum, stat, ln, realpath,
     # sha256sum, ...); BusyBox has them all. Each name in Applets becomes a copy of busybox.exe (it works out what to do
     # from its own file name). The folder comes after MinGit on the PATH, so MinGit's GNU tools win where both exist.
     # File, Url, Sha256 and Size are filled in below: the Unicode build, or the plain one on a Windows older than 1903.
     @{ Name = 'busybox'; Title = 'BusyBox for Windows FRP-6075 (64-bit): the small Unix commands MinGit lacks'
-       Single = 'busybox.exe'; Top = ''; Probe = 'busybox.exe'
+       Single = 'busybox.exe'; Top = ''; Probe = 'busybox.exe'; Runs = @('busybox.exe', '--help')
        Applets = @('ln', 'realpath', 'sha256sum', 'sha1sum', 'md5sum', 'cksum', 'sleep', 'tee', 'stat', 'seq', 'nproc') }
 )
 
@@ -399,10 +405,28 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -NoExit -Command "Set-
     Set-Content -LiteralPath (Join-Path $Dir 'shell.cmd') -Value $shellCmd -Encoding ASCII
 }
 
-function Show-Version([string]$label, [string]$exe, [string[]]$arguments) {
-    $lines = @(& $exe @arguments)
-    if ($LASTEXITCODE -ne 0 -or $lines.Count -eq 0) { Fail "$label was unpacked but does not start ($exe)." }
-    Say ("  {0,-11} {1}" -f $label, $lines[0])
+# Starts a tool. Line is the first line it printed, Problem says why it does not work ('' when it does).
+function Test-Start($tool) {
+    $exe = Join-Path (Join-Path $Dir $tool.Name) $tool.Runs[0]
+    $arguments = @($tool.Runs | Select-Object -Skip 1)
+    try { $lines = @(& $exe @arguments) }
+    catch { return @{ Line = ''; Problem = ($_.Exception.Message -split "`n")[0].Trim() } }
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $text = if ($code -lt 0) { '{0:X8}' -f $code } else { "$code" }
+        return @{ Line = ''; Problem = "exit code $text" }
+    }
+    if ($lines.Count -eq 0) { return @{ Line = ''; Problem = 'it printed nothing' } }
+    @{ Line = $lines[0]; Problem = '' }
+}
+
+function Show-Version($tool) {
+    $start = Test-Start $tool
+    if ($start.Problem) {
+        Fail ("$($tool.Name) was unpacked but does not start ($($start.Problem)): $(Join-Path (Join-Path $Dir $tool.Name) $tool.Runs[0])`n" +
+              '  A virus scanner or a failing drive can cause this. Restart the PC and try again; if it stays, let the virus scanner leave this folder alone.')
+    }
+    Say ("  {0,-11} {1}" -f $tool.Name, $start.Line)
 }
 
 function Main {
@@ -422,7 +446,14 @@ function Main {
     }
 
     Say "Portable toolchain folder: $Dir"
-    $todo = @($tools | Where-Object { $Force -or -not (Is-Installed $_) })
+    # A tool that is there but does not start any more (a damaged file) is fetched again. Without this the marker file kept it forever:
+    # every build stopped at the same place (a player's report, python: Illegal instruction).
+    $todo = @()
+    foreach ($tool in $tools) {
+        if ($Force -or -not (Is-Installed $tool)) { $todo += $tool.Name; continue }
+        $problem = (Test-Start $tool).Problem
+        if ($problem) { Say "$($tool.Name) is there but does not start ($problem): fetching it again"; $todo += $tool.Name }
+    }
     if ($todo.Count -gt 0) {
         $root = [IO.Path]::GetPathRoot($Dir)
         if ($root -and -not $root.StartsWith('\\')) {
@@ -442,7 +473,7 @@ function Main {
     foreach ($tool in $tools) {
         $index++
         $label = "[$index/$($tools.Count)] $($tool.Title)"
-        if (-not $Force -and (Is-Installed $tool)) { Say "$label : already there"; continue }
+        if ($todo -notcontains $tool.Name) { Say "$label : already there"; continue }
         Say "$label : $(Mb $tool.Size) MB"
         $step = Get-Date
         Install-Tool $tool
@@ -456,12 +487,7 @@ function Main {
     }
 
     Say 'Checking that every tool starts:'
-    Show-Version 'clang++' (Join-Path $Dir 'llvm-mingw\bin\clang++.exe') @('--version')
-    Show-Version 'cmake' (Join-Path $Dir 'cmake\bin\cmake.exe') @('--version')
-    Show-Version 'ninja' (Join-Path $Dir 'ninja\ninja.exe') @('--version')
-    Show-Version 'python' (Join-Path $Dir 'python\python.exe') @('-I', '--version')
-    Show-Version 'bash' (Join-Path $Dir 'mingit\usr\bin\bash.exe') @('--version')
-    Show-Version 'busybox' (Join-Path $Dir 'busybox\busybox.exe') @('--help')
+    foreach ($tool in $tools) { Show-Version $tool }
 
     $size = (Get-ChildItem -LiteralPath $Dir -Recurse -Force -File | Measure-Object Length -Sum).Sum
     Say ''

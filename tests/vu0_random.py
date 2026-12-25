@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Random VU0 programs, compiled against the interpreter, with everything that makes a compiled VU0 program stop or go on.
 
-A compiled VU0 program keeps the integer registers in local variables and leaves work out (the step count of a program without a loop, the
-sticky flags the status already holds), so what can go wrong is a way out or a way back in. The programs here are made of counted loops
-(nested, too), branches forward, poll loops that wait for the main processor (the program gives control back there and goes on when a CTC2
+A compiled VU0 program keeps the integer registers in local variables and leaves work out (the sticky flags the status already holds), so what
+can go wrong is a way out or a way back in. The programs here are made of counted loops (nested, too), branches forward, poll loops that wait for the main processor (the program gives control back there and goes on when a CTC2
 writes the register), flag reads and FSSET, an end in several places, and pieces that stand in memory in another order than they run,
 often over the end of the 4 KiB. Every program runs from several states, half of them with the sticky zero and sign bits already set; at each stop
 the registers, the data memory, the wait mask and the address to go on at must be those of the interpreter, and before the program goes on
 the main processor writes the same random registers and memory in both. Half of the runs start with the float settings translated code has.
 
 After that: programs that never end (a branch back, B to itself, a fall over the end of the memory, a branch forward over it, two subroutines that call each
-other) must stop at the interpreter's limit and at once when the runner closes. And fp::GuestFloats / HostFloats inside each other must leave MXCSR as they found it.
+other, a loop in a loop that uses most integer registers). The interpreter stops them after 1000000 pairs; compiled code looks once in 256 rounds, and stops
+after 4000000 cycles of the console or when the runner closes. So the interpreter is stopped here after the very pair the compiled program stopped at, and
+everything must be the same again: at the limit, when the runner is closing from the start, and when another thread closes it in the middle of the loop. And
+fp::GuestFloats / HostFloats inside each other must leave MXCSR as they found it.
 
     python tests/vu0_random.py [--programs 240] [--runs 24] [--seed 1] [--jobs 3] [--generator recomp/vurecomp_gen.cpp] [--fpu runtime/include/ps2/fpu.hpp]
 
@@ -42,7 +44,18 @@ PROGRAMS_H = r'''
 #include <algorithm>
 namespace rnd {
 using namespace tc;
-struct Prog { std::vector<std::uint8_t> code; unsigned entry = 0, polls = 0, loops = 0; };
+struct Prog {
+    std::vector<std::uint8_t> code;
+    unsigned entry = 0, polls = 0, loops = 0;
+    // A program that never ends: the pairs it has run at the end of each round that compiled code counts. `round`: the loop, from its start; `before`: what comes
+    // before the loop, less what the first pass leaves out. No pair of these programs waits for another, so a pair is a cycle.
+    int before = 0;
+    std::vector<unsigned> round;
+    std::uint32_t pairs(std::uint32_t rounds) const {
+        const auto n = static_cast<std::uint32_t>(round.size());
+        return static_cast<std::uint32_t>(before) + rounds / n * round.back() + (rounds % n ? round[rounds % n - 1] : 0u);
+    }
+};
 struct Ins { Word lo, hi; int target = -1; unsigned op = 0, is = 0, it = 0; bool tied = false; };  // target: a label; tied: stays with the pair before
 
 inline Prog make(unsigned seed) {
@@ -264,29 +277,51 @@ inline std::vector<Prog> entered_again() {
 // Programs that never end.
 inline std::vector<Prog> endless() {
     std::vector<Prog> all;
-    const auto add = [&](std::vector<std::pair<unsigned, Pair>> pairs, unsigned entry) {
+    const auto add = [&](std::vector<std::pair<unsigned, Pair>> pairs, unsigned entry, int before, std::vector<unsigned> round) {
         Prog p;
         p.code.assign(4096, 0);
-        for (unsigned pc = 0; pc < 4096; pc += 8) std::memcpy(p.code.data() + pc, kNop.data(), 8);
+        for (unsigned pc = 0; pc < 4096; pc += 8) {
+            // a long loop adds in every pair, to eight registers in turn, so that it takes long enough to be closed in the middle
+            const unsigned sum = 8 + pc / 8 % 8;
+            const Pair fill = {kLnop, round.back() > 64 ? tc::add(sum, sum, 2) : kUnop};
+            std::memcpy(p.code.data() + pc, fill.data(), 8);
+        }
         for (const auto &[pc, pair] : pairs) std::memcpy(p.code.data() + pc, pair.data(), 8);
-        p.entry = entry;
+        p.entry = entry, p.before = before, p.round = round;
         all.push_back(p);
     };
-    const Pair count = {iaddiu(4, 4, 1), add_(3)};
-    add({{0, count}, {8, {branch(0x20, 0, 0, 8, 0), kUnop}}}, 0);                                             // a branch back
-    add({{16, {branch(0x20, 0, 0, 16, 16), kUnop}}, {24, count}}, 0);                                         // B to itself, work in its delay slot
-    add({{64, count}}, 64);                                                                                   // no branch at all: over the end of the memory for ever
-    add({{0x100, count}, {4088, {branch(0x20, 0, 0, 4088, 0x100), kUnop}}, {0, count}}, 0x100);               // the branch is the last pair, its delay slot the first
-    add({{0x100, count}, {4080, {branch(0x20, 0, 0, 4080, 8), kUnop}}, {4088, count}}, 0x100);                // over the end with a branch
-    add({{0, {branch(0x28, 1, 1, 0, 0x200), kUnop}}, {0x208, count}, {0x210, {branch(0x28, 0, 0, 0x210, 0xFF0), kUnop}}}, 0x208);  // only branches forward and the fall over the end
+    const Pair count = {iaddiu(4, 4, 1), add_(3)}, more = {iaddiu(6, 6, 3), kUnop};
+    add({{0, count}, {8, {branch(0x20, 0, 0, 8, 0), kUnop}}}, 0, 0, {3});                                     // a branch back
+    add({{16, {branch(0x20, 0, 0, 16, 16), kUnop}}, {24, count}}, 0, 2, {2});                                 // B to itself, work in its delay slot
+    add({{64, count}}, 64, -8, {512});                                                                        // no branch at all: over the end of the memory for ever
+    add({{0x100, count}, {4088, {branch(0x20, 0, 0, 4088, 0x100), kUnop}}, {0, count}}, 0x100, -1, {481});    // the branch is the last pair, its delay slot the first
+    add({{0x100, count}, {4080, {branch(0x20, 0, 0, 4080, 8), kUnop}}, {4088, count}}, 0x100, -31, {511});    // over the end with a branch
+    add({{0, {branch(0x28, 1, 1, 0, 0x200), kUnop}}, {0x208, count}, {0x210, {branch(0x28, 0, 0, 0x210, 0xFF0), kUnop}}}, 0x208, -3, {8});  // only branches forward and the fall over the end
+    // the last pair is a delay slot and the target of a branch, too: it is compiled twice, and both go on over the end
+    add({{0x200, {branch(0x20, 0, 0, 0x200, 0xFF0), kUnop}}, {0xFF0, {branch(0x29, 0, 0, 0xFF0, 0x300), kUnop}}, {0xFF8, count},
+         {0, {branch(0x28, 0, 0, 0, 0xFF8), kUnop}}, {8, more}, {0x300, {kLnop, kUnop | kEnd}}}, 0x200, 1, {3});
     {   // a subroutine called for ever: JALR and JR
         const Word jalr = (0x25u << 25) | (15u << 16) | (5u << 11), jr = (0x24u << 25) | (15u << 11);
         add({{0, {iaddiu(5, 0, 0x300 / 8), kUnop}}, {8, {jalr, kUnop}}, {16, count}, {24, {branch(0x20, 0, 0, 24, 0), kUnop}},
-             {0x300, count}, {0x308, {jr, kUnop}}, {0x310, count}, {0x2F0, {kLnop, kUnop | kEnd}}}, 0);
+             {0x300, count}, {0x308, {jr, kUnop}}, {0x310, more}, {0x2F0, {kLnop, kUnop | kEnd}}}, 0, 0, {3, 6, 8});
         // a return that goes to itself: no branch in the program, only the jump through the register
         add({{0, {iaddiu(5, 0, 0x300 / 8), kUnop}}, {8, {jalr, kUnop}}, {16, count}, {24, {jr, kUnop}}, {32, count},
-             {0x300, count}, {0x308, {jr, kUnop}}, {0x310, count}, {0x2F0, {kLnop, kUnop | kEnd}}}, 0);
+             {0x300, count}, {0x308, {jr, kUnop}}, {0x310, more}, {0x2F0, {kLnop, kUnop | kEnd}}}, 0, 2, {2});
     }
+    // A loop of three rounds in one without an end: ten integer registers and the memory change all the time.
+    add({{0x00, {iaddiu(5, 0, 7), kUnop}},
+         {0x08, {iaddiu(12, 0, 3), add_(3)}},
+         {0x10, {iaddiu(4, 4, 1), kUnop}},
+         {0x18, {ialu(0x30, 6, 6, 4), kUnop}},                        // vi6 += vi4
+         {0x20, {lower_special(0x35, 15, 7, 5), kUnop}},              // SQI vf5, (vi7++)
+         {0x28, {iaddi(12, 12, -1), kUnop}},
+         {0x30, {lower_special(0x3D, 15, 5, 6), kUnop}},              // MFIR vf5, vi6
+         {0x38, {branch(0x29, 12, 0, 0x38, 0x10), kUnop}},
+         {0x40, {iaddiu(8, 8, 5), kUnop}},
+         {0x48, {lower_special(0x36, 15, 6, 9), kUnop}},              // LQD vf6, (--vi9)
+         {0x50, {ialu(0x34, 10, 6, 8), kUnop}},                       // vi10 = vi6 & vi8
+         {0x58, {branch(0x20, 0, 0, 0x58, 0x08), kUnop}},
+         {0x60, {ialu(0x31, 11, 11, 6), kUnop}}}, 0, 1, {8, 15, 26});  // vi11 -= vi6
     return all;
 }
 }
@@ -317,7 +352,7 @@ DRIVER = r'''
 #include <condition_variable>
 #include <mutex>
 #include <thread>
-namespace ps2::vu { extern std::uint64_t g_vu0_compiled; std::uint32_t test_wait_mask(); }
+namespace ps2::vu { extern std::uint64_t g_vu0_compiled; std::uint32_t test_cycles = 0; std::uint32_t test_wait_mask(); void test_step_limit(std::uint32_t); }
 void register_generated_vu();
 namespace {
 unsigned control() {
@@ -467,41 +502,89 @@ int main() {
     // The programs that never end: a watch ends the test when one really does not.
     const auto endless = rnd::endless();
     for (unsigned number = 0; number < endless.size(); ++number) {
+        const rnd::Prog &p = endless[number];
         std::mutex m;
         std::condition_variable cv;
         bool done = false;
         std::thread watch([&] {
             std::unique_lock lock(m);
-            if (cv.wait_for(lock, std::chrono::seconds(30), [&] { return done; })) return;
+            if (cv.wait_for(lock, std::chrono::seconds(120), [&] { return done; })) return;
             std::fprintf(stderr, "endless program %u does not stop\n", number);
             std::_Exit(1);
         });
-        load(endless[number]);
-        // When the runner is already closing, both compiled code and interpreter stop before running; otherwise compiled VU0
-        // counts backward branches (matching VU1) and halts at the limit without hanging.
-        test_halted = true;
-        if (!compare(endless[number], 1000 + number, number, true)) {
-            std::fprintf(stderr, "endless program %u was not compiled\n", number);
-            std::_Exit(1);
-        }
-        test_halted = false;
-        {
+        load(p);
+        // One run of the compiled program, then the interpreter as far as the compiled program came. `right` gets the 256 rounds it stopped at.
+        std::uint32_t limit = 1;
+        while (vu::kStartCycle + p.pairs(limit * 256u) < 4000000u) ++limit;
+        const auto stopped = [&](const char *when, unsigned seed, auto &&around, auto &&right) {
             const std::uint64_t before = vu::g_vu0_compiled;
-            scenario(endless[number], 1000 + number, true, false);
-            if (vu::g_vu0_compiled == before) {
-                std::fprintf(stderr, "endless program %u was not compiled\n", number);
+            vu::test_cycles = 0;
+            Stop got;
+            around([&] { got = scenario(p, seed, true, seed & 2u).front(); });
+            test_halted = false;
+            const std::uint32_t pairs = vu::test_cycles - vu::kStartCycle;
+            std::uint32_t looks = 1;
+            while (looks < limit && p.pairs(looks * 256u) != pairs) ++looks;
+            if (vu::g_vu0_compiled == before || p.pairs(looks * 256u) != pairs || !right(looks)) {
+                std::fprintf(stderr, "endless program %u, %s: %s, stopped after %d pairs (256 rounds are %u, the limit is after %u)\n", number, when,
+                             vu::g_vu0_compiled == before ? "not compiled" : "compiled", static_cast<int>(pairs), p.pairs(256), p.pairs(limit * 256u));
                 std::_Exit(1);
             }
+            vu::test_step_limit(pairs);
+            const Stop want = scenario(p, seed, false, false).front();
+            vu::test_step_limit(1000000u);
+            if (flat(want.regs, true) != flat(got.regs, true) || want.mem != got.mem || want.mask || got.mask) {
+                std::fprintf(stderr, "endless program %u, %s: after %u pairs compiled code and interpreter differ\n", number, when, pairs);
+                for (int n = 0; n < 16; ++n)
+                    if (want.regs.vi[n] != got.regs.vi[n]) std::fprintf(stderr, "  vi%d interpreter %04X, compiled %04X\n", n, want.regs.vi[n], got.regs.vi[n]);
+                std::_Exit(1);
+            }
+            return looks;
+        };
+        for (unsigned seed = 0; seed < 4; ++seed) {
+            stopped("at the limit", seed, [](auto &&go) { go(); }, [&](std::uint32_t looks) { return looks == limit; });
+            stopped("closing from the start", seed, [](auto &&go) { test_halted = true; go(); }, [](std::uint32_t looks) { return looks == 1u; });
         }
+        // Closed by another thread while the loop runs. A loop takes from one to hundreds of milliseconds (sums that overflow are slow), so the wait
+        // before it goes from 20 microseconds to 40 milliseconds, and when it came too early or too late the next one tries.
+        unsigned middle = 0;
+        for (unsigned attempt = 0; attempt < 500 && middle < 3; ++attempt) {
+            const std::uint32_t looks = stopped("closed while it runs", attempt, [&](auto &&go) {
+                std::atomic<bool> started{false};
+                std::thread closer([&] {
+                    while (!started) {}
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(20u << attempt % 12u);
+                    while (std::chrono::steady_clock::now() < until) {}
+                    test_halted = true;
+                });
+                started = true;
+                go();
+                closer.join();
+            }, [](std::uint32_t) { return true; });
+            middle += looks > 1u && looks < limit;
+        }
+        if (middle < 3) { std::fprintf(stderr, "endless program %u: never closed in the middle of the loop\n", number); std::_Exit(1); }
         { const std::lock_guard lock(m); done = true; }
         cv.notify_one();
         watch.join();
     }
-    if (g_wrong) return 1;
-    std::printf("%zu programs that never end stop at the interpreter's limit and when the runner closes\n", endless.size());
+    std::printf("%zu programs that never end stop at the limit, after 256 rounds when the runner is closing, and in the middle of the loop when it closes: every time as the interpreter is after the same pair\n", endless.size());
     return 0;
 }
 '''
+
+
+# Compiled code says here how many cycles it had run when it gave up.
+HOOK_H = r'''
+#pragma once
+#include "ps2/vu_ops.hpp"
+namespace ps2::vu {
+extern std::uint32_t test_cycles;
+inline void test_gave_up(int unit, std::uint32_t address, std::uint32_t cycles) { test_cycles = cycles; give_up(unit, address, cycles); }
+}
+#define give_up(unit, address, cycles) test_gave_up(unit, address, cycles)
+'''
+STEP_LIMIT = "constexpr std::uint32_t kStepLimit = 1'000'000;"
 
 
 def run(args, **kw):
@@ -532,7 +615,13 @@ def main():
         (tmp / 'programs.h').write_text(PROGRAMS_H.replace('add_(3)', 'tc::add(3, 1, 2)'))
         (tmp / 'generator.cpp').write_text(GENERATOR)
         (tmp / 'driver.cpp').write_text('#define RANDOM_PROGRAMS 150\n' + vu0['STUBS'] + shared['INTERP'].split('int main(int argc, char **argv) {')[0] + DRIVER)
-        (tmp / 'micro.cpp').write_text('#include "runtime/src/vu_micro.cpp"\nnamespace ps2::vu { std::uint32_t test_wait_mask() { return vu0_wait_mask; } }\n')
+        (tmp / 'hook.h').write_text(HOOK_H)
+        micro = (ROOT / 'runtime/src/vu_micro.cpp').read_text(encoding='utf-8')
+        if micro.count(STEP_LIMIT) != 1:
+            sys.exit('runtime/src/vu_micro.cpp: the interpreter\'s limit (kStepLimit) is not where this test looks for it')
+        (tmp / 'micro.cpp').write_text(micro.replace(STEP_LIMIT, STEP_LIMIT.replace('constexpr ', '')) + '''
+namespace ps2::vu { std::uint32_t test_wait_mask() { return vu0_wait_mask; } void test_step_limit(std::uint32_t pairs) { kStepLimit = pairs; } }
+''', encoding='utf-8')
         base = [CXX, '-std=c++20', '-O1', '-DPROGRAMS=%du' % args.programs, '-DRUNS=%du' % args.runs, '-DSEED=%du' % args.seed] + includes
         out = tmp / 'out'
         with ThreadPoolExecutor(max(1, args.jobs)) as pool:
@@ -541,7 +630,7 @@ def main():
             run(base + ['-DGENERATOR_FILE="%s"' % args.generator.resolve().as_posix(), tmp / 'generator.cpp', '-o', tmp / 'generator'])
             print(run([tmp / 'generator', out], timeout=300), end='')
             files = sorted(out.glob('*.cpp'))
-            rest += [pool.submit(run, base + ['-c', f, '-o', f.with_suffix('.o')]) for f in files]
+            rest += [pool.submit(run, base + ['-include', tmp / 'hook.h', '-c', f, '-o', f.with_suffix('.o')]) for f in files]
             for job in rest:
                 job.result()
         run(base + [tmp / 'driver.o', tmp / 'micro.o', tmp / 'web.o'] + [f.with_suffix('.o') for f in files] + ['-o', tmp / 'check'])

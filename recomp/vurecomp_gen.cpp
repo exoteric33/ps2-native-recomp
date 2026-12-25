@@ -624,7 +624,6 @@ std::string local_vi(std::string o) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
         replace_all(o, "r.tpc = ", sync + "r.tpc = ");
         replace_all(o, "vu::give_up(", sync + "vu::give_up(");
-        replace_all(o, "give_up:\n", "give_up:\n    " + sync + "\n");
     }
     return o;
 }
@@ -1117,9 +1116,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // the run. It is read as the flag itself (vu::g_stop, the one vu::stopped() reads): a call there, after which the loop goes on,
     // would make the compiler keep every vector register the loop holds safe across it. Both go to one way out per program
     // (give_up), which writes the registers back like every other way out.
-    // A VU0 program with a loop (or a jump through a register) counts every pair instead (`stop` below), so it stops where the interpreter
-    // does; it has no give_up and keeps its integer registers in the register file, because it can stop at any pair. The same test finds
-    // the loop. A poll loop alone needs no count: it waits for the EE at its second round. A VU0 program without a loop always ends.
+    // A VU0 program looks at the same places. Its calls and returns (`dyn`) go anywhere, so each of them counts as a round; a poll loop does
+    // not: it waits for the EE at its second round. But the EE stands still while a VU0 program runs, and 1000000 rounds of a long loop took up to
+    // a minute. So its limit is the time the program has taken on the console (fl.t, which it counts anyway): 4000000 cycles, 14 ms, most of
+    // a frame. A program that ends in the interpreter ends here, too, unless it waits more than three cycles at every pair all along.
     const auto back = [&](std::uint32_t pc) {
         const std::uint32_t prev = (pc - 8u) & kMask;
         return !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
@@ -1176,10 +1176,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     };
     bool any_back = dyn;
     for (std::uint32_t pc : pcs) any_back = any_back || back(pc) || wrap_back(pc);
-    if (any_back) {
-        if (p.unit == 0) o += "    if (__builtin_expect(vu::stopped(), 0)) return;\n";
-        o += "    std::uint32_t steps = 0;\n";
-    }
+    if (any_back) o += "    std::uint32_t steps = 0;\n";
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
@@ -1431,8 +1428,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
         }
         const auto back_check = [&]() -> std::string {
-            if (p.unit == 0) return "if (!(++steps & 255u) && (steps >= 1000000u || vu::stopped())) goto give_up; ";
-            return "if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) goto give_up; ";
+            return std::format("if (!(++steps & 255u) && ({} || vu::g_stop->load(std::memory_order_relaxed))) goto give_up; ", p.unit == 0 ? "fl.t >= 4000000u" : "steps >= 1000000u");
         };
         const std::uint32_t next_pc = (pc + 8u) & kMask;
         if (split_slot.count(pc)) {
@@ -1537,9 +1533,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
     if (any_back) {
         o += "give_up:\n";
-        if (p.unit != 0 && moved) o += "    vu::abort_kick(packet);\n";
-        if (p.unit == 0) o += std::format("    if (steps >= 1000000u) std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\");\n    return;\n", p.entry & kMask);
-        else o += std::format("    vu::give_up({}, {}, steps);\n    return;\n", p.unit, addr(p.entry & kMask));
+        if (moved) o += "    vu::abort_kick(packet);\n";
+        o += std::format("    vu::give_up({}, {}, {});\n    return;\n", p.unit, addr(p.entry & kMask), p.unit == 0 ? "fl.t" : "steps");
     }
     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
     // A FlagPipeV or VU0 program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is
@@ -1636,7 +1631,9 @@ namespace ps2::vurecomp {
 // 35: VU0 programs without a loop keep the integer registers in local variables and count no steps, the sticky flags of VU0 programs are a
 //     template as in VU1 ones (PR #324). The flags are right where a VU0 program waits for the EE, a poll loop that was left starts
 //     anew when it is entered again, and a flag read just after a taken branch sees the sites from before the branch (both units).
-const char *const kGeneratorVersion = "vurecomp 35";
+// 36: VU0 programs with a loop look at their limit once in 256 rounds, as VU1 programs do, and keep the integer registers in local variables too
+//     (PR #328). The limit is 4000000 cycles.
+const char *const kGeneratorVersion = "vurecomp 36";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

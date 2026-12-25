@@ -265,6 +265,9 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 - Parts of a game that the first build did not see are translated while you play and kept for the next start. The first
   time, they can run slowly for a few seconds.
 
+The PCSX2 hardware texture cache uses IPU decode activity to recognize film playback. During the active film window,
+large textures (at least 512×256 or 256×512) bypass full-image hash caching and update incrementally as GS memory changes.
+
 ## Your own disc
 
 Everyone uses a disc image of their own disc. This repo contains no game code or data and never will: no disc images,

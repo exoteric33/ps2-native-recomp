@@ -316,6 +316,7 @@ public:
 		bool m_target = false;
 		bool m_target_direct = false;
 		bool m_repeating = false;
+		bool m_fmv_texture = false;
 		bool m_valid_alpha_minmax = false;
 		std::pair<u8, u8> m_alpha_minmax = {0u, 255u};
 		std::vector<GSVector2i>* m_p2t = nullptr;
@@ -335,7 +336,7 @@ public:
 		Source(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA);
 		virtual ~Source();
 
-		__fi bool CanPreload() const { return CanPreloadTextureSize(m_TEX0.TW, m_TEX0.TH); }
+		__fi bool CanPreload() const { return !m_fmv_texture && CanPreloadTextureSize(m_TEX0.TW, m_TEX0.TH); }
 		__fi bool IsFromTarget() const { return m_target; }
 		bool IsPaletteFormat() const;
 
@@ -434,6 +435,11 @@ public:
 	};
 
 protected:
+	static bool IsVideoTextureSize(const GIFRegTEX0& TEX0)
+	{
+		return (TEX0.TW >= 9 && TEX0.TH >= 8) || (TEX0.TW >= 8 && TEX0.TH >= 9);
+	}
+
 	PaletteMap m_palette_map;
 	SourceMap m_src;
 	u64 m_source_memory_usage = 0;

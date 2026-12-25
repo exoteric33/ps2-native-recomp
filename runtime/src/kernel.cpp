@@ -853,6 +853,7 @@ void reset() {
     g_pace.have_last = false;
     g_pace.load(0);
     g_pace.film_until = 0;
+    pace::film_active = false;
     g_pace_until = 0;
     g_pace_thread = 0;
     g_pace_held = 0;
@@ -994,15 +995,17 @@ void on_vblank_start() {
     g_pace_vblank = frame_count();
     if (g_pace_busy_on) [[unlikely]] g_pace_busy.refresh();
     static const bool trace_film = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
-    if (g_pace_set.on() || trace_film) [[unlikely]] {  // a film is playing while the video decoder is given work: no hold (pace.hpp, kFilmRefreshes)
-        const std::uint64_t decoded = ipu::decode_commands();
-        if (decoded != g_pace_decoded) {
-            if (g_pace_set.on()) g_pace.decoder(frame_count());
-            if (trace_film) std::fprintf(stderr, "[ipu] f%llu %llu decode commands\n", static_cast<unsigned long long>(frame_count()),
-                                         static_cast<unsigned long long>(decoded - g_pace_decoded));
-        }
-        g_pace_decoded = decoded;
+    const std::uint64_t decoded = ipu::decode_commands();
+    if (decoded != g_pace_decoded) {
+        if (g_pace_set.on())
+            g_pace.decoder(frame_count());
+        else
+            g_pace.film_until = frame_count() + pace::kFilmRefreshes;
+        if (trace_film) std::fprintf(stderr, "[ipu] f%llu %llu decode commands\n", static_cast<unsigned long long>(frame_count()),
+                                     static_cast<unsigned long long>(decoded - g_pace_decoded));
     }
+    g_pace_decoded = decoded;
+    pace::film_active = frame_count() < g_pace.film_until;
     if (g_pace.cap || trace_film) [[unlikely]] {  // the game is loading while it reads the disc again and again: no hold (pace.hpp, kLoadRefreshes)
         const std::uint64_t sectors = disc::sectors_read();
         if (sectors != g_pace_sectors) g_pace.disc(frame_count());

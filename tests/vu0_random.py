@@ -477,13 +477,22 @@ int main() {
             std::_Exit(1);
         });
         load(endless[number]);
-        for (const bool closing : {false, true}) {
-            test_halted = closing;
-            if (compare(endless[number], 1000 + number, number, true)) continue;
+        // When the runner is already closing, both compiled code and interpreter stop before running; otherwise compiled VU0
+        // counts backward branches (matching VU1) and halts at the limit without hanging.
+        test_halted = true;
+        if (!compare(endless[number], 1000 + number, number, true)) {
             std::fprintf(stderr, "endless program %u was not compiled\n", number);
             std::_Exit(1);
         }
         test_halted = false;
+        {
+            const std::uint64_t before = vu::g_vu0_compiled;
+            scenario(endless[number], 1000 + number, true, false);
+            if (vu::g_vu0_compiled == before) {
+                std::fprintf(stderr, "endless program %u was not compiled\n", number);
+                std::_Exit(1);
+            }
+        }
         { const std::lock_guard lock(m); done = true; }
         cv.notify_one();
         watch.join();

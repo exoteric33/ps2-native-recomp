@@ -624,6 +624,7 @@ std::string local_vi(std::string o) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
         replace_all(o, "r.tpc = ", sync + "r.tpc = ");
         replace_all(o, "vu::give_up(", sync + "vu::give_up(");
+        replace_all(o, "give_up:\n", "give_up:\n    " + sync + "\n");
     }
     return o;
 }
@@ -1175,8 +1176,10 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     };
     bool any_back = dyn;
     for (std::uint32_t pc : pcs) any_back = any_back || back(pc) || wrap_back(pc);
-    const bool vu0_loop = p.unit == 0 && any_back;
-    if (any_back) o += "    std::uint32_t steps = 0;\n";
+    if (any_back) {
+        if (p.unit == 0) o += "    if (__builtin_expect(vu::stopped(), 0)) return;\n";
+        o += "    std::uint32_t steps = 0;\n";
+    }
     if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
@@ -1408,11 +1411,6 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (l.kick) body += send(!daz_out[pc]) + lcode;
             if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
         }
-        std::string stop;
-        if (vu0_loop) {
-            stop = std::format("if (steps >= 1000000u) {{ std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\"); return; }} ", p.entry);
-            stop += "if (!(steps & 255u) && vu::stopped()) return; ++steps; ";
-        }
         const auto edge = [&](std::uint32_t to) -> std::string {
             const auto *e = plan.edge(pc, to);
             if (!e) return {};
@@ -1433,12 +1431,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
         }
         const auto back_check = [&]() -> std::string {
-            if (p.unit == 0) return {};
+            if (p.unit == 0) return "if (!(++steps & 255u) && (steps >= 1000000u || vu::stopped())) goto give_up; ";
             return "if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) goto give_up; ";
         };
         const std::uint32_t next_pc = (pc + 8u) & kMask;
         if (split_slot.count(pc)) {
-            o += std::format("{}: {{ {}{}{}{}", label(pc), stop, pro, qread, body);
+            o += std::format("{}: {{ {}{}{}", label(pc), pro, qread, body);
             if (hop_here) {
                 o += "}\n";
             } else {
@@ -1456,7 +1454,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 else o += std::format("}}{}{}goto {};\n", wrap_back(pc) ? back_check() : std::string(), edge(next_pc), next_lbl);
             }
         }
-        o += std::format("{}: {{ {}{}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), stop, pro, qread);
+        o += std::format("{}: {{ {}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), pro, qread);
         o += body;
         if (hop_here) {
             o += "}\n";
@@ -1496,7 +1494,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             }
             if (pl.jump && dyn) {
                 // a call or a return (vu0_calls above): the targets this function knows, else the whole program in the interpreter
-                o += "    if (pendj) {\n        pendj = false;\n        switch (jpc) {\n";
+                o += std::format("    if (pendj) {{\n        pendj = false;\n        {}\n        switch (jpc) {{\n", back_check());
                 for (std::uint32_t t : calls.returns) o += std::format("        case {}u: {}goto {};\n", t, edge(t), label(t));
                 for (const auto &[t, key] : calls.subs)
                     o += std::format("        case {}u: if (vu::vu0_key({}u) == 0x{:016X}ull) {{ {}goto {}; }} break;\n", t, t, key, edge(t), label(t));
@@ -1537,10 +1535,11 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         else if (const std::string e = edge(next); !e.empty()) o += "    " + e + "\n";
     }
     if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
-    if (p.unit != 0 && any_back) {
+    if (any_back) {
         o += "give_up:\n";
-        if (moved) o += "    vu::abort_kick(packet);\n";
-        o += std::format("    vu::give_up({}, {}, steps);\n    return;\n", p.unit, addr(p.entry & kMask));
+        if (p.unit != 0 && moved) o += "    vu::abort_kick(packet);\n";
+        if (p.unit == 0) o += std::format("    if (steps >= 1000000u) std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\");\n    return;\n", p.entry & kMask);
+        else o += std::format("    vu::give_up({}, {}, steps);\n    return;\n", p.unit, addr(p.entry & kMask));
     }
     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
     // A FlagPipeV or VU0 program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is
@@ -1568,7 +1567,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         replace_all(o, "store_at(", "qword(mem, ");
         replace_all(o, "qword(mem,", "qword<255u>(mem,");
         replace_all(o, "vu::interpret(1,", "vu::interpret(0,");
-        if (!vu0_loop) o = local_vi(o);
+        o = local_vi(o);
         if (sticky_split) {
             o.replace(0, head.size(), std::format("template <bool kSticky>\nstatic void {}_s(Vu0Regs &r, std::uint8_t *mem) {{\n", name));
             o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem) {{ {0}_s<true>(r, mem); }}\n\n", name);

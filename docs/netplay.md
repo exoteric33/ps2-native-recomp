@@ -5,14 +5,24 @@ Each peer uses its first locally attached controller; the client’s local contr
 port. Inputs are exchanged every video frame with short redundant history packets. When a remote input arrives after it was
 predicted, the runtime restores a saved machine snapshot and replays the affected frames with the corrected input.
 
-This implementation is experimental. It snapshots the full PS2 machine state at each frame boundary, including EE/IOP memory,
-registers, event queues, sound-chip state and GS state. The maximum rollback window is deliberately limited to eight frames to
-bound the memory cost of keeping those full snapshots.
+Configure the native runner with `-DPS2_NETPLAY=ON`. The default build does not fetch librats.
+To use an existing checkout, also set `-DFETCHCONTENT_SOURCE_DIR_LIBRATS=/path/to/librats` at
+commit `a1c29143a8cd82bb43a3b3067410121cfea207b1` (3.0.8). Use matching builds on both ends.
+
+This experimental mode uses single-threaded software graphics. The runtime takes one in-memory checkpoint
+between scheduler turns per window. Each peer waits for all inputs before committing that window. If a
+prediction was wrong, it restores the checkpoint and replays through the normal scheduler. If a checkpoint
+is unavailable, it waits for the actual input at the frame boundary. Waiting times out after 30 seconds.
+Every 50 PAL or 60 NTSC frames the peers compare confirmed CPU, cycle, scratchpad, EE, IOP, GS and sound
+memory hashes. A mismatch stops play and logs the affected frame.
 
 ## In-game peer-to-peer session browser
 
 When a game is running in its native window, press **F1** (or open the quick menu with the controller Guide button) and select
-**Netplay lobby**. The page queries every connected librats discovery peer and lists the active sessions that respond, across
+**Active netplay sessions**. Discovery shares your network address and PeerId on the public DHT and LAN.
+Declining the prompt returns to the menu without starting discovery. Hosting a public room requires
+approval to advertise after relaunch. The host also sees the connecting PeerId and can accept or decline.
+The browser lists responding sessions across
 all game serials and PAL/NTSC regions. The list displays each session's game serial, region, advertised title, short PeerId,
 rollback window, and availability:
 
@@ -68,7 +78,9 @@ ps2run game.elf --disc game.iso --window --netplay-connect <HOST_PEER_ID> --memc
 ps2run game.elf --disc game.iso --window --netplay-connect 203.0.113.10 --memcard player2.ps2
 ```
 
-Every host with a recognized game ID automatically advertises its session to the lobby while it is running. A plain `--netplay-host` waits up to 45 seconds for the first player; adding `--netplay-lobby-advertise` extends that waiting period to three hours, which is useful when waiting for someone to find the room. The default host listening port is `28960`. To choose a different port, pass `--netplay-port` on the host and the corresponding
+A plain `--netplay-host` waits up to 45 seconds for a direct connection without DHT or mDNS.
+Add `--netplay-lobby-advertise` to request discovery and wait up to three hours. The host clock
+must represent 2000–2099 in Japan time. The default host listening port is `28960`. To choose a different port, pass `--netplay-port` on the host and the corresponding
 port on a direct-address client:
 
 ```sh
@@ -77,7 +89,7 @@ ps2run game.elf --window --netplay-connect 203.0.113.10 --netplay-port 30000
 ```
 
 The host and client negotiate the smaller requested rollback window. The default is eight frames; set a smaller window on either
-side to reduce memory use or constrain the latency tolerance:
+side to limit the number of frames replayed after a correction.
 
 ```sh
 ps2run game.elf --window --netplay-host --netplay-rollback 4
@@ -85,8 +97,7 @@ ps2run game.elf --window --netplay-connect 203.0.113.10 --netplay-rollback 4
 ```
 
 The accepted range is 2–8 frames. Both peers should use the same setting for clarity, although the handshake negotiates the
-smaller value. Retained rollback snapshots have a 512 MiB memory budget; the session stops with an error if the selected window
-and machine-state size exceed it. Reduce the window in that case. The transport supports one connecting peer: the lobby can display many waiting and in-progress sessions, but each individual
+smaller value. The transport supports one connecting peer: the lobby can display many waiting and in-progress sessions, but each individual
 session remains limited to two players. A FULL listing is informational and cannot accept another player.
 The initial-state check includes the memory-card image. Rollback checkpoints preserve that in-memory image and its dirty status along with serialized SIO2 controller state; speculative card writes are not flushed to disk until the session exits.
 
@@ -94,34 +105,39 @@ The initial-state check includes the memory-card image. Rollback checkpoints pre
 
 - Run-ahead (`--run-ahead 1` or `2`) cannot be combined with rollback netplay. Disable it before hosting or joining.
 - Both peers must run the same game build and content, runtime switches, boot arguments and initial memory-card state, and start
-  from matching machine state. The initial-state check detects a mismatch before play, but it does not continuously hash the
-  machine or verify disc contents after the handshake.
+  from matching machine state. The initial and periodic checks do not verify disc contents.
 - The host listens on librats UDP and TCP transports on `28960` by default; change this with `--netplay-port`. Clients joining by PeerId use librats DHT/mDNS discovery and do not need the host IP address or a manually configured forwarding rule when peer-to-peer NAT traversal succeeds.
 - mDNS room discovery is local-network only; Mainline DHT discovery is used for Internet peers and does not require a project-owned lobby server or API key. DHT discovery is best-effort and does not provide a central, exhaustive catalog; only sessions advertised by currently discovered/connected peers appear. DHT discovery needs Internet access to bootstrap, and NAT traversal is not guaranteed on every router. When peer-to-peer traversal fails, use a VPN or a directly reachable address with the configured listening port forwarded.
 - Choosing Host or Join from the quick menu uses `exec` to replace the current runner in-place from its original command-line boot configuration. This preserves the PID that Steam/Steam Deck tracks instead of spawning a child and exiting the original game process. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart. Both peers still need identical initial state.
 - librats uses its Noise-based encrypted and mutually authenticated peer connection by default. This protects the transport from passive interception and unauthenticated peer impersonation; it is not an anti-cheat system, and a peer you willingly connect to can still send malformed or hostile application data.
-- The rollback window is limited to 2–8 frames. A late input beyond the agreed window ends the session rather than allowing
-  the two machines to silently diverge.
-- Full machine snapshots consume substantial memory and add work at every frame boundary. Retained snapshots are capped at
-  512 MiB. Performance and latency vary by game and PC; reduce the window if memory use or frame pacing becomes a problem.
+- A larger window allows more prediction, but replaying a full window can cause a visible hitch.
 - Quick-menu pause/save/load actions, input recording/replay, scripted inputs and scheduled state saves are disabled or rejected
   during netplay. Memory-card writes are held until the session exits so speculative rollback frames do not commit a card image.
-- Audio produced during replay is discarded; only audio from the corrected timeline is sent to the host sound device. Remote
-  controller rumble is not sent over the network.
+- Replay suppresses duplicate audio and clears queued speculative sound. Already presented frames and audio
+  cannot be recalled. Remote controller rumble is local to the peer.
 - This is emulator-level controller netplay. It does not emulate the PS2 network adapter or enable a game's own online mode.
 
 ## Regression tests
 
-The localhost tests do not need a game build or SDL. Build both targets:
+The offline rewind test needs no disc, SDL or network. It compares an uninterrupted run against
+four-frame rewinds with identical inputs, corrected predictions and a mix of committed and replayed windows.
 
 ```sh
-cmake --build BUILD_DIR --target ps2netplaytest ps2lobbytest ps2lobbyuitest ps2rollbackstatetest
-BUILD_DIR/ps2netplaytest
-BUILD_DIR/ps2lobbytest
-BUILD_DIR/ps2lobbyuitest
+cmake --build BUILD_DIR --target ps2snapshottest ps2rollbackstatetest
+python3 tests/run_ahead.py BUILD_DIR/ps2snapshottest
 BUILD_DIR/ps2rollbackstatetest
 ```
 
+For a netplay-enabled build, the direct test uses localhost port 38961. It pauses a peer for 0.5 and
+1.5 seconds, checks corrected inputs and verifies that both peers detect a deliberate mismatch.
+
+```sh
+cmake --build BUILD_DIR --target ps2netplaytest ps2lobbytest ps2lobbyuitest
+BUILD_DIR/ps2netplaytest --direct
+BUILD_DIR/ps2lobbyuitest
+```
+
+Running `ps2netplaytest` without `--direct` or running `ps2lobbytest` starts public DHT and LAN discovery.
 `ps2netplaytest` checks global room discovery, the transition from waiting to FULL after a peer joins, peer handshake, state verification, input-history exchange and corrected-input replay.
 `ps2lobbytest` checks global session listing, PeerId metadata, compatible/incompatible game-ID and PAL/NTSC classification, and host cancellation.
 `ps2lobbyuitest` checks JOIN/FULL/OTHER selection behavior and scrolling through longer session lists.

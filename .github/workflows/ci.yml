@@ -82,6 +82,18 @@ jobs:
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
+      - name: Offline rewind and optional netplay (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ninja -C build/ci ps2snapshottest
+          python3 tests/run_ahead.py build/ci/ps2snapshottest
+          ROOT="$PWD"
+          . scripts/cxx.sh
+          cmake -S . -B build/netplay -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_NETPLAY=ON "${cxx_flags[@]}"
+          ninja -C build/netplay ps2netplaytest ps2lobbytest ps2lobbyuitest
+          build/netplay/ps2netplaytest --direct
+          build/netplay/ps2lobbyuitest
+
       - name: Tests without a disc
         run: |
           build/ci/ps2thbasetest

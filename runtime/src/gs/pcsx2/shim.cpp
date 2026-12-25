@@ -344,9 +344,6 @@ void Threading::SleepUntil(u64 ticks)
 
 void CrashHandler::WriteDumpForCaller() {}
 
-// Set by PCSX2's IPU while a film plays: some of its games' fixes look at it.
-bool FMVstarted = false;
-
 // No libpng, jpeg or webp: no screenshot files from in here.
 RGBA8Image::RGBA8Image() = default;
 RGBA8Image::RGBA8Image(RGBA8Image&&) = default;

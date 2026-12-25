@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 95 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 100 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -192,6 +192,9 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Unreal Tournament (USA) | plays well, not played through yet: through the 6th deathmatch map without problems, as fast as on a PS2 (Windows 11, an RTX 3070, a game controller; [#91](https://github.com/exoteric33/ps2-native-recomp/issues/91)) | m3tabolic |
 | Ghosthunter (Europe) | runs, not played through yet: the first level played, at about 50 fps with drops around glow and water, on my own (slower) renderer (Windows 11, a laptop with an Intel HD 530, a game controller; [#318](https://github.com/exoteric33/ps2-native-recomp/issues/318)) | phantasmabvs |
 | Atelier Iris: Eternal Mana (USA) | runs, not played through yet: up to the first town; the videos run at 59 to 61 fps since the update of 2026-12-24 (29 to 31 on my own older renderer), only the one before the opening still stutters; a fix for spoken lines that repeated their last syllable is in, not confirmed yet (Linux, a Steam Deck, a game controller; [#296](https://github.com/exoteric33/ps2-native-recomp/issues/296)) | Zero3K20 |
+| Heroes of Might and Magic: Quest for the DragonBone Staff (USA) | runs, not played through yet: first a black screen; since the update of 2026-12-25 it works (Windows 10, an RTX 4070 Ti Super; [#321](https://github.com/exoteric33/ps2-native-recomp/issues/321)) | 2r1zt-byte |
+| Dirge of Cerberus: Final Fantasy VII (Europe) | runs, not played through yet: first a black screen after the Square Enix logo; since the update of 2026-12-24 it "plays without any issues" (Windows 10, an RTX 4070 Ti Super; [#322](https://github.com/exoteric33/ps2-native-recomp/issues/322)); the USA version was tried up to its title screen | 2r1zt-byte, ripsnortntear |
+| Rule of Rose (USA) | runs, not played through yet: first a black screen; since the update of 2026-12-24 it works, with the opening film (Windows 10, an RTX 4070 Ti Super; [#320](https://github.com/exoteric33/ps2-native-recomp/issues/320)) | 2r1zt-byte, ripsnortntear |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

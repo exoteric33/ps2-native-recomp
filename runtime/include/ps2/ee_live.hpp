@@ -3,10 +3,9 @@
 // Main processor code the build does not know, translated while the game runs (docs/ee-live.md).
 //
 // A game build translates the code of the program and of the code windows it has seen (eerecomp). Code a game copies into a window
-// later, or a function of a window image that nobody called while the build explored, has no translation, and the runner used to stop
-// with "missing code". Now the game waits: the runner takes the window's image from memory (the way scripts/windows.py capture does),
-// translates it with the same translator as the build (recomp/eerecomp_gen.cpp), compiles the C++ into a library with a C++ compiler,
-// loads it, adds it to the modules it has (add_modules) and goes on. The libraries stay in a cache folder next to the game.
+// later, or a function of a window image that nobody called while the build explored, may have no translation. On x86-64, tier 1
+// runs this code immediately. A worker translates a snapshot with the same translator as the build (recomp/eerecomp_gen.cpp)
+// and compiles the C++ into a cached library. The emulation thread installs finished libraries at frame boundaries or later misses.
 
 #include <cstdint>
 #include <string>
@@ -18,16 +17,28 @@ namespace ps2::ee::live {
 // Called once, after the generated code is registered and before the game starts. program is the game's executable (its code windows
 // are read from it), cache is the folder for the libraries (made when the first one is built), game_dir the folder port.sh made
 // (entries.txt and overlays\ in it get what was found), or empty. Loads what earlier runs left in the cache. With no C++ compiler
-// found it logs one line and only the loaded libraries are used.
+// found it logs one line and keeps the loaded libraries. Tier 1 works independently of the compiler.
 void start(const std::string &program, const std::string &cache, const std::string &game_dir);
 // Copies the ELF bytes; the caller need not keep them alive. Uses the same cache stamp and analysis as file boot.
 void start(std::span<const std::uint8_t> program, const std::string &cache, const std::string &game_dir);
 
-bool active();
+bool started();   // live execution requested, including when no compiler was found
+bool active();    // can build new C++ libraries
 
-// The main processor reached pc where nothing is translated. True when code for pc was translated, compiled and loaded (the caller
-// looks again); false when that is not possible (nothing is changed; the reason is in the log).
+// Synchronous entry point for tests and platforms without tier 1. True if the caller should retry dispatch.
 bool translate_missing(std::uint32_t pc);
+
+// Queue translation of the code around pc or reuse a build already in progress. Never waits for a compiler.
+// True if a library or view now serves pc and the caller should retry dispatch. Otherwise use tier 1 or the interpreter.
+bool translate_missing_async(std::uint32_t pc);
+
+// Does pc lie in empty memory: zeros in none of the code windows, not in the program and not in memory the game loaded? A call through
+// a pointer that was never set goes there, and stops the game (dispatch.cpp, missing_code) instead of running through the zeros into
+// whatever comes after them. False when live translation was not started.
+bool nothing_at(std::uint32_t pc);
+
+// Headless cache tests only, after emulation has ended and before compiler shutdown. Bounded to 60 seconds.
+void drain_misses();
 
 // The game started another program (LoadExecPS2 or ExecPS2): from now on "the program" whose segments, code windows
 // and analysis the translation uses is `elf` (empty: code put in memory by the game, nothing known of it). `name` is the module name the
@@ -39,9 +50,8 @@ void boot_program_runs();
 
 // Called by the emulation thread at every frame boundary (the vertical blank), after the frame's own work. It watches the code windows
 // (a few memory areas the game fills with different code as it goes); when the content of one has stopped changing and nothing
-// translated serves it, it starts translating that window on a thread of its own, so that the pause of translate_missing shrinks to
-// the rest of the work or disappears. It also takes finished libraries into use, here, on the emulation thread: the game never sees
-// a library arrive at any other place. It changes nothing the game can notice (docs/gvz.md).
+// translated serves it, it starts translating that window on a thread of its own. Also installs finished libraries,
+// including builds queued by translate_missing_async when watching settled windows is off.
 void frame_tick();
 
 }  // namespace ps2::ee::live

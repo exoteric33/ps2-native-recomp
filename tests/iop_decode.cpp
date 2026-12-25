@@ -598,11 +598,97 @@ void native_random_programs(unsigned count) {
     fs::remove_all(tmp, ec);
 }
 
+live::BlockInput native_block(std::uint32_t p, std::vector<std::uint32_t> words) {
+    const std::uint64_t hash = live::block_hash(p, words.data(), static_cast<std::uint16_t>(words.size()));
+    return live::BlockInput{p, hash, std::move(words)};
+}
+
+// A module loaded over another one, and code changed behind the back of a library whose blocks jump straight to each other: the native
+// blocks must be left, and the ones of the first module must run again when it comes back. All of it with the count of instructions
+// that ran as native code, so that a test that never entered it does not pass.
+void native_code_changes() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "ps2_iop_live_test_changes";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::memset(g_ram, 0, kRamSize);
+
+    // X stores r4 to where r5 points and goes on to Y, 256 bytes away (another line of 64 bytes); Y counts r3 up and returns
+    constexpr std::uint32_t kX = 0x00060000u, kY = kX + 0x100u;
+    const auto count = [](std::uint32_t by) { return i_type(0x09, 3, 3, by); };
+    const std::vector<std::uint32_t> x{i_type(0x2B, 5, 4, 0), i_type(0x04, 0, 0, (kY - kX) / 4 - 2), 0};
+    const std::uint32_t kReturn = r_type(0x08, 31, 0, 0, 0);
+    const std::vector<live::BlockInput> blocks{native_block(kX, x), native_block(kY, {count(1), kReturn, 0})};
+    if (live::compile_now(blocks, tmp.string()).size() != blocks.size()) {
+        check(false, "the two blocks compile");
+        return;
+    }
+    for (std::uint32_t i = 0; i < 3; ++i) set_ram32(kX + i * 4, x[i]);
+    set_ram32(kY, count(1));
+    set_ram32(kY + 4, kReturn);
+    // the caller: nop (the first instruction runs one by one), jal X, nop, then it waits
+    constexpr std::uint32_t kCaller = 0x00062000u, kElsewhere = kX + 0x1000u;
+    const std::uint32_t kWait = i_type(0x04, 0, 0, 0xFFFFu);
+    set_ram32(kCaller + 4, 0x03u << 26 | kX >> 2);
+    set_ram32(kCaller + 12, kWait);
+    const auto call = [&](std::uint32_t store_at, std::uint32_t value) {  // what r3 went up by, and whether X or Y ran as native code
+        g_cpu = Cpu{};
+        g_cpu.r[4] = value, g_cpu.r[5] = store_at;
+        g_cpu.pc = 0x80000000u | kCaller, g_cpu.npc = g_cpu.pc + 4;
+        const std::uint64_t before = live::g_native_run;
+        std::int64_t budget = 200;  // less than 64 left: no new block is made
+        execute(g_cpu, budget);
+        return std::pair{g_cpu.r[3], live::g_native_run - before};
+    };
+    const auto expect = [&](std::uint32_t store_at, std::uint32_t value, std::uint32_t r3, std::uint64_t native, const std::string &what) {
+        const auto got = call(store_at, value);
+        check(got.first == r3 && got.second == native, what + ": r3 " + std::to_string(got.first) + ", native " + std::to_string(got.second));
+    };
+    expect(kElsewhere, 0, 1, 6, "both blocks run as native code");
+    set_ram32(kY, count(2));
+    expect(kElsewhere, 0, 2, 3, "a module over the second block: the first one stays native, the second one is interpreted");
+    set_ram32(kY, count(1));
+    expect(kElsewhere, 0, 1, 6, "the first module is back: both native again");
+    expect(kY, count(5), 5, 3, "the first block's own store changes the second one before it runs");
+    set_ram32(kY, count(1));
+    set_ram32(kX, 0);
+    expect(kY, count(5), 1, 3, "a module over the first block only");
+    set_ram32(kX, x[0]);
+
+    // The table of blocks is thrown away when it is full (32 MB), in the middle of a run: Y must be looked at again after that. A loop
+    // goes through 120,000 different blocks between two calls of X, the second of which changes Y.
+    constexpr std::uint32_t kLoop = 0x00061000u, kSled = 0x00080000u, kWords = 120000;
+    for (std::uint32_t i = 0; i < kWords + 64; ++i) set_ram32(kSled + i * 4, i % 64 == 62 ? kReturn : 0u);
+    const std::uint32_t loop[] = {0, 0x03u << 26 | kX >> 2, 0,                                 // X with r4 = Y's own word
+                                  r_type(0x09, 10, 0, 31, 0), i_type(0x09, 10, 10, 4),         // call r10, r10 += 4
+                                  i_type(0x05, 10, 11, 0xFFFDu), 0,                            // until r11
+                                  r_type(0x25, 12, 0, 4, 0), 0x03u << 26 | kX >> 2, 0, kWait, 0};  // r4 = r12, X again
+    for (std::uint32_t i = 0; i < std::size(loop); ++i) set_ram32(kLoop + i * 4, loop[i]);
+    Cpu start{};
+    start.r[4] = count(1), start.r[5] = 0x80000000u | kY, start.r[12] = count(2);
+    start.r[10] = 0x80000000u | kSled, start.r[11] = start.r[10] + kWords * 4;
+    start.pc = 0x80000000u | kLoop, start.npc = start.pc + 4;
+    std::uint32_t r3[2];
+    std::int64_t left[2];
+    for (int which = 0; which < 2; ++which) {
+        set_ram32(kY, count(1));
+        g_cpu = start;
+        left[which] = 6'000'000;
+        (which ? ref_execute : execute)(g_cpu, left[which]);
+        r3[which] = g_cpu.r[3];
+    }
+    check(r3[1] == 3 && r3[0] == r3[1] && left[0] == left[1], "a block changed after the table of blocks was thrown away: r3 " + std::to_string(r3[0]) + ", right is " + std::to_string(r3[1]));
+    fs::remove_all(tmp, ec);
+}
+
 int main(int argc, char **argv) {
     random_programs(300);
     code_changes();
     block_changes();
+    const std::uint64_t before = live::g_native_run;
     native_random_programs(24);
+    check(live::g_native_run - before > 100000, "the native blocks ran: " + std::to_string(live::g_native_run - before) + " instructions");
+    native_code_changes();
     if (argc > 1 && std::string(argv[1]) == "bench") bench();
     std::printf("iop decode: %d failed (of %d checks)\n", failed, checks);
     return failed ? 1 : 0;

@@ -123,7 +123,7 @@ std::string disc_serial(const std::string &path) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: ps2run [elf] [--arg text]... [--frames n] [--ntsc] [--misses file]\n"
+                 "usage: ps2run [elf] [--arg text]... [--frames n] [--run-ahead 0|1|2] [--ntsc] [--misses file]\n"
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n] [--frame-at n]...\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
@@ -896,6 +896,14 @@ int main(int argc, char **argv) {
     for (int i = from_disc ? 1 : 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--arg" && i + 1 < argc) args.push_back(argv[++i]);
+        else if (a == "--run-ahead" && i + 1 < argc) {
+            const std::string depth = argv[++i];
+            if (depth != "0" && depth != "1" && depth != "2") {
+                std::fprintf(stderr, "--run-ahead expects 0, 1 or 2 frames\n");
+                return 1;
+            }
+            ps2::g_options.run_ahead = depth[0] - '0';
+        }
         else if (a == "--frames" && i + 1 < argc) ps2::g_options.max_frames = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--ntsc" || a == "--pal") {
             ps2::g_options.pal = a == "--pal";
@@ -982,6 +990,10 @@ int main(int argc, char **argv) {
         return usage();
     }
     if (netplay_requested) {
+        if (ps2::g_options.run_ahead) {
+            std::fprintf(stderr, "[netplay] --run-ahead cannot be combined with netplay\n");
+            return usage();
+        }
         if (!window) {
             std::fprintf(stderr, "[netplay] rollback netplay currently requires --window for real-time pacing and controller input\n");
             return usage();
@@ -1077,6 +1089,10 @@ int main(int argc, char **argv) {
     if (window && !netplay_requested) {
         const std::vector<std::string> original_args(argv, argv + argc);
         ps2::g_options.netplay_relaunch = [original_args, netplay_game_id, netplay_rollback](bool as_host, const std::string &address, std::uint16_t port, std::string &why) -> bool {
+            if (ps2::g_options.run_ahead) {
+                why = "Disable run-ahead before starting netplay.";
+                return false;
+            }
             std::vector<std::string> child_args;
             child_args.reserve(original_args.size() + 8);
             for (std::size_t i = 0; i < original_args.size(); ++i) {
@@ -1208,10 +1224,11 @@ int main(int argc, char **argv) {
         }
     }
     // Hot IOP blocks (e.g. sound drivers) are compiled to native code in the background while the game runs.
-    // Off unless PS2_IOP_LIVE asks (PS2_IOP_LIVE=1, or a cache folder), until it is measured on slow PCs: its compiler runs beside the game.
+    // On in a window, off in headless runs unless PS2_IOP_LIVE asks: PS2_IOP_LIVE=1 (or a cache folder), PS2_IOP_LIVE=0 turns it off.
+    // Without a compiler on the PC, and until the blocks are compiled, the interpreter runs them.
     {
         const std::string setting = ps2::os::env("PS2_IOP_LIVE");
-        if (!setting.empty() && setting != "0" && setting != "off") {
+        if (setting != "0" && setting != "off" && (window || !setting.empty() || use_self_bundle)) {
             std::string cache = setting == "1" || setting == "on" ? std::string() : setting;
             if (cache.empty() && use_self_bundle) cache = ps2::disc::ensure_bundle_live_cache("iop-live");
             if (cache.empty()) cache = ps2::os::utf8(data_dir / "iop-live");
@@ -1220,8 +1237,8 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
-    // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
-    // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
+    // Live EE translation runs new x86-64 blocks while a worker compiles the library.
+    // On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
     // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.
     // The libraries go next to the game like the vector programs'; entries.txt and overlays\ of the game folder get what was found.
     {
@@ -1327,15 +1344,15 @@ int main(int argc, char **argv) {
 #endif
     // PS2_THREADS=1: a headless run with the three threads of a window run (emulation, vector units, drawing) so that replays and
     // tests can cover the path a player's window takes (docs/sh2.md).
-    if (ps2::os::env("PS2_THREADS") == "1") {
+    if (!ps2::g_options.run_ahead && ps2::os::env("PS2_THREADS") == "1") {
         log_machine();
         return run_threads_headless(emulate);
     }
-#ifdef PS2_GS_PCSX2
     const int result = emulate();
+#ifdef PS2_GS_PCSX2
     ps2::gs::close_backend();  // PCSX2's renderer lets go of its device before the live translations are stopped
-    return ps2::os::end_of_run(result);
-#else
-    return ps2::os::end_of_run(emulate());  // the live translations' threads stop before the program's globals go
 #endif
+    // Short, headless cache tests need the completed library on disk after gameplay ends.
+    if (ps2::os::env("PS2_EE_LIVE_DRAIN") == "1") ps2::ee::live::drain_misses();
+    return ps2::os::end_of_run(result);
 }

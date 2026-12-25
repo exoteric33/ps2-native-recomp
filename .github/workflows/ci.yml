@@ -78,7 +78,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest ps2rollbackstatetest chdunpack
-          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2eeliveflattest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test ps2bilinearcuttest
+          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest ps2eeliveflattest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test ps2bilinearcuttest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -90,6 +90,7 @@ jobs:
           build/ci/ps2vifreadbacktest
           build/ci/ps2vuregtest
           PS2_GS=cpu build/ci/ps2gscopytest
+          PS2_GS=cpu build/ci/ps2clutcpsmtest
           build/ci/ps2bilinearcuttest
           build/ci/ps2savetest "$RUNNER_TEMP/savetest"
           build/ci/ps2discinputtest
@@ -105,7 +106,7 @@ jobs:
           build/ci/stretchtest
           "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
           build/ci/switchfiletest
-          for t in analysis_tailcall analysis_weak_checks elf_bss codegen_fallthrough codegen_labels; do
+          for t in analysis_tailcall analysis_weak_checks elf_bss init_tables codegen_fallthrough codegen_labels toggle_slot; do
             python3 tests/$t.py --recompiler build/tools/eerecomp
           done
           python3 tests/disc_boot.py --recompiler build/tools/eerecomp --runtime build/ci/libps2runtime.a --cxx "$CXX_BIN"
@@ -187,11 +188,12 @@ jobs:
           ROOT="$PWD"
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2_GS_PCSX2=ON "${cxx_flags[@]}"
-          ninja -C build/ci ps2pcsx2gstest ps2pcsx2listtest
+          ninja -C build/ci ps2pcsx2gstest ps2pcsx2listtest ps2pcsx2losslogtest
 
       - name: Tests without a graphics card
         run: |
           build/ci/ps2pcsx2listtest
+          build/ci/ps2pcsx2losslogtest
           python3 tests/pcsx2_list.py
           python3 tests/pcsx2_gs_isa.py build/ci/ps2pcsx2gstest
           bash tests/shared_renderer.sh

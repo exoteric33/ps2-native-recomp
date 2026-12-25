@@ -30,6 +30,8 @@ namespace GSTextureReplacements
 	};
 
 	void Initialize();
+	void SetExplicitDirectory(std::string dir); // ps2-native-recomp: the pack is this folder, whatever its name
+	u32 GetReplacementFileCount(); // ps2-native-recomp
 	void GameChanged();
 	void ReloadReplacementMap();
 	void UpdateConfig(Pcsx2Config::GSOptions& old_config);

@@ -174,6 +174,200 @@ std::string with_sharp_2d(const std::string &file_text, int sharp) { return with
 
 std::string with_widescreen(const std::string &file_text, bool on) { return with_line(file_text, "widescreen", std::string("widescreen = ") + (on ? "on" : "off")); }
 
+const char *deinterlace_word(int mode) {
+    static const char *const kNames[] = {"auto", "off", "blend"};
+    return kNames[mode < 0 ? 0 : (mode > 2 ? 2 : mode)];
+}
+std::string with_deinterlace(const std::string &file_text, int mode) { return with_line(file_text, "deinterlace", std::string("deinterlace = ") + deinterlace_word(mode)); }
+
+const char *bilinear_word(int mode) {
+    static const char *const kNames[] = {"auto", "off", "smooth", "sharp"};
+    return kNames[mode < -1 ? 0 : (mode > 2 ? 3 : mode + 1)];
+}
+std::string with_bilinear(const std::string &file_text, int mode) { return with_line(file_text, "bilinear", std::string("bilinear = ") + bilinear_word(mode)); }
+
+std::string with_volume(const std::string &file_text, int percent) { return with_line(file_text, "volume", "volume = " + std::to_string(percent)); }
+std::string with_mute(const std::string &file_text, bool on) { return with_line(file_text, "mute", std::string("mute = ") + (on ? "on" : "off")); }
+std::string with_mute_background(const std::string &file_text, bool on) {
+    return with_line(file_text, "muteinbackground", std::string("mute_in_background = ") + (on ? "on" : "off"));
+}
+std::string with_sound_device(const std::string &file_text, const std::string &name) {
+    return with_line(file_text, "sounddevice", "sound_device = " + (name.empty() ? "default" : name));
+}
+std::string with_sound_when_slow(const std::string &file_text, bool as_it_comes) {
+    return with_line(file_text, "soundwhenslow", std::string("sound_when_slow = ") + (as_it_comes ? "as_it_comes" : "stretched"));
+}
+
+const char *input_mode_word(InputMode mode) {
+    switch (mode) {
+    case InputMode::Controller: return "controller";
+    case InputMode::KeyboardMouse:
+    default: return "keyboard_mouse";
+    }
+}
+
+const char *input_mode_name(InputMode mode) {
+    switch (mode) {
+    case InputMode::Controller: return "Controller";
+    case InputMode::KeyboardMouse:
+    default: return "Keyboard + Mouse";
+    }
+}
+
+bool parse_input_mode(const std::string &text, InputMode &out) {
+    const std::string v = squash(text);
+    if (v == "keyboardmouse" || v == "kbm" || v == "kb" || v == "0") {
+        out = InputMode::KeyboardMouse;
+        return true;
+    }
+    if (v == "controller" || v == "pad" || v == "gamepad" || v == "1") {
+        out = InputMode::Controller;
+        return true;
+    }
+    return false;
+}
+
+std::string with_input_mode(const std::string &file_text, InputMode mode) {
+    return with_line(file_text, "inputmode", std::string("input_mode = ") + input_mode_word(mode));
+}
+
+std::string with_controller_port1(const std::string &file_text, const std::string &guid, const std::string &name) {
+    std::string out = with_line(file_text, "controllerport1guid", "controller_port1_guid = " + guid);
+    std::string label = name;  // the device's own text: a line break in it would start a new line of the file
+    for (char &c : label)
+        if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
+    out = with_line(out, "controllerport1name", "controller_port1_name = " + trim(label));
+    return out;
+}
+
+std::string pad_bind_word(PadBind bind) {
+    if (bind.kind == PadBindKind::Button) {
+        const char *s = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(bind.code));
+        if (s && *s) return s;
+    } else if (bind.kind == PadBindKind::AxisPos || bind.kind == PadBindKind::AxisNeg) {
+        const char *s = SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(bind.code));
+        if (s && *s) return std::string("axis:") + s + (bind.kind == PadBindKind::AxisPos ? "+" : "-");
+    }
+    return "none";
+}
+
+std::string pad_bind_name(PadBind bind) {
+    if (bind.kind == PadBindKind::Button) {
+        switch (bind.code) {
+        case SDL_CONTROLLER_BUTTON_A: return "A";
+        case SDL_CONTROLLER_BUTTON_B: return "B";
+        case SDL_CONTROLLER_BUTTON_X: return "X";
+        case SDL_CONTROLLER_BUTTON_Y: return "Y";
+        case SDL_CONTROLLER_BUTTON_BACK: return "Back";
+        case SDL_CONTROLLER_BUTTON_GUIDE: return "Guide";
+        case SDL_CONTROLLER_BUTTON_START: return "Start";
+        case SDL_CONTROLLER_BUTTON_LEFTSTICK: return "L3";
+        case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return "R3";
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "LB";
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB";
+        case SDL_CONTROLLER_BUTTON_DPAD_UP: return "D-Pad Up";
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return "D-Pad Down";
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return "D-Pad Left";
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return "D-Pad Right";
+        default: {
+            const char *s = SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(bind.code));
+            if (s && *s) return s;
+            break;
+        }
+        }
+    } else if (bind.kind == PadBindKind::AxisPos || bind.kind == PadBindKind::AxisNeg) {
+        if (bind.kind == PadBindKind::AxisPos && bind.code == SDL_CONTROLLER_AXIS_TRIGGERLEFT) return "LT";
+        if (bind.kind == PadBindKind::AxisPos && bind.code == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) return "RT";
+        const char *s = SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(bind.code));
+        if (s && *s) return std::string(s) + (bind.kind == PadBindKind::AxisPos ? "+" : "-");
+    }
+    return "None";
+}
+
+bool parse_pad_bind(const std::string &text, PadBind &out) {
+    const std::string t = trim(text);
+    std::string lower;
+    lower.reserve(t.size());
+    for (unsigned char c : t) lower += static_cast<char>(std::tolower(c));
+    if (lower.empty() || lower == "none") {
+        out = PadBind{};
+        return true;
+    }
+    if (lower.size() > 6 && lower.compare(0, 5, "axis:") == 0) {
+        const char sign = lower.back();
+        if (sign != '+' && sign != '-') return false;
+        const std::string axis_str = lower.substr(5, lower.size() - 6);
+        const SDL_GameControllerAxis axis = SDL_GameControllerGetAxisFromString(axis_str.c_str());
+        if (axis == SDL_CONTROLLER_AXIS_INVALID) return false;
+        out.kind = (sign == '+') ? PadBindKind::AxisPos : PadBindKind::AxisNeg;
+        out.code = static_cast<int>(axis);
+        return true;
+    }
+    const SDL_GameControllerButton btn = SDL_GameControllerGetButtonFromString(lower.c_str());
+    if (btn != SDL_CONTROLLER_BUTTON_INVALID) {
+        out.kind = PadBindKind::Button;
+        out.code = static_cast<int>(btn);
+        return true;
+    }
+    return false;
+}
+
+std::string with_pad_input(const std::string &file_text, int action, PadBind bind) {
+    if (action < 0 || action >= ActionCount) return file_text;
+    const std::string key = std::string("pad_") + kInfo[action].name;
+    return with_line(file_text, squash(key), key + " = " + pad_bind_word(bind));
+}
+
+namespace {
+bool is_guide(PadBind bind) { return bind.kind == PadBindKind::Button && bind.code == SDL_CONTROLLER_BUTTON_GUIDE; }
+}  // namespace
+
+std::string pad_row_refusal(int action) {
+    if (action >= LeftUp && action <= RightRight) return std::string(action_label(action)) + ": the controller's own stick does this.";
+    if (action == Roll) return "Roll is for the keyboard only.";
+    return action < 0 || action >= kChangeableCount ? "Not a button of the controller." : "";
+}
+
+bool assign_pad_input(Config &config, int action, PadBind bind, std::vector<int> &changed, std::string &message) {
+    changed.clear();
+    message = pad_row_refusal(action);
+    if (!message.empty()) return false;
+    if (is_guide(bind)) {
+        message = "Guide opens this menu. Press another button.";
+        return false;
+    }
+    if (config.pad_inputs[action] == bind) {
+        message = std::string(action_label(action)) + " already has " + pad_bind_name(bind) + ".";
+        return true;
+    }
+    const PadBind old = config.pad_inputs[action];
+    config.pad_inputs[action] = bind;
+    changed.push_back(action);
+    std::string swapped;
+    if (bind.kind != PadBindKind::None) {
+        for (int other = 0; other < ActionCount; ++other) {
+            if (other == action) continue;
+            if (config.pad_inputs[other] != bind) continue;
+            config.pad_inputs[other] = (other < kChangeableCount) ? old : PadBind{};
+            changed.push_back(other);
+            swapped += std::string(" ") + action_label(other) +
+                (config.pad_inputs[other].kind == PadBindKind::None ? " lost it." : " got " + pad_bind_name(config.pad_inputs[other]) + ".");
+        }
+    }
+    message = std::string(action_label(action)) + " now has " + pad_bind_name(bind) + "." + swapped;
+    return true;
+}
+
+void restore_default_pad_inputs(Config &config, std::vector<int> &changed) {
+    changed.clear();
+    const Config d = defaults();
+    for (int a = 0; a < kChangeableCount; ++a) {
+        if (config.pad_inputs[a] == d.pad_inputs[a]) continue;
+        config.pad_inputs[a] = d.pad_inputs[a];
+        changed.push_back(a);
+    }
+}
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -200,6 +394,28 @@ Config defaults() {
     set(Rage, {SDL_SCANCODE_V});
     set(Help, {});  // H used to be the key card; it was easy to hit by mistake, F1 opens the quick menu now
     set(Menu, {});
+    const auto set_pad_btn = [&](Action a, SDL_GameControllerButton b) {
+        c.pad_inputs[a] = PadBind{PadBindKind::Button, static_cast<int>(b)};
+    };
+    const auto set_pad_axis = [&](Action a, SDL_GameControllerAxis ax, PadBindKind kind) {
+        c.pad_inputs[a] = PadBind{kind, static_cast<int>(ax)};
+    };
+    set_pad_btn(Cross, SDL_CONTROLLER_BUTTON_A);
+    set_pad_btn(Circle, SDL_CONTROLLER_BUTTON_B);
+    set_pad_btn(Square, SDL_CONTROLLER_BUTTON_X);
+    set_pad_btn(Triangle, SDL_CONTROLLER_BUTTON_Y);
+    set_pad_btn(L1, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+    set_pad_btn(R1, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+    set_pad_axis(L2, SDL_CONTROLLER_AXIS_TRIGGERLEFT, PadBindKind::AxisPos);
+    set_pad_axis(R2, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, PadBindKind::AxisPos);
+    set_pad_btn(L3, SDL_CONTROLLER_BUTTON_LEFTSTICK);
+    set_pad_btn(R3, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+    set_pad_btn(Start, SDL_CONTROLLER_BUTTON_START);
+    set_pad_btn(Select, SDL_CONTROLLER_BUTTON_BACK);
+    set_pad_btn(DpadUp, SDL_CONTROLLER_BUTTON_DPAD_UP);
+    set_pad_btn(DpadDown, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    set_pad_btn(DpadLeft, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    set_pad_btn(DpadRight, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
     return c;
 }
 
@@ -239,6 +455,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
         ++number;
         const auto bad = [&](const std::string &why) { problems.push_back("line " + std::to_string(number) + " (" + line + "): " + why); };
         if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+        const std::string whole = line;
         // a comment after the value: " # ..."
         if (const std::size_t hash = line.find(" #"); hash != std::string::npos) line = trim(line.substr(0, hash));
         const std::size_t eq = line.find('=');
@@ -311,9 +528,82 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else bad("widescreen is on or off, ignored");
             continue;
         }
+        if (name == "deinterlace") {
+            const std::string v = squash(value);
+            if (v == "auto" || v == "weave" || v == "0") config.deinterlace = 0;
+            else if (v == "off" || v == "none" || v == "1") config.deinterlace = 1;
+            else if (v == "blend" || v == "smooth" || v == "2") config.deinterlace = 2;
+            else bad("deinterlace is auto, off or blend, ignored");
+            continue;
+        }
+        if (name == "bilinear") {
+            const std::string v = squash(value);
+            if (v == "auto" || v == "look") config.bilinear = -1;
+            else if (v == "off" || v == "nearest" || v == "0") config.bilinear = 0;
+            else if (v == "smooth" || v == "on" || v == "1") config.bilinear = 1;
+            else if (v == "sharp" || v == "2") config.bilinear = 2;
+            else bad("bilinear is auto, off, smooth or sharp, ignored");
+            continue;
+        }
+        if (name == "volume") {
+            char *tail = nullptr;
+            const long v = std::strtol(value.c_str(), &tail, 10);
+            const std::string rest = trim(tail);
+            if (tail == value.c_str() || !(rest.empty() || rest == "%") || v < 0 || v > 100) bad("volume is a number from 0 to 100 (percent), ignored");
+            else config.volume = static_cast<int>(v);
+            continue;
+        }
+        if (name == "mute" || name == "muteinbackground") {
+            const std::string v = squash(value);
+            bool &on = name == "mute" ? config.mute : config.mute_background;
+            if (v == "on" || v == "yes" || v == "1") on = true;
+            else if (v == "off" || v == "no" || v == "0") on = false;
+            else bad((name == "mute" ? "mute" : "mute_in_background") + std::string(" is on or off, ignored"));
+            continue;
+        }
+        if (name == "sounddevice") {
+            config.sound_device = trim(whole.substr(whole.find('=') + 1));  // the whole line: a device's name may hold " #"
+            if (squash(config.sound_device) == "default" || squash(config.sound_device) == "systemdefault") config.sound_device.clear();
+            continue;
+        }
+        if (name == "soundwhenslow") {
+            const std::string v = squash(value);
+            if (v == "stretched" || v == "stretch") config.sound_as_it_comes = false;
+            else if (v == "asitcomes") config.sound_as_it_comes = true;
+            else bad("sound_when_slow is stretched or as_it_comes, ignored");
+            continue;
+        }
+        if (name == "inputmode") {
+            InputMode mode = InputMode::KeyboardMouse;
+            if (parse_input_mode(value, mode)) config.input_mode = mode;
+            else bad("input_mode is keyboard_mouse or controller, ignored");
+            continue;
+        }
+        if (name == "controllerport1guid") {
+            config.controller_port1_guid = value;
+            continue;
+        }
+        if (name == "controllerport1name") {
+            config.controller_port1_name = value;
+            continue;
+        }
+        if (name.size() > 3 && name.compare(0, 3, "pad") == 0) {
+            std::string sub_under = name_with_underscore.compare(0, 4, "pad_") == 0 ? name_with_underscore.substr(4) : name.substr(3);
+            std::string sub_squash = name.substr(3);
+            auto pit = actions.find(sub_under);
+            if (pit == actions.end()) pit = actions.find(sub_squash);
+            if (pit != actions.end()) {
+                PadBind bind;
+                if (const std::string why = pad_row_refusal(pit->second); !why.empty()) bad(why + " Ignored.");
+                else if (parse_pad_bind(value, bind) && is_guide(bind)) bad("Guide opens the quick menu, ignored");
+                else if (parse_pad_bind(value, bind)) config.pad_inputs[pit->second] = bind;
+                else bad("'" + value + "' is not a controller button or axis, ignored");
+                continue;
+            }
+        }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
-            else bad("pace is 30, 20, 15, 60 or off (30 copy for a game with one shown buffer), ignored");
+            else bad("pace is 30, 20, 15, 60 or off (30 copy, 60 copy for a game with one shown buffer), ignored");
             continue;
         }
         if (name == "mousespeed") {
@@ -406,6 +696,11 @@ std::string default_file_text() {
         "#   soft          a smooth blend, like an old TV\n"
         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
         "look = " + std::string(look_word(kDefaultLook)) + "\n"
+        "\n# Two more switches for the classic renderer's picture; the quick menu (F1) writes them here. deinterlace: auto (the two\n"
+        "# halves of an interlaced picture are blended), off, or blend (also blends neighbouring lines, against combs in films).\n"
+        "# bilinear, for the crisp and soft looks only: auto (as the look says), off (hard pixels), smooth or sharp.\n"
+        "# deinterlace = auto\n"
+        "# bilinear = auto\n"
         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip), up to 8 with the pcsx2\n"
         "# renderer. Used when the game starts; the quick menu (F1) writes it here. PS2_SCALE, when it is set, wins over this line.\n"
         "# scale = 1\n"
@@ -420,10 +715,28 @@ std::string default_file_text() {
         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
         "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line. When the log's last [pace] line says the game\n"
         "# copies its pictures into one buffer, write 'copy' after the number (pace = 30 copy).\n"
+        "# 60 copy (or 60 flip, for a game that swaps two buffers) is for a menu that is slow because the game draws several pictures per\n"
+        "# refresh and the TV shows only one: the game then waits for the next refresh. Speed and pictures a second stay the same.\n"
         "# pace = 30\n"
         "\n# Widescreen: on shows a 16:9 picture (with the game's widescreen patch, when it has one), off the console's 4:3. The quick\n"
         "# menu (F1) switches it while the game runs and writes it here. Without this line the game's own setting is used.\n"
-        "# widescreen = on\n";
+        "# widescreen = on\n"
+        "\n# The sound; the quick menu (F1, Sound) changes these while the game runs and writes them here. volume: 0 to 100 percent, 100 is\n"
+        "# the game's own loudness. mute_in_background: silent while another window is in front. sound_device: default, or a device's\n"
+        "# name as the menu wrote it. sound_when_slow: stretched (no gaps when the game runs slow) or as_it_comes (with gaps);\n"
+        "# PS2_AUDIO_STRETCH, when it is set, wins over that line.\n"
+        "# volume = 100\n"
+        "# mute = off\n"
+        "# mute_in_background = off\n"
+        "# sound_device = default\n"
+        "# sound_when_slow = stretched\n"
+        "\n# The controller; the quick menu (F1, Change keys) writes these lines. input_mode: keyboard_mouse (the keyboard, the mouse and a\n"
+        "# controller work together) or controller (only the controller plays, the keyboard still opens the menu). controller_port1_guid\n"
+        "# and controller_port1_name: the controller chosen for player 1. pad_ and a button's name from above: which button of your\n"
+        "# controller works it, for example a, b, x, y, back, start, leftshoulder, rightshoulder, leftstick, rightstick, dpup, dpdown,\n"
+        "# dpleft, dpright, axis:lefttrigger+, axis:righttrigger+, or none.\n"
+        "# input_mode = keyboard_mouse\n"
+        "# pad_cross = a\n";
     return t;
 }
 
@@ -447,7 +760,7 @@ std::string card_text(const Config &c) {
     line("Select", list(c, Select));
     line("D-pad (menus)", list(c, DpadUp) + ", " + list(c, DpadDown) + ", " + list(c, DpadLeft) + ", " + list(c, DpadRight));
     line("L3, R3 (sticks pressed in)", list(c, L3) + ", " + list(c, R3));
-    t += "\nF1: the quick menu (save, load, picture look, resolution, full screen, show or change keys, quit)";
+    t += "\nF1: the quick menu (save, load, picture look, resolution, full screen, sound, show or change keys, quit)";
     if (!c.inputs[Menu].empty()) t += "; also " + list(c, Menu);
     t += "\nOn a controller: hold Select, then press Start (or press the Guide button)\n";
     t += "F5 quick save   F8 quick load   F9 something is wrong   F11 full screen\n";

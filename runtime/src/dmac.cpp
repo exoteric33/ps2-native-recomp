@@ -6,6 +6,7 @@
 #include "gs/gs.hpp"
 #include "ipu/ipu.hpp"
 #include "hw.hpp"
+#include "ps2/fpu.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
@@ -454,6 +455,7 @@ void run_chain(int ch) {
         }
     }
     const bool tte = c.chcr & 0x40u, tie = c.chcr & 0x80u;
+    vif::Batch batch(ch);
     for (int guard = 0; guard < 1'000'000; ++guard) {
         if (mfifo && ring(c.tadr) == ring(g_ch[8].madr)) {
             g_mfifo_waiting = true;
@@ -557,6 +559,7 @@ void run_chain(int ch) {
         }
         if (end || (tie && irq)) break;
     }
+    batch.end();
     c.qwc = 0;
     finish(ch);
 }
@@ -708,6 +711,43 @@ bool ipu_pull(std::uint8_t *qword) {
 
 namespace {
 
+// `qwc` quadwords from `address` on that lie in one piece of main memory or of the scratchpad: where, or null (a vector unit's window, the end
+// of either memory, a mirror of main memory).
+std::uint8_t *one_piece(std::uint32_t address, std::size_t qwc) {
+    if (address & 0x80000000u) {
+        const std::uint32_t at = address & (kScratchpadSize - 1);
+        return at + qwc * 16 <= kScratchpadSize ? g_spr + at : nullptr;
+    }
+    return static_cast<std::uint64_t>(address) + qwc * 16 <= kRamSize ? g_ram + (address & (kRamSize - 16)) : nullptr;
+}
+
+}
+
+// Up to `count` quadwords in a row, the same as that many ipu_pull calls: returns how many came before one would return false. What is left of
+// the current piece of the list is copied at once; the rest (the next tag, the end of the channel) goes through ipu_pull.
+std::size_t ipu_pull_many(std::uint8_t *qwords, std::size_t count) {
+    Channel &c = g_ch[4];
+    std::size_t done = 0;
+    while (done < count) {
+        if ((c.chcr & 0x100u) && c.qwc) {
+            const std::size_t n = std::min<std::size_t>(count - done, c.qwc);
+            if (const std::uint8_t *from = one_piece(c.madr, n)) {
+                std::memcpy(qwords + done * 16, from, n * 16);
+                c.madr += static_cast<std::uint32_t>(n * 16);
+                c.qwc -= static_cast<std::uint32_t>(n);
+                done += n;
+                if (!c.qwc && (!chain_mode(c) || c.tag_end)) finish(4);
+                continue;
+            }
+        }
+        if (!ipu_pull(qwords + done * 16)) break;
+        ++done;
+    }
+    return done;
+}
+
+namespace {
+
 bool ipu_push_one(const std::uint8_t *qword) {
     Channel &c = g_ch[3];
     if (!(c.chcr & 0x100u) || !c.qwc) return false;
@@ -721,23 +761,30 @@ bool ipu_push_one(const std::uint8_t *qword) {
 }
 
 // fromIPU as the stall source moves D_STADR after it wrote (and after its end was raised, so the drain's end comes behind it).
+// The store to IPU_CMD that brought the data here left the game's float settings on (memory.cpp, ipu_store32: the decoder needs the normal ones
+// only for its transform), but the drain that goes on now is VIF1 or the GIF: it may run VU1 or draw.
+void ipu_wrote() {
+    const fp::HostFloats host;
+    stall_source_wrote(3);
+}
+
 bool ipu_push(const std::uint8_t *qword) {
     const bool pushed = ipu_push_one(qword);
-    if (pushed && (g_ctrl & 0xF0u)) [[unlikely]] stall_source_wrote(3);
+    if (pushed && (g_ctrl & 0xF0u)) [[unlikely]] ipu_wrote();
     return pushed;
 }
 
 // Up to `count` quadwords in a row, the same as that many ipu_push calls (it stops where one would return false). A run that lies
-// whole in the first 32 MB of main memory is copied in one piece; anything else (the scratchpad, a vector unit window, a wrap-around
-// of the address, a watched range) goes one quadword at a time.
+// whole in the first 32 MB of main memory or in the scratchpad (where God of War II has its macroblocks written) is copied in one piece;
+// anything else (a vector unit window, a wrap-around of the address, a watched range) goes one quadword at a time.
 std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count) {
     Channel &c = g_ch[3];
     std::size_t done = 0;
     while (done < count) {
         if (!(c.chcr & 0x100u) || !c.qwc) break;
         const std::size_t n = std::min<std::size_t>(count - done, c.qwc);
-        if (!g_watch_on && static_cast<std::uint64_t>(c.madr) + n * 16 <= kRamSize) {
-            std::memcpy(g_ram + (c.madr & (kRamSize - 16)), qwords + done * 16, n * 16);
+        if (std::uint8_t *to = g_watch_on ? nullptr : one_piece(c.madr, n)) {
+            std::memcpy(to, qwords + done * 16, n * 16);
             c.madr += static_cast<std::uint32_t>(n * 16);
             c.qwc -= static_cast<std::uint32_t>(n);
             done += n;
@@ -747,7 +794,7 @@ std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count) {
             ++done;
         }
     }
-    if (done && (g_ctrl & 0xF0u)) [[unlikely]] stall_source_wrote(3);
+    if (done && (g_ctrl & 0xF0u)) [[unlikely]] ipu_wrote();
     return done;
 }
 
@@ -889,8 +936,15 @@ void write(std::uint32_t a, std::uint32_t v) {
 namespace ps2::dmac {
 
 void state(ps2::state::Stream &s) {
-    if (!s.loading() && g_vif1_deferred) flush_vif1();
-    if (s.loading()) g_vif1_deferred = false;
+    if (s.transient()) {
+        s.pod(g_vif1_deferred);
+        s.pod(g_mfifo_waiting);
+        s.pod(g_start_pending);
+        s.pod(g_starts);
+    } else {
+        if (s.saving() && g_vif1_deferred) flush_vif1();
+        if (s.loading()) g_vif1_deferred = false;
+    }
     s.tag("dmac");
     s.pod(g_ch);
     s.pod(g_ctrl);
@@ -900,7 +954,7 @@ void state(ps2::state::Stream &s) {
     s.pod(g_rbor);
     s.pod(g_stadr);
     s.pod(g_enable);
-    if (s.loading()) {
+    if (s.loading() && !s.transient()) {
         const int mch = mfifo_channel();
         g_mfifo_waiting = mch >= 0 && (g_ch[mch].chcr & 0x100u) && !g_ch[mch].paused && !g_ch[mch].qwc
             && ring(g_ch[mch].tadr) == ring(g_ch[8].madr);

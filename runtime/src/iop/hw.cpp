@@ -4,7 +4,9 @@
 #include "kernel.hpp"
 #include "sio2.hpp"
 #include "spu2.hpp"
+#include "usb.hpp"
 
+#include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
 
 #include <cstdio>
@@ -108,7 +110,6 @@ struct Dma {
     std::uint32_t madr, bcr, chcr, tadr;
 };
 Dma g_dma[14];
-std::uint32_t g_ohci[0x18];
 
 int dma_channel(std::uint32_t a, std::uint32_t &reg) {
     if (a >= 0x1F801080u && a < 0x1F8010F0u) {
@@ -123,7 +124,7 @@ int dma_channel(std::uint32_t a, std::uint32_t &reg) {
 }
 
 void report(const char *what, std::uint32_t a, std::uint32_t v) {
-    if (g_reported.insert(a).second)
+    if (!snapshot::speculating() && g_reported.insert(a).second)
         std::fprintf(stderr, "[iop-io] %s 0x%08X = 0x%X (pc 0x%08X)\n", what, a, v, g_cpu.pc);
 }
 
@@ -162,14 +163,14 @@ void reset() {
     }
     spu2::reset();
     sio2::reset();
-    std::memset(g_ohci, 0, sizeof g_ohci);
+    usb::reset();
 }
 
 void soft_reset() {
     g_istat = g_imask = g_dicr = g_dicr2 = 0;
     g_ictrl = 1;
     std::memset(g_dma, 0, sizeof g_dma);
-    std::memset(g_ohci, 0, sizeof g_ohci);
+    usb::soft_reset();
     spu2::restart_ticks();
 }
 
@@ -226,8 +227,12 @@ void dma_done(unsigned ch) {
     // a transfer the driver stopped by clearing the start bit never completes (follows upstream 8cb3a92)
     if (!(g_dma[ch].chcr & 0x01000000u)) return;
     g_dma[ch].chcr &= ~0x01000000u;
-    if (ch < 7) g_dicr |= 1u << (24 + ch);
-    else g_dicr2 |= 1u << (24 + ch - 7);
+    // The end is only noted when the channel's interrupt is on, else an old end would fire when it is switched on later. The SIF channels (9
+    // and 10) always note it: their tag interrupts cannot be masked (PCSX2 IopHw.cpp, psxDmaInterrupt and psxDmaInterrupt2).
+    const unsigned bit = ch < 7 ? ch : ch - 7;
+    std::uint32_t &control = ch < 7 ? g_dicr : g_dicr2;
+    if (!(control & (1u << (16 + bit))) && ch != 9 && ch != 10) return;
+    control |= 1u << (24 + bit);
     g_istat |= 8u;
 }
 
@@ -235,25 +240,8 @@ void dma_progress(unsigned ch, std::uint32_t madr) {
     if (ch < 14 && (g_dma[ch].chcr & 0x01000000u)) g_dma[ch].madr = madr;
 }
 
-std::uint32_t ohci_read(std::uint32_t a) {
-    const std::uint32_t reg = (a - 0x1F801600u) >> 2;
-    switch (reg) {
-    case 0x00: return 0x110u;
-    case 0x02: return g_ohci[reg] & ~1u;
-    case 0x0E: return static_cast<std::uint32_t>(kernel::now() / 36864u) & 0xFFFFu;
-    case 0x12: return 0x00000202u;
-    default: return reg < 0x18 ? g_ohci[reg] : 0u;
-    }
-}
-
-void ohci_write(std::uint32_t a, std::uint32_t v) {
-    const std::uint32_t reg = (a - 0x1F801600u) >> 2;
-    if (reg >= 0x18) return;
-    if (reg == 0x03) g_ohci[reg] &= ~v;
-    else if (reg == 0x05) g_ohci[0x04] &= ~v;
-    else if (reg == 0x04) g_ohci[reg] |= v;
-    else g_ohci[reg] = v;
-}
+std::uint32_t ohci_read(std::uint32_t a) { return usb::read(a); }
+void ohci_write(std::uint32_t a, std::uint32_t v) { usb::write(a, v); }
 
 // The i.LINK (IEEE 1394) link chip at 0x1F808400, as it answers with no cable plugged in. Register names and bits from ps2sdk's
 // iLinkman (iop/iLink/iLinkman/src/include/iLink_internal.h, iLink_internal.c, iLink_PHY.c; AFL-2.0). A driver switches the link
@@ -356,7 +344,7 @@ std::uint32_t read_register(std::uint32_t a, unsigned size) {
         const Dma &d = g_dma[ch];
         static const bool trace_regs = std::getenv("PS2_TRACE_DMA_REGS") != nullptr;  // porting work: reads of the sound DMA channels' registers
         static std::uint32_t last_madr = 0, last_bcr = 0;
-        if (trace_regs && (ch == 4 || ch == 7) && (d.madr != last_madr || d.bcr != last_bcr)) {  // only when the value changed since the last read
+        if (trace_regs && !snapshot::speculating() && (ch == 4 || ch == 7) && (d.madr != last_madr || d.bcr != last_bcr)) {  // only when the value changed since the last read
             last_madr = d.madr;
             last_bcr = d.bcr;
             std::fprintf(stderr, "[dma-reg] %.5f s ch %d reg %u read at pc 0x%08X ra 0x%08X: madr %08X bcr %08X chcr %08X\n", static_cast<double>(kernel::now()) / 36864000.0, ch, reg,
@@ -437,8 +425,9 @@ void state(ps2::state::Stream &s) {
     s.pod(g_dicr2);
     s.map(g_regs);
     s.pod(g_dma);
-    s.pod(g_ohci);
+    usb::state(s);
     s.pod(g_scratchpad);
+    if (s.transient()) s.pod(g_recent_reads);
 }
 
 }

@@ -23,6 +23,7 @@ void finish_vif1_read();
 void flush_vif1();
 void resume(int ch);
 bool ipu_pull(std::uint8_t *qword);
+std::size_t ipu_pull_many(std::uint8_t *qwords, std::size_t count);  // as that many ipu_pull calls, until one would return false
 bool ipu_push(const std::uint8_t *qword);
 std::size_t ipu_push_many(const std::uint8_t *qwords, std::size_t count);
 

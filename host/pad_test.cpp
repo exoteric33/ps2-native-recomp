@@ -24,6 +24,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -101,7 +102,7 @@ int SDLCALL on_rumble(void *user, Uint16 low, Uint16 high) {
     return 0;
 }
 
-void plug(int n) {
+void plug(int n, const char *name = nullptr) {  // two with the same name are the same model for SDL (one GUID)
     g_virtual[n] = Virtual{};
     SDL_VirtualJoystickDesc desc;
     SDL_zero(desc);
@@ -109,7 +110,7 @@ void plug(int n) {
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
     desc.naxes = SDL_CONTROLLER_AXIS_MAX;
     desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
-    desc.name = n == 0 ? "pad test controller A" : n == 1 ? "pad test controller B" : n == 2 ? "pad test controller C" : "pad test controller D";
+    desc.name = name ? name : n == 0 ? "pad test controller A" : n == 1 ? "pad test controller B" : n == 2 ? "pad test controller C" : "pad test controller D";
     desc.userdata = &g_virtual[n];
     desc.Rumble = on_rumble;
     const int device = SDL_JoystickAttachVirtualEx(&desc);
@@ -341,6 +342,101 @@ int main() {
         pump();
         check(exchange(1, {0x01, 0x42, 0x00, 0x00, 0x00})[1] == 0xFF, "controller B pulled out: port 2 is empty again");
         check(buttons(poll_state(0)) == 0 && poll_state(0)[1] == 0x79, "port 1 is not disturbed");
+    }
+
+    // The quick menu's Change keys page, worked with the controller itself as a player does it: which button does what, "Controller"
+    // mode, and which controller is player 1's.
+    std::printf("quick menu: remap the controller, choose the mode and the controller\n");
+    {
+        const auto press = [](std::initializer_list<SDL_GameControllerButton> list, int pad = 0) {
+            for (const SDL_GameControllerButton b : list) {
+                button(pad, b, true);
+                if (b == SDL_CONTROLLER_BUTTON_GUIDE) SDL_Delay(260);  // SDL makes every press of this button last 250 ms or more
+                button(pad, b, false);
+            }
+        };
+        constexpr auto kUp = SDL_CONTROLLER_BUTTON_DPAD_UP, kDown = SDL_CONTROLLER_BUTTON_DPAD_DOWN, kRight = SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
+                       kA = SDL_CONTROLLER_BUTTON_A, kB = SDL_CONTROLLER_BUTTON_B, kX = SDL_CONTROLLER_BUTTON_X, kY = SDL_CONTROLLER_BUTTON_Y,
+                       kGuide = SDL_CONTROLLER_BUTTON_GUIDE;
+        // what the game sees of one button of controller `pad` on `port`
+        const auto seen = [](int pad, SDL_GameControllerButton b, int port) {
+            button(pad, b, true);
+            const std::uint16_t bits = buttons(poll_state(port));
+            button(pad, b, false);
+            return bits;
+        };
+        const auto key = [](SDL_Scancode k, bool down) {  // SDL has no virtual keyboard: its table of held keys is written
+            const_cast<Uint8 *>(SDL_GetKeyboardState(nullptr))[k] = down;
+            pump();
+        };
+        const auto keys_page = [&](int down) {  // Guide, up over Quit to Change keys, and `down` lines into the page
+            press({kGuide, kUp, kUp, kA});
+            for (int i = 0; i < down; ++i) press({kDown});
+        };
+        constexpr std::uint16_t cross = 1u << 14, circle = 1u << 13, square = 1u << 15;
+
+        key(SDL_SCANCODE_SPACE, true);
+        button(0, kB, true);
+        check(buttons(poll_state(0)) == (cross | circle), "default mode: Space and B of the controller together (%04X)", buttons(poll_state(0)));
+        button(0, kB, false);
+        key(SDL_SCANCODE_SPACE, false);
+
+        keys_page(1 + keymap::Cross);
+        press({kRight, kA, kX, kGuide});
+        check(seen(0, kX, 0) == cross && seen(0, kA, 0) == square, "Cross put on X: X is cross, A is square now");
+        keys_page(1 + keymap::Cross);
+        press({kRight, kA, kGuide, kB, kGuide});  // the first Guide is refused and the row goes on waiting, B is taken, Guide closes
+        check(seen(0, kB, 0) == cross && seen(0, kX, 0) == circle, "Guide is refused, the row still waits and takes B");
+        keys_page(1 + keymap::LeftUp);
+        press({kRight, kA, kY, kGuide});
+        check(seen(0, kY, 0) == 1u << 12, "a stick row does not take Y away from triangle");
+        keys_page(0);
+        press({kUp, kUp, kA, kRight, kA, kGuide});  // Back, Restore Defaults, its question: Yes
+        check(seen(0, kA, 0) == cross && seen(0, kB, 0) == circle && seen(0, kX, 0) == square, "Restore Defaults puts the controller's buttons back");
+
+        keys_page(0);
+        press({kRight, kGuide});
+        key(SDL_SCANCODE_SPACE, true);
+        check(buttons(poll_state(0)) == 0, "Controller mode: the keyboard stays out");
+        key(SDL_SCANCODE_SPACE, false);
+        check(seen(0, kA, 0) == cross, "Controller mode: the controller plays");
+        keys_page(0);
+        press({kRight, kGuide});
+        key(SDL_SCANCODE_SPACE, true);
+        check(buttons(poll_state(0)) == cross, "one step on is the first mode again: there are two");
+        key(SDL_SCANCODE_SPACE, false);
+
+        // two controllers of the same model
+        unplug(0);
+        pump();
+        plug(0, "twin");
+        pump();
+        plug(1, "twin");
+        pump();
+        set_up_pad(1);
+        check(seen(0, kA, 0) == cross && seen(1, kA, 1) == cross, "two of one model: the first is player 1, the second player 2");
+        keys_page(0);
+        press({kRight, kDown, kRight, kGuide});  // Controller mode, its second line, the next controller
+        check(seen(1, kA, 0) == cross && seen(0, kA, 1) == cross, "the second one chosen for player 1: they change places");
+        unplug(0);
+        pump();
+        check(seen(1, kA, 0) == cross, "player 2's pulled out: player 1 keeps his");
+        plug(0, "twin");
+        pump();
+        pump();
+        check(seen(1, kA, 0) == cross && seen(0, kA, 1) == cross, "plugged in again: no swap");
+        unplug(1);
+        pump();
+        pump();
+        check(seen(0, kA, 0) == cross, "player 1's pulled out: the other one takes over");
+        plug(1, "twin");
+        pump();
+        pump();
+        check(seen(0, kA, 0) == cross && seen(1, kA, 1) == cross, "plugged in again: it is player 2's, no swap");
+        unplug(1);
+        pump();
+        keys_page(0);
+        press({kRight, kGuide});  // back to the first mode
     }
 
     std::printf("multitap off (the default)\n");

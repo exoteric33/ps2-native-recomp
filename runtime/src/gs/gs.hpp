@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace ps2::state {
@@ -136,6 +137,10 @@ std::uint32_t present_frame();  // the emulation frame the picture that is being
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms);
 double gpu_busy_ms();
 std::uint64_t primitives_drawn();
+// Another renderer (backend.hpp) lost its graphics device. For the emulation thread: is it lost, and the change to the
+// classic one, at a place where a state could be saved, with the vector-unit thread idle (as use_backend). False: it stays, `why` says it.
+bool backend_is_lost();
+bool leave_lost_backend(std::string &why);
 void stats();
 
 }

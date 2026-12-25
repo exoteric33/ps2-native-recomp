@@ -78,6 +78,7 @@ inline std::vector<Pair> program(unsigned seed, unsigned bad, unsigned &poke) {
     };
     const auto pair = [&](bool keep = false) -> Pair { return {low(keep), up()}; };
     std::vector<Pair> p;
+    p.push_back({iaddiu(7, 7, 1), kUnop});  // reads what it writes: started over in the interpreter with the new value, it would be one too high
     for (unsigned v = 2; v <= 6; ++v) p.push_back({iaddiu(v, 0, R(4)), up()});
     p.push_back({iaddiu(12, 0, 2 + R(3)), up()});
     const unsigned top = static_cast<unsigned>(p.size());
@@ -226,7 +227,8 @@ STUBS = r'''
 #include <atomic>
 #include "ps2/vu_live.hpp"
 namespace ps2 {
-std::uint64_t frame_count() { return 0; } bool test_halted = false; bool halted() { return test_halted; }
+std::uint64_t frame_count() { return 0; } std::atomic<bool> test_halted{false}; bool halted() { return test_halted; }
+namespace vu { extern const std::atomic<bool> *g_stop; const std::atomic<bool> *g_stop = &test_halted; }
 namespace vif {
 std::uint32_t test_itop[2] = {};
 std::uint32_t itop(int unit) { return test_itop[unit]; } void describe_vu1() {} bool lost_stream(int) { return false; }
@@ -380,10 +382,10 @@ static int check_live_vu0(const char *path, bool poll) {
     if (!stamp || !init || stamp() != 0x123456789ABCDEF0ull) { std::fprintf(stderr, "bad live VU0 stamp\n"); return 11; }
     static const std::atomic<bool> stop_flag{false};
     static const vu::LiveHost host = {
-        &vu::interpret, &vu::interpret_pipe, &vu::kick, &vu::top,
+        &vu::interpret, &vu::interpret_pipe, &vu::kick, &vu::late_stores, &vu::top,
         static_cast<std::uint32_t (*)()>(&vu::itop),
         static_cast<std::uint32_t (*)(int)>(&vu::itop),
-        &vu::entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart, &vu::vu0_yield,
+        vu::g_entry, &stop_flag, &vu::stopped, &vu::vu0_key, &vu::vu0_restart, &vu::vu0_yield,
     };
     std::uint32_t count = 0;
     const vu::Program *table = init(&host, &count);
@@ -410,7 +412,26 @@ int main(int argc, char **argv) {
     compare({{tc::sq(15, 1, 0, 256), tc::add(3, 1, 2) | tc::kEnd}, {tc::lq(15, 4, 0, 256), tc::kUnop}}, 7, 4088);
     compare({{tc::kLnop, tc::fmac(0x28, 0, 3, 1, 2) | tc::kEnd}, tc::kNop}, 17);
     compare({{(0x24u << 25) | (1u << 11), tc::kUnop | tc::kEnd}, tc::kNop}, 17);
-    compare({{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop}, 17);
+    // A loop that never ends: the interpreter stops it after 1000000 pairs, compiled code looks every 256 rounds whether it has taken 4000000 cycles
+    // (three a round here, after the 16 it starts with) or the runner closes. The register its first pair counts in says where it stopped.
+    // (The other loops: tests/vu0_random.py.)
+    // Not with PS2_VU0_VERIFY=1, which compares every call with the interpreter.
+    if (argc <= 1 || std::string(argv[1]) != "negative-control") {
+        const std::vector<tc::Pair> loop = {{tc::iaddiu(1, 1, 1), tc::kUnop}, {tc::branch(0x20, 0, 0, 8, 0), tc::kUnop}, tc::kNop};
+        std::memset(g_vu0_code, 0, sizeof g_vu0_code);
+        for (std::size_t k = 0; k < loop.size(); ++k) std::memcpy(g_vu0_code + k * 8u, loop[k].data(), 8);
+        vu::code_changed(0);
+        const bool interpreted = argc > 1 && std::string(argv[1]) == "force-interpret";
+        for (const bool closing : {false, true}) {
+            auto &r = vu::regs(0);
+            tc::random_init(r, g_vu0_mem, 17);
+            const std::uint16_t want = static_cast<std::uint16_t>(r.vi[1] + (interpreted ? closing ? 0u : 333334u : closing ? 256u : 1333504u));
+            test_halted = closing;
+            vu::run(0, 0);
+            test_halted = false;
+            if (r.vi[1] != want) { std::fprintf(stderr, "the VU0 loop without an end (closing: %d) stopped with vi1 %04X, not %04X\n", closing, r.vi[1], want); std::exit(1); }
+        }
+    }
     compare({{tc::kLnop, tc::add(3, 1, 2)}, {tc::kLnop, tc::add(4, 5, 5)}, tc::kNop, tc::kNop, tc::kNop, {tc::kLnop, tc::kUnop | tc::kEnd}, tc::kNop}, 0, 0, 0, true, [](Vu0Regs &v, std::uint8_t *) {
         v.vf[0].w[3] = 0x3F800000u;
         for (int i = 0; i < 4; ++i) v.vf[1].w[i] = v.vf[2].w[i] = 0x7F900000u, v.vf[5].w[i] = 0x3F800000u;
@@ -419,9 +440,6 @@ int main(int argc, char **argv) {
     // A branch in the delay slot of a branch: the interpreter runs it (compiled or not, the result must be the interpreter's).
     compare({{tc::branch(0x28, 1, 0, 0, 32), tc::kUnop}, {tc::branch(0x28, 1, 0, 8, 40), tc::kUnop}, {tc::kLnop, tc::kUnop | tc::kEnd},
              tc::kNop, {tc::kLnop, tc::kUnop | tc::kEnd}, {tc::kLnop, tc::kUnop | tc::kEnd}}, 23);
-    test_halted = true;
-    compare(tc::random_program(0), 0);
-    test_halted = false;
     // Unknown code and a known code replacement at the same entry.
     compare({{tc::kLnop, tc::kUnop | tc::kEnd}, tc::kNop}, 17);
     compare({{tc::kLnop, tc::kUnop | tc::kEnd}, tc::kNop}, 17);

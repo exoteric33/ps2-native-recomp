@@ -25,6 +25,7 @@
 #include "ps2/os.hpp"
 #include "ps2/pace.hpp"
 #include "ps2/state.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
 #include "ps2/video.hpp"
@@ -118,7 +119,7 @@ struct Event {
 std::uint64_t g_base = 0;
 std::int64_t g_given = 0;
 std::uint64_t g_slices = 0;  // slices begun (slice_number)
-// The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 100 to 400; 100 = the console). The budget counts
+// The EE's speed against the console's clock, in percent (PS2_EE_SPEED, 50 to 400; 100 = the console). The budget counts
 // guest cycles; now() moves on by (cycles given - budget left) * 100 / speed, so at 200 the EE does twice the work per
 // vblank (a game that drops frames because its frame takes longer than the console allows, e.g. a 60 fps patch, keeps up).
 // Everything else (vblank, timers, DMA, IOP, sound) keeps the console's timing. 100 is the console exactly.
@@ -140,14 +141,23 @@ std::uint64_t g_iop_synced = 0;
 bool g_state_request = false;
 bool g_file_state_request = false;  // the request is for --save-state, not (only) for a key
 bool g_resumed = false;
+bool g_preempting = false;
+bool g_prediction_done = false;
+std::uint64_t g_prediction_target = 0;
+struct Preview {
+    std::vector<std::uint32_t> pixels;
+    std::uint32_t width = 0, height = 0;
+    bool ready = false;
+} g_preview;
 std::atomic<int> g_state_operation{0};
 std::mutex g_state_mutex;
-void machine_state(state::Stream &s);
 std::string g_state_path;
 void (*g_state_complete)(bool, bool) = nullptr;
 
 std::atomic<std::uint32_t> g_video_options{0};
 std::atomic<std::uint32_t> g_video_scale{1};
+std::atomic<bool> g_tex_pack_loaded{false};
+std::atomic<bool> g_tex_pack_on{true};
 
 std::uint64_t next_event_time() {
     std::uint64_t t = UINT64_MAX;
@@ -163,14 +173,16 @@ void run_due_events() {
         if (it == g_events.end() || it->at > t) return;
         auto action = std::move(it->action);
         g_events.erase(it);
+        ++hw::g_span_seq;  // the action may write to main memory
         action();
         // A late netplay input invalidates the timeline at this boundary. Do not run any
         // more due events from that timeline before the outer loop restores its snapshot.
-        if (g_rollback_pending_from != UINT64_MAX) return;
+        if (g_rollback_pending_from != UINT64_MAX || g_prediction_done) return;
     }
 }
 
 void refill(Cpu &c) {
+    if (hw::g_store_probe.on) [[unlikely]] hw::store_probe(false);
     const std::uint64_t t = now(), next = next_event_time();
     std::int64_t slice = kMaxSlice;
     if (next != UINT64_MAX) slice = std::clamp<std::int64_t>(static_cast<std::int64_t>(next - std::min(next, t)), 1, kMaxSlice);
@@ -192,7 +204,7 @@ std::uint64_t frame_cycles(std::uint64_t field) {
 void dump_frame() {
     std::vector<std::uint32_t> rgba;
     std::uint32_t w = 0, h = 0;
-    if (!gs::display(rgba, w, h)) return;
+    if (!display_frame(rgba, w, h)) return;
     char name[32];
     std::snprintf(name, sizeof name, "/frame_%05llu.ppm", static_cast<unsigned long long>(g_frames));
     std::FILE *f = os::open(g_options.frames_dir + name, "wb");
@@ -352,7 +364,7 @@ std::atomic<int> g_wide_request{-1};             // -1 nothing asked, 0 off, 1 o
 std::vector<std::uint64_t> g_wide_original;      // per line of wide_patches: the word at boot, before any patch
 
 void apply_patches(bool boot) {
-    const int wide = g_wide_request.exchange(-1);
+    const int wide = snapshot::speculating() ? -1 : g_wide_request.exchange(-1);
     if (wide >= 0 && (wide != 0) != g_options.widescreen) {
         g_options.widescreen = wide != 0;
         std::fprintf(stderr, "[wide] frame %llu: widescreen %s\n", static_cast<unsigned long long>(g_frames), wide ? "on" : "off");
@@ -423,9 +435,33 @@ void report_load() {
 
 void path1_vblank_fence();
 void path1_vblank_hand_on();
+void vblank();
+void predict();
+
+void start_vblank_interrupts() {
+    hw::vblank_start();
+    iop::vblank(true);
+    schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
+    kernel::on_vblank_start();
+}
 
 void vblank() {
     ++g_frames;
+    if (snapshot::speculating()) {
+        // Continue with the pads latched on the real frame. Never consume a
+        // future replay input, poll the window, flush a card or tick a recorder.
+        apply_patches(false);
+        path1_vblank_fence();
+        if (g_frames == g_prediction_target) {
+            g_preview.ready = gs::display(g_preview.pixels, g_preview.width, g_preview.height);
+            g_prediction_done = true;
+            return;
+        }
+        path1_vblank_hand_on();
+        start_vblank_interrupts();
+        schedule(hw::kEventVblank, now() + frame_cycles(g_frames), vblank);
+        return;
+    }
     crash::test_poll(crash::Thread::Game);
     if (g_options.netplay_frame) {
         NetplayPad local = host_pad_sample(), remote;
@@ -529,6 +565,7 @@ void vblank() {
     report_load();
     time_frames();
     if (!g_options.netplay_frame) {
+        if (g_options.before_latch) g_options.before_latch();
         apply_presses();
         latch_pads();
         quick::frame_check();
@@ -537,15 +574,14 @@ void vblank() {
     track_words();
     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
     path1_vblank_fence();
+    if (g_options.run_ahead && !g_halted && !g_options.netplay_frame) predict();
     if (g_options.on_vblank && !g_rollback_replay) g_options.on_vblank();
     path1_vblank_hand_on();
     if (!g_options.netplay_frame) iop::sio2::flush_cards();
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
     if (!g_rollback_replay && !g_options.frames_dir.empty() && frame_capture_requested(g_frames)) dump_frame();
-    hw::vblank_start();
-    iop::vblank(true);
-    schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
-    kernel::on_vblank_start();
+    g_preview.ready = false;
+    start_vblank_interrupts();
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     if (!g_options.netplay_frame) {
         if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
@@ -611,6 +647,7 @@ void set_budget(Cpu &c, std::int64_t cycles) {
     ++g_slices;
     g_base = now();
     g_given = cycles * g_ee_speed / 100;
+    if (cycles > 0 && g_given < 1) g_given = 1;  // below 100 % a slice of one cycle must still run something
     c.budget = static_cast<std::int32_t>(g_given);
 }
 
@@ -619,6 +656,8 @@ void schedule(int event, std::uint64_t at, std::function<void()> action) {
     g_events.push_back({event, at, std::move(action)});
 }
 
+bool event_due() { return next_event_time() <= now(); }
+
 std::uint64_t scheduled_at(int event) {
     for (const Event &e : g_events)
         if (e.id == event) return e.at;
@@ -626,19 +665,27 @@ std::uint64_t scheduled_at(int event) {
 }
 
 bool preempt(Cpu &c) {
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
+    const bool outer = g_preempting;
+    g_preempting = true;
     run_due_events();
+    g_preempting = outer;
     refill(c);
-    return g_halted || g_rollback_pending_from != UINT64_MAX || g_state_request ||
+    return halted() || g_rollback_pending_from != UINT64_MAX || g_state_request ||
            g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind();
 }
 
 void halt(const std::string &reason) {
+    if (snapshot::speculating()) {
+        g_prediction_done = true;
+        return;
+    }
     if (!g_halted) std::fprintf(stderr, "[ee] halted: %s\n", reason.c_str());
     g_halted = true;
     g_halt_reason = reason;
 }
 
-bool halted() { return g_halted; }
+bool halted() { return g_halted || (snapshot::speculating() && g_prediction_done); }
 namespace vu {
 const std::atomic<bool> *g_stop = &g_halted;  // compiled VU1 loops read the flag itself (vu_ops.hpp)
 }
@@ -657,6 +704,13 @@ void set_video_options(std::uint32_t options) { g_video_options.store(options, s
 std::uint32_t video_options() { return g_video_options.load(std::memory_order_relaxed); }
 void set_video_scale(std::uint32_t scale) { g_video_scale.store(scale, std::memory_order_relaxed); }
 std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxed); }
+static std::atomic<int> g_deinterlace_mode{std::getenv("PS2_NO_DEINTERLACE") != nullptr ? 1 : 0};
+void set_deinterlace_mode(int mode) { g_deinterlace_mode.store(mode < 0 ? 0 : (mode > 2 ? 2 : mode), std::memory_order_relaxed); }
+int deinterlace_mode() { return g_deinterlace_mode.load(std::memory_order_relaxed); }
+void set_tex_pack_loaded(bool loaded) { g_tex_pack_loaded.store(loaded, std::memory_order_relaxed); }
+bool tex_pack_loaded() { return g_tex_pack_loaded.load(std::memory_order_relaxed); }
+void set_tex_pack_on(bool on) { g_tex_pack_on.store(on, std::memory_order_relaxed); }
+bool tex_pack_on() { return g_tex_pack_on.load(std::memory_order_relaxed); }
 
 namespace {
 
@@ -693,7 +747,9 @@ std::uint32_t post_fence() {
 
 void sync_vu_thread() {
     if (!gs::queue::vu_active()) return;
-    wait_vu_fence(post_fence());  // its own fence: the vblank's (below) may still be on the way
+    const std::uint32_t fence = post_fence();  // its own fence: the vblank's (below) may still be on the way
+    gs::queue::vu().show();                    // in the middle of a DMA chain the fence and what is before it are in a held batch (vif::Batch)
+    wait_vu_fence(fence);
 }
 
 // PATH1's SIGNAL, FINISH and LABEL at a vblank (gif.hpp): a fence closes what was sent before it, and what the fence of two vblanks ago
@@ -716,7 +772,10 @@ void path1_vblank_hand_on() {
     gif::deliver_path1_before(g_path1_fences[0]);
 }
 
+} // namespace
+
 void machine_state(state::Stream &s) {
+    if (s.loading() && !s.transient()) snapshot::discard();
     char magic[8];
     std::memcpy(magic, kStateMagic, sizeof magic);
     s.bytes(magic, sizeof magic);
@@ -725,7 +784,7 @@ void machine_state(state::Stream &s) {
     if (std::memcmp(magic, kStateMagic, sizeof magic) != 0) throw std::runtime_error("not a state file");
     // A state has no room for PATH1 SIGNAL, FINISH and LABEL writes not yet handed on (gif.hpp): a save hands them on first, before anything
     // is written, and a load forgets those of the run it leaves (after the vector thread below has finished its old work).
-    if (!s.loading()) gif::save_path1();
+    if (s.saving() && !s.transient()) gif::save_path1();
     // Our version 4 differs from upstream's 4 (Cpu and thread layouts); 5 adds upstream's waiting HLE RPC replies; 6 adds the disc stream
     // of the IOP (sceCdSt*, where it is and whether it runs), so a state saved while a film or a music stream plays goes on streaming;
     // 7 adds the SIF RPC endpoints kept per server (guest servers, their order) and the IOP-to-EE request packet ring (SIF RPC rework, PR #27);
@@ -740,8 +799,10 @@ void machine_state(state::Stream &s) {
     s.set_version(version);
     s.tag("ee");
     s.pod(g_cpu);
-    s.bytes(g_ram, kRamSize);
-    s.bytes(g_spr, kScratchpadSize);
+    if (s.loading() && !s.transient()) g_cpu.resume_pc = 0;
+    s.pages(g_ram, kRamSize);
+    if (s.transient()) s.bytes(g_ram + kRamSize, 64);
+    s.pages(g_spr, kScratchpadSize);
     s.pod(g_base);
     s.pod(g_given);
     s.pod(g_frames);
@@ -749,7 +810,20 @@ void machine_state(state::Stream &s) {
     const bool forced_rate = g_options.rate_forced, forced_pal = g_options.pal;
     s.pod(g_options.pal);
     if (forced_rate) g_options.pal = forced_pal;  // --pal / --ntsc win over the state (a 50 Hz disc can be run at 60 Hz to see what a 60 Hz one asks)
-    s.vec(g_events, [&s](Event &e) {
+    if (s.transient()) {
+        // In-process events may carry closures that have no file-state id.
+        static std::vector<Event> saved;
+        if (s.saving()) saved = g_events;
+        else g_events.swap(saved);
+        s.pod(g_slices);
+        s.pod(g_prediction_done);
+        s.pod(g_prediction_target);
+        s.pod(g_fences_posted);
+        s.pod(g_path1_fences);
+        auto passed = g_vu_fence.load();
+        s.pod(passed);
+        if (s.loading()) g_vu_fence.store(passed);
+    } else s.vec(g_events, [&s](Event &e) {
         s.pod(e.id);
         s.pod(e.at);
         if (s.loading()) e.action = event_action(e.id, e.at);
@@ -758,7 +832,7 @@ void machine_state(state::Stream &s) {
     hw::state(s);
     dmac::state(s);
     sync_vu_thread();
-    if (s.loading()) {
+    if (s.loading() && !s.transient()) {
         gif::forget_path1();
         g_path1_fences[0] = g_path1_fences[1] = g_path1_fences[2] = 0;
     }
@@ -770,9 +844,7 @@ void machine_state(state::Stream &s) {
     iop::state(s);
     sif::state(s);
     s.tag("end");
-    if (s.loading()) invalidate_window_instances();
-}
-
+    if (s.loading() && !s.transient()) invalidate_window_instances();
 }
 
 bool capture_state(std::vector<std::uint8_t> &data) {
@@ -816,6 +888,9 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
         // The state's memory may come from a build with other patches (a cave's data words, a table): put the patches that hold
         // every frame back now, before the first frame runs, not at its end.
         apply_patches(false);
+        // The memory was set from the state before the patches went back, and the program's units were looked at then (machine_state):
+        // a state from a build with other code patches had other words at the units' sample points, and those units stayed off.
+        check_program_units();
         g_resumed = true;
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
         return true;
@@ -1095,6 +1170,7 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
 }
 
 void sync_iop() {
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
     const cost::Timer whole(cost::kSync);
     const std::uint64_t t = now();
     if (t > g_iop_synced) {
@@ -1113,17 +1189,21 @@ void sync_iop_for_read() {
     if (now() > g_iop_synced + kReadLag) sync_iop();
 }
 
-void request_iop_sync() {
-    if (g_cpu.budget > 64) set_budget(g_cpu, 64);
+// The slice in hand was cut to the event that was next when it began. An event the program itself causes in the middle of it is seen
+// at its end, up to kMaxSlice cycles late, unless the slice is cut again. A slice that ends sooner stays as it is.
+void cut_slice(std::int64_t cycles) {
+    if (g_cpu.budget > cycles * g_ee_speed / 100) set_budget(g_cpu, cycles);
 }
+
+void request_iop_sync() { cut_slice(64); }
 
 static void setup_ee_speed() {
     const std::string setting = os::env("PS2_EE_SPEED");
     if (setting.empty()) return;
     char *end = nullptr;
     const long v = std::strtol(setting.c_str(), &end, 10);
-    if (!end || *end || v < 100 || v > 400) {
-        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 100 to 400: ignored\n", setting.c_str());
+    if (!end || *end || v < 50 || v > 400) {
+        std::fprintf(stderr, "[ee] PS2_EE_SPEED=%s is not a percent from 50 to 400: ignored\n", setting.c_str());
         return;
     }
     g_ee_speed = v;
@@ -1137,16 +1217,16 @@ static void setup_pace() {
     if (const std::string setting = os::env("PS2_PACE"); !setting.empty()) {
         if (const pace::Setting set = pace::parse_setting(setting); set.every) {
             const std::string from = os::env("PS2_PACE_FROM");
-            kernel::pace_setup(set.every, set.sign, (from.empty() ? "PS2_PACE=" + setting : from + ": pace = " + setting).c_str());
+            kernel::pace_setup(set, (from.empty() ? "PS2_PACE=" + setting : from + ": pace = " + setting).c_str());
             return;
         }
-        std::fprintf(stderr, "[pace] PS2_PACE=%s is not 30, 20, 15, 60 or off (or one of them with 'copy' after it): ignored\n", setting.c_str());
+        std::fprintf(stderr, "[pace] PS2_PACE=%s is not 30, 20, 15, 60 or off (or a number with 'copy' after it): ignored\n", setting.c_str());
     }
     if (const pace::Listed *l = pace::listed(serial)) {
-        kernel::pace_setup(l->every, l->sign, ("built-in list for " + serial + ", " + l->why).c_str());
+        kernel::pace_setup(pace::setting_of(*l), ("built-in list for " + serial + ", " + l->why).c_str());
         return;
     }
-    kernel::pace_setup(1, pace::Sign::flip, "");
+    kernel::pace_setup({1}, "");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1284,6 +1364,10 @@ void start_program(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vec
 }  // namespace
 
 bool exec_file(Cpu &c, const std::string &path, const std::vector<std::string> &args, std::string &why) {
+    if (snapshot::speculating()) {
+        halt("program switch");
+        return false;
+    }
     std::vector<std::uint8_t> bytes;
     if (!read_disc_program(path, bytes, why)) return false;
     const bool boot_itself = g_boot_program.known && fnv64(bytes.data(), bytes.size()) == g_boot_program.hash;
@@ -1308,6 +1392,7 @@ bool exec_file(Cpu &c, const std::string &path, const std::vector<std::string> &
 }
 
 void exec_entry(Cpu &c, std::uint32_t entry, std::uint32_t gp, const std::vector<std::string> &args) {
+    if (snapshot::speculating()) return halt("program switch");
     const bool boot_itself = inside_boot_code(entry) && boot_code_in_memory();
     std::fprintf(stderr, "[exec] ExecPS2 starts the code at 0x%08X (gp 0x%08X, %zu arguments)%s\n", entry, gp, args.size(),
                  boot_itself ? ": the boot program itself" : ": the boot program's translation is off");
@@ -1472,13 +1557,53 @@ void core_sample(Who who) {
 #endif
 }
 
+// One scheduler turn. Both timelines run the same EE, interrupts and IOP.
+void step(Cpu &c) {
+    c.pc &= ~kUnwind;
+    run_due_events();
+    if (g_prediction_done || g_rollback_pending_from != UINT64_MAX) return;
+    kernel::service(c);
+    if (halted()) return;
+    if (c.pc == kIdle) return idle(c);
+    if (c.budget <= 0) refill(c);
+    const fp::GuestFloats guest;  // the float settings translated code runs with (ps2/fpu.hpp)
+    for (;;) {
+        hw::g_store_probe.live = false;
+        dispatch(c, 0, 0);
+        if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
+            halted() || g_rollback_pending_from != UINT64_MAX || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind())
+            return;
+    }
 }
+
+void predict() {
+    // Older compiled units did not supply the branch target. Never guess a
+    // continuation from a stale dispatch PC, or unwind a real interrupt.
+    if (kernel::in_handler() || (g_preempting && !g_cpu.resume_pc)) return;
+    if (!snapshot::save()) {
+        std::fprintf(stderr, "[run-ahead] checkpoint failed, continuing without prediction\n");
+        g_options.run_ahead = 0;
+        return;
+    }
+    g_prediction_target = g_frames + g_options.run_ahead;
+    if (g_preempting) g_cpu.pc = g_cpu.resume_pc;
+    g_cpu.resume_pc = 0;
+    path1_vblank_hand_on();
+    start_vblank_interrupts();
+    schedule(hw::kEventVblank, now() + frame_cycles(g_frames), vblank);
+    while (!halted() && !g_state_operation.load(std::memory_order_relaxed)) step(g_cpu);
+    snapshot::restore();
+}
+
+} // namespace
 
 int run() {
     crash::enter_thread(crash::Thread::Game);
     thread_tune(Who::Emulation);
     Cpu &c = g_cpu;
     const std::uint64_t started_at = now();  // for the share of waiting loops skipped (hw.cpp)
+    if (g_options.run_ahead)
+        std::fprintf(stderr, "[run-ahead] %d frame(s), single-threaded CPU graphics\n", g_options.run_ahead);
     if (!g_resumed) set_budget(c, kMaxSlice);
     while (!g_halted) {
         core_sample(Who::Emulation);
@@ -1502,26 +1627,13 @@ int run() {
             }
             if (!g_options.netplay_frame) quick::service();
         }
-        c.pc &= ~kUnwind;
-        run_due_events();
         if (g_rollback_pending_from != UINT64_MAX) {
             if (!process_rollback()) halt("Netplay rollback failed; the session cannot continue safely.");
             continue;
         }
-        kernel::service(c);
-        if (g_halted) break;
-        if (c.pc == kIdle) {
-            idle(c);
-            continue;
-        }
-        if (c.budget <= 0) refill(c);
-        for (;;) {
-            dispatch(c, 0, 0);
-            if ((c.pc & kUnwind) || c.budget <= 0 || c.pc == kIdle || c.pc == kHandlerReturn ||
-                g_halted || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind())
-                break;
-        }
+        step(c);
     }
+    snapshot::discard();
     quick::finish();  // a quick save or a report that is still being written to the disk
     kernel::dump();
     iop::dump();
@@ -1552,6 +1664,9 @@ int run() {
     dmac::stats();
     gif::stats();
     vif::stats();
+    if (const std::uint64_t skipped = kernel::yield_skipped_cycles())
+        std::fprintf(stderr, "[spin] %llu cycles of threads that wait by yielding skipped (%.1f %% of the time since this run started)\n",
+                     static_cast<unsigned long long>(skipped), 100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(1, now() - started_at)));
     if (const std::uint64_t skipped = hw::spin_skipped_cycles())
         std::fprintf(stderr, "[spin] %llu cycles of waiting loops skipped (%.1f %% of the time since this run started)\n", static_cast<unsigned long long>(skipped),
                      100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(now() - started_at, 1)));
@@ -1560,7 +1675,13 @@ int run() {
     return 0;
 }
 
-bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return gs::display(rgba, width, height); }
+bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    if (!g_preview.ready) return gs::display(rgba, width, height);
+    rgba = g_preview.pixels;
+    width = g_preview.width;
+    height = g_preview.height;
+    return true;
+}
 bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast<int>(t.kind), t.display, t.window, t.surface, t.selector, t.width, t.height); }
 void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
 bool present_frame() { return gs::present(); }

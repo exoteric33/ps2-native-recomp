@@ -1,8 +1,12 @@
 #include "hw.hpp"
+#include "interp.hpp"
+#include "dmac.hpp"
+#include "gs/gif.hpp"
 #include "iop/sif.hpp"
 #include "ipu/ipu.hpp"
 #include "kernel.hpp"
 #include "vu_micro.hpp"
+#include "ps2/fpu.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
 
@@ -11,17 +15,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace ps2 {
 
-alignas(64) std::uint8_t g_ram[kRamSize + 64];
-alignas(64) std::uint8_t g_spr[kScratchpadSize];
-alignas(64) std::uint8_t g_vu0_code[4096];
-alignas(64) std::uint8_t g_vu0_mem[4096];
-alignas(64) std::uint8_t g_vu1_code[16384];
-alignas(64) std::uint8_t g_vu1_mem[16384];
+alignas(4096) std::uint8_t g_ram[kRamSize + 64];
+alignas(4096) std::uint8_t g_spr[kScratchpadSize];
+alignas(4096) std::uint8_t g_vu0_code[4096];
+alignas(4096) std::uint8_t g_vu0_mem[4096];
+alignas(4096) std::uint8_t g_vu1_code[16384];
+alignas(4096) std::uint8_t g_vu1_mem[16384];
 
 namespace {
 
@@ -34,6 +39,12 @@ enum class Region { Ram, Scratchpad, Io, Vu, Rom, None };
 // frame and the cpu state at the time.
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
+
+// PS2_WATCH_REGS=2 and 3 (loop_hit below): while a watched loop is looked at, loads that are not plain main memory (hardware registers, a
+// mirror of main memory, the scratchpad) are counted per address, so that a turn which polls a register shows it. Emulation thread only.
+static bool g_loop_reads = false;
+static std::map<std::uint32_t, std::uint32_t> g_loop_read_count;
+static void loop_read(std::uint32_t a) { ++g_loop_read_count[a]; }
 
 void init_watch() {
     if (const char *spec = std::getenv("PS2_WATCH")) {
@@ -86,10 +97,92 @@ struct LoopView {
     int turns = -1;  // -1: no write yet
     std::uint32_t pc = 0, ra = 0, sp = 0, value = 0, at = 0;
     std::uint32_t regs[32] = {};
+    std::uint32_t fpu[33] = {};              // f0-f31 and fcr31 at the last turn
+    std::uint32_t hilo[8] = {};              // hi and lo (128 bits each) at the last turn
+    std::uint8_t vu0[sizeof(Vu0Regs)] = {};  // the vector unit 0 registers at the last turn
     std::vector<std::uint8_t> memory;   // main memory, then the scratchpad, as they were at the last turn
     std::vector<std::uint32_t> always;  // addresses that changed in every turn so far
     std::uint32_t always_regs = ~0u;
+    std::vector<std::string> always_cop;     // floating point, hi/lo and vector unit values that changed in every turn so far
+    std::vector<std::uint32_t> always_reads; // addresses read outside plain main memory in every turn so far
+    bool first_compare = true;
 };
+
+void cop_remember(LoopView &l) {
+    std::memcpy(l.fpu, g_cpu.f, sizeof g_cpu.f);
+    l.fpu[32] = g_cpu.fcr31;
+    std::memcpy(l.hilo, &g_cpu.hi, 16);
+    std::memcpy(l.hilo + 4, &g_cpu.lo, 16);
+    std::memcpy(l.vu0, &g_cpu.vu0, sizeof l.vu0);
+}
+
+// The floating point registers, hi/lo and the vector unit 0 registers that differ from the turn before: the text for the log, the names
+// for "changed in every turn". A loop can count in one of these and leave the integer registers and memory alone.
+std::vector<std::string> cop_changes(const LoopView &l, std::string &text) {
+    std::vector<std::string> names;
+    char b[96], n[24];
+    const auto add = [&](const char *name, std::uint32_t was, std::uint32_t is) {
+        names.emplace_back(name);
+        if (names.size() > kLoopWords) return;
+        std::snprintf(b, sizeof b, " %s %08X->%08X", name, was, is);
+        text += b;
+    };
+    for (int i = 0; i < 32; ++i)
+        if (l.fpu[i] != g_cpu.f[i]) {
+            std::snprintf(n, sizeof n, "f%d", i);
+            add(n, l.fpu[i], g_cpu.f[i]);
+        }
+    if (l.fpu[32] != g_cpu.fcr31) add("fcr31", l.fpu[32], g_cpu.fcr31);
+    std::uint32_t hilo[8];
+    std::memcpy(hilo, &g_cpu.hi, 16);
+    std::memcpy(hilo + 4, &g_cpu.lo, 16);
+    for (int i = 0; i < 8; ++i)
+        if (l.hilo[i] != hilo[i]) {
+            std::snprintf(n, sizeof n, "%s.w%d", i < 4 ? "hi" : "lo", i & 3);
+            add(n, l.hilo[i], hilo[i]);
+        }
+    const std::uint8_t *is = reinterpret_cast<const std::uint8_t *>(&g_cpu.vu0);
+    for (std::size_t k = 0; k + 4 <= sizeof l.vu0; k += 4) {
+        std::uint32_t was, now;
+        std::memcpy(&was, l.vu0 + k, 4);
+        std::memcpy(&now, is + k, 4);
+        if (was == now) continue;
+        if (k < 512) std::snprintf(n, sizeof n, "vf%zu.%c", k / 16, "xyzw"[(k % 16) / 4]);
+        else if (k < 528) std::snprintf(n, sizeof n, "acc.%c", "xyzw"[(k - 512) / 4]);
+        else std::snprintf(n, sizeof n, "vu0+%zX", k);
+        add(n, was, now);
+    }
+    return names;
+}
+
+// The words around an address that moves in every turn: the loop's counter usually sits next to its limit, a write pointer next to the end
+// of its buffer.
+void loop_context(std::uint32_t address) {
+    if (address < 0x40u || address >= kRamSize - 0x40u) return;
+    const std::uint32_t from = (address & ~0xFu) - 0x20u;
+    std::fprintf(stderr, "[loop] words around %08X:\n", address);
+    for (std::uint32_t row = from; row < from + 0x60u; row += 16) {
+        std::fprintf(stderr, "[loop]   %08X:", row);
+        for (std::uint32_t k = 0; k < 16; k += 4) {
+            std::uint32_t v;
+            std::memcpy(&v, g_ram + row + k, 4);
+            std::fprintf(stderr, " %08X", v);
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+// The thread and interrupt reports start every line with "[loop] ", so that grep '^\[loop\]' keeps them.
+std::string loop_lines(const std::string &text) {
+    std::string out;
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t end = text.find('\n', at);
+        const std::size_t stop = end == std::string::npos ? text.size() : end + 1;
+        out += "[loop] " + text.substr(at, stop - at);
+        at = stop;
+    }
+    return out;
+}
 
 std::string loop_place(std::uint32_t address, std::uint32_t sp) {
     char b[48];
@@ -107,15 +200,28 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
         for (int i = 0; i < 32; ++i) l.regs[i] = g_cpu.r[i].w[0];
         std::memcpy(l.memory.data(), g_ram, kRamSize);
         std::memcpy(l.memory.data() + kRamSize, g_spr, kScratchpadSize);
+        cop_remember(l);
     };
     if (l.turns < 0) {
         l.turns = 0;
         l.pc = pc, l.ra = ra, l.sp = sp, l.value = v;
         std::fprintf(stderr, "[loop] first write, frame %llu: %08X = %08X, pc 0x%08X ra 0x%08X\n[loop]  ", static_cast<unsigned long long>(frame_count()), a, v, pc, ra);
         for (int i = 1; i < 32; ++i) std::fprintf(stderr, " %s=%08X%s", kRegisterNames[i], g_cpu.r[i].w[0], i % 8 == 7 && i != 31 ? "\n[loop]  " : "");
+        std::fprintf(stderr, "\n[loop] floating point:");
+        for (int i = 0; i < 32; ++i)
+            if (g_cpu.f[i]) std::fprintf(stderr, " f%d=%08X", i, g_cpu.f[i]);
+        std::fprintf(stderr, " fcr31=%08X; hi=%08X lo=%08X; VU0 vi:", g_cpu.fcr31, g_cpu.hi.w[0], g_cpu.lo.w[0]);
+        for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %04X", g_cpu.vu0.vi[i]);
         std::fprintf(stderr, "\n[loop] return addresses on the stack, innermost first:%s\n", return_addresses(0x2000).c_str());
-        std::fprintf(stderr, "[loop] threads:\n%s%s[loop] interrupts:\n%s", kernel::thread_report().c_str(), sif::open_calls_text().c_str(),
-                     kernel::interrupt_report("    ").c_str());
+        std::fprintf(stderr, "[loop] threads:\n%s%s[loop] interrupts:\n%s", loop_lines(kernel::thread_report()).c_str(),
+                     loop_lines(sif::open_calls_text()).c_str(), loop_lines(kernel::interrupt_report("    ")).c_str());
+        g_loop_read_count.clear();
+        g_loop_reads = true;
+        static const char *const mode = std::getenv("PS2_WATCH_REGS");
+        if (mode && !std::strcmp(mode, "3")) {  // the interpreter prints the branches, loads and system calls of the first two turns
+            g_turn_trace = true;
+            if (!interp_forced_any()) std::fprintf(stderr, "[loop] PS2_WATCH_REGS=3 traces the interpreter: start with PS2_INTERP_RANGE=all, or there is nothing to see\n");
+        }
         l.memory.resize(kRamSize + kScratchpadSize);
         remember();
         return;
@@ -135,6 +241,27 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
     }
     l.always_regs &= moved;
     std::fprintf(stderr, "[loop]   registers:%s\n", text.empty() ? " none changed" : text.c_str());
+    std::string cop_text;
+    const std::vector<std::string> cop = cop_changes(l, cop_text);
+    std::fprintf(stderr, "[loop]   floating point, hi/lo and vector unit 0:%s\n", cop.empty() ? " none changed" : cop_text.c_str());
+    std::string read_text;
+    std::vector<std::uint32_t> reads;
+    for (const auto &[address, count] : g_loop_read_count) {
+        reads.push_back(address);
+        if (reads.size() > kLoopWords) continue;
+        std::snprintf(b, sizeof b, " %08X x%u", address, count);
+        read_text += b;
+    }
+    g_loop_read_count.clear();
+    std::fprintf(stderr, "[loop]   reads outside plain main memory (hardware, mirrors, scratchpad):%s\n", read_text.empty() ? " none" : read_text.c_str());
+    if (l.first_compare) {
+        l.always_cop = cop;
+        l.always_reads = reads;
+        l.first_compare = false;
+    } else {
+        std::erase_if(l.always_cop, [&](const std::string &x) { return std::find(cop.begin(), cop.end(), x) == cop.end(); });
+        std::erase_if(l.always_reads, [&](std::uint32_t x) { return !std::binary_search(reads.begin(), reads.end(), x); });
+    }
     std::vector<std::uint32_t> changed;
     text.clear();
     const auto compare = [&](const std::uint8_t *now, const std::uint8_t *before, std::uint32_t bytes, std::uint32_t base) {
@@ -161,6 +288,10 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
                  text.empty() ? " none" : text.c_str());
     if (l.turns == 1) l.always = std::move(changed);
     else std::erase_if(l.always, [&](std::uint32_t x) { return !std::binary_search(changed.begin(), changed.end(), x); });
+    if (l.turns == 2 && g_turn_trace) {
+        g_turn_trace = false;
+        std::fprintf(stderr, "[loop] the trace of the first two turns ends here\n");
+    }
     if (l.turns < kLoopTurns) {
         remember();
         return;
@@ -170,6 +301,24 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
         if (l.always_regs >> i & 1u) text += std::string(" ") + kRegisterNames[i];
     for (std::size_t i = 0; i < l.always.size() && i < kLoopWords; ++i) text += " " + loop_place(l.always[i], sp);
     std::fprintf(stderr, "[loop] changed in each of the %d turns:%s\n", kLoopTurns, text.empty() ? " nothing" : text.c_str());
+    text.clear();
+    for (const std::string &x : l.always_cop) text += " " + x;
+    std::fprintf(stderr, "[loop] floating point, hi/lo and vector unit 0 changed in each turn:%s\n", text.empty() ? " nothing" : text.c_str());
+    text.clear();
+    for (std::uint32_t x : l.always_reads) {
+        std::snprintf(b, sizeof b, " %08X", x);
+        text += b;
+    }
+    std::fprintf(stderr, "[loop] read outside plain main memory in each turn:%s\n", text.empty() ? " nothing" : text.c_str());
+    int shown = 0;
+    for (std::uint32_t x : l.always) {
+        if (shown == 4) break;
+        if (x >= sp && x - sp < 0x1000u) continue;
+        loop_context(x);
+        ++shown;
+    }
+    g_loop_reads = false;
+    g_turn_trace = false;
     l.memory = {};
 }
 
@@ -177,7 +326,7 @@ void loop_hit(std::uint32_t a, std::uint32_t v) {
 
 void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
     static const char *const setting = std::getenv("PS2_WATCH_REGS");
-    static const bool loop = setting && !std::strcmp(setting, "2");
+    static const bool loop = setting && (!std::strcmp(setting, "2") || !std::strcmp(setting, "3"));
     if (loop) return loop_hit(a, v);
     const std::uint8_t *at = (a < kRamSize) ? g_ram + a : ((a >> 14) == (kScratchpadBase >> 14) ? g_spr + (a & (kScratchpadSize - 1)) : nullptr);
     std::uint32_t was = 0;
@@ -195,76 +344,116 @@ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
 }
 
 // The stores that are not a plain write to main memory (memory.hpp). While the watch is on, every store takes st*_watched: the
-// watch check, then main memory or scratchpad, then the slow path, as every store did before g_store_ram_end. With the watch
+// watch check, then main memory or scratchpad, then the slow path, as every store did before g_store_ram_end. The same path serves
+// a store probe (hw.hpp), which also sets g_store_ram_end to 0. With both
 // off an address here is at or above the end of main memory, so what is left of that is the scratchpad test and the slow path.
 namespace {
 
 inline bool scratchpad(std::uint32_t a) { return (a >> 14) == (kScratchpadBase >> 14); }
 inline std::uint8_t *spr_at(std::uint32_t a) { return g_spr + (a & (kScratchpadSize - 1)); }
 
+void probe_store(std::uint32_t a, const void *v, std::size_t n) {
+    hw::StoreProbe &w = hw::g_store_probe;
+    if (!w.on || w.changed) return;
+    const auto *p = fast<std::uint8_t>(a);
+    if (!p || std::memcmp(p, v, n) == 0) return;
+    const std::uint32_t in = a & 15u, at = a - in;
+    for (std::size_t i = 0; i < w.blocks; ++i)
+        if (w.block[i].at == at && in + n <= 16) return;
+    if (w.blocks == w.kBlocks || in + n > 16) {
+        w.changed = true;
+        return;
+    }
+    w.block[w.blocks].at = at;
+    std::memcpy(w.block[w.blocks++].old, p - in, 16);
+}
+
 [[gnu::noinline]] void st8_watched(std::uint32_t a, std::uint8_t v) {
     watched<std::uint8_t>(a, v);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { *p = v; return; }
     slow_st8(a, v);
 }
 
 [[gnu::noinline]] void st16_watched(std::uint32_t a, std::uint16_t v) {
     watched<std::uint16_t>(a, v);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
     slow_st16(a, v);
 }
 
 [[gnu::noinline]] void st32_watched(std::uint32_t a, std::uint32_t v) {
     watched<std::uint32_t>(a, v);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
     slow_st32(a, v);
 }
 
 [[gnu::noinline]] void st64_watched(std::uint32_t a, std::uint64_t v) {
     watched<std::uint32_t>(a, static_cast<std::uint32_t>(v));
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
     slow_st64(a, v);
 }
 
 [[gnu::noinline]] void st128_watched(std::uint32_t a, const Reg128 &v) {
     watched<std::uint32_t>(a, v.w[0]);
+    probe_store(a, &v, sizeof v);
     if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(p, &v, 16); return; }
     slow_st128(a, v);
 }
 
 }  // namespace
 
+hw::StoreProbe hw::g_store_probe;
+
+void hw::store_probe(bool on) {
+    g_store_probe.on = on;
+    g_store_probe.changed = false;
+    g_store_probe.blocks = 0;
+    g_store_ram_end = on || g_watch_on ? 0 : kRamSize;
+}
+
+bool hw::store_probe_same() {
+    const StoreProbe &w = g_store_probe;
+    if (w.changed) return false;
+    for (std::size_t i = 0; i < w.blocks; ++i)
+        if (std::memcmp(fast<std::uint8_t>(w.block[i].at), w.block[i].old, 16) != 0) return false;
+    return true;
+}
+
 void st8_other(std::uint32_t a, std::uint8_t v) {
-    if (g_watch_on) [[unlikely]] return st8_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st8_watched(a, v);
     if (scratchpad(a)) { *spr_at(a) = v; return; }
     slow_st8(a, v);
 }
 
 void st16_other(std::uint32_t a, std::uint16_t v) {
-    if (g_watch_on) [[unlikely]] return st16_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st16_watched(a, v);
     if (scratchpad(a)) { store(spr_at(a), v); return; }
     slow_st16(a, v);
 }
 
 void st32_other(std::uint32_t a, std::uint32_t v) {
-    if (g_watch_on) [[unlikely]] return st32_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st32_watched(a, v);
     if (scratchpad(a)) { store(spr_at(a), v); return; }
     slow_st32(a, v);
 }
 
 void st64_other(std::uint32_t a, std::uint64_t v) {
-    if (g_watch_on) [[unlikely]] return st64_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st64_watched(a, v);
     if (scratchpad(a)) { store(spr_at(a), v); return; }
     slow_st64(a, v);
 }
 
 void st128_other(std::uint32_t a, const Reg128 &v) {
-    if (g_watch_on) [[unlikely]] return st128_watched(a, v);
+    if (!g_store_ram_end) [[unlikely]] return st128_watched(a, v);
     if (scratchpad(a)) { std::memcpy(spr_at(a), &v, 16); return; }
     slow_st128(a, v);
 }
 
 void watch_span(std::uint32_t a, std::uint32_t n, const char *via) {
+    ++hw::g_span_seq;
     if (!g_watch_on) return;
     const std::uint32_t s = a & (kRamSize - 1), e = s + n;
     if (e <= g_watch_base || s >= g_watch_end) return;
@@ -353,6 +542,7 @@ T read_slow(std::uint32_t a) {
         return v;
     }
     if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
         if constexpr (sizeof(T) == 8) return hw::read64(t.address);
         else {
             const std::uint32_t word = hw::read32(t.address & ~3u);
@@ -376,6 +566,7 @@ void write_slow(std::uint32_t a, T v) {
         return;
     }
     if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
         if constexpr (sizeof(T) == 8) hw::write64(t.address, v);
         else if constexpr (sizeof(T) == 4) hw::write32(t.address, v);
         else if (const std::uint32_t aligned = t.address & ~3u; !(aligned >= 0x10008000u && aligned < 0x1000E000u)) {
@@ -444,6 +635,17 @@ inline void ipu_store64(std::uint32_t p, std::uint64_t v) {
     ipu::write32(p + 4, static_cast<std::uint32_t>(v >> 32));
 }
 
+// A few registers whose handler is a handful of whole-number steps: no float arithmetic and no call to anything that could do some (a transfer,
+// a vector unit, the sound processor, drawing). They are answered with the game's float settings left on; every other register goes through
+// read_slow() and write_slow(), which put the normal ones back first (fp::HostFloats), and that costs more than the access itself. God of
+// War II's film asks GIF_STAT 10,000 times a picture: libgraph's sceGsSyncPath waits for the GIF in a loop of seven instructions.
+//  - GIF_STAT (gif::read): the flags and one look at the clock.
+//  - The registers of the DMA channels (dmac::read and dmac::write), but not VIF1's (either may start a transfer that was put off) and not
+//    a write to a CHCR (it starts the transfer).
+// The counter for the waiting-loop skip (hw::g_slow_seq) is moved as resolve() moves it.
+constexpr std::uint32_t kGifStat = 0x10003020u;
+inline bool plain_channel(std::uint32_t a) { return a - 0x10008000u < 0x6000u && (a & 0xFF00u) != 0x9000u; }
+
 template <typename T>
 inline T load_fast(std::uint32_t a) {
     const std::uint32_t p = physical(a);
@@ -489,20 +691,37 @@ inline void store_fast(std::uint32_t a, T v) {
 
 }
 
-std::uint8_t slow_ld8(std::uint32_t a) { return load_fast<std::uint8_t>(a); }
-std::uint16_t slow_ld16(std::uint32_t a) { return load_fast<std::uint16_t>(a); }
+std::uint8_t slow_ld8(std::uint32_t a) {
+    if (g_loop_reads) [[unlikely]] loop_read(a);
+    return load_fast<std::uint8_t>(a);
+}
+std::uint16_t slow_ld16(std::uint32_t a) {
+    if (g_loop_reads) [[unlikely]] loop_read(a);
+    return load_fast<std::uint16_t>(a);
+}
 std::uint32_t slow_ld32(std::uint32_t a) {
+    if (g_loop_reads) [[unlikely]] loop_read(a);
     if (a - kIpuBase < 0x40u) return ipu_load32(a);
     // INTC_STAT is read in a tight loop by every game that waits for the next picture (sceGsSyncV): a short way for it, same value
     if (a == 0x1000F000u || a == 0xB000F000u) return hw::read_intc_stat();
+    if (a == kGifStat) {
+        ++hw::g_slow_seq;
+        return gif::read(a);
+    }
+    if (plain_channel(a) && !(a & 3u)) {
+        ++hw::g_slow_seq;
+        return dmac::read(a);
+    }
     return load_fast<std::uint32_t>(a);
 }
 std::uint64_t slow_ld64(std::uint32_t a) {
+    if (g_loop_reads) [[unlikely]] loop_read(a);
     if (a - kIpuBase < 0x38u) return ipu_load64(a);
     return load_fast<std::uint64_t>(a);
 }
 
 void slow_ld128(std::uint32_t a, Reg128 &out) {
+    if (g_loop_reads) [[unlikely]] loop_read(a);
     if (const std::uint8_t *host = ram_mirror(physical(a))) {
         ++hw::g_slow_seq;
         std::memcpy(&out, host, 16);
@@ -510,7 +729,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
     }
     const Target t = resolve(a);
     if (t.host) std::memcpy(&out, t.host, 16);
-    else if (t.region == Region::Io) hw::read128(t.address, out);
+    else if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        hw::read128(t.address, out);
+    }
     else std::memset(&out, 0, 16);
 }
 
@@ -519,6 +741,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
 [[gnu::noinline]] void slow_st16(std::uint32_t a, std::uint16_t v) { store_fast(a, v); }
 [[gnu::noinline]] void slow_st32(std::uint32_t a, std::uint32_t v) {
     if (a - kIpuBase < 0x40u) return ipu_store32(a, v);
+    if (plain_channel(a) && (a & 0xFFu)) {
+        ++hw::g_slow_seq;
+        return dmac::write(a, v);
+    }
     store_fast(a, v);
 }
 [[gnu::noinline]] void slow_st64(std::uint32_t a, std::uint64_t v) {
@@ -534,7 +760,10 @@ void slow_ld128(std::uint32_t a, Reg128 &out) {
     }
     const Target t = resolve(a);
     if (t.host) std::memcpy(t.host, &v, 16);
-    else if (t.region == Region::Io) hw::write128(t.address, v);
+    else if (t.region == Region::Io) {
+        const fp::HostFloats host;  // (ps2/fpu.hpp)
+        hw::write128(t.address, v);
+    }
     else unmapped("write128", a);
 }
 

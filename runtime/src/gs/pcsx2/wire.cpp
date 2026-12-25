@@ -4,6 +4,7 @@
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
+#include "ps2/video.hpp"
 
 #include "Config.h"
 #include "GS/GS.h"
@@ -12,9 +13,20 @@
 #include "GS/Renderers/Common/GSDevice.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/HW/GSTextureCache.h"
+#include "GS/Renderers/HW/GSTextureReplacements.h"
 #include "PerformanceMetrics.h"
 #include "SaveState.h"
 #include "VMManager.h"
+
+#include "common/AlignedMalloc.h"
+#include "common/FileSystem.h"
+#include "common/Path.h"
+#include "common/StringUtil.h"
+#ifdef _WIN32
+#include "common/RedtapeWindows.h"
+#else
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -39,6 +51,10 @@ struct TripCopy
 // round trip.
 struct PS2GSStateAccess
 {
+	struct Strips; // strips.hpp
+	struct Extent;
+	struct Sum;
+
 	using Target = GSTextureCache::Target;
 
 	static u32 psm_of(const Target& t) { return t.m_32_bits_fmt && t.m_TEX0.PSM > PSMZ24 ? static_cast<u32>(PSMZ32) : t.m_TEX0.PSM; }
@@ -228,12 +244,28 @@ struct PS2GSStateAccess
 		return true;
 	}
 
+	// The shape and the image pieces that still wait would go to the graphics card.
+	static void forget_waiting(GSState& g)
+	{
+		g.m_index->tail = 0;
+		g.m_tr.start = g.m_tr.end;
+	}
+
 	static void trip_free(TripCopy& c)
 	{
 		if (c.texture)
 			g_gs_device->Recycle(c.texture);
 		c.texture = nullptr;
 		c.ready = false;
+	}
+
+	// The buffers pictures are read back through. PCSX2 keeps them when it opens a new device after a loss, but they belong to the old one: a single one
+	// kept a lost Direct3D 11 device alive with all its memory while the classic renderer started.
+	static void downloads_free(GSTextureCache& tc)
+	{
+		tc.m_color_download_texture.reset();
+		tc.m_uint16_download_texture.reset();
+		tc.m_uint32_download_texture.reset();
 	}
 
 	using State = ps2::gs::State;
@@ -402,6 +434,8 @@ struct PS2GSStateAccess
 	}
 };
 
+#include "gs/pcsx2/strips.hpp"
+
 namespace ps2::gs::pcsx2 {
 
 namespace {
@@ -425,12 +459,81 @@ void set_fixes(Pcsx2Config::GSOptions& gs)
 	}
 }
 
+// The graphics device is lost: the runner changes to its own renderer, at the place where the F1 menu's switch would.
+void (*g_tell_lost)(const char* why, void (*stays)(const char* why)) = nullptr;
+
+void on_loss(const char* why)
+{
+	const GSVector2i size(g_gs_device ? g_gs_device->GetWindowWidth() : 0, g_gs_device ? g_gs_device->GetWindowHeight() : 0);
+	std::fprintf(stderr, "[gs] %s's renderer lost the graphics device (%s) after %llu draws, window %dx%d, %gx\n", "pcsx2", why,
+		static_cast<unsigned long long>(GSState::s_n), size.x, size.y, static_cast<double>(GSConfig.UpscaleMultiplier));
+	g_tell_lost(why, refuse_loss);
+}
+
+// The depth copies and the read-back buffers belong to the device that goes; kept, they would be used on the next one.
+void on_closing();
+
+// The folder of the texture pack, or nothing: not set, "0", or not there.
+std::string pack_folder()
+{
+	std::string pack;
+#ifdef _WIN32
+	if (const wchar_t* value = _wgetenv(L"PS2_TEX_PACK"))
+		pack = StringUtil::WideStringToUTF8String(value);
+#else
+	if (const char* value = std::getenv("PS2_TEX_PACK"))
+		pack = value;
+#endif
+	if (pack.empty() || pack == "0")
+		return {};
+	pack = Path::RealPath(pack);
+	if (!FileSystem::DirectoryExists(pack.c_str()))
+	{
+		std::fprintf(stderr, "[gs] texture pack: the folder is not there\n");
+		return {};
+	}
+	return pack;
+}
+
+// The pack on or off while the game runs. The rest stays as it is, the resolution chosen in the menu included.
+void switch_pack(bool on)
+{
+	g_plain.LoadTextureReplacements = on;
+	Pcsx2Config::GSOptions next = g_plain;
+	next.UpscaleMultiplier = GSConfig.UpscaleMultiplier;
+	set_fixes(next);
+	next.Renderer = GSConfig.Renderer;
+	next.DisableShaderCache = GSConfig.DisableShaderCache;
+	next.TexturePreloading = std::min(next.TexturePreloading, GSConfig.TexturePreloading);
+	EmuConfig.GS = next;
+	GSUpdateConfig(next);
+}
+
+// PS2_GS_STRIPS=0: every register through PCSX2's own handlers, as before (strips.hpp).
+bool g_own_strips = [] {
+	const char* e = std::getenv("PS2_GS_STRIPS");
+	return !e || std::strcmp(e, "0") != 0;
+}();
+
 bool open(const BackendOptions& options)
 {
+	next_loss_run();
+	g_tell_lost = options.lost;
+	set_loss_calls(options.lost ? on_loss : nullptr, on_closing);
 	EmuConfig.GS.UpscaleMultiplier = options.scale;
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
 	EmuConfig.GS.FXAA = false;
+	// PS2_NO_DEINTERLACE (as for the other renderers): each field as it is, without the half-height field's offset of one line on
+	// alternate fields. A game patched to draw every field at the same place (a progressive or 60 fps patch) would otherwise jump by a
+	// line from one picture to the next. PS2_GS_FIXES "deinterlace=n" still sets another mode.
+	if (std::getenv("PS2_NO_DEINTERLACE"))
+		EmuConfig.GS.InterlaceMode = GSInterlaceMode::Off;
+	// The texture pack (PS2_TEX_PACK): PCSX2's loader reads the chosen folder itself. It is opened switched on, so that what it finds is known.
+	const std::string pack = pack_folder();
+	GSTextureReplacements::SetExplicitDirectory(pack);
+	EmuConfig.GS.LoadTextureReplacements = !pack.empty();
+	ps2::set_tex_pack_loaded(false);
 	// the fixes for this game: PCSX2's list (PS2_GS_LIST=0 leaves it out), then what the player sets
 	const char* list = std::getenv("PS2_GS_LIST");
 	g_fixes = {VMManager::GetDiscSerial(), !list || std::strcmp(list, "0") != 0, options.blending, options.fixes};
@@ -440,6 +543,19 @@ bool open(const BackendOptions& options)
 		set_cache_folder(options.cache_folder);
 	if (!ps2_pcsx2_gs_open(options.api.c_str(), g_registers))
 		return false;
+	PS2GSStateAccess::Extent::install(*g_gs_renderer, g_own_strips);
+	if (!pack.empty())
+	{
+		const u32 files = GSTextureReplacements::GetReplacementFileCount();
+		const std::string shown(Path::GetFileName(pack)); // the last folder only: a path can hold the player's name, and this log goes into reports
+		if (files)
+			std::fprintf(stderr, "[gs] texture pack: %u replacements in %s\n", files, shown.c_str());
+		else
+			std::fprintf(stderr, "[gs] texture pack: no .dds or .png replacements in %s\n", shown.c_str());
+		ps2::set_tex_pack_loaded(files != 0);
+		if (!files || !ps2::tex_pack_on()) // nothing to draw, or switched off in the menu before this renderer took over
+			switch_pack(false);
+	}
 	if ((options.stats || g_windowed) && !g_gs_device->SetGPUTimingEnabled(true)) // the window's title shows it
 		std::fprintf(stderr, "[gs] this renderer cannot measure the graphics chip's time\n");
 	return true;
@@ -454,8 +570,63 @@ struct alignas(16) Quad
 // that a message does not end): our messages hold exactly what was kicked, and a packet that wraps round VU1's memory comes in two.
 constexpr int kReader[4] = {3, 3, 1, 2};
 
+// PS2_GS_GUARD=1, for tests: every message is read from the end of a buffer with a page behind it that nobody may
+// read, so a read past the message's end stops the program at once, and not only where no memory happens to follow. At the end it says how
+// many messages ended inside a loop of a PACKED tag, and how many of those in the tag's last loop.
+struct Guard
+{
+	static constexpr std::size_t kPage = 0x10000;
+	static bool on()
+	{
+		static const bool set = std::getenv("PS2_GS_GUARD") != nullptr;
+		return set;
+	}
+	u8* memory = nullptr;
+	std::size_t room = 0;
+	u64 messages[4] = {}, cut[4] = {}, cut_last[4] = {};
+
+	const u8* at_the_end(const u8* data, std::size_t bytes)
+	{
+		if (bytes > room) // a smaller buffer from before stays as it is
+		{
+			room = std::max<std::size_t>(std::bit_ceil(bytes), 1 << 22);
+			memory = static_cast<u8*>(_aligned_malloc(room + kPage, kPage));
+#ifdef _WIN32
+			DWORD before;
+			const bool shut = VirtualProtect(memory + room, kPage, PAGE_NOACCESS, &before);
+#else
+			const bool shut = mprotect(memory + room, kPage, PROT_NONE) == 0;
+#endif
+			if (!shut)
+				std::fprintf(stderr, "[gs] guard: this system does not close the page\n");
+		}
+		return static_cast<const u8*>(std::memcpy(memory + room - bytes, data, bytes));
+	}
+
+	void count(int path)
+	{
+		const GIFPath& p = g_gs_renderer->m_path[kReader[path]];
+		const bool inside = p.nloop && p.tag.FLG == GIF_FLG_PACKED && p.reg;
+		messages[path]++;
+		cut[path] += inside;
+		cut_last[path] += inside && p.nloop == 1;
+	}
+
+	void tell() const
+	{
+		for (int i = 1; on() && i < 4; i++)
+			std::fprintf(stderr, "[gs] guard: path %d: %llu messages, %llu ended inside a loop, %llu of them the last one\n", i,
+				static_cast<unsigned long long>(messages[i]), static_cast<unsigned long long>(cut[i]), static_cast<unsigned long long>(cut_last[i]));
+	}
+};
+Guard g_guard;
+
 void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 {
+	if (dead())
+		return;
+	if (Guard::on()) [[unlikely]]
+		data = g_guard.at_the_end(data, static_cast<std::size_t>(qwc) * 16);
 	// PCSX2 reads quadwords with aligned loads; VIF1's DIRECT data can start in the middle of one
 	if (reinterpret_cast<std::uintptr_t>(data) & 15)
 	{
@@ -465,25 +636,42 @@ void transfer(int path, const std::uint8_t* data, std::uint32_t qwc)
 		std::memcpy(aligned.data(), data, static_cast<std::size_t>(qwc) * 16);
 		data = reinterpret_cast<const std::uint8_t*>(aligned.data());
 	}
-	switch (path)
+	if (g_own_strips)
+		switch (path)
+		{
+			case 2: PS2GSStateAccess::Strips::transfer<1>(*g_gs_renderer, data, qwc); break;
+			case 3: PS2GSStateAccess::Strips::transfer<2>(*g_gs_renderer, data, qwc); break;
+			default: PS2GSStateAccess::Strips::transfer<3>(*g_gs_renderer, data, qwc); break;
+		}
+	else switch (path)
 	{
 		case 2: g_gs_renderer->Transfer<1>(data, qwc); break;
 		case 3: g_gs_renderer->Transfer<2>(data, qwc); break;
 		default: g_gs_renderer->Transfer<3>(data, qwc); break;
 	}
+	if (Guard::on()) [[unlikely]]
+		g_guard.count(path & 3);
 }
 
-void end_packet(int path) { g_gs_renderer->m_path[kReader[path & 3]].nloop = 0; }
+void end_packet(int path)
+{
+	if (!dead())
+		g_gs_renderer->m_path[kReader[path & 3]].nloop = 0;
+}
 
 // The GIF forgets its packets; the GS and an image transfer it has under way are not touched (GSgifSoftReset would end the transfer too).
 void gif_reset()
 {
+	if (dead())
+		return;
 	for (GIFPath& path : g_gs_renderer->m_path)
 		path = {};
 }
 
 void reset(bool power_on)
 {
+	if (dead())
+		return;
 	GSreset(power_on);
 	if (power_on)
 		std::memset(g_gs_renderer->m_mem.m_vm8, 0, GSLocalMemory::m_vmsize);
@@ -491,6 +679,8 @@ void reset(bool power_on)
 
 void vsync(const PrivRegs& regs)
 {
+	if (dead())
+		return;
 	// 15 registers, 16 bytes apart from 0x12000000, in the struct's order
 	const std::uint64_t* from = &regs.pmode;
 	for (int i = 0; i < 15; i++)
@@ -498,30 +688,47 @@ void vsync(const PrivRegs& regs)
 	// CSR as PCSX2's core has it at this call: FIELD still the old one, the other of the field handed over (its MTGS.cpp)
 	const std::uint64_t csr = regs.field ? 0 : 0x2000;
 	std::memcpy(g_registers + 0x1000, &csr, 8);
+	count_vsync();
 	GSvsync(static_cast<u32>(regs.field), true);
 }
 
 void read_image(std::uint8_t* data, std::uint32_t qwords)
 {
 	std::memset(data, 0, static_cast<std::size_t>(qwords) * 16);
+	if (dead())
+		return;
 	GSInitAndReadFIFO(data, qwords);
 	g_reads++;
 }
 
 TripCopy g_trips[4];
 
+void on_closing()
+{
+	for (TripCopy& c : g_trips)
+		PS2GSStateAccess::trip_free(c);
+	if (g_texture_cache)
+		PS2GSStateAccess::downloads_free(*g_texture_cache);
+}
+
 bool trip_save(std::uint32_t slot, std::uint64_t buf, std::uint64_t pos, std::uint64_t reg, std::uint32_t bytes)
 {
+	if (dead())
+		return false;
 	return PS2GSStateAccess::trip_save(*g_gs_renderer, g_trips[slot & 3], GIFRegBITBLTBUF{buf}, GIFRegTRXPOS{pos}, GIFRegTRXREG{reg}, bytes);
 }
 
 bool trip_restore(std::uint32_t slot, int path, std::uint32_t qwc)
 {
+	if (dead())
+		return false;
 	return PS2GSStateAccess::trip_restore(*g_gs_renderer, g_trips[slot & 3], g_gs_renderer->m_path[kReader[path & 3]], qwc);
 }
 
 bool trip_read(std::uint32_t slot, std::uint8_t* data, std::uint32_t bytes)
 {
+	if (dead())
+		return false;
 	g_reads++;
 	return PS2GSStateAccess::trip_read(g_trips[slot & 3], data, bytes);
 }
@@ -535,7 +742,7 @@ void transfer_registers(std::uint64_t& buf, std::uint64_t& pos, std::uint64_t& r
 
 bool picture(std::vector<std::uint32_t>& rgba, std::uint32_t& width, std::uint32_t& height)
 {
-	if (!(g_registers[0] & 3)) // both display circuits are off
+	if (dead() || !(g_registers[0] & 3)) // both display circuits are off
 		return false;
 	std::vector<u32> pixels;
 	u32 w = 0, h = 0;
@@ -562,14 +769,27 @@ bool attach(int kind, void* display, std::uint64_t window, void* surface, std::u
 	}
 }
 
-void resize_window(std::uint32_t width, std::uint32_t height) { GSResizeDisplayWindow(width, height, 1.0f); }
+void resize_window(std::uint32_t width, std::uint32_t height) 
+{
+	if (!dead())
+		GSResizeDisplayWindow(width, height, 1.0f);
+}
 
-void present_again() { GSPresentCurrentFrame(); }
+void present_again()
+{
+	if (dead())
+		return;
+	if (ps2::tex_pack_loaded() && ps2::tex_pack_on() != g_plain.LoadTextureReplacements)
+		switch_pack(ps2::tex_pack_on());
+	GSPresentCurrentFrame();
+}
 
 constexpr std::uint32_t kMaxScale = 8;
 
 std::uint32_t set_scale(std::uint32_t scale)
 {
+	if (dead())
+		return static_cast<std::uint32_t>(GSConfig.UpscaleMultiplier);
 	Pcsx2Config::GSOptions next = g_plain;
 	next.UpscaleMultiplier = static_cast<float>(scale);
 	set_fixes(next);
@@ -594,6 +814,8 @@ void set_widescreen(bool wide)
 // Reading a small copy of the shown picture waits for all the chip was given before it.
 void wait_idle()
 {
+	if (dead())
+		return;
 	g_gs_renderer->Flush(GSState::VSYNC);
 	std::vector<u32> pixels;
 	u32 w = 0, h = 0;
@@ -745,7 +967,9 @@ bool save(State& state, std::uint8_t* memory, Extras& extras)
 	data.data = bytes.data();
 	// what it has drawn lies in the graphics card: into local memory first
 	const bool read_back = GSConfig.UserHacks_ReadTCOnClose;
-	GSConfig.UserHacks_ReadTCOnClose = true;
+	GSConfig.UserHacks_ReadTCOnClose = !dead();
+	if (dead())
+		PS2GSStateAccess::forget_waiting(*g_gs_renderer);
 	const bool ok = GSfreeze(FreezeAction::Save, &data) == 0;
 	GSConfig.UserHacks_ReadTCOnClose = read_back;
 	if (!ok)
@@ -768,12 +992,19 @@ void load_paths(const PathState (&paths)[4])
 		GIFPath& to = g_gs_renderer->m_path[kReader[i]];
 		alignas(16) u64 tag[2] = {paths[i].tag[0], paths[i].tag[1]};
 		to.SetTag(tag);
-		to.reg = to.nloop ? paths[i].reg : 0;
+		to.reg = 0;
+		if (to.nloop) // SetTag turns some tags of 9 and 12 registers into three or four times as many loops of 3
+		{
+			to.nloop -= paths[i].reg / to.nreg;
+			to.reg = paths[i].reg % to.nreg;
+		}
 	}
 }
 
 double busy_ms()
 {
+	if (dead())
+		return g_chip_ms;
 	g_chip_ms += g_gs_device->GetAndResetAccumulatedGPUTime() + PerformanceMetrics::g_presented_gpu_ms;
 	PerformanceMetrics::g_presented_gpu_ms = 0.0;
 	return g_chip_ms;
@@ -791,12 +1022,26 @@ BackendStats stats()
 
 void close()
 {
-	for (TripCopy& c : g_trips)
-		PS2GSStateAccess::trip_free(c);
-	GSclose();
+	g_guard.tell();
+	GSclose(); // on_closing first
 }
 
 } // namespace
+
+void use_strips(bool own)
+{
+	g_own_strips = own;
+	if (g_gs_renderer)
+		PS2GSStateAccess::Extent::install(*g_gs_renderer, own);
+}
+
+std::uint64_t queue_sum()
+{
+	static u32 vertex = 0, index = 0;
+	return g_gs_renderer ? PS2GSStateAccess::Sum::add(*g_gs_renderer, 0, vertex, index) : 0;
+}
+
+std::uint64_t own_vertices() { return PS2GSStateAccess::Strips::taken; }
 
 const Backend& backend()
 {

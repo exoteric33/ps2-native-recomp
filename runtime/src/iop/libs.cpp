@@ -3,7 +3,9 @@
 #include "hw.hpp"
 #include "sif.hpp"
 
-#include "ps2/state.hpp"
+#include "checkpoint.hpp"
+#include "../log_fold.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
@@ -22,6 +24,7 @@ namespace ps2::iop {
 
 // The first few are said with what was done about them, so a game that does it in a loop does not flood the log.
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome) {
+    if (snapshot::speculating()) return;
     static std::atomic<unsigned> said{0};
     const unsigned n = said.fetch_add(1, std::memory_order_relaxed);
     if (n < 8)
@@ -62,6 +65,11 @@ namespace {
 constexpr std::uint64_t kDelayWakeCycles = 1500;
 
 constexpr int kErrorUnknownThread = -407;
+constexpr int kErrorNotDormant = -414;
+constexpr int kErrorIllegalPriority = -403;
+constexpr int kErrorIllegalThread = -406;
+constexpr int kErrorDormant = -413;
+constexpr int kErrorNotWait = -416;
 constexpr int kErrorUnknownSema = -408;
 constexpr int kErrorUnknownEvent = -409;
 constexpr int kErrorUnknownMbx = -410;
@@ -71,9 +79,6 @@ constexpr int kErrorWaitDelete = -425;
 constexpr int kErrorSemaZero = -419;
 constexpr int kErrorEventCondition = -421;
 constexpr int kErrorMbxNone = -424;
-constexpr int kErrorNoMemory = -400;
-constexpr int kErrorUnknownModule = -202;
-constexpr int kErrorIllegalObject = -201;
 
 std::uint32_t arg(const Cpu &c, int i) { return i < 4 ? c.r[4 + i] : read32(c.r[29] + 16u + static_cast<std::uint32_t>(i - 4) * 4u); }
 
@@ -115,12 +120,14 @@ std::string format(Cpu &c, std::uint32_t fmt_address, int first) {
 
 // PS2_TTY_FRAME=1 writes the frame number in front of every line the IOP modules print, to find out when in the game they speak.
 void print(const std::string &text) {
+    if (snapshot::speculating()) return;
     static std::string line;
     static const bool with_frame = std::getenv("PS2_TTY_FRAME") != nullptr;
     for (char ch : text) {
         if (ch == '\n') {
             if (with_frame) std::fprintf(stderr, "[iop-tty f%llu] %s\n", static_cast<unsigned long long>(ps2::frames_run()), line.c_str());
-            else std::fprintf(stderr, "[iop-tty] %s\n", line.c_str());
+            // a line said over and over is folded; with the frame numbers asked for, every one is printed
+            else ps2::iop_tty_fold().line(line, [](const std::string &s) { std::fprintf(stderr, "[iop-tty] %s\n", s.c_str()); });
             line.clear();
         } else if (ch != '\r') {
             line += ch;
@@ -184,7 +191,6 @@ std::vector<int> g_vblank_start_waiters, g_vblank_end_waiters;
 std::map<std::uint64_t, Alarm> g_alarms;
 std::uint64_t g_next_alarm = 1;
 int g_next_object = 1;
-std::uint64_t g_rotate_order = 1ull << 40;
 std::uint32_t g_strtok_next = 0;
 std::uint32_t g_next_hard_timer = 1;
 
@@ -280,27 +286,54 @@ std::map<std::uint32_t, IrqTimer> g_irq_timers;
 std::map<std::uint32_t, std::uint32_t> g_irq_timer_reached;
 std::uint32_t g_irq_timers_16 = 0, g_irq_timers_32 = 0;
 
+std::uint64_t irq_timer_tick(const IrqTimer &t) { return (t.source & 4u) ? 2343u : std::max<std::uint32_t>(t.prescale, 1u); }
+std::uint64_t irq_timer_range(const IrqTimer &t) { return t.line < 14 ? 1ull << 16 : 1ull << 32; }  // lines 4 to 6: the 16-bit counters
+Job irq_timer_job(std::uint32_t id, const IrqTimer &t) {
+    return Job{kJobHardTimer, id | 0x80000000u, static_cast<std::uint32_t>(t.generation), static_cast<std::uint32_t>(t.generation >> 32)};
+}
+
 void arm_irq_timer(std::uint32_t id) {
     IrqTimer &t = g_irq_timers[id];
-    const std::uint64_t generation = ++t.generation;
+    ++t.generation;
     if (!(t.mode & 0x10u) || !t.compare) return;
-    const std::uint64_t per_tick = (t.source & 4u) ? 2343u : std::max<std::uint32_t>(t.prescale, 1u);
-    schedule(now() + static_cast<std::uint64_t>(t.compare) * per_tick, Job{kJobHardTimer, id | 0x80000000u, static_cast<std::uint32_t>(generation), static_cast<std::uint32_t>(generation >> 32)});
+    schedule(now() + static_cast<std::uint64_t>(t.compare) * irq_timer_tick(t), irq_timer_job(id, t));
+}
+
+// The counter of a timer set up with SetTimerMode: it starts at 0 with the mode, goes back to 0 at the compare value when mode bit 3 is
+// set, else when its 16 or 32 bits are full (ps2sdk timrman.c GetTimerCounter reads the register; PCSX2 IopCounters.cpp).
+std::uint32_t irq_timer_counter(std::uint32_t id, const IrqTimer &t) {
+    const std::uint64_t clock = clock_now(), range = irq_timer_range(t), compare = t.compare & (range - 1);
+    const std::uint64_t start = g_hard_timer_start.try_emplace(id, clock).first->second;
+    return static_cast<std::uint32_t>((clock - start) / irq_timer_tick(t) % ((t.mode & 8u) && compare ? compare : range));
+}
+
+// SetTimerCounter: the counter goes on from `count`, so an interrupt that has not come yet comes when the compare value is reached from there.
+void set_irq_timer_counter(std::uint32_t id, IrqTimer &t, std::uint32_t value) {
+    const std::uint64_t range = irq_timer_range(t), count = value & (range - 1);
+    g_hard_timer_start[id] = clock_now() - count * irq_timer_tick(t);  // may lie before 0: the difference is what counts
+    if (!cancel(irq_timer_job(id, t))) return;
+    const std::uint64_t left = t.compare > count ? t.compare - count : range - count + t.compare;
+    schedule(now() + left * irq_timer_tick(t), irq_timer_job(id, t));
 }
 
 void fire_irq_timer(std::uint32_t id, std::uint64_t generation) {
     const auto it = g_irq_timers.find(id);
     if (it == g_irq_timers.end() || it->second.generation != generation) return;
     g_irq_timer_reached[id] |= 0x800u;
+    if ((it->second.mode & 8u) && !g_hard_timers.count(id)) g_hard_timer_start[id] = now();  // back to 0: counter and interrupt stay in step
     hw::raise_interrupt(it->second.line);
     if (it->second.mode & 0x40u) arm_irq_timer(id);
 }
 
 std::uint32_t hard_timer_counter(std::uint32_t id) {
     const auto it = g_hard_timers.find(id);
-    if (it == g_hard_timers.end()) return 0;
-    const std::uint64_t start = g_hard_timer_start.try_emplace(id, now()).first->second;
-    return static_cast<std::uint32_t>((now() - start) / timer_cycles(it->second, 1));
+    if (it == g_hard_timers.end()) {
+        const auto irq = g_irq_timers.find(id);
+        return irq == g_irq_timers.end() ? 0u : irq_timer_counter(id, irq->second);
+    }
+    const std::uint64_t clock = clock_now();
+    const std::uint64_t start = g_hard_timer_start.try_emplace(id, clock).first->second;
+    return static_cast<std::uint32_t>((clock - start) / timer_cycles(it->second, 1));
 }
 
 void fire_hard_timer(std::uint32_t id, std::uint64_t generation) {
@@ -328,7 +361,13 @@ void arm_hard_timer(std::uint32_t id) {
     schedule(now() + timer_cycles(t, t.compare), Job{kJobHardTimer, id, static_cast<std::uint32_t>(generation), static_cast<std::uint32_t>(generation >> 32)});
 }
 
-void fire_alarm(std::uint64_t key) {
+// The time an alarm is set for travels in its job (c, d), so that the next one can count from it and not from when the handler got its turn
+// (ps2sdk thcommon.c, timer_handler: target += ret, AFL-2.0). A state of an older build has 0 there: that alarm counts from now, once.
+void schedule_alarm(std::uint64_t at, std::uint64_t key) {
+    schedule(at, Job{kJobAlarm, static_cast<std::uint32_t>(key), static_cast<std::uint32_t>(key >> 32), static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(at >> 32)});
+}
+
+void fire_alarm(std::uint64_t key, std::uint64_t target) {
     auto it = g_alarms.find(key);
     if (it == g_alarms.end() || !it->second.active) return;
     const Alarm a = it->second;
@@ -337,7 +376,7 @@ void fire_alarm(std::uint64_t key) {
     if (again) {
         const std::uint64_t k = g_next_alarm++;
         g_alarms[k] = Alarm{a.handler, a.arg, true};
-        schedule(now() + again, Job{kJobAlarm, static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(k >> 32)});
+        schedule_alarm((target ? target : now()) + again, k);
     }
 }
 
@@ -436,7 +475,57 @@ int sdk_wait_type(WaitKind kind) {
     }
 }
 
+// Semaphores, message boxes and pools made with SA_THPRI (bit 0) keep their waiting threads in the order of their priorities, equals as they
+// came; the others in the order they came (ps2sdk threadman, thcommon.c, waitlist_insert, AFL-2.0). Event flags have no such order.
+int waiter_id(int id) { return id; }
+int waiter_id(const VplWaiter &w) { return w.thread; }
+
+template <typename Waiter>
+void join_waiters(std::deque<Waiter> &waiters, std::uint32_t attr, const Waiter &w) {
+    auto at = waiters.end();
+    if (const Thread *t = waiter_id(w) ? thread(waiter_id(w)) : nullptr; t && (attr & 1u))
+        at = std::find_if(waiters.begin(), waiters.end(), [t](const Waiter &other) {
+            const Thread *o = thread(waiter_id(other));
+            return o && t->priority < o->priority;
+        });
+    waiters.insert(at, w);
+}
+
+// a waiting thread got another priority: its place in such a list is a new one
+void rejoin_waiters(const Thread &t) {
+    const auto move = [&t](auto &objects) {
+        const auto it = objects.find(t.wait_id);
+        if (it == objects.end() || !(it->second.attr & 1u)) return;
+        auto &waiters = it->second.waiters;
+        const auto at = std::find_if(waiters.begin(), waiters.end(), [&t](const auto &w) { return waiter_id(w) == t.id; });
+        if (at == waiters.end()) return;
+        const auto w = *at;
+        waiters.erase(at);
+        join_waiters(waiters, it->second.attr, w);
+    };
+    if (t.wait == kWaitSema) move(g_semas);
+    if (t.wait == kWaitMbx) move(g_mbxs);
+    if (t.wait == kWaitFpl) move(g_fpls);
+    if (t.wait == kWaitVpl) move(g_vpls);
+}
+
 bool waiting(const Thread &t) { return t.status == kWait || t.status == kWaitSuspend; }
+
+// Takes a thread whose wait is ended from outside (terminated, deleted, released) out of every list it can stand in, and drops the end
+// of its delay: ps2sdk's threadman does the same in TerminateThread and ReleaseWaitThread (thbase.c, AFL-2.0). A thread left in a list got
+// the next signal, message or free block, and the thread that really waited did not.
+void leave_waits(const Thread &t) {
+    const auto drop = [&t](auto &list) { list.erase(std::remove(list.begin(), list.end(), t.id), list.end()); };
+    for (auto &[id, s] : g_semas) drop(s.waiters);
+    for (auto &[id, e] : g_events) drop(e.waiters);
+    for (auto &[id, m] : g_mbxs) drop(m.waiters);
+    for (auto &[id, f] : g_fpls) drop(f.waiters);
+    for (auto &[id, v] : g_vpls)
+        v.waiters.erase(std::remove_if(v.waiters.begin(), v.waiters.end(), [&t](const VplWaiter &w) { return w.thread == t.id; }), v.waiters.end());
+    drop(g_vblank_start_waiters);
+    drop(g_vblank_end_waiters);
+    if (waiting(t) && t.wait == kWaitDelay) cancel(kJobDelayWake, static_cast<std::uint32_t>(t.id));
+}
 
 void install_thbase() {
     register_hle_library("thbase", 0x0101);
@@ -447,11 +536,13 @@ void install_thbase() {
     def("thbase", 5, "DeleteThread", [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
-        c.r[2] = delete_thread(t->id) ? 0u : static_cast<std::uint32_t>(-414);
+        if (t->status == kDormant) leave_waits(*t);  // a state saved by an older build can hold a terminated thread in a list
+        c.r[2] = delete_thread(t->id) ? 0u : static_cast<std::uint32_t>(kErrorNotDormant);
     });
     def("thbase", 6, "StartThread", [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (t->status != kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorNotDormant); return; }  // it goes on as it was (thbase.c)
         start_thread(t->id, arg(c, 1));
         c.r[2] = 0;
     });
@@ -461,6 +552,7 @@ void install_thbase() {
     def("thbase", 7, "StartThreadArgs", [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (t->status != kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorNotDormant); return; }  // before the copy: its stack is in use
         const std::uint32_t args = arg(c, 1);
         const std::uint32_t argp = arg(c, 2);
         std::uint32_t copy = 0;
@@ -498,9 +590,11 @@ void install_thbase() {
     });
     auto terminate = [](Cpu &c) {
         Thread *t = thread(static_cast<int>(arg(c, 0)));
-        if (t && t != current()) {
+        if (t && (t != current() || in_interrupt())) {
+            leave_waits(*t);
             t->status = kDormant;
             t->wait = kWaitNone;
+            if (t == current()) drop_current();  // iTerminateThread of the thread the handler interrupted
         }
         c.r[2] = t ? 0u : static_cast<std::uint32_t>(kErrorUnknownThread);
     };
@@ -508,36 +602,58 @@ void install_thbase() {
     def("thbase", 11, "iTerminateThread", terminate);
     def("thbase", 12, "DisableDispatchThread", [](Cpu &c) { c.r[2] = 0; });
     def("thbase", 13, "EnableDispatchThread", [](Cpu &c) { c.r[2] = 0; });
-    auto change_priority = [](Cpu &c) {
-        Thread *t = thread(static_cast<int>(arg(c, 0)));
+    const auto change_priority = [](Cpu &c, bool handler) {
+        const int id = static_cast<int>(arg(c, 0));
+        if (handler && id == 0) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalThread); return; }
+        Thread *t = thread(id);
         if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (t->status == kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorDormant); return; }
+        // 0 is the number the running (or interrupted) thread has now, not the one t was made with (ps2sdk threadman, thbase.c, AFL-2.0)
         int prio = static_cast<int>(arg(c, 1));
-        if (prio == 0) prio = t->init_priority;
+        if (prio == 0) prio = current() ? current()->priority : 127;
+        if (prio < 1 || prio > 126) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalPriority); return; }
         t->priority = prio;
+        // A ready thread goes to the end of the line of its new number, the running one too, also when the number stays the same
+        // (ps2sdk threadman, thbase.c, AFL-2.0); it used to keep its place.
+        if (t->status == kReady || t->status == kRun) to_back(*t);
+        else if (waiting(*t)) rejoin_waiters(*t);
         reschedule();
         c.r[2] = 0;
     };
-    def("thbase", 14, "ChangeThreadPriority", change_priority);
-    def("thbase", 15, "iChangeThreadPriority", change_priority);
-    auto rotate = [](Cpu &c) {
-        Thread *t = current();
-        if (t && (arg(c, 0) == 0 || static_cast<int>(arg(c, 0)) == t->priority)) {
-            t->order = ++g_rotate_order;
-            reschedule();
-        }
+    def("thbase", 14, "ChangeThreadPriority", [change_priority](Cpu &c) { change_priority(c, false); });
+    def("thbase", 15, "iChangeThreadPriority", [change_priority](Cpu &c) { change_priority(c, true); });
+    // The first thread of the line goes to its end (ps2sdk threadman, thbase.c, AFL-2.0). In the running thread's own line that is the
+    // running thread, and only when somebody else stands there. 0 is the running thread's line; from a handler it is the best line that
+    // has a ready thread, or the interrupted thread's if that is better. The two limits differ in ps2sdk too.
+    const auto rotate = [](Cpu &c, bool handler) {
+        const std::uint32_t wanted = arg(c, 0);
+        if (wanted >= (handler ? 126u : 127u)) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalPriority); return; }
         c.r[2] = 0;
+        Thread *t = current();
+        if (t && t->status != kRun) t = nullptr;
+        int priority = static_cast<int>(wanted);
+        if (!priority && t) priority = t->priority;
+        if (!wanted && handler)
+            if (const Thread *best = first_ready(); best && (!t || best->priority < priority)) priority = best->priority;
+        Thread *first = priority ? first_ready(priority) : nullptr;
+        if (!first) return;
+        to_back(t && t->priority == priority ? *t : *first);
+        reschedule();
     };
-    def("thbase", 16, "RotateThreadReadyQueue", rotate);
-    def("thbase", 17, "iRotateThreadReadyQueue", rotate);
-    auto release_wait = [](Cpu &c) {
+    def("thbase", 16, "RotateThreadReadyQueue", [rotate](Cpu &c) { rotate(c, false); });
+    def("thbase", 17, "iRotateThreadReadyQueue", [rotate](Cpu &c) { rotate(c, true); });
+    // Neither ReleaseWaitThread nor WakeupThread takes 0 or the calling thread; a handler may name the thread it interrupted
+    // (ps2sdk threadman, thbase.c, AFL-2.0). A WakeupThread of the caller used to be counted, and its next SleepThread did not sleep.
+    const auto other_thread = [](std::uint32_t id) { return id != 0 && (in_interrupt() || thread(static_cast<int>(id)) != current()); };
+    auto release_wait = [other_thread](Cpu &c) {
+        if (arg(c, 0) && !thread(static_cast<int>(arg(c, 0)))) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (!other_thread(arg(c, 0))) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalThread); return; }
         Thread *t = thread(static_cast<int>(arg(c, 0)));
-        if (t) {
-            for (auto &[id, s] : g_semas) s.waiters.erase(std::remove(s.waiters.begin(), s.waiters.end(), t->id), s.waiters.end());
-            for (auto &[id, e] : g_events) e.waiters.erase(std::remove(e.waiters.begin(), e.waiters.end(), t->id), e.waiters.end());
-            wake(*t, static_cast<std::uint32_t>(-418));
-            reschedule();
-        }
-        c.r[2] = t ? 0u : static_cast<std::uint32_t>(kErrorUnknownThread);
+        if (!waiting(*t)) { c.r[2] = static_cast<std::uint32_t>(kErrorNotWait); return; }
+        leave_waits(*t);
+        wake(*t, static_cast<std::uint32_t>(-418));
+        reschedule();
+        c.r[2] = 0;
     };
     def("thbase", 18, "ReleaseWaitThread", release_wait);
     def("thbase", 19, "iReleaseWaitThread", release_wait);
@@ -571,9 +687,11 @@ void install_thbase() {
         if (t && t->wakeups > 0) { --t->wakeups; return; }
         block(c, kWaitSleep, 0);
     });
-    auto wakeup = [](Cpu &c) {
+    auto wakeup = [other_thread](Cpu &c) {
+        if (arg(c, 0) && !thread(static_cast<int>(arg(c, 0)))) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (!other_thread(arg(c, 0))) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalThread); return; }
         Thread *t = thread(static_cast<int>(arg(c, 0)));
-        if (!t) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownThread); return; }
+        if (t->status == kDormant) { c.r[2] = static_cast<std::uint32_t>(kErrorDormant); return; }
         if (waiting(*t) && t->wait == kWaitSleep) {
             wake(*t, 0);
             reschedule();
@@ -640,12 +758,12 @@ void install_thbase() {
         // than an NTSC field of 16,683 us, never slipped, and the game waited forever after the throne room.
         schedule(now() + kDelayWakeCycles + std::max<std::uint64_t>(1, usec_to_cycles(arg(c, 0))), Job{kJobDelayWake, static_cast<std::uint32_t>(id)});
     });
-    def("thbase", 34, "GetSystemTime", [](Cpu &c) { write_clock(arg(c, 0), now()); c.r[2] = 0; });
+    def("thbase", 34, "GetSystemTime", [](Cpu &c) { write_clock(arg(c, 0), clock_now()); c.r[2] = 0; });
     auto set_alarm = [](Cpu &c) {
         const std::uint64_t delay = read_clock(arg(c, 0));
         const std::uint64_t key = g_next_alarm++;
         g_alarms[key] = Alarm{arg(c, 1), arg(c, 2), true};
-        schedule(now() + std::max<std::uint64_t>(1, delay), Job{kJobAlarm, static_cast<std::uint32_t>(key), static_cast<std::uint32_t>(key >> 32)});
+        schedule_alarm(now() + std::max<std::uint64_t>(1, delay), key);
         c.r[2] = 0;
     };
     def("thbase", 35, "SetAlarm", set_alarm);
@@ -665,7 +783,7 @@ void install_thbase() {
         c.r[2] = 0;
     });
     def("thbase", 41, "GetSystemStatusFlag", [](Cpu &c) { c.r[2] = 0; });
-    def("thbase", 43, "GetSystemTimeLow", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(now()); });
+    def("thbase", 43, "GetSystemTimeLow", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(clock_now()); });
 
     // 42 GetThreadCurrentPriority: KE_ILLEGAL_CONTEXT inside an interrupt handler, else the running thread's current priority
     // (thbase.c). With no thread running the idle thread is meant, whose priority is 127 (CreateThread refuses anything above 126).
@@ -801,7 +919,7 @@ void install_thsemap() {
         if (it == g_semas.end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownSema); return; }
         c.r[2] = 0;
         if (it->second.count > 0) { --it->second.count; return; }
-        it->second.waiters.push_back(current() ? current()->id : 0);
+        join_waiters(it->second.waiters, it->second.attr, current() ? current()->id : 0);
         block(c, kWaitSema, it->first);
     });
     def("thsemap", 9, "PollSema", [](Cpu &c) {
@@ -919,7 +1037,7 @@ void install_thmsgbx() {
         Thread *t = current();
         if (!t) return;
         t->message_out = arg(c, 0);
-        it->second.waiters.push_back(t->id);
+        join_waiters(it->second.waiters, it->second.attr, t->id);
         block(c, kWaitMbx, it->first);
     });
     def("thmsgbx", 9, "PollMbx", [](Cpu &c) {
@@ -968,7 +1086,7 @@ void install_thfpool() {
         auto it = g_fpls.find(static_cast<int>(arg(c, 0)));
         if (it == g_fpls.end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownFpl); return; }
         if (!it->second.free.empty()) { c.r[2] = it->second.free.back(); it->second.free.pop_back(); return; }
-        it->second.waiters.push_back(current() ? current()->id : 0);
+        join_waiters(it->second.waiters, it->second.attr, current() ? current()->id : 0);
         block(c, kWaitFpl, it->first);
     });
     auto poll = [](Cpu &c) {
@@ -1042,7 +1160,7 @@ void install_thvpool() {
         auto it = g_vpls.find(static_cast<int>(arg(c, 0)));
         if (it == g_vpls.end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownVpl); return; }
         if (const std::uint32_t at = vpl_take(it->second, arg(c, 1))) { c.r[2] = at; return; }
-        it->second.waiters.push_back(VplWaiter{current() ? current()->id : 0, arg(c, 1)});
+        join_waiters(it->second.waiters, it->second.attr, VplWaiter{current() ? current()->id : 0, arg(c, 1)});
         block(c, kWaitVpl, it->first);
     });
     auto poll = [](Cpu &c) {
@@ -1327,6 +1445,11 @@ void install_modload() {
         Thread *caller = current();
         if (!caller) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
         const int id = static_cast<int>(arg(c, 0));
+        if (const auto m = modules().find(id); m != modules().end()) {
+            const unsigned state = m->second.flags & kModuleStateMask;  // 0: not known (an older save state)
+            if (m->second.flags & kModuleLeft) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
+            if (state && state != kModuleLoaded) { c.r[2] = static_cast<std::uint32_t>(kErrorAlreadyStarted); return; }
+        }
         const std::uint32_t result_at = arg(c, 4);
         const std::string text = module_args(arg(c, 2), arg(c, 3));
         const int waiter = caller->id;
@@ -1339,24 +1462,68 @@ void install_modload() {
     });
     // #9 and #10 (rules from ps2sdk's modload, AFL-2.0: iop/system/modload/src/exports.tab and modload.c): LoadModuleBufferAddress(buffer,
     // addr, offset) links the module image that lies in IOP memory at `buffer` and returns its id; it does not start it (StartModule, #8,
-    // does). LoadModuleBuffer(buffer) is the same call with addr 0 and offset 0. A non-zero `addr` is a block the caller got from
-    // AllocLoadMemory (#28, not here) to place the module in; here a module is always linked into memory of its own, which a
-    // relocatable module cannot tell apart, so `addr` and `offset` are only noted in the log.
-    const auto load_buffer = [](Cpu &c, std::uint32_t buffer) {
+    // does). LoadModuleBuffer(buffer) is the same call with addr 0 and offset 0. A non-zero `addr` with an offset is a block the caller got
+    // from AllocLoadMemory (#28), and the module goes to that place in it; with offset 0 it is the address of free memory.
+    const auto load_buffer = [](Cpu &c, std::uint32_t buffer, const Placement *place) {
         const std::uint32_t at = phys(buffer);
-        if (at >= kRamSize) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalObject); return; }
-        const std::uint8_t *p = ram_ptr(at);
-        const std::int32_t id = link_module(std::vector<std::uint8_t>(p, p + (kRamSize - at)), "buffer");
-        c.r[2] = static_cast<std::uint32_t>(id < 0 ? kErrorIllegalObject : id);
+        std::int32_t id = kErrorIllegalObject;
+        if (at < kRamSize) id = link_module(std::vector<std::uint8_t>(ram_ptr(at), g_ram + kRamSize), "buffer", place);
+        // Such a call was linked into other memory until 2026-12-24 and went on, so a refusal has to be seen in a player's log.
+        if (id < 0 && place) std::fprintf(stderr, "[iop] modload LoadModuleBufferAddress(buffer 0x%08X, address 0x%08X, offset 0x%X) refused: error %d\n", buffer, place->addr, place->offset, id);
+        c.r[2] = static_cast<std::uint32_t>(id < 0 && !place ? static_cast<std::int32_t>(kErrorIllegalObject) : id);
     };
     def("modload", 9, "LoadModuleBufferAddress", [load_buffer](Cpu &c) {
-        if (arg(c, 1) || arg(c, 2)) std::fprintf(stderr, "[iop] modload LoadModuleBufferAddress: destination 0x%08X offset 0x%X ignored, the module is linked elsewhere\n", arg(c, 1), arg(c, 2));
-        load_buffer(c, arg(c, 0));
+        const Placement place{2, arg(c, 1), arg(c, 2)};
+        load_buffer(c, arg(c, 0), place.addr ? &place : nullptr);
     });
-    def("modload", 10, "LoadModuleBuffer", [load_buffer](Cpu &c) { load_buffer(c, arg(c, 0)); });
+    def("modload", 10, "LoadModuleBuffer", [load_buffer](Cpu &c) { load_buffer(c, arg(c, 0), nullptr); });
+    // #19 LoadModuleWithOption(name, option): LoadModule (no start) with { char position, access; char unused[2]; void *addr; int offset;
+    // file functions; their argument } (ps2sdk iop/system/modload/include/xmodload.h). `access` says how the file is read (1 whole, 2 with
+    // seeks, 4 in a stream), which makes no difference here. Dirge of Cerberus asks for 0x82 and, when that fails, 0x84, and tries for ever
+    // when both do, so the console has to take the 0x80 that ps2sdk does not know. The game's own file functions are not called.
+    def("modload", 19, "LoadModuleWithOption", [](Cpu &c) {
+        const std::uint32_t option = arg(c, 1);
+        const std::uint32_t position = read8(option), access = read8(option + 1) & 0x7Fu;
+        std::int32_t id = 0;
+        if (in_interrupt()) id = kErrorIllegalContext;
+        else if (position >= 3) id = kErrorIllegalPosition;
+        else if (access != 1 && access != 2 && access != 4) id = kErrorIllegalAccess;
+        else if (!arg(c, 0)) id = kErrorIllegalObject;
+        else {
+            const std::string path = ram_string(arg(c, 0), 256);
+            if (read32(option + 12)) std::fprintf(stderr, "[iop] modload LoadModuleWithOption: the game's own file functions are not used for %s\n", path.c_str());
+            const std::vector<std::uint8_t> file = read_disc_file(path);
+            if (file.empty()) std::fprintf(stderr, "[iop] cannot read module %s: no such file on the disc, or an empty one\n", path.c_str());
+            const Placement place{position, read32(option + 4), read32(option + 8)};
+            id = file.empty() ? static_cast<std::int32_t>(kErrorNoFile) : link_module(file, path, &place);
+            if (id < 0) std::fprintf(stderr, "[iop] modload LoadModuleWithOption(%s, position %u, address 0x%08X, offset 0x%X) refused: error %d\n", path.c_str(), position, place.addr, place.offset, id);
+        }
+        c.r[2] = static_cast<std::uint32_t>(id);
+    });
+    // #20 StopModule(id, length, arguments, result): only for a module whose start routine returned 2 ("may be removed"). Its entry runs
+    // again with the negative number of arguments; the caller waits, and gets the id when the module agreed (it returned 1).
+    def("modload", 20, "StopModule", [](Cpu &c) {
+        Thread *caller = current();
+        if (!caller || in_interrupt()) { c.r[2] = static_cast<std::uint32_t>(kErrorIllegalContext); return; }
+        const int from = module_at(c.r[31]);
+        if (!from) { c.r[2] = static_cast<std::uint32_t>(kErrorCannotStop); return; }
+        const std::uint32_t result_at = arg(c, 3);
+        const int waiter = caller->id;
+        const std::int32_t error = stop_module(static_cast<int>(arg(c, 0)), from, module_args(arg(c, 1), arg(c, 2)), [waiter, result_at](int answer, int result) {
+            if (result_at) write32(result_at, static_cast<std::uint32_t>(result));
+            if (Thread *t = thread(waiter)) wake(*t, static_cast<std::uint32_t>(answer));
+        });
+        if (error) { c.r[2] = static_cast<std::uint32_t>(error); return; }
+        block(c, kWaitHle, 0);
+    });
+    // #21 UnloadModule(id): a stopped module, or one that was never started, goes
+    def("modload", 21, "UnloadModule", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(in_interrupt() ? static_cast<std::int32_t>(kErrorIllegalContext) : unload_module(static_cast<int>(arg(c, 0)))); });
+    // #28 AllocLoadMemory(type, size, addr) is AllocSysMemory for a block that modules are placed in (#9, #19); #29 FreeLoadMemory(area)
+    def("modload", 28, "AllocLoadMemory", [](Cpu &c) { c.r[2] = alloc_load_memory(arg(c, 1), static_cast<int>(arg(c, 0)), arg(c, 2)); });
+    def("modload", 29, "FreeLoadMemory", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(free_load_memory(arg(c, 0))); });
     def("modload", 13, "SetCheckKelfPathCallback", [](Cpu &c) { c.r[2] = 0; });
     // #30 takes a module id (from SearchModuleByName) and a flag word (Tekken 5's module 0x22B00 passes 0x40 for two modules); a call that
-    // changes nothing here, since modules are never unloaded behind a game's back.
+    // changes nothing here: on the console 0x40 only wipes a module's memory when it is unloaded.
     def("modload", 30, "SetModuleFlags", [](Cpu &c) { c.r[2] = 0; });
     def("modload", 16, "GetModuleIdList", [](Cpu &c) {
         std::uint32_t n = 0;
@@ -1458,7 +1625,7 @@ void install_timrman() {
     def("timrman", 7, "SetTimerMode", [](Cpu &c) {
         if (const auto it = g_irq_timers.find(arg(c, 0)); it != g_irq_timers.end()) {
             it->second.mode = arg(c, 1);
-            g_hard_timer_start[arg(c, 0)] = now();
+            g_hard_timer_start[arg(c, 0)] = clock_now();
             arm_irq_timer(arg(c, 0));
         }
         c.r[2] = 0;
@@ -1472,7 +1639,8 @@ void install_timrman() {
     });
     def("timrman", 9, "SetTimerCounter", [](Cpu &c) {
         const auto it = g_hard_timers.find(arg(c, 0));
-        if (it != g_hard_timers.end()) g_hard_timer_start[arg(c, 0)] = now() - std::min<std::uint64_t>(now(), static_cast<std::uint64_t>(arg(c, 1)) * timer_cycles(it->second, 1));
+        if (it != g_hard_timers.end()) g_hard_timer_start[arg(c, 0)] = clock_now() - std::min<std::uint64_t>(clock_now(), static_cast<std::uint64_t>(arg(c, 1)) * timer_cycles(it->second, 1));
+        else if (const auto irq = g_irq_timers.find(arg(c, 0)); irq != g_irq_timers.end()) set_irq_timer_counter(arg(c, 0), irq->second, arg(c, 1));
         c.r[2] = 0;
     });
     def("timrman", 10, "GetTimerCounter", [](Cpu &c) { c.r[2] = hard_timer_counter(arg(c, 0)); });
@@ -1503,7 +1671,7 @@ void install_timrman() {
     });
     def("timrman", 23, "StartHardTimer", [](Cpu &c) {
         g_hard_timers[arg(c, 0)].running = true;
-        g_hard_timer_start[arg(c, 0)] = now();
+        g_hard_timer_start[arg(c, 0)] = clock_now();
         arm_hard_timer(arg(c, 0));
         c.r[2] = 0;
     });
@@ -1582,7 +1750,12 @@ void vblank_edge(bool start) {
     if (!waiters.empty()) reschedule();
     waiters.clear();
     for (const VblankHandler h : std::vector<VblankHandler>(g_vblank_handlers))
-        if ((h.edge == 0) == start) call_guest(h.handler, h.arg);
+        if ((h.edge == 0) == start && call_guest(h.handler, h.arg) == 0) {
+            // a handler that returns 0 wants no more calls (ps2sdk vblank.c, AFL-2.0); it may have released itself already
+            const auto it = std::find_if(g_vblank_handlers.begin(), g_vblank_handlers.end(),
+                                         [&h](const VblankHandler &o) { return o.edge == h.edge && o.handler == h.handler && o.arg == h.arg; });
+            if (it != g_vblank_handlers.end()) g_vblank_handlers.erase(it);
+        }
 }
 
 void install_libraries() {
@@ -1603,11 +1776,10 @@ void install_libraries() {
     g_vpls.clear();
     g_next_object = 1;
     g_next_alarm = 1;
-    g_rotate_order = 1ull << 40;
     g_strtok_next = 0;
     g_next_hard_timer = 1;
     register_job(kJobHardTimer, [](const Job &j) { fire_hard_timer(j.a, j.b | (static_cast<std::uint64_t>(j.c) << 32)); });
-    register_job(kJobAlarm, [](const Job &j) { fire_alarm(j.a | (static_cast<std::uint64_t>(j.b) << 32)); });
+    register_job(kJobAlarm, [](const Job &j) { fire_alarm(j.a | (static_cast<std::uint64_t>(j.b) << 32), j.c | (static_cast<std::uint64_t>(j.d) << 32)); });
     register_job(kJobDeleteThread, [](const Job &j) { delete_thread(static_cast<int>(j.a)); });
     register_job(kJobDelayWake, [](const Job &j) {
         Thread *th = thread(static_cast<int>(j.a));
@@ -1632,8 +1804,7 @@ void install_libraries() {
     install_misc();
 }
 
-void libs_state(ps2::state::Stream &s) {
-    s.tag("ioplibs");
+static void disk_pools(ps2::state::Stream &s) {
     s.map(g_semas, [&s](Sema &v) {
         s.pod(v.count);
         s.pod(v.max);
@@ -1672,6 +1843,21 @@ void libs_state(ps2::state::Stream &s) {
             s.deque(v.waiters);
         });
     s.map(g_heaps, [&s](std::set<std::uint32_t> &v) { s.set(v); });
+}
+
+void libs_state(ps2::state::Stream &s) {
+    s.tag("ioplibs");
+    if (s.transient()) {
+        // Avoid allocating a fresh waiter queue per kernel object per frame.
+        checkpoint_object<g_semas>(s);
+        checkpoint_object<g_events>(s);
+        checkpoint_object<g_mbxs>(s);
+        checkpoint_object<g_fpls>(s);
+        checkpoint_object<g_vpls>(s);
+        checkpoint_object<g_heaps>(s);
+    } else {
+        disk_pools(s);
+    }
     s.vec(g_vblank_handlers);
     s.vec(g_vblank_start_waiters);
     s.vec(g_vblank_end_waiters);
@@ -1680,17 +1866,20 @@ void libs_state(ps2::state::Stream &s) {
     // The times the hardware timers were started at are not part of a state (the layout stays as it is), and they count from the
     // IOP's clock, which a load sets back. A load into a program that has run on leaves the old ones behind: the counter would
     // read wrong. Cleared, they start again at the first read, as in a program that was started to load the state.
-    if (s.loading()) g_hard_timer_start.clear();
+    if (s.transient()) checkpoint_object<g_hard_timer_start>(s);
+    else if (s.loading()) g_hard_timer_start.clear();
     s.pod(g_next_alarm);
     s.pod(g_next_object);
-    s.pod(g_rotate_order);
+    std::uint64_t old_rotate_order = 1ull << 40;  // older builds counted rotations here; the word stays in the layout
+    s.pod(old_rotate_order);
     s.pod(g_strtok_next);
     s.pod(g_next_hard_timer);
     s.pod(g_dma_direction);
     // The low-level hardware timers (state version 8). The job that raises their interrupt is part of the IOP's event queue and names
     // the timer and its generation, so the generation is kept too. A state older than 8 has no such timers: the game that loads it
     // sets them up again when it asks for them; a timer already armed in the running program is dropped.
-    if (s.loading()) g_irq_timer_reached.clear();  // the flag is not part of a state
+    if (s.transient()) checkpoint_object<g_irq_timer_reached>(s);
+    else if (s.loading()) g_irq_timer_reached.clear();  // the flag is not part of a state
     if (s.version() >= 8) {
         s.map(g_irq_timers);
         s.pod(g_irq_timers_16);

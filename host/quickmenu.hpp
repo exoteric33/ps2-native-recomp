@@ -14,11 +14,24 @@
 namespace quickmenu {
 
 enum class Command {
-    none, resume, save, load, look, renderer, scale, sharp_2d, overscan, widescreen, fullscreen, keys, quit,
-    change_keys,   // the main menu's entry that opens the keys page (the menu switches page by itself)
-    key_edit,      // keys page: the highlighted line waits for a key (capturing() is true from now on)
-    key_defaults,  // keys page: put back the default keys (asked once, like Quit)
+    none, resume, save, load, look, renderer, scale, tex_pack, sharp_2d, deinterlace, bilinear, overscan, widescreen, fullscreen, keys, quit,
+    change_keys,        // the main menu's entry that opens the controls/keys page
+    input_mode,         // controls page: cycle InputMode (Keyboard + Mouse | Controller)
+    controller_device,  // controls page: cycle active Port 1 controller
+    key_edit,           // controls page: the highlighted cell waits for input (capturing() is true)
+    key_defaults,       // controls page: confirmed restore defaults from modal popup
+    sound,              // the main menu's entry that opens the Sound page (the menu switches page by itself)
+    volume, mute, mute_background, sound_device, sound_slow,  // the Sound page's rows
     lobby, lobby_host, lobby_refresh, lobby_join, lobby_back, lobby_incompatible, lobby_full
+};
+
+enum class CaptureColumn : std::uint8_t { None = 0, KeyboardMouse = 1, Controller = 2 };
+
+struct CaptureState {
+    CaptureColumn column = CaptureColumn::None;
+    int row = -1;                  // Action index (0..kChangeableCount-1)
+    std::uint32_t deadline_ms = 0; // now_ms + 3000
+    int last_shown_sec = 0;        // 3, 2, 1 (triggers redraw only on tick change)
 };
 
 // What the entries show; the window fills it in before each drawing.
@@ -30,13 +43,20 @@ struct Values {
     bool scale_locked = false;  // PS2_SCALE is set: keys.ini does not count
     int sharp_now = 1, sharp_next = 1;  // the 2D art filter (0 soft, 1 sharp, 2 sharpest): this run's, and keys.ini's for the next start
     bool sharp_locked = false;  // PS2_SHARP_2D is set
+    bool tex_pack_loaded = false;  // the renderer that draws found replacements in the chosen texture pack (else the row says so and cannot switch)
+    bool tex_pack_on = true;       // its replacements are drawn
     int overscan = 0;           // overscan crop preset (0 off, 1 3%, 2 5%, 3 7%, 4 10%)
+    int deinterlace = 0;        // 0 auto, 1 off, 2 blend (classic renderer only; hidden with PCSX2's)
+    int bilinear = -1;          // -1 auto (as the look says), 0 off (nearest), 1 smooth, 2 sharp (classic renderer only; hidden with PCSX2's)
     bool widescreen = false;    // 16:9 picture (and the game's widescreen patch words, when the run has them)
     bool widescreen_built = false;  // the 16:9 picture is built into the game (its patch): the row cannot switch it
     bool fullscreen = false;
-    // the keys page: one row per button (label and its keys, in the order of keys.ini) and a message line (what the last change did)
+    // the controls/keys page: input mode, controller selector, 2-column binding rows, and status note
+    int input_mode = 0;            // 0 KeyboardMouse, 1 Controller
+    std::string input_mode_name;   // "Keyboard + Mouse", "Controller"
+    std::string controller_label;  // "Xbox 360 Controller (1/2)" or "None detected"
     struct KeyRow {
-        std::string label, keys;
+        std::string label, keys, pad;
     };
     std::vector<KeyRow> key_rows;
     std::string key_note;
@@ -52,12 +72,24 @@ struct Values {
         bool in_progress = false;
     };
     std::vector<LobbyRoom> lobby_rooms;
+    // the Sound page
+    int volume = 100;              // percent
+    bool mute = false, mute_background = false;
+    std::string sound_device;      // what plays now: "System default", "Speakers (USB Audio)"
+    bool device_locked = false;    // SDL_AUDIO_DEVICE_NAME is set
+    bool sound_as_it_comes = false;
+    bool slow_locked = false;      // PS2_AUDIO_STRETCH is set
+    std::string sound_note;        // a message about the device ("... is not there: ..."), shown instead of the row's help
 };
 
 // The panel: straight (not premultiplied) RGBA, one std::uint32_t per pixel with red in the low byte, placed at x, y in window pixels.
 struct Picture {
     std::vector<std::uint32_t> rgba;
     int width = 0, height = 0, x = 0, y = 0;
+};
+
+struct MainSize {
+    int letters, row, height;  // window pixels: one pixel of the font, a row, the panel
 };
 
 class Menu {
@@ -67,13 +99,15 @@ public:
     void close() { open_ = false; }
     void move(int delta);                      // up (-1) and down (+1), round at the ends
     Command choose();                          // Enter, Cross, a click: what the highlighted entry does (Quit asks once: the first time it only arms itself)
-    Command side() const;                      // left and right: the entries that go through values (look, resolution), else none
+    Command side(int delta = 1);               // left (-1) and right (+1): entries that cycle values or switch binding columns, else none
     bool quit_armed() const { return quit_armed_; }
     bool select_at(int x, int y);
-    // --- the keys page (Change keys): the same panel, one line per button ---
+    // --- the controls/keys page (Change keys): input mode, controller selector, 2-column table, 3s capture, defaults popup ---
     bool on_keys_page() const { return page_ == Page::keys; }
-    // the renderer that draws does not know the picture look, the 2D filter and the overscan crop (PCSX2's): they are dim and passed over
-    void set_picture_entries(bool usable) { picture_entries_ = usable; }
+    // the renderer that draws does not know the picture look, the 2D filter and the overscan crop (PCSX2's): they are dim and passed over.
+    // Deinterlace and Bilinear are Classic-renderer-only and are hidden completely when PCSX2's renderer is active.
+    void set_picture_entries(bool usable);
+    void set_bilinear_entry(bool usable);  // the look uses the filter (soft and crisp; the sharp looks enlarge in another way); else the entry is dim
     void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim
     bool on_lobby_page() const { return page_ == Page::lobby; }
     int lobby_room_index() const { return selected_ - 2; }
@@ -84,36 +118,71 @@ public:
         selected_ = std::clamp(selected_, 0, lobby_rooms_ + 2);
         fit_lobby();
     }
-    void set_key_rows(int count) { key_rows_ = count; }  // how many lines the page has (the window knows)
-    bool capturing() const { return capturing_; }        // a line waits for the next key or mouse button
-    int key_row() const { return selected_; }            // the highlighted line (a button of the controller, in the order of keys.ini)
-    void stop_capture() { capturing_ = false; }
-    bool back();                                         // from the keys page to the main page; false when already there              // the mouse: highlight the entry under the pointer (window pixels); false when none is
+    void set_tex_pack_row(bool shown);  // a texture pack was chosen for this game (PS2_TEX_PACK); else the menu has no such row
+    void set_tex_pack_usable(bool usable) { tex_pack_usable_ = usable; }  // left/right on the texture pack row switch it only when a pack is in use
+    std::string row_text(Command c, const Values &v) const;              // the main page's line for `c` as it is drawn; "" when hidden
+    void set_key_rows(int count) { key_rows_ = count; }
+    void set_input_mode(int mode);             // 0 KeyboardMouse, 1 Controller
+    bool capturing() const { return capture_.column != CaptureColumn::None; }
+    const CaptureState &capture_state() const { return capture_; }
+    CaptureColumn active_column() const { return active_col_; }
+    int key_row() const;                       // action index (0..key_rows_-1) when on a binding row, else -1
+    void start_capture(CaptureColumn col, int action_row, std::uint32_t now_ms);
+    void stop_capture();
+    bool tick_capture(std::uint32_t now_ms, bool &timed_out);
+    bool is_in_capture_cell(int x, int y) const;
+    bool defaults_popup_open() const { return defaults_popup_; }
+    void defaults_popup_cancel();
+    int defaults_popup_hit(int x, int y) const;  // 0 = Yes, 1 = Cancel, -1 = outside
+    bool back();                               // from the keys or the Sound page to the main page (or closes defaults popup); false when already on main
+    // --- the Sound page: the same panel, one line per setting ---
+    bool on_sound_page() const { return page_ == Page::sound; }
+    // The mouse on the volume's bar, as the last drawing put it: the percent under the pointer, -1 when it is not on the bar. While the
+    // button is held (`dragging`) only the x counts and the ends stop it.
+    int volume_at(int x, int y, bool dragging) const;
     void draw(int window_width, int window_height, const Values &values, Picture &out);
-    // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded")
+    // the main page's size with so many rows (the test asks for more than there are today)
+    static MainSize main_size(int window_width, int window_height, int rows);
+    // A small panel with one line of text at the top of the window (for a few seconds after the menu is closed: "Saved", "Loaded"), or a few
+    // lines ('\n' between them), each in the middle
     static void draw_note(int window_width, int window_height, const std::string &text, Picture &out);
 
 private:
     bool open_ = false;
     int selected_ = 0;
-    bool picture_entries_ = true, renderer_entry_ = false;
+    bool picture_entries_ = true, renderer_entry_ = false, bilinear_entry_ = true;
+    bool tex_pack_row_ = false, tex_pack_usable_ = false;
     bool usable(int entry) const;
+    bool visible(int entry) const;
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back
-    enum class Page { main, keys, lobby } page_ = Page::main;
-    int main_selected_ = 0;    // the main page's highlight while the keys page is shown
-    int key_rows_ = 0, top_ = 0;  // keys page: number of lines, first line shown
+    enum class Page { main, keys, sound, lobby } page_ = Page::main;
     int lobby_rooms_ = 0;
     int lobby_top_ = 0, lobby_shown_ = 0;
     std::vector<bool> lobby_compatible_, lobby_in_progress_;
-    int keys_shown_ = 0;       // lines the last drawing showed
-    bool capturing_ = false;
-    bool defaults_armed_ = false;  // "Put back the default keys" was chosen once
-    void fit();                // scrolls the keys page so that the highlighted line is shown
     void fit_lobby();          // scrolls the discovered-session list around the highlighted session
+    void draw_lobby(int window_width, int window_height, const Values &values, Picture &out);
+    int main_selected_ = 0;    // the main page's highlight while another page is shown
+    int input_mode_ = 0;       // 0 KeyboardMouse, 1 Controller
+    int key_rows_ = 0, top_ = 0;  // controls page: number of binding actions, first action row shown
+    int table_shown_ = 10;     // binding rows that fit in the window
+    int keys_shown_ = 0;       // binding rows the last drawing showed
+    CaptureColumn active_col_ = CaptureColumn::KeyboardMouse;
+    CaptureState capture_;
+    bool defaults_popup_ = false;
+    int defaults_popup_choice_ = 1;  // 0 = Yes, 1 = Cancel
+    int header_rows() const { return input_mode_ == 1 ? 2 : 1; }
+    int table_rows() const { return key_rows_; }
+    int footer_rows() const { return 2; }  // Restore Defaults, Back
+    void fit();                // scrolls the binding table so that the highlighted action row is shown
     int count() const;         // lines that can be highlighted on the current page
     void draw_keys(int window_width, int window_height, const Values &values, Picture &out);
-    void draw_lobby(int window_width, int window_height, const Values &values, Picture &out);
-    int rows_y_ = 0, footer_y_ = 0;
+    void draw_sound(int window_width, int window_height, const Values &values, Picture &out);
+    int header_y_ = 0, rows_y_ = 0, footer_y_ = 0;
+    int km_col_x_ = 0, km_col_w_ = 0, pad_col_x_ = 0, pad_col_w_ = 0;
+    int cap_x_ = 0, cap_y_ = 0, cap_w_ = 0, cap_h_ = 0;
+    int popup_yes_x_ = 0, popup_yes_y_ = 0, popup_yes_w_ = 0, popup_yes_h_ = 0;
+    int popup_cancel_x_ = 0, popup_cancel_y_ = 0, popup_cancel_w_ = 0, popup_cancel_h_ = 0;
+    int bar_x_ = 0, bar_y_ = 0, bar_w_ = 0, bar_h_ = 0;  // the volume's bar, in window pixels
     // where the last drawing put the entries, for the mouse
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
 };

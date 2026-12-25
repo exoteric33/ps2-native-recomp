@@ -1,5 +1,8 @@
 #include "interp.hpp"
+#include "dispatch_cache.hpp"
+#include "ee_tier1.hpp"
 
+#include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
@@ -33,6 +36,8 @@
 // slots, the cycle count).
 namespace ps2 {
 
+bool g_turn_trace = false;
+
 namespace {
 
 using recomp::Flow;
@@ -55,7 +60,7 @@ void link(Cpu &c, std::uint32_t r, std::uint32_t ret) {
     if (r) c.r[r].sd[0] = static_cast<std::int32_t>(ret);
 }
 
-bool condition(Cpu &c, const Insn &i) {
+bool condition_value(Cpu &c, const Insn &i) {
     switch (i.op) {
     case Beq: case Beql: return d(c, i.rs()) == d(c, i.rt());
     case Bne: case Bnel: return d(c, i.rs()) != d(c, i.rt());
@@ -73,17 +78,61 @@ bool condition(Cpu &c, const Insn &i) {
     }
 }
 
+// PS2_WATCH_REGS=3 (memory.cpp, loop_hit): while g_turn_trace is set, a conditional branch, a load and a system call print what they work
+// on, so that the exit test of a watched loop shows in two turns. At most 800 lines.
+int g_turn_lines = 0;
+bool turn_line() {
+    if (++g_turn_lines <= 800) return true;
+    if (g_turn_lines == 801) std::fprintf(stderr, "[loop] the trace stops after 800 lines\n");
+    g_turn_trace = false;
+    return false;
+}
+
+bool condition(Cpu &c, const Insn &i) {
+    const bool taken = condition_value(c, i);
+    if (g_turn_trace && turn_line()) [[unlikely]] {
+        const bool two = i.op == Beq || i.op == Bne || i.op == Beql || i.op == Bnel;
+        const bool fpu = i.op == Bc1f || i.op == Bc1t || i.op == Bc1fl || i.op == Bc1tl;
+        std::fprintf(stderr, "[loop]     pc %08X %s", i.pc, recomp::name(i.op));
+        if (fpu) std::fprintf(stderr, " fcr31=%08X", c.fcr31);
+        else if (i.op >= Bc2f && i.op <= Bc2tl) std::fprintf(stderr, " vu0 busy=%d", vu0_busy(c) ? 1 : 0);
+        else std::fprintf(stderr, " rs=%llX", static_cast<unsigned long long>(d(c, i.rs())));
+        if (two) std::fprintf(stderr, " rt=%llX", static_cast<unsigned long long>(d(c, i.rt())));
+        std::fprintf(stderr, " -> %s\n", taken ? "taken" : "not taken");
+    }
+    return taken;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- plain instructions
 
 // Executes one instruction that does not change the flow of control, the way codegen.cpp's simple() writes it. False when the game was
 // stopped (an instruction the translator does not do either).
+template <recomp::Op OpCode = Count> bool simple_exec(Cpu &c, const Insn &i);
+
 bool simple(Cpu &c, const Insn &i) {
+    if (!g_turn_trace) [[likely]] return simple_exec(c, i);
+    const bool load = i.op == Lb || i.op == Lbu || i.op == Lh || i.op == Lhu || i.op == Lw || i.op == Lwu || i.op == Ld || i.op == Lq ||
+                      i.op == Lwc1 || i.op == Lqc2;
+    const std::uint32_t at = load ? addr(c, i) : 0u;
+    const bool ok = simple_exec(c, i);
+    if (i.op == Mfc0 && turn_line()) {  // Count (9) and the other coprocessor 0 registers a loop may measure time with
+        std::fprintf(stderr, "[loop]     pc %08X Mfc0 $%u -> %X\n", i.pc, i.rd(), w(c, i.rt()));
+        return ok;
+    }
+    if (load && turn_line()) {
+        const std::uint64_t value = i.op == Lwc1 ? c.f[i.ft()] : i.op == Lqc2 ? c.vu0.vf[i.ft()].d[0] : d(c, i.rt());
+        std::fprintf(stderr, "[loop]     pc %08X %s [%08X] -> %llX\n", i.pc, recomp::name(i.op), at, static_cast<unsigned long long>(value));
+    }
+    return ok;
+}
+
+template <recomp::Op OpCode> bool simple_exec(Cpu &c, const Insn &i) {
     const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
     const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
     Reg128 scratch;
     Reg128 &dest = rd ? c.r[rd] : scratch;
     auto &v = c.vu0;
-    switch (i.op) {
+    switch (OpCode == Count ? i.op : OpCode) {
     case Sll: set_w(c, rd, w(c, rt) << sa); break;
     case Srl: set_w(c, rd, w(c, rt) >> sa); break;
     case Sra: set_w(c, rd, static_cast<std::uint32_t>(static_cast<std::int32_t>(w(c, rt)) >> sa)); break;
@@ -299,11 +348,11 @@ bool simple(Cpu &c, const Insn &i) {
     case Vmsub: vu::msub(v, i.dest(), i.fd(), i.fs(), i.ft()); break;
     case Vmini: vu::mini(v, i.dest(), i.fd(), i.fs(), i.ft()); break;
     case Vopmsub: vu::opmsub(v, i.fd(), i.fs(), i.ft()); break;
-    case Viadd: vu::set_vi(v, i.fd(), v.vi[i.fs()] + v.vi[i.ft()]); break;
-    case Visub: vu::set_vi(v, i.fd(), v.vi[i.fs()] - v.vi[i.ft()]); break;
-    case Viaddi: vu::set_vi(v, i.ft(), v.vi[i.fs()] + i.imm5()); break;
-    case Viand: vu::set_vi(v, i.fd(), v.vi[i.fs()] & v.vi[i.ft()]); break;
-    case Vior: vu::set_vi(v, i.fd(), v.vi[i.fs()] | v.vi[i.ft()]); break;
+    case Viadd: vu::set_vi(v, i.id(), v.vi[i.is()] + v.vi[i.it()]); break;
+    case Visub: vu::set_vi(v, i.id(), v.vi[i.is()] - v.vi[i.it()]); break;
+    case Viaddi: vu::set_vi(v, i.it(), v.vi[i.is()] + i.imm5()); break;
+    case Viand: vu::set_vi(v, i.id(), v.vi[i.is()] & v.vi[i.it()]); break;
+    case Vior: vu::set_vi(v, i.id(), v.vi[i.is()] | v.vi[i.it()]); break;
     case Vcallms: vcallms(c, i.imm15() * 8u); break;
     case Vcallmsr: vcallms(c, v.cmsar0 * 8u); break;
     case Vaddabc: vu::addabc(v, i.dest(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;
@@ -340,26 +389,26 @@ bool simple(Cpu &c, const Insn &i) {
     case Vmr32: vu::mr32(v, i.dest(), i.ft(), i.fs()); break;
     case Vclip: vu::clip(v, i.fs(), i.ft()); break;
     case Vnop: case Vwaitq: break;
-    case Vlqi: lqc2_vu(c, i.dest(), i.ft(), v.vi[i.fs()]); vu::set_vi(v, i.fs(), v.vi[i.fs()] + 1u); break;
-    case Vsqi: sqc2_vu(c, i.dest(), i.fs(), v.vi[i.ft()]); vu::set_vi(v, i.ft(), v.vi[i.ft()] + 1u); break;
-    case Vlqd: vu::set_vi(v, i.fs(), v.vi[i.fs()] - 1u); lqc2_vu(c, i.dest(), i.ft(), v.vi[i.fs()]); break;
-    case Vsqd: vu::set_vi(v, i.ft(), v.vi[i.ft()] - 1u); sqc2_vu(c, i.dest(), i.fs(), v.vi[i.ft()]); break;
+    case Vlqi: lqc2_vu(c, i.dest(), i.ft(), v.vi[i.is()]); vu::set_vi(v, i.is(), v.vi[i.is()] + 1u); break;
+    case Vsqi: sqc2_vu(c, i.dest(), i.fs(), v.vi[i.it()]); vu::set_vi(v, i.it(), v.vi[i.it()] + 1u); break;
+    case Vlqd: vu::set_vi(v, i.is(), v.vi[i.is()] - 1u); lqc2_vu(c, i.dest(), i.ft(), v.vi[i.is()]); break;
+    case Vsqd: vu::set_vi(v, i.it(), v.vi[i.it()] - 1u); sqc2_vu(c, i.dest(), i.fs(), v.vi[i.it()]); break;
     case Vdiv: vu::div(v, v.vf[i.fs()].w[fsf], v.vf[i.ft()].w[ftf]); break;
     case Vsqrt: vu::sqrt(v, v.vf[i.ft()].w[ftf]); break;
     case Vrsqrt: vu::rsqrt(v, v.vf[i.fs()].w[fsf], v.vf[i.ft()].w[ftf]); break;
-    case Vmtir: vu::set_vi(v, i.ft(), v.vf[i.fs()].w[fsf]); break;
-    case Vmfir: vu::mfir(v, i.dest(), i.ft(), i.fs()); break;
+    case Vmtir: vu::set_vi(v, i.it(), v.vf[i.fs()].w[fsf]); break;
+    case Vmfir: vu::mfir(v, i.dest(), i.ft(), i.is()); break;
     case Vilwr: {
         std::uint16_t x;
-        __builtin_memcpy(&x, vu0_data() + vu0_addr(v.vi[i.fs()]) + 4u * static_cast<std::uint32_t>(std::countl_zero(i.dest() << 28)), 2);
-        vu::set_vi(v, i.ft(), x);
+        __builtin_memcpy(&x, vu0_data() + vu0_addr(v.vi[i.is()]) + 4u * static_cast<std::uint32_t>(std::countl_zero(i.dest() << 28)), 2);
+        vu::set_vi(v, i.it(), x);
         break;
     }
     case Viswr:
         for (int k = 0; k < 4; ++k)
             if (vu::lane(i.dest(), k)) {
-                const std::uint32_t x = v.vi[i.ft()];
-                __builtin_memcpy(vu0_data() + vu0_addr(v.vi[i.fs()]) + 4u * k, &x, 4);
+                const std::uint32_t x = v.vi[i.it()];
+                __builtin_memcpy(vu0_data() + vu0_addr(v.vi[i.is()]) + 4u * k, &x, 4);
             }
         break;
     case Vrnext:
@@ -376,6 +425,31 @@ bool simple(Cpu &c, const Insn &i) {
     }
     return true;
 }
+
+// A tier 1 call can only reach an operation on registers. No syscall, interrupt,
+// interlock or hardware access can re-enter the guest while a page is executing.
+template <recomp::Op op> constexpr ee::tier1::Helper register_op() {
+    if constexpr ((op >= Mult && op <= Divu) || (op >= Madd && op <= Pexcw) ||
+                  (op >= AddS && op <= CvtSW) || (op >= Vaddbc && op <= Vior) ||
+                  (op >= Vaddabc && op <= Vmr32) || (op >= Vdiv && op <= Vmfir) ||
+                  (op >= Vrnext && op <= Vrxor) || op == Mfsa || op == Mtsa || op == Mtsab || op == Mtsah)
+        return [](Cpu &c, std::uint32_t word) { simple_exec<op>(c, Insn{0, word, op}); };
+    return nullptr;
+}
+
+}  // namespace
+
+ee::tier1::Helper ee::tier1::register_helper(recomp::Op op) {
+    if constexpr (ee::tier1::supported) {
+#define HELPER(name) register_op<recomp::Op::name>(),
+        static constexpr Helper table[] = {R5900_OPS(HELPER)};
+#undef HELPER
+        return table[static_cast<unsigned>(op)];
+    }
+    return nullptr;
+}
+
+namespace {
 
 // ---------------------------------------------------------------------------------------------------------------- decoding
 
@@ -406,15 +480,17 @@ inline Insn fetch(std::uint32_t pc) {
 // Where translated code charges the plain instructions it has added up (the top of this file): at the blocks' starts. A label of the
 // translation is a target of a branch or jump (inside its unit, or an entry of the unit when it is in another one), a function entry and
 // the start of a 16 KiB unit. The interpreter finds the targets by looking through the 16 KiB around the code it runs, and a bit more on
-// both sides (a branch reaches 128 KiB; functions do not branch that far), once per frame and 16 KiB of code. It is exact for code the
+// both sides (a branch reaches 128 KiB; functions do not branch that far), once per frame and 16 KiB of code and again when the game has
+// flushed its instruction cache (an overlay loaded and called within one frame). It is exact for code the
 // scan sees as the translator saw it; a data word that looks like a branch makes one label too many, which costs nothing but the position
 // of a charge inside a block.
 constexpr std::uint32_t kRegionBytes = 0x4000, kRegionWords = kRegionBytes / 4, kScanMargin = 0x8000;
 
 struct Labels {
+    std::uint64_t generation = 0;
     std::uint32_t base = 0;
     std::uint64_t hash = 0;
-    std::uint64_t frame = ~0ull;
+    std::uint64_t frame = ~0ull, epoch = 0;   // when the hash was last looked at; the epoch is the one of dispatch_cache.hpp
     std::uint64_t bits[kRegionWords / 64] = {};
     bool is(std::uint32_t pc) const {
         const std::uint32_t o = (pc - base) >> 2;
@@ -442,6 +518,8 @@ std::uint64_t region_hash(std::uint32_t base) {
 }
 
 void scan_labels(Labels &l) {
+    std::uint64_t before[kRegionWords / 64];
+    std::memcpy(before, l.bits, sizeof before);
     for (auto &b : l.bits) b = 0;
     l.bits[0] = 1;   // the start of the unit: translated code charges before it runs on into the next unit
     const std::uint32_t from = l.base >= kScanMargin ? l.base - kScanMargin : 0u, to = std::min(l.base + kRegionBytes + kScanMargin, kRamSize);
@@ -461,19 +539,25 @@ void scan_labels(Labels &l) {
             l.bits[o >> 6] |= 1ull << (o & 63u);
         }
     }
+    // A tier 1 block depends on the labels and on its own words, which it compares itself. Data beside the code changes in every frame
+    // in some games (Metal Gear Solid 3, Silent Hill 2): the labels stay the same then, and so do the blocks.
+    if (std::memcmp(before, l.bits, sizeof before)) ++l.generation;
 }
+
+const std::uint64_t *const g_epoch = soft_epoch_ptr();
 
 const Labels *labels_for(std::uint32_t pc) {
     const std::uint32_t base = pc & ~(kRegionBytes - 1u);
     static Labels outside;   // code that is not in main memory (the scratchpad): the start of the region is all there is
     if (base >= kRamSize) {
         outside.base = base;
+        outside.epoch = *g_epoch;
         outside.bits[0] = 1;
         return &outside;
     }
     Labels &l = g_labels[base >> 14];
     const std::uint64_t frame = frame_count();
-    if (l.frame == frame) return &l;
+    if (l.frame == frame && l.epoch == *g_epoch) return &l;
     const std::uint64_t hash = region_hash(base);
     if (l.frame == ~0ull || l.hash != hash || l.base != base) {
         l.base = base;
@@ -481,17 +565,23 @@ const Labels *labels_for(std::uint32_t pc) {
         scan_labels(l);
     }
     l.frame = frame;
+    l.epoch = *g_epoch;
     return &l;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- accounting
 
-std::uint64_t g_charged = 0;   // cycles the interpreter charged: the instructions it ran
+std::uint64_t g_charged = 0;   // cycles charged by the shared execution loop
 std::uint64_t g_entries = 0;   // times dispatch() started it
 
 void report() {
+    if (const auto t = ee::tier1::stats(); t.blocks && !os::env("PS2_EE_TIER1_STATS").empty())
+        std::fprintf(stderr, "[ee-tier1] %llu blocks, %llu bytes, %llu runs, %llu instructions, %llu invalidations\n",
+                     static_cast<unsigned long long>(t.blocks), static_cast<unsigned long long>(t.bytes),
+                     static_cast<unsigned long long>(t.runs), static_cast<unsigned long long>(t.instructions),
+                     static_cast<unsigned long long>(t.invalidations));
     if (g_entries && !os::env("PS2_INTERP_STATS").empty())
-        std::fprintf(stderr, "[interp] %llu instructions interpreted in %llu entries\n", static_cast<unsigned long long>(g_charged), static_cast<unsigned long long>(g_entries));
+        std::fprintf(stderr, "[interp] %llu cycles in %llu entries (including tier 1)\n", static_cast<unsigned long long>(g_charged), static_cast<unsigned long long>(g_entries));
 }
 [[maybe_unused]] const bool g_report_registered = (os::at_exit(report), true);
 
@@ -512,7 +602,7 @@ enum class Go { Continue, Return, Dispatch };
 
 // A branch or jump with its delay slot has run, and the code goes on at `pc`. A backward one is where translated code may be preempted.
 inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &pc) {
-    if (target <= from && c.budget < 0 && preempt(c)) {
+    if (target <= from && c.budget < 0 && preempt_at(c, target)) {
         c.pc = target | kUnwind;
         return Go::Return;
     }
@@ -678,7 +768,7 @@ void interpret(Cpu &c, std::uint32_t, std::uint32_t depth) { [[clang::musttail]]
 void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
     // A translated block interrupted by a code change passes its uncharged instruction count in place of an aligned PC.
     std::uint32_t pending = (start & 1u) ? start >> 2 : 0u;
-    std::uint32_t pc = pending ? c.pc : start;
+    std::uint32_t pc = (start & 1u) ? c.pc : start;
     ++g_entries;
     if (!g_verbose_known) {
         g_verbose_known = true;
@@ -688,7 +778,9 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
         ++g_reported;
         std::fprintf(stderr, "[interp] interpreting at 0x%08X (ra 0x%08X, frame %llu)\n", pc, c.r[31].w[0], static_cast<unsigned long long>(frame_count()));
     }
+    if (!pending && ee::live::nothing_at(pc)) [[unlikely]] return missing_code(c, pc);
     const bool forced_any = interp_forced_any();
+    const bool native = ee::tier1::supported && ee::tier1::enabled();
     const Labels *labels = labels_for(pc);
     std::uint32_t seen_epoch = modules_epoch();
     bool resumed = pending != 0;
@@ -713,15 +805,24 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
             check = false;
         }
         for (;;) {
-            if (pc - labels->base >= kRegionBytes) [[unlikely]] labels = labels_for(pc);
+            if (pc - labels->base >= kRegionBytes || labels->epoch != *g_epoch) [[unlikely]] labels = labels_for(pc);
             if (pending && labels->is(pc)) {
                 charge(c, pending);
                 pending = 0;
             }
-            const Insn i = fetch(pc);
-            const Flow fl = decoded(i.word).flow;
+            ee::tier1::Result block;
+            if (native && !g_turn_trace && !(forced_any && interp_forced(pc))) {
+                block = ee::tier1::run(c, pc, labels->bits, labels->generation);
+                pending += block.plain;
+                pc += 4 * block.plain;
+                if (!block.slow && block.branch.op == Invalid) continue;
+            }
+            const bool compiled = block.branch.op != Invalid;
+            const Insn i = compiled ? block.branch : fetch(pc);
+            const Flow fl = compiled ? Flow::Branch : decoded(i.word).flow;
             if (fl == Flow::None) [[likely]] {
                 if (i.op == Syscall) {
+                    if (g_turn_trace && turn_line()) std::fprintf(stderr, "[loop]     pc %08X syscall %u\n", pc, c.r[3].w[0]);
                     charge(c, pending);
                     pending = 0;
                     const std::uint32_t next = pc + 4u;
@@ -774,7 +875,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 pc = ret;
                 continue;
             case Bltzal: case Bgezal: {
-                const bool go = condition(c, i);
+                const bool go = (compiled ? block.value != 0 : condition(c, i));
                 link(c, 31, ret);
                 if (!slot(c, ds)) return;
                 if (go) {
@@ -785,7 +886,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 continue;
             }
             case Bltzall: case Bgezall: {
-                const bool go = condition(c, i);
+                const bool go = (compiled ? block.value != 0 : condition(c, i));
                 link(c, 31, ret);
                 if (go) {
                     if (!slot(c, ds)) return;
@@ -796,7 +897,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 continue;
             }
             case Jalr: {
-                const std::uint32_t target = w(c, i.rs());
+                const std::uint32_t target = compiled ? block.value : w(c, i.rs());
                 link(c, i.rd(), ret);
                 if (!slot(c, ds)) return;
                 c.pc = target;
@@ -806,13 +907,17 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 continue;
             }
             case Jr: {
-                const std::uint32_t target = w(c, i.rs());
+                const std::uint32_t target = compiled ? block.value : w(c, i.rs());
                 if (!slot(c, ds)) return;
                 c.pc = target;
-                if (i.rs() == 31) return;
+                // A handler or scheduler may return through another register. These
+                // are dispatcher sentinels, never entry points in guest memory.
+                if (i.rs() == 31 || target == kHandlerReturn || target == kIdle || (target & kUnwind)) return;
                 // A jump through a register: a jump table, or a call that never comes back. Translated code where it lands, the
                 // dispatcher decides (it also starts the translation of what is missing); otherwise the interpreter goes on here.
                 if (!forced_any && !code_translated(target)) {
+                    if (ee::live::nothing_at(target)) [[unlikely]] return missing_code(c, target);
+                    interp_note_miss(target);
                     pc = target;
                     check = false;
                     break;
@@ -826,7 +931,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 break;
             default:
                 if (recomp::flow(i.op) == Flow::BranchLikely) {
-                    if (condition(c, i)) {
+                    if ((compiled ? block.value != 0 : condition(c, i))) {
                         if (!slot(c, ds)) return;
                         if (jump(c, t, i.pc, pc) == Go::Return) return;
                         check = true;
@@ -835,7 +940,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                         continue;
                     }
                 } else {
-                    const bool go = condition(c, i);
+                    const bool go = (compiled ? block.value != 0 : condition(c, i));
                     if (!slot(c, ds)) return;
                     if (go) {
                         if (jump(c, t, i.pc, pc) == Go::Return) return;

@@ -154,7 +154,7 @@ def main():
                               cwd=ROOT, stdout=out, stderr=subprocess.STDOUT).returncode
     check('port.sh builds the program', code == 0, (WORK / 'port.log').read_text(errors='replace')[-400:])
 
-    for what, env, live in (('the build and the live translation', {'PS2_EE_LIVE': str(WORK / 'ee-live')}, True),
+    for what, env, live in (('the build and the live translation', {'PS2_EE_LIVE': str(WORK / 'ee-live'), 'PS2_EE_LIVE_DRAIN': '1'}, True),
                             ('the interpreter', {'PS2_INTERP_RANGE': 'all'}, False)):
         text, words = run(env)
         detail = ' '.join('%08X' % w for w in words) + ' / ' + text[-500:]

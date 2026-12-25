@@ -64,6 +64,27 @@ std::uint32_t read_intc_stat();
 // Counts the memory accesses that went the slow way (hardware registers, scratch memory of the vector units, ...) and system calls: a
 // waiting loop is only skipped when none happened between two of its reads
 extern std::uint64_t g_slow_seq;
+// Moves on with every span of main memory that something other than the EE wrote (memory.cpp, watch_span) and every event that ran
+extern std::uint64_t g_span_seq;
+// Looking at the program's stores for a short while (kernel.cpp, yield_watch): from store_probe(true) to store_probe(false) every guest
+// store takes st*_other (memory.cpp), which notes what the memory it changes held before, so that store_probe_same() can say whether all
+// of it is back. Code compiled while the game runs has a store path of its own, so running it counts as a change that stays
+// (dispatch.cpp), and so does a read of the Count register (kernel.cpp, mfc0): what the program does next may depend on the time.
+struct StoreProbe {
+    static constexpr std::size_t kBlocks = 32;  // more changed places than this count as a change that stays
+    struct Block {
+        std::uint32_t at;  // the address of 16 bytes of main memory or the scratchpad
+        std::uint8_t old[16];
+    };
+    bool on = false;
+    bool changed = false;  // for good: nothing is noted any more
+    bool live = false;  // code compiled while the game runs was entered since the last turn of the scheduler (system.cpp, step): it may still run
+    std::size_t blocks = 0;
+    Block block[kBlocks];
+};
+extern StoreProbe g_store_probe;
+void store_probe(bool on);
+bool store_probe_same();  // main memory and the scratchpad hold what they held at store_probe(true)
 // Cycles of waiting loops skipped so far (for the line at the end of a run)
 std::uint64_t spin_skipped_cycles();
 void write32(std::uint32_t a, std::uint32_t v);

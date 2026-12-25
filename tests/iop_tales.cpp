@@ -105,15 +105,14 @@ int main() {
     // #10 is #9 with no destination: same result kind, a module of its own each time
     const std::int32_t id10 = sign(call("modload", 10, {kBuffer}));
     check(id10 > 0 && id10 != id, "#10 links the same buffer as a new module");
-    // a destination block and offset are accepted (and not honoured, see libs.cpp)
-    const std::int32_t with_addr = sign(call("modload", 9, {kBuffer, 0x1A0000, 0x20}));
-    check(with_addr > 0 && with_addr != id && with_addr != id10, "#9 with a destination still links the module");
+    // a destination with an offset has to be a block of AllocLoadMemory (the good case: tests/iop_modload.cpp)
+    check(sign(call("modload", 9, {kBuffer, 0x1A0000, 0x20})) == -400, "#9 refuses a destination that did not come from AllocLoadMemory");
     // refused buffers give an error code, not a module id
     std::memset(iop::g_ram + 0x1C0000, 0x11, 0x100);
     check(sign(call("modload", 9, {0x1C0000, 0, 0})) < 0, "#9 refuses a buffer that is not an IOP module");
     check(sign(call("modload", 9, {0x1C0000 + 0x20000000u, 0, 0})) < 0, "#9 refuses a buffer that is not an IOP module (uncached alias)");
     check(sign(call("modload", 9, {kIop + 0x100, 0, 0})) < 0, "#9 refuses an address past the end of memory");
-    check(kernel::modules().size() == before + 3, "refused buffers add no module");
+    check(kernel::modules().size() == before + 2, "refused buffers add no module");
 
     // ---- cdvdman #44 sceCdGetReadPos ----
     constexpr std::uint32_t kSectors = 64;

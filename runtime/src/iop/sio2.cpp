@@ -3,11 +3,13 @@
 #include "hw.hpp"
 #include "iop.hpp"
 #include "ps2/os.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/system.hpp"
 
 #include "ps2/state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -17,6 +19,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -115,6 +118,22 @@ bool g_multitap = false;  // PS2_MULTITAP=1: the first controller port has a mul
 Card g_card;
 Dma g_dma[2];
 
+// Host flushes, crash recovery and card exports can run on another thread.
+// Only the emulation thread sees the pages changed during prediction.
+std::map<std::size_t, std::array<std::uint8_t, kPageBytes>> g_predicted_pages;
+
+std::uint8_t *card_page(Card &card, std::size_t page, bool writing) {
+    auto *data = card.data.data() + page * kPageBytes;
+    if (!snapshot::speculating()) return data;
+    if (!writing) {
+        const auto it = g_predicted_pages.find(page);
+        return it == g_predicted_pages.end() ? data : it->second.data();
+    }
+    auto [it, inserted] = g_predicted_pages.try_emplace(page);
+    if (inserted) std::copy_n(data, kPageBytes, it->second.begin());
+    return it->second.data();
+}
+
 void no_device() { g_stat |= 0xC000u | (0x10000u << (g_index & 15u)); }
 
 // PS2_PAD_LOG=1: what the game's pad driver asks of a controller port. Every command except the poll (0x42) is printed once
@@ -134,6 +153,7 @@ const char *pad_mode_name(std::uint8_t mode, bool config) {
 }
 
 void log_pad_command(int port, int slot, std::uint8_t cmd, const std::vector<std::uint8_t> &in, const Pad &p) {
+    if (snapshot::speculating()) return;
     static std::uint64_t polls[2][4] = {};
     static int last_poll_mode[2][4] = {{-1, -1, -1, -1}, {-1, -1, -1, -1}};
     const int port_index = port & 1, slot_index = slot & 3;
@@ -204,7 +224,7 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
             if (f.motors[i] == 0x00) small = in[3 + i] & 1u;
             if (f.motors[i] == 0x01) large = in[3 + i];
         }
-        f.rumble.store(static_cast<std::uint16_t>(small | (large << 8)), std::memory_order_relaxed);
+        if (!snapshot::speculating()) f.rumble.store(static_cast<std::uint16_t>(small | (large << 8)), std::memory_order_relaxed);
         break;
     }
     case 0x43:
@@ -238,7 +258,7 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
     case 0x4D:
         for (int i = 3; i < 9; ++i) put(static_cast<std::size_t>(i), 0xFF);
         for (std::size_t i = 0; i < 6 && 3 + i < in.size(); ++i) f.motors[i] = in[3 + i];
-        f.rumble.store(0, std::memory_order_relaxed);
+        if (!snapshot::speculating()) f.rumble.store(0, std::memory_order_relaxed);
         break;
     case 0x4F:
         if (in.size() > 5) {
@@ -614,15 +634,24 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         if (n >= 1) put(n - 1, c.term);
     };
     const std::uint8_t cmd = in[1];
-    static const bool trace = std::getenv("PS2_TRACE_MC") != nullptr;
+    std::uint8_t *page_data = nullptr;
+    auto next_byte = [&]() -> std::uint8_t & {
+        const std::size_t address = c.address++;
+        if (!page_data || address % kPageBytes == 0) page_data = card_page(c, address / kPageBytes, cmd == 0x42);
+        return page_data[address % kPageBytes];
+    };
+    static const bool trace_enabled = std::getenv("PS2_TRACE_MC") != nullptr;
+    const bool trace = trace_enabled && !snapshot::speculating();
     if (trace) std::fprintf(stderr, "[mc] cmd %02X in %zu out %zu page %zu packet %u\n", cmd, in.size(), n, c.address / kPageBytes, g_index);
     switch (cmd) {
     case 0x21: case 0x22: case 0x23: {
         const std::uint32_t page = in.size() > 5 ? static_cast<std::uint32_t>(in[2] | (in[3] << 8) | (in[4] << 16) | (in[5] << 24)) : 0u;
         c.address = static_cast<std::size_t>(std::min(page, kPages - 1)) * kPageBytes;
         if (trace) std::fprintf(stderr, "[mc] %s page %u (frame %llu)\n", cmd == 0x21 ? "erase" : cmd == 0x22 ? "write" : "read", page, static_cast<unsigned long long>(ps2::frames_run()));
-        if (cmd == 0x22) ++c.writes;
-        if (cmd == 0x23) ++c.reads;
+        if (!snapshot::speculating()) {
+            if (cmd == 0x22) ++c.writes;
+            if (cmd == 0x23) ++c.reads;
+        }
         ack(2);
         break;
     }
@@ -650,9 +679,11 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         break;
     case 0x42: {
         const std::size_t len = in.size() > 2 ? in[2] : 0;
-        for (std::size_t i = 0; i < len && 3 + i < in.size() && c.address < kCardBytes; ++i) c.data[c.address++] = in[3 + i];
-        c.dirty = true;
-        c.quiet = 0;
+        for (std::size_t i = 0; i < len && 3 + i < in.size() && c.address < kCardBytes; ++i) next_byte() = in[3 + i];
+        if (!snapshot::speculating()) {
+            c.dirty = true;
+            c.quiet = 0;
+        }
         // the answer is 2B, the terminator, the filler, and the terminator again as the last byte (ps2tek; mcman only looks at the last)
         ack(2);
         put(n - 2, 0x00);
@@ -666,7 +697,7 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         put(2, 0x2B);
         put(3, c.term);
         for (std::size_t i = 0; i < len; ++i) {
-            const std::uint8_t v = c.address < kCardBytes ? c.data[c.address++] : 0xFF;
+            const std::uint8_t v = c.address < kCardBytes ? next_byte() : 0xFF;
             sum ^= v;
             put(4 + i, v);
         }
@@ -675,11 +706,13 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
         break;
     }
     case 0x82: {
-        ++c.erases;
-        const std::size_t block = c.address / (static_cast<std::size_t>(kPageBytes) * kBlockPages) * kPageBytes * kBlockPages;
-        std::fill_n(c.data.begin() + static_cast<std::ptrdiff_t>(block), std::min<std::size_t>(kPageBytes * kBlockPages, kCardBytes - block), 0xFF);
-        c.dirty = true;
-        c.quiet = 0;
+        const std::size_t first = c.address / kPageBytes / kBlockPages * kBlockPages;
+        for (std::size_t i = 0; i < kBlockPages && first + i < kPages; ++i) std::fill_n(card_page(c, first + i, true), kPageBytes, 0xFF);
+        if (!snapshot::speculating()) {
+            ++c.erases;
+            c.dirty = true;
+            c.quiet = 0;
+        }
         ack(2);
         break;
     }
@@ -800,10 +833,10 @@ void reset() {
     g_mtap[1] = Multitap{};
     for (Feel &f : g_feel) {
         std::fill(std::begin(f.motors), std::end(f.motors), 0xFF);
-        f.rumble.store(0);
+        if (!snapshot::speculating()) f.rumble.store(0);
     }
     g_dma[0] = g_dma[1] = Dma{};
-    load_card();
+    if (!snapshot::speculating()) load_card();
 }
 
 namespace {
@@ -886,6 +919,7 @@ void write_card(bool hurry) {
 
 // every frame: the file is written 50 frames after the card was last changed (a game writes it in many small steps)
 void flush_cards() {
+    if (snapshot::speculating()) return;
     Card &c = g_card;
     test_hook(c);
     if (!c.dirty || c.quiet.fetch_add(1) + 1 < 50) return;
@@ -895,6 +929,7 @@ void flush_cards() {
 // the end of the run (the window was closed, the frame limit was reached, the game stopped, Ctrl+C): the card file is written now
 // if the card changed after the last write
 void flush_cards_now(bool hurry) {
+    if (snapshot::speculating()) return;
     write_card(hurry);
     Card &c = g_card;
     const std::uint64_t used = c.reads + c.writes + c.erases;
@@ -1049,7 +1084,14 @@ void state(ps2::state::Stream &s) {
     if (s.version() >= 14) {
         for (Feel &f : g_feel) s.pod(f.pressure);
     }
-    if (s.loading()) {
+    if (s.transient()) {
+        s.pod(g_plugged);
+        for (Feel &f : g_feel) {
+            s.pod(f.motors);
+            s.pod(f.pressure);
+        }
+        g_predicted_pages.clear();
+    } else if (s.loading()) {
         for (int p = 0; p < kHostPads; ++p) g_pads[p].connected = g_plugged[p];
         for (Feel &f : g_feel) {
             std::copy(std::begin(kLibpadMotors), std::end(kLibpadMotors), f.motors);

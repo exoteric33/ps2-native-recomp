@@ -51,12 +51,10 @@ struct Upper {
     bool sets_flags = false;
     int target = -1;
     unsigned mask = 0;
-    bool normalized = false;
+    bool normalized = false;  // no lane of the result has an exponent of 255: it is an operand as it is
     std::vector<int> shadow_reads;
-    // The lazy clean-up (generate()): `arith` is an add, subtract or multiply done as float instructions, whose result may hold a
-    // denormal that stands for a zero; `raw_reads` are the registers and lanes whose bits this instruction reads as they are.
+    // An add, subtract or multiply done as float instructions: needs the body's MXCSR (generate(), `lazy`).
     bool arith = false;
-    std::vector<std::pair<int, unsigned>> raw_reads;
 };
 
 std::string vf(unsigned i, int lane_index) {
@@ -199,7 +197,7 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
     if (target != 0) {
         u.target = target;
         u.mask = d;
-        u.normalized = vector && arithmetic;
+        u.normalized = vector && (arithmetic || kind == Itof);
     }
     if (arithmetic && !exact) {
         u.arith = true;
@@ -225,19 +223,21 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
             nb = std::format("vswz<2, 0, 1, 3>({})", nb);
         }
         if (kind == Madd || kind == Msub || kind == Opmsub) u.shadow_reads.push_back(kAcc);
-        // vf00 is the constant (0, 0, 0, 1), and its broadcast lanes are 0 or 1. Both operands have been through vfix, so a sum, difference
-        // or product with such a constant needs no vfix of its own: x +- 0 is x (or +0 for -0), x +- 1 stays clear of the largest
-        // float (it rounds back to it) and of the denormals (a sum with 1 is 0 or at least 2^-24 away from it), x * 1 is x and x * 0 is
-        // a signed zero. Programs are full of ADD/MULA/MADD with vf00 (the matrix
-        // translation row, the w lane), which this makes as cheap as the float operation.
+        // vf00 is the constant (0, 0, 0, 1), and its broadcast lanes are 0 or 1. In an ADD or MADD the compiler may use that: x + 0 stays an
+        // addition (it makes +0 of -0), and what it leaves of a product goes through the sum that follows. But of x - 0 and x * 1 it leaves x,
+        // and with it a denormal the instruction should have flushed, so everywhere else the constant goes in opaque.
         const auto vf0_operand = [&](bool second) { return second ? ((src == Vec || src == Bc) && !ft) : !fs; };
         // (vf00 as one of the two registers makes every lane constant, so the lanes written do not matter here.)
         const bool constant_lanes = vf0_operand(false) || vf0_operand(true);
+        if (constant_lanes && kind != Add && kind != Madd) {
+            std::string &constant = vf0_operand(true) ? nb : ns;
+            constant = std::format("vopaque({})", constant);
+        }
         switch (kind) {
         case Add: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} + (v4f){}); ", ns, nb) : std::format("const v4u uv = vaddd({}, {}); ", ns, nb); break;
-        case Sub: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} - (v4f){}); ", ns, nb) : std::format("const v4u uv = vsubd({}, {}); ", ns, nb); break;
+        case Sub: u.pre += std::format("const v4u uv = vsubd({}, {}); ", ns, nb); break;
         case Mul:
-        case Opmula: u.pre += constant_lanes ? std::format("const v4u uv = (v4u)((v4f){} * (v4f){}); ", ns, nb) : std::format("const v4u uv = vmuld({}, {}); ", ns, nb); break;
+        case Opmula: u.pre += std::format("const v4u uv = vmuld({}, {}); ", ns, nb); break;
         case Madd: u.pre += constant_lanes ? std::format("const v4u uv = vaddd(nacc, (v4u)((v4f){} * (v4f){})); ", ns, nb) : std::format("const v4u uv = vmaddd(nacc, {}, {}); ", ns, nb); break;
         default: u.pre += constant_lanes ? std::format("const v4u uv = vsubd(nacc, (v4u)((v4f){} * (v4f){})); ", ns, nb) : std::format("const v4u uv = vmsubd(nacc, {}, {}); ", ns, nb); break;
         }
@@ -293,7 +293,7 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         // too, so after it the site always does its sticky work.
         const auto lane_flags = [&]() {
             if (flags_live || late_flags) return set_flags("uv", d);
-            return std::format("if (__builtin_expect(uslow || (r.status & 0xC0u) != 0xC0u, 0)) {}", set_flags("uv", d));
+            return std::format("if (__builtin_expect(uslow || (kSticky && (r.status & 0xC0u) != 0xC0u), 0)) {}", set_flags("uv", d));
         };
         if (target == 0) {
             u.post = "{ " + lane_flags() + "} ";
@@ -315,22 +315,15 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false, FlagMode mode
         default: vb = "vsplat(r.i)"; break;
         }
         const std::string vs = vreg(fs);
-        // MAX, MINI, ABS and ITOF take the bits as they are (FTOI cleans its operand itself, so it does not care).
-        const auto reads = [&](unsigned reg, unsigned lanes) {
-            if (reg && lanes) u.raw_reads.emplace_back(static_cast<int>(reg), lanes);
-        };
-        if (kind == Max || kind == Min) {
-            reads(fs, d);
-            if (src == Vec) reads(ft, d);
-            else if (src == Bc) reads(ft, 8u >> bc);
-        }
-        if (kind == Abs || kind == Itof) reads(fs, d);
         std::string e;
         switch (kind) {
         case Max: e = std::format("vmax({}, {})", vs, vb); break;
         case Min: e = std::format("vmin({}, {})", vs, vb); break;
         case Abs: e = std::format("vabs({})", vs); break;
-        case Ftoi: e = std::format("vftoi({}, {})", vs, frac); break;
+        case Ftoi:
+            e = std::format("vftoi({}, {})", vs, frac);
+            if (fs) u.shadow_reads.push_back(static_cast<int>(fs));
+            break;
         case Itof: e = std::format("vitof({}, {})", vs, frac); break;
         default: break;
         }
@@ -416,8 +409,6 @@ struct Lower {
     bool branch = false, jump = false, kick = false;
     std::uint32_t target = 0;
     bool supported = true;
-    // Registers and lanes whose bits the instruction reads as they are (see Upper::raw_reads).
-    std::vector<std::pair<int, unsigned>> raw_reads;
 };
 
 // moved: a VU1 program that stands for the copy of its code at any address (ps2::vu::program_key_moved). The addresses it leaves behind are
@@ -430,9 +421,6 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
     const unsigned ft = (w >> 16) & 31u, fs = (w >> 11) & 31u;
     const std::int32_t imm11 = static_cast<std::int32_t>(w << 21) >> 21;
     std::string &c = l.code;
-    const auto reads = [&](unsigned reg, unsigned lanes) {
-        if (reg && lanes) l.raw_reads.emplace_back(static_cast<int>(reg), lanes);
-    };
     if ((w >> 25) == 0x40u) {
         const unsigned funct = w & 63u;
         if (funct < 0x3C) {
@@ -452,11 +440,9 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         case 0x30:
             if (ft) l.writes = static_cast<int>(ft);
             if (ft && dest) c = std::format("vstore(r.vf[{0}], vsel(vload(r.vf[{0}]), vload(r.vf[{1}]), {2})); ", ft, fs, lane_mask(dest));
-            if (ft && dest) reads(fs, dest);
             break;
         case 0x31:
             if (ft) l.writes = static_cast<int>(ft);
-            if (ft && dest) reads(fs, 0xFu);
             if (ft && dest) {
                 // the lanes turned by one place: x gets y, y gets z, z gets w, w gets x
                 c = std::format("{{ const v4u m = vload(r.vf[{1}]); vstore(r.vf[{0}], vsel(vload(r.vf[{0}]), v4u{{m[1], m[2], m[3], m[0]}}, {2})); }} ", ft, fs, lane_mask(dest));
@@ -469,8 +455,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
             c += std::format("set_vi(r, {}, r.vi[{}] + 1u); }} ", is, is);
             break;
         case 0x35:
-            reads(fs, dest);
-            c = std::format("{{ std::uint8_t *q = qword(mem, r.vi[{}]); ", it) + lanes_store(dest, "q", std::format("r.vf[{}]", fs)) +
+            c = std::format("{{ std::uint8_t *q = store_at(r.vi[{}]); ", it) + lanes_store(dest, "q", std::format("r.vf[{}]", fs)) +
                 std::format("set_vi(r, {}, r.vi[{}] + 1u); }} ", it, it);
             break;
         case 0x36:
@@ -480,15 +465,14 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
             c += "} ";
             break;
         case 0x37:
-            reads(fs, dest);
-            c = std::format("{{ set_vi(r, {}, r.vi[{}] - 1u); std::uint8_t *q = qword(mem, r.vi[{}]); ", it, it, it) +
+            c = std::format("{{ set_vi(r, {}, r.vi[{}] - 1u); std::uint8_t *q = store_at(r.vi[{}]); ", it, it, it) +
                 lanes_store(dest, "q", std::format("r.vf[{}]", fs)) + "} ";
             break;
-        case 0x38: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::div(r, r.vf[{}].w[{}], r.vf[{}].w[{}]); fl.end_q(r, qb, 7u); }} ", fs, fsf, ft, ftf); break;
+        case 0x38: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::div(r, {}, {}); fl.end_q(r, qb, 7u); }} ", vf(fs, static_cast<int>(fsf)), vf(ft, static_cast<int>(ftf))); break;
         case 0x39: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::sqrt(r, r.vf[{}].w[{}]); fl.end_q(r, qb, 7u); }} ", ft, ftf); break;
         case 0x3A: c = std::format("{{ const std::uint32_t qb = fl.begin_q(r); vu::rsqrt(r, r.vf[{}].w[{}], r.vf[{}].w[{}]); fl.end_q(r, qb, 13u); }} ", fs, fsf, ft, ftf); break;
         case 0x3B: c = "fl.flush_q(r); "; break;
-        case 0x3C: reads(fs, 8u >> fsf); c = std::format("set_vi(r, {}, r.vf[{}].w[{}]); ", it, fs, fsf); break;
+        case 0x3C: c = std::format("set_vi(r, {}, r.vf[{}].w[{}]); ", it, fs, fsf); break;
         case 0x3D:
             if (ft) l.writes = static_cast<int>(ft);
             if (ft) {
@@ -505,7 +489,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
                 }
             break;
         case 0x3F:
-            c = std::format("{{ std::uint8_t *q = qword(mem, r.vi[{}]); const std::uint32_t v = r.vi[{}]; ", is, it);
+            c = std::format("{{ std::uint8_t *q = store_at(r.vi[{}]); const std::uint32_t v = r.vi[{}]; ", is, it);
             for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("std::memcpy(q + {}, &v, 4); ", i * 4);
             c += "} ";
             break;
@@ -518,8 +502,8 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
             if (ft) l.writes = static_cast<int>(ft);
             if (ft) for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("r.vf[{}].w[{}] = (r.r & 0x7FFFFFu) | fp::kOne; ", ft, i);
             break;
-        case 0x42: reads(fs, 8u >> fsf); c = std::format("r.r = r.vf[{}].w[{}] & 0x7FFFFFu; ", fs, fsf); break;
-        case 0x43: reads(fs, 8u >> fsf); c = std::format("r.r = (r.r ^ r.vf[{}].w[{}]) & 0x7FFFFFu; ", fs, fsf); break;
+        case 0x42: c = std::format("r.r = r.vf[{}].w[{}] & 0x7FFFFFu; ", fs, fsf); break;
+        case 0x43: c = std::format("r.r = (r.r ^ r.vf[{}].w[{}]) & 0x7FFFFFu; ", fs, fsf); break;
         case 0x64:
             if (ft) l.writes = static_cast<int>(ft);
             if (ft) for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("r.vf[{}].w[{}] = r.p; ", ft, i); break;
@@ -527,14 +511,11 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         // VIF0; the no-argument helpers expose VU1's latched values.
         case 0x68: c = std::format("set_vi(r, {}, {}); ", it, unit0 ? "0u" : "vu::top()"); break;
         case 0x69: c = std::format("set_vi(r, {}, {}); ", it, unit0 ? "vu::itop(0)" : "vu::itop()"); break;
-        // XGKICK has a 1-instruction delay before the GIF reads VU1 memory, so a store in the
-        // immediately following instruction (e.g. SQI in the [E]-bit delay slot) completes first.
         case 0x6C:
             l.kick = true;
-            c = std::format("pendk = true; kaddr = r.vi[{}]; ", is);
+            c = std::format("packet = {{r.vi[{}], fl.t, start_pc}}; ", is);
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
-            reads(fs, 0xFu);
             c = std::format("efu(r, {}u, {}u, {}u); ", index, fs, fsf);
             break;
         case 0x7B: break;
@@ -553,8 +534,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         c += "} ";
         break;
     case 0x01:
-        reads(fs, dest);
-        c = std::format("{{ std::uint8_t *q = qword(mem, r.vi[{}] + {}u); ", it, static_cast<std::uint32_t>(imm11)) + lanes_store(dest, "q", std::format("r.vf[{}]", fs)) + "} ";
+        c = std::format("{{ std::uint8_t *q = store_at(r.vi[{}] + {}u); ", it, static_cast<std::uint32_t>(imm11)) + lanes_store(dest, "q", std::format("r.vf[{}]", fs)) + "} ";
         break;
     case 0x04:
         for (int i = 0; i < 4; ++i)
@@ -564,7 +544,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
             }
         break;
     case 0x05:
-        c = std::format("{{ std::uint8_t *q = qword(mem, r.vi[{}] + {}u); const std::uint32_t v = r.vi[{}]; ", is, static_cast<std::uint32_t>(imm11), it);
+        c = std::format("{{ std::uint8_t *q = store_at(r.vi[{}] + {}u); const std::uint32_t v = r.vi[{}]; ", is, static_cast<std::uint32_t>(imm11), it);
         for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("std::memcpy(q + {}, &v, 4); ", i * 4);
         c += "} ";
         break;
@@ -609,13 +589,6 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
 
 bool upper_sets_flags(std::uint32_t hi) { return upper(hi, true).sets_flags; }
 // Flag pipeline kind written by an upper instruction: bit 0 = MAC/status, bit 1 = CLIP.
-unsigned upper_pipe_flag_kind(std::uint32_t hi) {
-    const Upper u = upper(hi, true);
-    unsigned mask = 0;
-    if (u.sets_flags) mask |= 1u;
-    if (u.post.find("fl.set_clip(") != std::string::npos) mask |= 2u;
-    return mask;
-}
 // Flag pipeline kind read by a lower instruction: bit 0 = MAC/status, bit 1 = CLIP.
 unsigned lower_pipe_flag_read(std::uint32_t lo, std::uint32_t hi) {
     if (hi & 0x80000000u) return 0;
@@ -643,7 +616,9 @@ std::string local_vi(std::string o) {
         declare += std::format("    std::uint16_t i{} = r.vi[{}];\n", n, n);
         if (written) sync += std::format("r.vi[{}] = i{}; ", n, n);
     }
-    const std::size_t body = o.find("    goto L_");
+    const std::size_t goto_pos = o.find("    goto L_");
+    const std::size_t switch_pos = o.find("    switch (r.tpc)");
+    const std::size_t body = std::min(goto_pos, switch_pos);
     o.insert(body, declare);
     if (!sync.empty()) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
@@ -681,7 +656,172 @@ struct Calls {
     std::vector<std::pair<std::uint32_t, std::uint64_t>> subs;   // entry and key of each subroutine
     std::vector<std::uint32_t> returns;                          // the return addresses inside the program
     std::vector<std::uint32_t> targets;                          // both: where a jump through a register can go
+    std::map<std::uint32_t, std::vector<std::uint32_t>> back;    // VU1 (vu1_returns): by the pair of a JR, the return addresses it can go to
 };
+
+// A VU0 program that calls only itself: BAL to a subroutine that stands in its own code, JR back (GTA Vice City's 03A0, three calls of 0228). Every
+// pair of it is reachable from the entry without following a register, so the function holds just the pairs the interpreter looks at when it
+// decides a read of Q, and q_read_kind says the same in both: the divide unit is allowed here, before, in and after a call.
+// It is compiled only when each JR certainly goes to a return address: nothing but BALs write its register, and one of them has run on every way
+// from the entry to the JR. So no other target is possible, nothing has to be put back, and the copy of the state (above) is not needed.
+// false: that is not certain, or a JALR calls through a register (vu0_calls).
+bool vu0_returns(const Program &p, const std::vector<std::uint32_t> &own, Calls &c) {
+    constexpr std::uint32_t m = 4095u;
+    const std::uint32_t entry = p.entry & m;
+    enum Kind : std::uint8_t { kPlain, kBranch, kAlways, kReturn };  // what the pair's lower instruction does to the way
+    struct Pair {
+        bool in = false, direct = false, end = false;  // direct: the program can come here without the pair before it
+        Kind kind = kPlain;
+        std::uint32_t target = 0;
+        std::uint16_t link = 0, reg = 0;  // the register a BAL writes, the one a JR reads (as bits)
+        std::uint16_t linked = 0xFFFF;    // the registers a BAL has written on every way to this pair
+    };
+    std::vector<Pair> pairs(512);
+    std::vector<std::uint32_t> returns;
+    unsigned other = 1u;  // the registers something else writes; vi0 never holds an address
+    for (std::uint32_t pc : own) pairs[pc >> 3].in = true;
+    pairs[entry >> 3].direct = true;
+    for (std::uint32_t pc : own) {
+        Pair &a = pairs[pc >> 3];
+        const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+        a.end = (hi & 0x40000000u) != 0;
+        if (hi & 0x80000000u) continue;
+        if (ps2::vu::is_jump_register(lo)) {
+            if (ps2::vu::links(lo)) return false;
+            a.kind = kReturn;
+            a.reg = static_cast<std::uint16_t>(1u << ((lo >> 11) & 15u));
+        } else if (ps2::vu::is_branch(lo)) {
+            a.kind = ps2::vu::is_unconditional(lo) ? kAlways : kBranch;
+            a.target = ps2::vu::branch_target(lo, pc, m);
+            pairs[a.target >> 3].direct = true;
+        }
+        if (ps2::vu::links(lo)) {
+            a.link = static_cast<std::uint16_t>(1u << ((lo >> 16) & 15u));
+            returns.push_back((pc + 16u) & m);
+            pairs[returns.back() >> 3].direct = true;
+        } else if (const int written = vi_written(lower(lo, pc, m, true).code); written > 0) {
+            other |= 1u << written;
+        }
+    }
+    std::sort(returns.begin(), returns.end());
+    returns.erase(std::unique(returns.begin(), returns.end()), returns.end());
+    pairs[entry >> 3].linked = 0;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::uint32_t pc : own) {
+            const Pair &a = pairs[pc >> 3], &before = pairs[((pc - 8u) & m) >> 3];
+            const auto have = static_cast<std::uint16_t>(a.linked | a.link);
+            const auto go = [&](std::uint32_t to) {
+                Pair &b = pairs[to >> 3];
+                if ((b.linked & have) == b.linked) return;
+                b.linked &= have;
+                changed = true;
+            };
+            // the ways on from a pair, as in stall_plan: a delay slot goes to the target of the branch before it, and to its neighbour
+            // only when that branch may not be taken or the program can come to the slot itself directly
+            if (before.in && (before.kind == kBranch || before.kind == kAlways)) go(before.target);
+            if (before.in && before.kind == kReturn)
+                for (std::uint32_t t : returns) go(t);
+            if (a.direct || !before.in || !(before.end || before.kind == kAlways || before.kind == kReturn)) go((pc + 8u) & m);
+        }
+    }
+    for (std::uint32_t pc : own) {
+        const Pair &a = pairs[pc >> 3];
+        if (a.kind == kReturn && ((a.reg & other) || !(a.reg & a.linked))) return false;
+    }
+    c.code = p.code;
+    c.pcs = own;
+    c.targets = c.returns = std::move(returns);
+    return true;
+}
+
+// The same for a VU1 program (Metal Gear Solid 3's jungle: 800 to 860 pairs, eight to ten calls), which is compiled so only when the ordinary way,
+// where every JR leaves the function, refuses it (generate). Two things differ from vu0_returns. The register may be written by something else in
+// between (one of those programs clears vi15 in the delay slot of a JR), so what each register holds is followed pair by pair: the addresses of
+// which BALs, or something else. And each JR gets the addresses that can really arrive at it, not all of the program: a subroutine with one
+// caller goes back to that one, and the waits of the others do not come along (stall_plan keeps at most 24 sets of waits apart at one pair).
+// The pipeline, a packet on its way and the divide units stay in the function across the call and the return, as in the interpreter, which
+// runs such a program in one go.
+// false: a JR may hold something that is not a return address, or a JALR calls through a register.
+bool vu1_returns(const Program &p, const std::vector<std::uint32_t> &own, Calls &c) {
+    constexpr std::uint32_t m = 16383u;
+    struct Held {
+        std::uint64_t back = 0;  // the BALs whose return address the register may hold, by their place in `returns`
+        bool other = false;      // it may hold something else
+    };
+    struct Pair {
+        bool in = false, direct = false, seen = false;
+        std::array<Held, 16> held{};
+    };
+    std::vector<Pair> pairs(2048);
+    std::vector<std::uint32_t> returns;
+    const std::uint32_t entry = p.entry & m;
+    const auto lower_of = [&](std::uint32_t pc) { return (word(p.code, pc + 4) & 0x80000000u) ? 0x8000033Cu : word(p.code, pc); };
+    for (std::uint32_t pc : own) pairs[pc >> 3].in = true;
+    pairs[entry >> 3].direct = true;
+    bool jumps = false;
+    for (std::uint32_t pc : own) {
+        const std::uint32_t lo = lower_of(pc);
+        if (ps2::vu::is_jump_register(lo)) {
+            if (ps2::vu::links(lo)) return false;
+            jumps = true;
+        } else if (ps2::vu::is_branch(lo)) {
+            pairs[ps2::vu::branch_target(lo, pc, m) >> 3].direct = true;
+        }
+        if (ps2::vu::links(lo)) {
+            returns.push_back((pc + 16u) & m);
+            pairs[returns.back() >> 3].direct = true;
+        }
+    }
+    if (!jumps || returns.size() > 64) return false;
+    for (Held &h : pairs[entry >> 3].held) h.other = true;
+    pairs[entry >> 3].seen = true;
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::size_t link = 0;  // the place in `returns` of the next BAL
+        for (std::uint32_t pc : own) {
+            const std::uint32_t lo = lower_of(pc), prev = (pc - 8u) & m, before = pairs[prev >> 3].in ? lower_of(prev) : 0x8000033Cu;
+            const std::size_t bal = ps2::vu::links(lo) ? link++ : returns.size();
+            const Pair &a = pairs[pc >> 3];
+            if (!a.seen) continue;
+            std::array<Held, 16> held = a.held;
+            if (bal < returns.size()) held[(lo >> 16) & 15u] = {1ull << bal, false};
+            else if (const int written = vi_written(lower(lo, pc, m, false, true).code); written > 0) held[static_cast<unsigned>(written) & 15u] = {0, true};
+            const auto go = [&](std::uint32_t to) {
+                Pair &b = pairs[to >> 3];
+                if (!b.in) return;
+                changed = changed || !b.seen;
+                b.seen = true;
+                for (unsigned r = 0; r < 16; ++r) {
+                    const Held was = b.held[r];
+                    b.held[r] = {was.back | held[r].back, was.other || held[r].other};
+                    changed = changed || b.held[r].back != was.back || b.held[r].other != was.other;
+                }
+            };
+            // the ways on from a pair, as in stall_plan
+            const bool end = pairs[prev >> 3].in && (word(p.code, prev + 4) & 0x40000000u);
+            const bool returned = ps2::vu::is_jump_register(before);
+            if (returned && !end)
+                for (std::uint64_t from = pairs[prev >> 3].held[(before >> 11) & 15u].back; from; from &= from - 1u) go(returns[static_cast<unsigned>(__builtin_ctzll(from))]);
+            else if (ps2::vu::is_branch(before) && !returned)
+                go(ps2::vu::branch_target(before, prev, m));
+            if (a.direct || !(end || returned || (ps2::vu::is_branch(before) && ps2::vu::is_unconditional(before)))) go((pc + 8u) & m);
+        }
+    }
+    std::set<std::uint32_t> used;
+    for (std::uint32_t pc : own) {
+        const std::uint32_t lo = lower_of(pc);
+        if (!ps2::vu::is_jump_register(lo)) continue;
+        const Held &h = pairs[pc >> 3].held[(lo >> 11) & 15u];
+        if (h.other) return false;
+        std::vector<std::uint32_t> &to = c.back[pc];
+        for (std::uint64_t from = h.back; from; from &= from - 1u) to.push_back(returns[static_cast<unsigned>(__builtin_ctzll(from))]);
+        used.insert(to.begin(), to.end());
+    }
+    c.targets.assign(used.begin(), used.end());
+    c.returns = c.targets;
+    return true;
+}
 
 // false: the program cannot be compiled this way (it is left to the interpreter, as before).
 bool vu0_calls(const Program &p, const std::vector<std::uint32_t> &own, const std::vector<Program> *peers, Calls &c) {
@@ -755,7 +895,8 @@ bool vu0_calls(const Program &p, const std::vector<std::uint32_t> &own, const st
     return true;
 }
 
-std::string generate(const Program &p0, std::string &name, const std::vector<Program> *peers = nullptr) {
+// `inside`: a VU1 program with the calls and returns in its own code kept in the function (vu1_returns)
+std::string generate_as(const Program &p0, std::string &name, const std::vector<Program> *peers, bool inside) {
     name.clear();
     const std::uint32_t kMask = p0.unit == 0 ? 4095u : 16383u;
     std::vector<std::uint32_t> pcs = ps2::vu::reachable(p0.code.data(), kMask, p0.entry);
@@ -767,13 +908,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         for (std::uint32_t pc : pcs)
             if (!(word(p0.code, pc + 4) & 0x80000000u) && ps2::vu::is_jump_register(word(p0.code, pc))) jumps = true;
         if (jumps) {
-            if (!vu0_calls(p0, pcs, peers, calls)) return {};
+            if (!vu0_returns(p0, pcs, calls) && !vu0_calls(p0, pcs, peers, calls)) return {};
             dyn = true;
             merged = Program{p0.key, p0.entry, calls.code, 0};
             pcs = calls.pcs;
         }
     }
+    if (inside && !vu1_returns(p0, pcs, calls)) return {};
     const Program &p = dyn ? merged : p0;
+    const bool can_bail = !calls.subs.empty();  // a call can go somewhere the function does not know: the state from the start is kept
     std::set<std::uint32_t> in(pcs.begin(), pcs.end());
     std::map<std::uint32_t, Lower> lowers;
     // A VU0 program's MAC and status are read by the EE after it: every way out counts as a reader in live_in below, so the last flag
@@ -782,6 +925,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // VU0 poll loops (2-insn or 4-insn): map back-edge delay slot PC -> (loop_pc, vi_wait_mask).
     // Compiled VU0 programs yield back to the EE at these loops and resume via switch(r.tpc) on CTC2.
     std::map<std::uint32_t, std::pair<std::uint32_t, unsigned>> poll_back;
+    std::set<std::uint32_t> poll_exit;  // the delay slot of the branch that leaves a 4-insn loop
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         if (p.unit == 0) {
@@ -790,11 +934,14 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const bool self_poll = (lo & 0x7ffu) == 0x7ffu;
                 const std::uint32_t ds = (pc + (self_poll ? 8u : 24u)) & kMask;
                 poll_back[ds] = {pc, pmask};
+                if (!self_poll) poll_exit.insert((pc + 8u) & kMask);
             }
         }
         Lower l;
         if (!(hi & 0x80000000u)) l = lower(lo, pc, kMask, p.unit == 0, p.unit == 1);
-        if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc)) l.supported = false;
+        if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, pc) ||
+            ((l.jump || (l.branch && in.count(l.target & kMask))) && (word(p.code, ((pc + 8u) & kMask) + 4u) & 0x40000000u)))
+            l.supported = false;
         any_status = any_status || l.reads_status;
         any_status_low = any_status_low || l.reads_status_low;
         any_flags = any_flags || l.reads_flags;
@@ -802,41 +949,23 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         if (p.unit == 0 && (!l.supported || (l.jump && !dyn) || l.kick)) return {};
         lowers[pc] = l;
     }
-    // If an instruction cannot run in generated code (unsupported lower or branch_in_delay_slot) and sits
-    // immediately after a pending E-bit, branch, jump, or XGKICK (including an XGKICK in a branch's delay slot
-    // whose branch targets a handoff instruction), propagate handoff back to a fixed point so the interpreter
-    // observes the pending state instead of dropping or reordering it.
-    std::set<std::uint32_t> e_handoff;
-    const auto hops_interp = [&](std::uint32_t pc) {
-        return e_handoff.count(pc) != 0 || (!(word(p.code, pc + 4) & 0x80000000u) && !lowers[pc].supported);
-    };
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (std::uint32_t pc : pcs) {
-            if (hops_interp(pc)) continue;
-            const std::uint32_t hi = word(p.code, pc + 4);
-            const bool has_e = (hi & 0x40000000u) != 0u;
-            const bool has_lower = !(hi & 0x80000000u);
-            const bool has_kick = has_lower && lowers[pc].kick;
-            const bool has_pending_lower = has_lower && (lowers[pc].branch || lowers[pc].jump || has_kick);
-            if (!has_e && !has_pending_lower) continue;
-            const std::uint32_t slot = (pc + 8u) & kMask;
-            bool hop_next = in.count(slot) && hops_interp(slot);
-            if (!hop_next && has_kick) {
-                const std::uint32_t prev = (pc - 8u) & kMask;
-                if (in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch) {
-                    const std::uint32_t tgt = lowers[prev].target & kMask;
-                    hop_next = in.count(tgt) && hops_interp(tgt);
-                }
-            }
-            if (!hop_next) continue;
-            if (p.unit == 0) return {};
-            e_handoff.insert(pc);
-            changed = true;
-        }
+    // Propagate interpreter handoffs backward so no pending E-bit, branch, XGKICK, VI branch delay, or
+    // in-flight MAC/CLIP/VF/ILW/Q latency is dropped at a handoff site.
+    std::array<std::uint8_t, 2048> in_pcs{}, handoff{};
+    for (std::uint32_t pc : pcs) {
+        in_pcs[pc >> 3] = 1;
+        if (!(word(p.code, pc + 4) & 0x80000000u) && !lowers[pc].supported) handoff[pc >> 3] = 1;
     }
-    // Reject programs whose entry is pulled into e_handoff (prevents self-chaining deadlock in vu_micro.cpp).
-    if (e_handoff.count(p.entry & kMask)) return {};
+    ps2::vu::propagate_handoff(p.code.data(), kMask, pcs, p.entry, in_pcs, handoff);
+    std::set<std::uint32_t> e_handoff;
+    for (std::uint32_t pc : pcs)
+        if (handoff[pc >> 3]) e_handoff.insert(pc);
+    if (p.unit == 0 && !e_handoff.empty()) return {};
+    const auto hops_interp = [&](std::uint32_t pc) { return e_handoff.count(pc) != 0; };
+    // Reject programs whose entry hops to the interpreter (prevents self-chaining deadlock in vu_micro.cpp).
+    if (hops_interp(p.entry & kMask)) return {};
+    // The handover to the interpreter is planned backward from the pair it happens at (propagate_handoff), and not across a return.
+    if (inside && !e_handoff.empty()) return {};
     std::map<std::uint32_t, bool> live_in;
     const auto successors = [&](std::uint32_t pc) {
         if (hops_interp(pc)) return std::vector<std::int64_t>{-1};
@@ -846,9 +975,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             const Lower &pl = lowers[prev];
             const std::uint32_t phi = word(p.code, prev + 4);
             if (pl.branch) s.push_back(pl.target);
-            if (pl.jump || (phi & 0x40000000u)) s.push_back(-1);
+            if ((pl.jump && !inside) || (phi & 0x40000000u)) s.push_back(-1);
+            if (poll_back.count(pc)) s.push_back(-1);  // the wait of a poll loop is a way out too: the EE may read the flags there
             if (pl.jump && dyn)
                 for (std::uint32_t t : calls.targets) s.push_back(t);
+            if (pl.jump && inside && !(phi & 0x40000000u))
+                for (std::uint32_t t : calls.back.at(prev)) s.push_back(t);
         }
         return s;
     };
@@ -859,7 +991,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // Rather than falling back to the interpreter for the whole caller, keep FlagPipe eager and pass the live
     // FlagPipe across the hop via vu::interpret_pipe so the first few target cycles see exact pipeline latency.
     bool pipe_hop = false, old_vi = false;
-    if (p.unit == 1) {
+    if (p.unit == 1 && !inside) {
         std::map<std::uint32_t, std::vector<std::uint32_t>> preds;
         for (std::uint32_t pc : pcs) {
             for (std::int64_t s : successors(pc))
@@ -871,7 +1003,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             // delay slot -> 4 cycles, JR pair -> 3, 1st pred -> 2, 2nd pred -> 1.
             unsigned depth_mac = 0, depth_clip = 0;
             const auto note_write = [&](std::uint32_t wpc, unsigned d) {
-                const unsigned k = upper_pipe_flag_kind(word(p.code, wpc + 4));
+                const unsigned k = ps2::vu::upper_pipe_flag_kind(word(p.code, wpc + 4));
                 if (k & 1u) depth_mac = std::max(depth_mac, d);
                 if (k & 2u) depth_clip = std::max(depth_clip, d);
             };
@@ -939,9 +1071,18 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             }
         }
     }
-    const ps2::vu::StallPlan plan = ps2::vu::stall_plan(p.code.data(), kMask, pcs, p.entry, dyn ? &calls.targets : nullptr, pipe_hop);
+    const ps2::vu::StallPlan plan = ps2::vu::stall_plan(p.code.data(), kMask, pcs, p.entry, dyn || inside ? &calls.targets : nullptr, e_handoff, inside ? &calls.back : nullptr);
     if (!plan.ok) return {};
     for (std::uint32_t pc : pcs) live_in[pc] = false;
+    // Is there a flag read within `depth` pairs, on any way? From the delay slot of a taken branch the way goes on at its target.
+    const auto read_soon = [&](const auto &self, std::uint32_t pc, int depth) -> bool {
+        for (std::int64_t s : successors(pc)) {
+            if (s < 0 || !in.count(static_cast<std::uint32_t>(s))) continue;
+            const std::uint32_t next = static_cast<std::uint32_t>(s);
+            if (lowers[next].reads_flags || (depth > 1 && self(self, next, depth - 1))) return true;
+        }
+        return false;
+    };
     for (bool changed = true; changed;) {
         changed = false;
         for (auto it = pcs.rbegin(); it != pcs.rend(); ++it) {
@@ -954,7 +1095,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const std::uint32_t q = (pc + 8u * k) & kMask;
                 if (in.count(q) && (lowers[q].reads_flags || lowers[q].branch || lowers[q].jump)) reader_near = true;
             }
-            const bool kills = !hops_interp(pc) && upper_sets_flags(hi) && !reader_near;
+            // A site within the four cycles before a read does not hide the sites before it: the read still sees one of those.
+            const bool kills = !hops_interp(pc) && upper_sets_flags(hi) && !reader_near && !read_soon(read_soon, pc, 3);
             const bool v = hops_interp(pc) || lowers[pc].reads_flags || (!kills && out);
             if (v != live_in[pc]) {
                 live_in[pc] = v;
@@ -969,7 +1111,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         def[pc] = (hi & 0x80000000u) || ps2::vu::branch_delay_exempt(lo) ? -1 : vi_written(lowers[pc].code);
         if (lowers[pc].branch) targets.insert(lowers[pc].target & kMask);
-        if (dyn) targets.insert(calls.targets.begin(), calls.targets.end());
+        if (dyn || inside) targets.insert(calls.targets.begin(), calls.targets.end());
         for (std::int64_t s : successors(pc))
             if (s >= 0 && in.count(static_cast<std::uint32_t>(s))) preds[static_cast<std::uint32_t>(s)].push_back(pc);
     }
@@ -1012,26 +1154,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             walk(walk, q0, 0);
         }
     }
-    std::set<int> shadowed;
-    for (std::uint32_t pc : pcs)
-        for (int reg : upper(word(p.code, pc + 4), true, p.unit == 0).shadow_reads) shadowed.insert(reg);
-    // The lazy clean-up of unit 1 (ps2/vu_ops.hpp, "done late"): an add, subtract or multiply leaves its result clamped but possibly
-    // with a denormal in it, in the register as in its shadow. `a_in`/`a_out` say for every instruction pair which lanes of which
-    // register hold such a result for certain (on every path); where a pair reads the bits of such a lane, and where the program
-    // leaves, a vflush comes first. Where two paths meet and only one of them has the lane in that state, that path flushes it on its
-    // way, unless nothing can read the lane before it is written again (`raw_live`): a register a loop computes anew every round is
-    // then flushed once, after the loop.
-    using Lanes = std::array<std::uint8_t, 33>;  // by register (1 to 31, 32 = ACC); bit 8 is x, bit 1 is w
-    struct Effect {
-        Lanes observed{}, kill{}, gen{};
-        bool stops = false;
-    };
-    // A unit 1 program with float arithmetic runs its body with MXCSR set to the console's rounding (toward zero) and "denormals are
-    // zero" (ps2/vu_ops.hpp, VuDaz). Setting the bits and putting them back are two writes of MXCSR per call, which cost far more than
+    // A unit 1 program with float arithmetic runs its body with MXCSR set to the console's arithmetic (ps2/vu_ops.hpp, VuDaz): results cut
+    // toward zero, denormals read and written as zeros. So every result is clean as it comes out of the processor, in the register and in its shadow. Setting the bits and putting them back are two writes of MXCSR per call, which cost far more than
     // an instruction (measured on a Zen 3: a short program of 15 multiplies and adds took more than twice as long with them), but the
-    // rounding needs them in every program that adds, subtracts or multiplies, however short. Once they are paid, the late clean-up
-    // only saves, so every such program gets it. A program without float arithmetic leaves MXCSR alone. (Until 2026-12 only programs
-    // with an estimated 40 or more operations per call set MXCSR, for DAZ alone, and the rest rounded to nearest: issue #128.)
+    // rounding needs them in every program that adds, subtracts or multiplies, however short. A program without float arithmetic leaves MXCSR
+    // alone. (Until 2026-12 only programs with an estimated 40 or more operations per call set MXCSR, for DAZ alone, and the rest rounded to
+    // nearest: issue #128.)
     bool lazy = false;
     if (p.unit != 0)
         for (std::uint32_t pc : pcs) {
@@ -1042,77 +1170,12 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 break;
             }
         }
-    bool any_arith = false;
-    std::map<std::uint32_t, Effect> effect;
-    std::map<std::uint32_t, Lanes> a_in, a_out, raw_live;
-    if (lazy) {
-        for (std::uint32_t pc : pcs) {
-            const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
-            const Upper u = upper(hi, true, false);
-            const Lower &l = lowers[pc];
-            const bool has_lower = !(hi & 0x80000000u);
-            Effect e;
-            if (hops_interp(pc)) {
-                // the pair is handed to the interpreter as it is: everything is read, nothing is done here
-                e.observed.fill(0xF);
-                e.stops = true;
-            } else {
-                any_arith = any_arith || u.arith;
-                for (const auto &[reg, lanes] : u.raw_reads) e.observed[reg] |= lanes;
-                if (has_lower)
-                    for (const auto &[reg, lanes] : l.raw_reads) e.observed[reg] |= lanes;
-                // the store of the lower instruction comes first in the generated code, the store of the upper one after it
-                if (has_lower && l.writes > 0) e.kill[l.writes] |= (lo >> 21) & 15u;
-                if (u.target > 0) {
-                    e.kill[u.target] |= u.mask;
-                    if (u.normalized) e.gen[u.target] |= u.mask;
-                }
-            }
-            effect[pc] = e;
-            raw_live[pc] = Lanes{};
-            a_in[pc] = Lanes{};
-            a_out[pc].fill(0xF);
-        }
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (auto it = pcs.rbegin(); it != pcs.rend(); ++it) {
-                const Effect &e = effect[*it];
-                Lanes out{};
-                for (std::int64_t s : successors(*it)) {
-                    if (s < 0 || !in.count(static_cast<std::uint32_t>(s))) out.fill(0xF);
-                    else
-                        for (int reg = 1; reg <= 32; ++reg) out[reg] |= raw_live[static_cast<std::uint32_t>(s)][reg];
-                }
-                Lanes v{};
-                for (int reg = 1; reg <= 32; ++reg) v[reg] = e.stops ? 0xF : static_cast<std::uint8_t>(e.observed[reg] | (out[reg] & ~e.kill[reg]));
-                if (v != raw_live[*it]) {
-                    raw_live[*it] = v;
-                    changed = true;
-                }
-            }
-        }
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (std::uint32_t pc : pcs) {
-                Lanes v{};
-                if (pc != (p.entry & kMask) && !preds[pc].empty()) {
-                    v.fill(0xF);
-                    for (std::uint32_t q : preds[pc])
-                        for (int reg = 1; reg <= 32; ++reg) v[reg] &= a_out[q][reg];
-                }
-                const Effect &e = effect[pc];
-                Lanes out{};
-                for (int reg = 1; reg <= 32; ++reg) out[reg] = static_cast<std::uint8_t>(((v[reg] & ~e.observed[reg]) & ~e.kill[reg]) | e.gen[reg]);
-                if (v != a_in[pc] || out != a_out[pc]) {
-                    a_in[pc] = v;
-                    a_out[pc] = out;
-                    changed = true;
-                }
-            }
-        }
-    }
+    std::set<int> shadowed;
+    for (std::uint32_t pc : pcs)
+        for (int reg : upper(word(p.code, pc + 4), true, p.unit == 0).shadow_reads) shadowed.insert(reg);
+    if (!lazy) shadowed.clear();
     // The last XGKICK of a run. A kick leaves the body with MXCSR put back (vkick) and sets the bit again afterwards, for the float
-    // arithmetic still to come. Where none can come any more (`daz_out`: no add, subtract, multiply or EFU call on any way from the
+    // arithmetic still to come. Where none can come any more (`daz_out`: no add, subtract or multiply on any way from the
     // pair to the end of the program; everything else does not care about the bit, see ps2/vu_ops.hpp), MXCSR simply stays as the
     // caller has it (vkick_last) and the function around the body has nothing to put back: two writes of MXCSR less per call.
     // Every result of the arithmetic before the kick is in the register file by then (each pair stores what it computes), so no
@@ -1126,8 +1189,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     if (lazy) {
         for (std::uint32_t pc : pcs) {
             const std::uint32_t hi = word(p.code, pc + 4);
-            const bool has_lower = !(hi & 0x80000000u);
-            daz_use[pc] = !hops_interp(pc) && (upper(hi, true, false).arith || (has_lower && lowers[pc].code.find("efu(r, ") != std::string::npos));
+            daz_use[pc] = !hops_interp(pc) && upper(hi, true, false).arith;
             daz_in[pc] = daz_out[pc] = false;
         }
         for (bool changed = true; changed;) {
@@ -1145,69 +1207,56 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             }
         }
     }
-    // A flush at the start of pair `pc`, or right after it. Where `daz_in[pc]` holds, the "denormals are zero" bit is set there for
-    // certain: the bit is set when the body starts, and only a vkick_last clears it, at a pair q with !daz_in[q]; any pair reached
-    // after q (the program not having ended) is a successor of a successor ... of q, and daz_in[q] is true when it is true for any of
-    // them. The pair `pc` itself has no vkick_last then either. There the processor does the flush (vflushd, a multiply by one);
-    // elsewhere it is done with integer instructions.
-    const auto flush = [&](const Lanes &lanes, std::uint32_t pc) {
-        const bool daz = any_arith && daz_in.count(pc) && daz_in[pc];
-        std::string text;
-        for (int reg = 1; reg <= 32; ++reg)
-            if (lanes[reg]) text += std::format("{}({}, {}); ", daz ? "vflushd" : "vflush", raw(reg), lane_mask(lanes[reg]));
-        return text;
-    };
-    bool any_kick = false;
-    // Where a waiting kick is carried out: after the pair that runs next, or, when stores to the packet may follow, after the last of them
-    // (kick_delay, the interpreter's rule too). kick_heads: the pair after such a kick, where the start of the packet is kept (kick_head).
-    std::set<std::uint32_t> kick_next;
-    std::map<std::uint32_t, std::uint32_t> kick_heads;
-    for (std::uint32_t pc : pcs) {
-        if (!hops_interp(pc) && lowers[pc].kick) {
-            any_kick = true;
-            const std::uint32_t slot = (pc + 8u) & kMask;
-            std::uint32_t wait = ps2::vu::kick_delay(p.code.data(), kMask, pc);
-            for (std::uint32_t n = 1; n <= wait; ++n)
-                if (const std::uint32_t at = (pc + n * 8u) & kMask; !in.count(at) || hops_interp(at)) wait = 1;  // a pair for the interpreter in between: it goes on with no kick waiting
-            for (std::int64_t s : successors(pc))
-                if (s >= 0 && in.count(static_cast<std::uint32_t>(s)) && (wait == 1 || static_cast<std::uint32_t>(s) != slot)) kick_next.insert(static_cast<std::uint32_t>(s));
-            if (wait > 1) {
-                kick_next.insert((pc + wait * 8u) & kMask);
-                kick_heads[slot] = ps2::vu::kick_head(wait);
+    // A VU1 program can enter with a PATH1 packet still active from a caller that jumped to it.
+    const bool moved = p.unit == 1;
+    bool any_exit = false, any_q_pipe = any_q || pipe_hop, any_p_pipe = pipe_hop;
+    if (moved) {
+        for (std::uint32_t pc : pcs) {
+            const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+            if (!hops_interp(pc) && !(hi & 0x80000000u)) {
+                if (ps2::vu::waits_q(lo, hi)) any_q_pipe = true;
+                if (ps2::vu::p_unit_latency(lo, hi) || ps2::vu::waits_p(lo, hi)) any_p_pipe = true;
+            }
+            if (!any_exit && (hops_interp(pc) || lowers[pc].jump)) any_exit = true;
+            const std::uint32_t next = (pc + 8u) & kMask;
+            if (!any_exit && !in.count(next)) {
+                const std::uint32_t prev = (pc - 8u) & kMask;
+                const bool prev_ends = in.count(prev) && !hops_interp(prev) &&
+                                       ((word(p.code, prev + 4) & 0x40000000u) ||
+                                        (!(word(p.code, prev + 4) & 0x80000000u) &&
+                                         (lowers[prev].jump || (lowers[prev].branch && ps2::vu::is_unconditional(word(p.code, prev)) && in.count(lowers[prev].target & kMask)))));
+                if (!prev_ends || targets.count(pc) || pc == (p.entry & kMask)) any_exit = true;
             }
         }
     }
-    // What has to be flushed where a pair leaves for the interpreter or ends the program, and on the way from one pair to another.
-    const auto leave = [&](std::uint32_t pc) {
-        std::string text = lazy ? flush(a_out[pc], pc) : std::string();
-        if (any_kick) {
-            text += (lazy && any_arith) ? "if (pendk) { pendk = false; vkick_last(daz, 1, kaddr); } "
-                                        : "if (pendk) { pendk = false; vu::kick(1, kaddr); } ";
-        }
-        return text;
+    const auto send = [&](bool last) -> std::string {
+        if (!moved) return {};
+        return lazy && last ? "if (packet.active()) vkick_last(daz, packet); " : "if (packet.active()) vu::kick(packet); ";
     };
-    const auto meet = [&](std::uint32_t from, std::uint32_t to) {
-        if (!lazy || !in.count(to)) return std::string();
-        Lanes lanes{};
-        for (int reg = 1; reg <= 32; ++reg) lanes[reg] = static_cast<std::uint8_t>(a_out[from][reg] & ~a_in[to][reg] & raw_live[to][reg]);
-        return flush(lanes, from);
-    };
+    std::string save_qp;
+    if (any_exit) {
+        if (!any_q_pipe || !any_p_pipe)
+            save_qp += std::format("advance_waits<{}, {}>(start, fl.t); ", !any_q_pipe ? "true" : "false", !any_p_pipe ? "true" : "false");
+        if (any_q_pipe) save_qp += "start.q_wait = fl.q_ready > fl.t + 1u ? static_cast<std::uint8_t>(fl.q_ready - fl.t) : 0u; ";
+        if (any_p_pipe) save_qp += "start.p_wait = fl.p_ready > fl.t + 1u ? static_cast<std::uint8_t>(fl.p_ready - fl.t) : 0u; ";
+    }
+    const std::string pause_kick = moved ? save_qp + "start.cycle = fl.t; " : "";
+    // What comes first where a pair leaves for the interpreter or ends the program.
+    const auto leave = [&](bool handoff = false) { return handoff ? pause_kick : send(true); };
     name = std::format("vu{}_{:016X}", p.unit, p.key);
     // A VU1 program stands for every copy of its code at any address (ps2::vu::program_key_moved): the key that picked it does not hold the
-    // address. It is generated from one copy, at `p.entry`; the copy that runs starts at vu::entry(), and `sh` is the distance. Every address
+    // address. It is generated from one copy, at `p.entry`; the copy that runs starts at vu::entry().pc, and `sh` is the distance. Every address
     // the program hands on is written as the address in this copy plus `sh`: the program counter it leaves (TPC), the place the interpreter
     // goes on at when the program cannot (an instruction it does not compile, the end of the code it holds), the hop to it, and the return
     // address a call writes (lower()). Addresses that come out of the registers (a JR) are the running copy's already. The labels inside
     // the function stay as they are: the code is the same, only where it stands differs. VU0 programs keep their addresses.
-    const bool moved = p.unit == 1;
     const auto addr = [&](std::uint32_t a) { return moved ? std::format("(({}u + sh) & {}u)", a, kMask) : std::format("{}u", a); };
     // Unit 1: the program is a body that every float instruction lives in, and a small function around it that sets the rounding
     // toward zero and the "denormals are zero" bit of the processor for the body (when the program has float arithmetic at all) and
     // does a hop to the interpreter after it.
     const std::string hop_param = pipe_hop ? ", FlagPipe &hop_pipe" : "";
     const std::string head = !lazy ? std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n", name)
-                             : any_arith ? std::format("PS2_VU_BODY void {}_b(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop{}) {{\n    (void)daz;\n", name, hop_param)
-                                         : std::format("static inline __attribute__((always_inline)) void {}_b(Vu0Regs &r, std::uint8_t *mem, std::uint32_t &hop{}) {{\n", name, hop_param);
+                             : std::format("PS2_VU_BODY void {}_b(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop, vu::Entry * __restrict start_p{}) {{\n    (void)daz;\n", name, hop_param);
     // The MAC flags worked out where they are read (vu-sticky): for VU1 programs that read the MAC flags but not the status. The
     // flag sites stay the same (live_in above), so the reader, the next program and the interpreter see the same bits.
     // A VU1 program that reads no flags at all still leaves the MAC and status of its last results, as the interpreter
@@ -1221,8 +1270,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // (it has no FSSET), and its sticky overflow bit is never set (vu_ops.hpp), so the sticky work would change nothing. That is
     // one branch per call instead of the sticky work at every flag site (in Silent Hill 2 and both God of War
     // games every call starts so).
+    const bool any_constant = moved && std::any_of(pcs.begin(), pcs.end(), [&](std::uint32_t pc) { return (word(p.code, pc + 4) & 0x80000000u) != 0; });
+    std::string init_qp;
+    if (any_exit && any_q_pipe) init_qp += "    fl.q_ready = fl.t + start.q_wait;\n";
+    if (any_exit && any_p_pipe) init_qp += "    fl.p_ready = fl.t + start.p_wait;\n";
     std::string o = head + std::string(late_flags ? "    FlagPipeV fl;\n" : "    FlagPipe fl;\n") + std::string("    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n") +
-                    (moved ? std::format("    const std::uint32_t sh = (vu::entry() - {}u) & {}u;\n    (void)sh;\n", p.entry & kMask, kMask) : std::string());
+                    (moved ? std::format("    auto &start = {};\n    auto &packet = start.packet;\n    (void)packet;\n    const std::uint32_t start_pc = start.pc;\n    (void)start_pc;\n    fl.t = start.cycle;\n{}    const std::uint32_t sh = (start_pc - {}u) & {}u;\n    (void)sh;\n{}",
+                                         lazy ? "*start_p" : "vu::entry()", init_qp, p.entry & kMask, kMask,
+                                         any_constant ? "    const std::uint8_t *const code = start.code;\n" : "")
+                           : std::string());
     // A VU1 program that never reaches its E bit (bad data, a wrong loop count) gives up after a limit as the interpreter does
     // (vu_micro.cpp), instead of running on the vector-unit thread for ever (#177). The pairs stand in the function in address order
     // and every other way from one to the next goes forward, so a loop needs a taken branch to its own pair or an earlier one: only
@@ -1231,15 +1287,19 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // ends here as before. The count is looked at every 256 rounds, where the runner's stop switch also lets a closed window end
     // the run. It is read as the flag itself (vu::g_stop, the one vu::stopped() reads): a call there, after which the loop goes on,
     // would make the compiler keep every vector register the loop holds safe across it. Both go to one way out per program
-    // (give_up), which writes the registers back like every other way out and flushes the lanes of the site that came (`site`).
+    // (give_up), which writes the registers back like every other way out.
+    // A VU0 program looks at the same places. Its calls and returns (`dyn`) go anywhere, so each of them counts as a round; a poll loop does
+    // not: it waits for the EE at its second round. But the EE stands still while a VU0 program runs, and 1000000 rounds of a long loop took up to
+    // a minute. So its limit is the time the program has taken on the console (fl.t, which it counts anyway): 4000000 cycles, 14 ms, most of
+    // a frame. A program that ends in the interpreter ends here, too, unless it waits more than three cycles at every pair all along.
     const auto back = [&](std::uint32_t pc) {
         const std::uint32_t prev = (pc - 8u) & kMask;
-        return p.unit == 1 && !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
-               in.count(lowers[prev].target & kMask) && (lowers[prev].target & kMask) <= pc;
+        return !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
+               in.count(lowers[prev].target & kMask) && (lowers[prev].target & kMask) <= pc && !poll_back.count(pc);
     };
     const bool wrap_cycle = [&]() {
         const std::uint32_t last = kMask - 7u;
-        if (p.unit != 1 || !in.count(last) || hops_interp(last) || !in.count(0u)) return false;
+        if (!in.count(last) || hops_interp(last) || !in.count(0u)) return false;
         const auto falls_through = [&](std::uint32_t u, bool from_prev) {
             if (!from_prev) return true;
             const std::uint32_t pr = (u - 8u) & kMask;
@@ -1286,29 +1346,56 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     const auto wrap_back = [&](std::uint32_t pc) {
         return wrap_cycle && ((pc + 8u) & kMask) < pc;
     };
-    bool any_back = false;
+    bool any_back = dyn || inside;
     for (std::uint32_t pc : pcs) any_back = any_back || back(pc) || wrap_back(pc);
-    if (p.unit == 0 || any_back) o += "    std::uint32_t steps = 0;\n";
-    if (any_kick) o += "    bool pendk = false;\n    std::uint32_t kaddr = 0;\n    (void)pendk;\n    (void)kaddr;\n";
-    // the lanes each site flushes on its way out, done at the way out itself (`site`), so the loops hold only the count
-    std::vector<std::string> give_up_flush;
-    if (any_back && (lazy || any_kick)) o += "    unsigned site = 0;\n    (void)site;\n";
-    if (dyn) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
+    if (any_back) o += "    std::uint32_t steps = 0;\n";
+    if (can_bail) o += "    const Vu0Regs saved = r;\n    std::uint8_t saved_mem[4096];\n    std::memcpy(saved_mem, mem, sizeof saved_mem);\n";
     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
     // An instruction whose stall depends on the path that led to it reads the pipeline state index `st` the edges set.
-    const auto list = [](const std::vector<std::uint8_t> &v) {
+    const auto list = [](const auto &v) {
         std::string text;
         for (std::uint8_t x : v) text += std::format("{}{}", text.empty() ? "" : ", ", x);
         return text;
     };
+    const auto save_waits = [&](std::uint32_t pc) {
+        const auto &waits = plan.exits[pc >> 3];
+        if (waits.empty()) return std::string();
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::uint16_t> offsets;
+        offsets.reserve(waits.size());
+        for (const auto &w : waits) {
+            offsets.push_back(static_cast<std::uint16_t>(bytes.size()));
+            const std::size_t count_pos = bytes.size();
+            bytes.push_back(0);
+            unsigned count = 0;
+            for (unsigned reg = 0; reg < ps2::vu::kPipeQ; ++reg) {
+                if (!w[reg]) continue;
+                bytes.push_back(static_cast<std::uint8_t>(reg));
+                bytes.push_back(w[reg]);
+                ++count;
+            }
+            bytes[count_pos] = static_cast<std::uint8_t>(count);
+        }
+        if (waits.size() == 1)
+            return std::format("{{ static constexpr std::uint8_t w[] = {{{}}}; start.pending = w; }} ", list(bytes));
+        std::string offs;
+        for (std::size_t i = 0; i < offsets.size(); ++i) offs += std::format("{}{}", i ? ", " : "", offsets[i]);
+        return std::format("{{ static constexpr std::uint8_t w[] = {{{}}}; static constexpr std::uint16_t wo[] = {{{}}}; start.pending = w + wo[st]; }} ", list(bytes), offs);
+    };
+    const auto same_next = [](const ps2::vu::StallPlan::Edge &e) {
+        return e.next.size() <= 1 || std::all_of(e.next.begin() + 1, e.next.end(), [&](std::uint8_t x) { return x == e.next[0]; });
+    };
     if (plan.any_tracked) {
         o += std::format("    unsigned st = {}u;\n", plan.start);
         for (std::uint32_t pc : pcs)
-            if (plan.tracked[pc >> 3]) o += std::format("    static constexpr std::uint8_t ks_{:04X}[] = {{{}}};\n", pc, list(plan.by_state[pc >> 3]));
+            if (plan.stall_varies[pc >> 3]) o += std::format("    static constexpr std::uint8_t ks_{:04X}[] = {{{}}};\n", pc, list(plan.by_state[pc >> 3]));
         for (const auto &e : plan.edges)
-            if (plan.tracked[e.from >> 3]) o += std::format("    static constexpr std::uint8_t ke_{:04X}_{:04X}[] = {{{}}};\n", e.from, e.to, list(e.next));
+            if (plan.tracked[e.from >> 3] && !same_next(e)) o += std::format("    static constexpr std::uint8_t ke_{:04X}_{:04X}[] = {{{}}};\n", e.from, e.to, list(e.next));
     }
     for (int reg : shadowed) o += std::format("    v4u {} = vshadow({});\n", shadow(reg), raw(reg));
+    // Q as an operand (`nq`) and the quotient still on its way (`nqp`), for a program whose arithmetic reads Q.
+    const bool q_operand = lazy && std::any_of(pcs.begin(), pcs.end(), [&](std::uint32_t pc) { return !hops_interp(pc) && ps2::vu::reads_q(word(p.code, pc + 4)); });
+    if (q_operand) o += "    v4u nq = vqd(r.q), nqp = nq;\n";
     if (!poll_back.empty()) {
         o += "    std::uint32_t last_poll = ~0u;\n    switch (r.tpc) {\n";
         for (const auto &[ds, info] : poll_back)
@@ -1316,6 +1403,104 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         o += std::format("    default: goto {};\n    }}\n", label(p.entry & kMask));
     } else {
         o += std::format("    goto {};\n", label(p.entry & kMask));
+    }
+    // Store groups. A store has to look whether the GIF is past its quadword in the packet on its way (store_qword, ps2/vu_ops.hpp). Stores of
+    // one straight run of pairs that go through the same integer register look once, at the first of them (store_group): how far the
+    // others are from it, in quadwords and in cycles, is known here. A kick, a jump and a stall that depends on the path end every run. A store that may go to
+    // the place of one of the stores since the first of its group (the same lanes, and another register or the same quadword) starts a new
+    // group: what the GIF reads there is then settled in between (late_stores in vu_micro.cpp).
+    struct StoreAt {
+        std::uint32_t pc;
+        std::pair<unsigned, std::uint32_t> base;  // the register and the pair that gave it the value the run started with
+        int offset;
+        unsigned cycle, lanes;
+        std::size_t group;
+    };
+    struct StoreGroup {
+        std::size_t first;  // in run_stores
+        std::uint32_t pc;
+        int low = 0, high = 0, base_offset;
+        std::vector<ps2::vu::StoreNote> notes;
+    };
+    std::map<std::uint32_t, StoreGroup> store_groups;  // by the pair of the first store
+    std::set<std::uint32_t> covered;                   // the stores that need no check of their own
+    if (moved) {
+        std::vector<StoreAt> run_stores;
+        std::vector<StoreGroup> run_groups;
+        std::array<std::pair<std::pair<unsigned, std::uint32_t>, int>, 16> vi{};  // what each integer register holds: base + offset
+        unsigned cycle = 0;
+        std::uint32_t serial = 0;
+        const auto finish_run = [&] {
+            for (StoreGroup &g : run_groups)
+                if (g.notes.size() > 1) store_groups.emplace(g.pc, std::move(g));
+            run_stores.clear();
+            run_groups.clear();
+        };
+        const auto fresh = [&] {
+            finish_run();
+            cycle = 0;
+            ++serial;
+            for (unsigned r = 0; r < 16; ++r) vi[r] = {{r, r ? serial : 0u}, 0};
+        };
+        std::uint32_t last = ~0u;
+        bool last_slot = false;  // the pair before was a delay slot
+        for (std::uint32_t pc : pcs) {
+            const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
+            const std::uint32_t prev = (pc - 8u) & kMask;
+            const bool slot = prev == last && ((word(p.code, prev + 4) & 0x40000000u) || lowers[prev].branch || lowers[prev].jump);
+            if (last == ~0u || prev != last || last_slot || targets.count(pc) || pc == (p.entry & kMask) || hops_interp(pc) || plan.stall_varies[pc >> 3]) fresh();
+            last = pc;
+            last_slot = slot;
+            if (hops_interp(pc)) {
+                last_slot = true;
+                continue;
+            }
+            cycle += 1u + plan.stall[pc >> 3];
+            if (hi & 0x80000000u) continue;
+            if (lowers[pc].kick) finish_run();
+            const unsigned it = (lo >> 16) & 15u, is = (lo >> 11) & 15u, dest = (lo >> 21) & 15u, major = ps2::vu::lower_major(lo);
+            const unsigned index = major == 0x40u && (lo & 0x3Cu) == 0x3Cu ? ((lo >> 6) & 31u) * 4u + (lo & 3u) : 0u;
+            const int imm11 = static_cast<std::int32_t>(lo << 21) >> 21;
+            if (ps2::vu::vf_use(lo, hi).store) {
+                const unsigned reg = major == 0x01u || index == 0x35u || index == 0x37u ? it : is;
+                if (index == 0x37u) --vi[reg].second;
+                StoreAt store{pc, vi[reg].first, vi[reg].second + (index ? 0 : imm11), cycle, dest, run_groups.size()};
+                if (index == 0x35u) ++vi[reg].second;
+                if (index) vi[0] = {{0u, 0u}, 0};
+                std::size_t g = run_groups.size();
+                while (g-- > 0) {
+                    StoreGroup &group = run_groups[g];
+                    if (run_stores[group.first].base != store.base) continue;
+                    const int distance = store.offset - group.base_offset;
+                    bool ok = group.notes.size() < ps2::vu::kStoreGroup && cycle - run_stores[group.first].cycle < 256u && std::abs(distance) < 256;
+                    for (std::size_t i = group.first; ok && i < run_stores.size(); ++i)
+                        ok = !(run_stores[i].lanes & store.lanes) || (run_stores[i].base == store.base && ((run_stores[i].offset - store.offset) & 1023) != 0);
+                    if (ok) store.group = g;
+                    break;
+                }
+                if (store.group == run_groups.size()) run_groups.push_back(StoreGroup{run_stores.size(), pc, 0, 0, store.offset, {}});
+                else covered.insert(pc);
+                run_stores.push_back(store);
+                StoreGroup &group = run_groups[store.group];
+                const int distance = store.offset - group.base_offset;
+                group.low = std::min(group.low, distance);
+                group.high = std::max(group.high, distance);
+                group.notes.push_back({static_cast<std::int16_t>(distance), static_cast<std::uint8_t>(cycle - run_stores[group.first].cycle), static_cast<std::uint8_t>(dest)});
+                continue;
+            }
+            const unsigned written = ps2::vu::vi_written_reg(lo, hi);
+            if (!written) continue;
+            const std::uint32_t imm15 = ((lo >> 10) & 0x7800u) | (lo & 0x7FFu);
+            auto value = std::pair{std::pair{written, 0x10000u | pc}, 0};  // not known: a value of its own
+            if (index == 0x34u) value = {vi[is].first, vi[is].second + 1};
+            else if (index == 0x36u) value = {vi[is].first, vi[is].second - 1};
+            else if (major == 0x08u) value = {vi[is].first, vi[is].second + static_cast<int>(imm15)};
+            else if (major == 0x09u) value = {vi[is].first, vi[is].second - static_cast<int>(imm15)};
+            else if (major == 0x40u && (lo & 63u) == 0x32u) value = {vi[is].first, vi[is].second + (static_cast<std::int32_t>(((lo >> 6) & 31u) << 27) >> 27)};
+            else if (major == 0x40u && (lo & 63u) == 0x30u && (is == 0u || it == 0u)) value = vi[is == 0u ? it : is];
+            vi[written] = value;
+        }
+        finish_run();
     }
     std::set<std::uint32_t> split_slot;
     for (std::uint32_t pc : pcs) {
@@ -1333,80 +1518,93 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         const Upper u = upper(hi, site_live, p.unit == 0, flag_mode);
         const Lower &l = lowers[pc];
         std::string body;
-        if (lazy) {
-            Lanes lanes{};
-            for (int reg = 1; reg <= 32; ++reg) lanes[reg] = a_in[pc][reg] & effect[pc].observed[reg];
-            body += flush(lanes, pc);
-        }
         const bool hop_here = hops_interp(pc);
         if (hop_here) {
-            if (any_kick) {
-                body += (lazy && any_arith) ? "if (pendk) { pendk = false; vkick_last(daz, 1, kaddr); } "
-                                            : "if (pendk) { pendk = false; vu::kick(1, kaddr); } ";
-            }
+            body += pause_kick + save_waits(pc);
             body += "vu::interpret(1, " + addr(pc) + "); return; ";
         } else {
             if (const auto kb = keep_bk.find(pc); kb != keep_bk.end()) body += std::format("next_bk = r.vi[{}]; ", kb->second);
-            body += u.pre;
-            std::string lcode = l.code;
-            // DIV where the body's MXCSR (rounding toward zero) holds for certain: the processor's divide in line (vdivz, ps2/vu_ops.hpp).
-            if (lazy && any_arith && daz_in.count(pc) && daz_in[pc]) replace_all(lcode, "vu::div(r, ", "vdivz(r, ");
+            std::string lcode = l.code, ucode = u.pre;
+            // ITOF where the body's MXCSR holds for certain: one conversion (vitofd). FTOI of a register that is kept as an operand: nothing to clean.
+            if (lazy && daz_in[pc]) replace_all(ucode, "vitof(", "vitofd(");
+            if (lazy) {
+                const unsigned fs = (hi >> 11) & 31u;
+                if (fs) replace_all(ucode, std::format("vftoi(vload(r.vf[{}]), ", fs), std::format("vftoi_clean(n{}, ", fs));
+            }
+            body += ucode;
+            if (moved) {
+                const char *const mxcsr = lazy ? "&daz" : "nullptr";
+                std::string how = std::format("store_qword(mem, packet, fl.t, {}, ", mxcsr);
+                if (covered.count(pc)) {
+                    how = "qword(mem, ";
+                } else if (const auto group = store_groups.find(pc); group != store_groups.end()) {
+                    std::string notes;
+                    for (const auto &n : group->second.notes) notes += std::format("{{{}, {}, {}}}, ", n.offset, n.cycles, n.lanes);
+                    body += std::format("static constexpr vu::StoreNote run[] = {{{}{{0, 0, 0}}}}; ", notes);
+                    how = std::format("store_group<{}, {}, {}u>(mem, packet, fl.t, {}, run, ", group->second.low, group->second.high, group->second.notes.back().cycles, mxcsr);
+                }
+                replace_all(lcode, "store_at(", how);
+            }
+            if (lazy && !(hi & 0x80000000u) && lcode.find("vu::div(r, ") != std::string::npos) {
+                // DIV where the body's MXCSR (rounding toward zero) holds for certain: the processor's divide in line (vdivz, ps2/vu_ops.hpp).
+                const unsigned ft = (lo >> 16) & 31u, ftf = (lo >> 23) & 3u;
+                if (daz_in[pc]) {
+                    replace_all(lcode, "vu::div(r, ", "vdivz(r, ");
+                    if (q_operand) {
+                        const std::string t = vf(ft, static_cast<int>(ftf));
+                        replace_all(lcode, "); fl.end_q(", std::format(", nqp, vsplat({})); fl.end_q(", shadowed.count(static_cast<int>(ft)) ? std::format("n{}[{}]", ft, ftf) : t));
+                    }
+                }
+            }
+            if (q_operand && lcode.find("vdivz(") == std::string::npos) {
+                for (const char *latency : {"7u); ", "13u); "}) replace_all(lcode, std::format("fl.end_q(r, qb, {}", latency), std::format("fl.end_q(r, qb, {}nqp = vqd(fl.q_value); ", latency));
+            }
             if (const auto d = delay.find(pc); d != delay.end()) {
                 for (int reg = 1; reg < 16; ++reg) {
                     if (d->second == 2) replace_all(lcode, std::format("r.vi[{}]", reg), std::format("(bi == {} ? bk : r.vi[{}])", reg, reg));
                     else if (reg == def[(pc - 8u) & kMask]) replace_all(lcode, std::format("r.vi[{}]", reg), "bk");
                 }
             }
-            if (hi & 0x80000000u) body += std::format("r.i = {}u; ", lo);
-            else {
-                if (kick_next.count(pc) && l.kick) body += "const bool k_now = pendk; const std::uint32_t k_a = kaddr; if (k_now) pendk = false; ";
-                body += lcode;
+            // A float constant. The key of a VU1 program does not hold it (program_key_moved), so the program reads the word from the code
+            // memory, at its place in the copy that runs, as the interpreter does.
+            if (hi & 0x80000000u) body += moved ? std::format("r.i = vu::loi(code, {}); ", addr(pc)) : std::format("r.i = {}u; ", lo);
+            else if (!l.kick) body += lcode;
+            if (any_exit && !(hi & 0x80000000u)) {
+                if (const std::uint32_t plat = ps2::vu::p_unit_latency(lo, hi)) body += std::format("fl.p_ready = fl.t + {}u; ", plat - 1u);
+                else if (ps2::vu::waits_p(lo, hi)) body += "fl.p_ready = 0u; ";
+                else if (ps2::vu::waits_q(lo, hi)) body += "fl.q_ready = 0u; ";
             }
             if (keep_bk.count(pc)) body += "bk = next_bk; ";
             if (set_bi.count(pc)) body += std::format("bi = {}u; ", std::max(def[pc], 0));
             body += u.post;
+            if (l.kick) body += send(!daz_out[pc]) + lcode;
             if (!(hi & 0x80000000u) && l.supported) body += l.after_upper;
-            if (const auto kh = kick_heads.find(pc); kh != kick_heads.end())
-                body += std::format("if (pendk) vu::kick({}, kaddr); ", 1u | (kh->second << ps2::vu::kKickHeadShift));
-            if (kick_next.count(pc)) {
-                const char *kc = (lazy && any_arith && !daz_in[pc]) ? "vkick_last(daz, 1, " : "vu::kick(1, ";
-                if (!(hi & 0x80000000u) && l.supported && l.kick) body += std::format("if (k_now) {{ {}k_a); }} ", kc);
-                else body += std::format("if (pendk) {{ pendk = false; {}kaddr); }} ", kc);
-            }
-        }
-        std::string stop;
-        if (p.unit == 0) {
-            stop = std::format("if (steps >= 1000000u) {{ std::fprintf(stderr, \"[vu0] program at 0x{:04X} did not end\\n\"); return; }} ", p.entry);
-            stop += "if (!(steps & 255u) && vu::stopped()) return; ++steps; ";
         }
         const auto edge = [&](std::uint32_t to) -> std::string {
             const auto *e = plan.edge(pc, to);
             if (!e) return {};
-            if (plan.tracked[pc >> 3]) return std::format("st = ke_{:04X}_{:04X}[st]; ", pc, to);
+            if (plan.tracked[pc >> 3] && !same_next(*e)) return std::format("st = ke_{:04X}_{:04X}[st]; ", pc, to);
             return std::format("st = {}u; ", e->next[0]);
         };
         const unsigned stall = plan.stall[pc >> 3];
-        const std::string pro = plan.tracked[pc >> 3] ? std::format("fl.t += 1u + ks_{:04X}[st]; ", pc)
-                                : stall              ? std::format("fl.t += {}u; ", 1 + stall)
-                                                     : std::string("++fl.t; ");
+        // The interpreter counts the pair it resumes at.
+        const std::string pro = hop_here                    ? std::string()
+                                : plan.stall_varies[pc >> 3] ? std::format("fl.t += 1u + ks_{:04X}[st]; ", pc)
+                                : stall                     ? std::format("fl.t += {}u; ", 1 + stall)
+                                                            : std::string("++fl.t; ");
         // an instruction that reads Q brings the quotient up to date first, on both ways into a split slot
         std::string qread;
-        if (any_q && ps2::vu::reads_q(hi)) {
+        if (!hop_here && any_q && ps2::vu::reads_q(hi)) {
             const ps2::vu::QRead kind = ps2::vu::q_read_kind(p.code.data(), kMask, pcs, p.entry, pc);
             if (kind == ps2::vu::kQNew) qread = "fl.flush_q(r); ";
             else if (kind == ps2::vu::kQDynamic) qread = "fl.sync_q(r); ";
         }
         const auto back_check = [&]() -> std::string {
-            std::string to = "goto give_up;";
-            if (const std::string f = leave(pc); !f.empty()) {
-                to = std::format("site = {}u; goto give_up;", give_up_flush.size());
-                give_up_flush.push_back(f);
-            }
-            return std::format("if (!(++steps & 255u) && (steps >= 1000000u || vu::g_stop->load(std::memory_order_relaxed))) {{ {} }} ", to);
+            return std::format("if (!(++steps & 255u) && ({} || vu::g_stop->load(std::memory_order_relaxed))) goto give_up; ", p.unit == 0 ? "fl.t >= 4000000u" : "steps >= 1000000u");
         };
         const std::uint32_t next_pc = (pc + 8u) & kMask;
         if (split_slot.count(pc)) {
-            o += std::format("{}: {{ {}{}{}{}", label(pc), stop, pro, qread, body);
+            o += std::format("{}: {{ {}{}{}", label(pc), pro, qread, body);
             if (hop_here) {
                 o += "}\n";
             } else {
@@ -1420,11 +1618,11 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 if (hi & 0x40000000u) o += "ending = true; ";
                 const std::uint32_t resume = ((hi & 0x40000000u) || lowers[pc].branch || lowers[pc].jump) ? pc : next_pc;
                 const std::string next_lbl = split_slot.count(next_pc) ? std::format("LF_{:04X}", next_pc) : label(next_pc);
-                if (!in.count(next_pc)) o += std::format("}}{}vu::interpret(1, {});\n    return;\n", leave(pc), addr(resume));
-                else o += std::format("}}{}{}{}goto {};\n", wrap_back(pc) ? back_check() : std::string(), meet(pc, next_pc), edge(next_pc), next_lbl);
+                if (!in.count(next_pc)) o += std::format("}}{}vu::interpret(1, {});\n    return;\n", leave(true), addr(resume));
+                else o += std::format("}}{}{}goto {};\n", wrap_back(pc) ? back_check() : std::string(), edge(next_pc), next_lbl);
             }
         }
-        o += std::format("{}: {{ {}{}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), stop, pro, qread);
+        o += std::format("{}: {{ {}{}", split_slot.count(pc) ? std::format("LF_{:04X}", pc) : label(pc), pro, qread);
         o += body;
         if (hop_here) {
             o += "}\n";
@@ -1446,79 +1644,94 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             if (phi & 0x40000000u) {
                 const std::string after = addr((pc + 8u) & kMask);
                 const std::string tpc = pl.branch ? std::format("pend ? {} : {}", addr(pl.target & kMask), after) : pl.jump ? "pendj ? jpc : " + after : after;
-                o += std::format("    if (ending) {{ {}r.tpc = {}; return; }}\n", leave(pc), tpc);
+                o += std::format("    if (ending) {{ {}r.tpc = {}; return; }}\n", leave(false), tpc);
             }
             if (pl.branch && in.count(pl.target & kMask)) {
                 if (const auto pit = poll_back.find(pc); pit != poll_back.end()) {
                     const std::uint32_t loop_pc = pit->second.first;
                     const unsigned pmask = pit->second.second;
-                    // Yield after seeing the poll back-edge taken twice so any delayed VI write entering the loop settles first.
-                    o += std::format("    if (pend) {{ pend = false; if (last_poll == {}u) {{ {}r.tpc = {}u; vu::vu0_yield({}u); return; }} last_poll = {}u; {}{}goto {}; }}\n",
-                                     loop_pc, leave(pc), loop_pc, pmask, loop_pc, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+                    // Yield after seeing the poll back-edge taken twice so any delayed VI write entering the loop settles first. Twice in a
+                    // row: a loop that was left forgets it (last_poll), so when it is entered again later it goes round twice again.
+                    o += std::format("    if (pend) {{ pend = false; if (last_poll == {}u) {{ {}r.tpc = {}u; vu::vu0_yield({}u); return; }} last_poll = {}u; {}goto {}; }}\n",
+                                     loop_pc, leave(false), loop_pc, pmask, loop_pc, edge(pl.target & kMask), label(pl.target));
+                    if (loop_pc == prev) o += "    last_poll = ~0u;\n";
                 } else {
-                    const std::string count = back(pc) ? back_check() : std::string();
-                    o += std::format("    if (pend) {{ pend = false; {}{}{}goto {}; }}\n", count, meet(pc, pl.target & kMask), edge(pl.target & kMask), label(pl.target));
+                    const std::string count = (poll_exit.count(pc) ? "last_poll = ~0u; " : "") + (back(pc) ? back_check() : std::string());
+                    o += std::format("    if (pend) {{ pend = false; {}{}goto {}; }}\n", count, edge(pl.target & kMask), label(pl.target));
                 }
             }
             if (pl.jump && dyn) {
-                // a call or a return (vu0_calls above): the targets this function knows, else the whole program in the interpreter
-                o += "    if (pendj) {\n        pendj = false;\n        switch (jpc) {\n";
+                // a call or a return (vu0_calls above): the targets this function knows, else the whole program in the interpreter; in a
+                // program that calls only itself (vu0_returns) there is no other target
+                o += std::format("    if (pendj) {{\n        pendj = false;\n        {}\n        switch (jpc) {{\n", back_check());
                 for (std::uint32_t t : calls.returns) o += std::format("        case {}u: {}goto {};\n", t, edge(t), label(t));
                 for (const auto &[t, key] : calls.subs)
                     o += std::format("        case {}u: if (vu::vu0_key({}u) == 0x{:016X}ull) {{ {}goto {}; }} break;\n", t, t, key, edge(t), label(t));
-                o += "        default: break;\n        }\n        goto bail;\n    }\n";
+                o += std::format("        default: break;\n        }}\n        goto {};\n    }}\n", can_bail ? "bail" : "give_up");
+            } else if (pl.jump && inside) {
+                // a return: vu1_returns named every address the register can hold here, so there is no other target
+                const std::vector<std::uint32_t> &to = calls.back.at(prev);
+                o += std::format("    if (pendj) {{\n        pendj = false;\n        {}\n", back_check());
+                if (to.size() > 1) o += std::format("        switch ((jpc - sh) & {}u) {{\n", kMask);
+                for (std::size_t i = 0; i < to.size(); ++i)
+                    o += to.size() == 1 ? std::format("        {}goto {};\n    }}\n", edge(to[i]), label(to[i])) : std::format("        case {}u: {}goto {};\n", to[i], edge(to[i]), label(to[i]));
+                if (to.size() != 1) o += std::format("        {}goto give_up;\n    }}\n", to.empty() ? "" : "default: break;\n        }\n        ");
             } else if (pl.jump) {
-                std::string stall_out;
-                if (pipe_hop && !plan.exit_pipe[pc >> 3].empty()) {
-                    const auto emit_rem = [](const ps2::vu::PipeState &es) {
-                        std::string s;
-                        for (unsigned i = 0; i < 128u; ++i)
-                            if (es[i]) s += std::format("fl.vf_rem[{}] = {}u; ", i, es[i]);
-                        for (unsigned i = 0; i < 16u; ++i)
-                            if (es[ps2::vu::kPipeVi + i]) s += std::format("fl.vi_rem[{}] = {}u; ", i, es[ps2::vu::kPipeVi + i]);
-                        if (es[ps2::vu::kPipeP]) s += std::format("fl.p_ready = fl.t + {}u; ", es[ps2::vu::kPipeP]);
-                        return s;
-                    };
-                    const auto &ex = plan.exit_pipe[pc >> 3];
-                    if (!plan.tracked[pc >> 3]) {
-                        stall_out = emit_rem(ex[0]);
-                    } else {
-                        stall_out = "switch (st) { ";
-                        for (std::size_t i = 0; i < ex.size(); ++i)
-                            if (const std::string body = emit_rem(ex[i]); !body.empty()) stall_out += std::format("case {}u: {}break; ", i, body);
-                        stall_out += "default: break; } ";
+                if (pipe_hop) {
+                    std::string stall_out;
+                    const auto &ex = plan.exits[pc >> 3];
+                    if (!ex.empty()) {
+                        const auto emit_rem = [](const ps2::vu::PipeState &es) {
+                            std::string s;
+                            for (unsigned i = 0; i < 128u; ++i)
+                                if (es[i]) s += std::format("fl.vf_rem[{}] = {}u; ", i, es[i]);
+                            for (unsigned i = 0; i < 16u; ++i)
+                                if (es[ps2::vu::kPipeVi + i]) s += std::format("fl.vi_rem[{}] = {}u; ", i, es[ps2::vu::kPipeVi + i]);
+                            return s;
+                        };
+                        if (ex.size() == 1) {
+                            stall_out = emit_rem(ex[0]);
+                        } else {
+                            stall_out = "switch (st) { ";
+                            for (std::size_t i = 0; i < ex.size(); ++i)
+                                if (const std::string b = emit_rem(ex[i]); !b.empty()) stall_out += std::format("case {}u: {}break; ", i, b);
+                            stall_out += "default: break; } ";
+                        }
                     }
+                    o += std::format("    if (pendj) {{ pendj = false; {}{}goto dispatch; }}\n", leave(true), stall_out);
+                } else {
+                    o += std::format("    if (pendj) {{ pendj = false; {}{}goto dispatch; }}\n", leave(true), save_waits(pc));
                 }
-                o += std::format("    if (pendj) {{ pendj = false; {}{}goto dispatch; }}\n", leave(pc), stall_out);
             }
         }
         const std::uint32_t next = (pc + 8u) & kMask;
         const std::string wrap_count = wrap_back(pc) ? back_check() : std::string();
-        if (!in.count(next)) o += std::format("    {}vu::interpret(1, {});\n    return;\n", leave(pc), addr(next));
-        else if (split_slot.count(next)) o += std::format("    {}{}{}goto LF_{:04X};\n", wrap_count, meet(pc, next), edge(next), next);
-        else if (next < pc) o += std::format("    {}{}{}goto {};\n", wrap_count, meet(pc, next), edge(next), label(next));
-        else if (const std::string e = meet(pc, next) + edge(next); !e.empty()) o += "    " + e + "\n";
+        if (!in.count(next)) o += std::format("    {}vu::interpret(1, {});\n    return;\n", leave(true), addr(next));
+        else if (split_slot.count(next)) o += std::format("    {}{}goto LF_{:04X};\n", wrap_count, edge(next), next);
+        else if (next < pc) o += std::format("    {}{}goto {};\n", wrap_count, edge(next), label(next));
+        else if (const std::string e = edge(next); !e.empty()) o += "    " + e + "\n";
     }
-    if (dyn) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
+    if (can_bail) o += std::format("bail:\n    r = saved;\n    std::memcpy(mem, saved_mem, sizeof saved_mem);\n    vu::vu0_restart({}u);\n    return;\n", p.entry & kMask);
     if (any_back) {
         o += "give_up:\n";
-        if (!give_up_flush.empty()) {
-            o += "    switch (site) {\n";
-            for (std::size_t i = 0; i < give_up_flush.size(); ++i) o += std::format("    case {}u: {}break;\n", i, give_up_flush[i]);
-            o += "    default: break;\n    }\n";
-        }
-        o += std::format("    vu::give_up(1, {}, steps);\n    return;\n", addr(p.entry & kMask));
+        if (moved) o += "    vu::abort_kick(packet);\n";
+        o += std::format("    vu::give_up({}, {}, {});\n    return;\n", p.unit, addr(p.entry & kMask), p.unit == 0 ? "fl.t" : "steps");
     }
     o += "dispatch:\n    vu::interpret(1, jpc);\n    return;\n}\n\n";
-    // A FlagPipeV program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is called
-    // through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
-    const bool sticky_split = late_flags && o.find(", kSticky>(") != std::string::npos;
+    // A FlagPipeV or VU0 program with a flag site: its body becomes a template on kSticky (see above), the copy with kSticky true is
+    // called through a cold function of its own (_c), so the copy that runs stays as small as the body was without the sticky work.
+    const bool sticky_split = (late_flags && o.find(", kSticky>(") != std::string::npos) || o.find("kSticky &&") != std::string::npos;
     if (late_flags) {
         // every way out: the end of the program, a hop to the interpreter (an unknown jump, an unsupported instruction, code
         // outside the program) leaves the MAC and status in the registers
         replace_all(o, "vu::interpret(", "fl.finish(r); vu::interpret(");
         replace_all(o, "r.tpc = ", "fl.finish(r); r.tpc = ");
         replace_all(o, "vu::give_up(", "fl.finish(r); vu::give_up(");
+    }
+    if (q_operand) {
+        replace_all(o, "vqd(r.q)", "nq");
+        for (const char *const what : {"begin_q", "flush_q", "sync_q"}) replace_all(o, std::format("fl.{}(r)", what), std::format("fl.{}(r, nq, nqp)", what));
+        replace_all(o, "v4u nq = nq", "v4u nq = vqd(r.q)");
     }
     if (any_q) {
         // a quotient still in the divide unit goes over with the pipeline: the target may read the old one
@@ -1527,12 +1740,17 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         replace_all(o, "vu::give_up(", "fl.flush_q(r); vu::give_up(");
     }
     if (p.unit == 0) {
+        replace_all(o, "store_at(", "qword(mem, ");
         replace_all(o, "qword(mem,", "qword<255u>(mem,");
-        replace_all(o, "vu::kick(1,", "vu::kick(0,");
         replace_all(o, "vu::interpret(1,", "vu::interpret(0,");
+        o = local_vi(o);
+        if (sticky_split) {
+            o.replace(0, head.size(), std::format("template <bool kSticky>\nstatic void {}_s(Vu0Regs &r, std::uint8_t *mem) {{\n", name));
+            o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem) {{ {0}_s<true>(r, mem); }}\n\n", name);
+            o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    if ((r.status & 0xC0u) == 0xC0u) {0}_s<false>(r, mem);\n    else {0}_c(r, mem);\n}}\n\n", name);
+        }
+        return o;
     }
-    // Keep VI state in the register file for VU0 early-stop/budget exits.
-    if (p.unit == 0) return o;
     if (!lazy) {
         // no float arithmetic (see `lazy` above): every operand and every result goes through the whole vfix
         for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{
@@ -1553,24 +1771,28 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     o = local_vi(o);
     if (sticky_split) o.insert(0, "template <bool kSticky>\n");
     replace_all(o, "vu::interpret(1, ", pipe_hop ? "hop_pipe = fl; vhop(hop, " : "vhop(hop, ");
-    if (any_arith) {
-        replace_all(o, "vu::kick(1, ", "vkick(daz.csr, 1, ");
-        replace_all(o, "efu(r, ", "vefu(daz.csr, r, ");
-    }
+    replace_all(o, "vu::kick(packet", "vkick(daz.csr, packet");
     o.erase(o.size() - 1);  // one empty line after the two functions, not between them
-    const std::string args = (any_arith ? std::string("r, mem, daz, hop") : std::string("r, mem, hop")) + (pipe_hop ? ", hop_pipe" : "");
+    const std::string args = std::string("r, mem, daz, hop, start_p") + (pipe_hop ? ", hop_pipe" : "");
     if (sticky_split)
-        o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem, {1}std::uint32_t &hop) {{ {0}_b<true>({2}); }}\n", name,
-                         any_arith ? "VuDaz &daz, " : "", args);
-    const std::string pad = any_arith ? "        " : "    ";
+        o += std::format("static __attribute__((noinline, cold)) void {0}_c(Vu0Regs &r, std::uint8_t *mem, VuDaz &daz, std::uint32_t &hop, vu::Entry * __restrict start_p{1}) {{ {0}_b<true>({2}); }}\n", name,
+                         hop_param, args);
     const std::string run = !sticky_split ? std::format("{}_b({});", name, args)
-                                          : std::format("if ((r.status & 0xC0u) == 0xC0u) {0}_b<false>({1});\n{2}else {0}_c({1});", name, args, pad);
+                                          : std::format("if ((r.status & 0xC0u) == 0xC0u) {0}_b<false>({1});\n        else {0}_c({1});", name, args);
     const std::string pipe_decl = pipe_hop ? "    FlagPipe hop_pipe;\n" : "";
     const std::string hop_call = pipe_hop ? "vu::interpret_pipe(1, hop, &hop_pipe)" : "vu::interpret(1, hop)";
-    o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    std::uint32_t hop = kNoHop;\n{2}    {1}\n    if (hop != kNoHop) {3};\n}}\n\n", name,
-                     !any_arith ? run : sticky_split ? std::format("{{\n        VuDaz daz;\n        {}\n    }}", run) : std::format("{{ VuDaz daz; {} }}", run),
+    o += std::format("void {0}(Vu0Regs &r, std::uint8_t *mem) {{\n    vu::Entry *start_p = vu::g_entry;\n    std::uint32_t hop = kNoHop;\n{2}    {1}\n    if (hop != kNoHop) {3};\n}}\n\n", name,
+                     sticky_split ? std::format("{{\n        VuDaz daz;\n        {}\n    }}", run) : std::format("{{ VuDaz daz; {} }}", run),
                      pipe_decl, hop_call);
     return o;
+}
+
+// The C++ of a program, or an empty `name` when it is left to the interpreter. A VU1 program is tried in the ordinary way first, so whatever
+// was compiled before the second way (vu1_returns) came along keeps its code byte for byte.
+std::string generate(const Program &p, std::string &name, const std::vector<Program> *peers = nullptr) {
+    std::string body = generate_as(p, name, peers, false);
+    if (name.empty() && p.unit == 1) body = generate_as(p, name, peers, true);
+    return body;
 }
 
 }
@@ -1591,7 +1813,18 @@ namespace ps2::vurecomp {
 // 27: walk directly-targeted stopping delay slots, split E-bit/jump slots, and propagate handoff/wrap-around guards (#263).
 // 28: the packet of an XGKICK is taken after the stores that follow it in a row (kick_delay, #127).
 // 29: Preserve live 4-cycle FlagPipe across VU1 JR/JALR hops via vu::interpret_pipe (#274).
-const char *const kGeneratorVersion = "vurecomp 29";
+// 31: keep PATH1 packets live for VU1 stores until the GIF reaches each quadword (#196).
+// 32: VU1 programs read their float constants (pairs with the I bit) from the code memory; their key does not hold them (#310).
+// 33: the EFU uses integer arithmetic and can run under the body's rounding mode.
+// 34: the processor rounds toward zero and flushes tiny results, so no result is cleaned any more; Q stays in a vector register.
+// 35: VU0 programs without a loop keep the integer registers in local variables and count no steps, the sticky flags of VU0 programs are a
+//     template as in VU1 ones (PR #324). The flags are right where a VU0 program waits for the EE, a poll loop that was left starts
+//     anew when it is entered again, and a flag read just after a taken branch sees the sites from before the branch (both units).
+// 36: VU0 programs with a loop look at their limit once in 256 rounds, as VU1 programs do, and keep the integer registers in local variables too
+//     (PR #328). The limit is 4000000 cycles.
+// 37: VU0 programs that call subroutines in their own code (BAL, JR back) are compiled, the divide unit included.
+// 38: a VU1 program the generator refused is tried again with the calls (BAL) and returns (JR) in its own code kept in one function.
+const char *const kGeneratorVersion = "vurecomp 38";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
@@ -1735,13 +1968,14 @@ ps2::vu::LiveHost g_host;
 
 namespace ps2::vu {{
 const std::atomic<bool> *g_stop = nullptr;  // host->stop, set below
+Entry *g_entry = nullptr;                   // host->entry, set below
 void interpret(int unit, std::uint32_t pc) {{ g_host.interpret(unit, pc); }}
 void interpret_pipe(int unit, std::uint32_t pc, const ps2::vuops::FlagPipe *pipe) {{ g_host.interpret_pipe(unit, pc, pipe); }}
-void kick(int unit, std::uint32_t address) {{ g_host.kick(unit, address); }}
+void kick(Kick &packet, std::uint32_t limit) {{ g_host.kick(packet, limit); }}
+void late_stores(Kick &packet, std::uint32_t index, const StoreNote *notes, std::uint32_t now) {{ g_host.late_stores(packet, index, notes, now); }}
 std::uint32_t top() {{ return g_host.top(); }}
 std::uint32_t itop() {{ return g_host.itop(); }}
 std::uint32_t itop(int unit) {{ return g_host.itop_unit(unit); }}
-std::uint32_t entry() {{ return g_host.entry(); }}
 bool stopped() {{ return g_host.stopped(); }}
 std::uint64_t vu0_key(std::uint32_t entry) {{ return g_host.vu0_key(entry); }}
 void vu0_restart(std::uint32_t entry) {{ g_host.vu0_restart(entry); }}
@@ -1753,6 +1987,7 @@ PS2_LIVE_EXPORT std::uint64_t ps2_vu_live_stamp() {{ return 0x{:016X}ull; }}
 PS2_LIVE_EXPORT const ps2::vu::Program *ps2_vu_live_init(const ps2::vu::LiveHost *host, std::uint32_t *count) {{
     g_host = *host;
     ps2::vu::g_stop = host->stop;
+    ps2::vu::g_entry = host->entry;
     *count = {}u;
     return gen::kVuPrograms;
 }}

@@ -56,6 +56,7 @@ namespace {
 using Clock = lb::Clock;
 
 constexpr const char *kGeneratorVersion = "iop-live-v1";
+constexpr std::size_t kFew = 8;  // blocks
 
 struct ExportEntry {
     std::uint32_t p;
@@ -73,8 +74,10 @@ struct State {
     fs::path compiler;
     std::uint64_t stamp = 0;
     std::vector<std::string> flags;
-    std::uint32_t hot = 100;
-    int delay_ms = 150;
+    // The compiler runs beside the game, so it is started seldom and for many blocks at once: a block has to be worth it (`hot` runs
+    // in 4 seconds, about 8 a frame), and the worker waits until `chunk` blocks are there or the oldest one has waited `delay_ms`. Their libraries are in the cache at the next start.
+    std::uint32_t hot = 2000;
+    int delay_ms = 20000;
     std::size_t chunk = 128;
     bool stopping = false;
     bool end_asked = false;             // stop_at_run_end was called (the thread that ends the run)
@@ -83,7 +86,10 @@ struct State {
     bool worker = false;
     bool active = false;
     bool keep_work = false;
+    bool stats = false;
     int failures = 0;
+    int libraries = 0;                  // these three are the worker's, for print_stats
+    double compiler_seconds = 0, compiler_cpu = 0;
     Clock::time_point began = Clock::now();
 };
 
@@ -682,6 +688,7 @@ bool build_batch(const std::vector<BlockInput> &batch, const fs::path &cache_dir
     job.flags = flags;
     job.jobs = 1;
     job.below_normal = below_normal;
+    job.starve = false;  // the game never waits for these: they stay below normal however long that takes
     job.cancel = cancel;
     job.say = [cancel](const std::string &msg) {
         if (cancel && cancel->load(std::memory_order_acquire)) return;
@@ -706,10 +713,14 @@ void worker_loop() {
             std::unique_lock lock(g->mutex);
             g->wake.wait(lock, [] { return g->stopping || !g->pending.empty(); });
             if (g->stopping) return;
-            // Short debounce so all blocks of a hot sound-driver loop cross the threshold together
-            // and compile into one chained cluster library.
+            // The blocks of a sound driver's loop cross the threshold close together and belong into one library, where they jump
+            // straight to each other.
             if (g->delay_ms > 0) {
-                g->wake.wait_for(lock, std::chrono::milliseconds(g->delay_ms), [] { return g->stopping; });
+                g->wake.wait_for(lock, std::chrono::milliseconds(g->delay_ms), [] { return g->stopping || g->pending.size() >= g->chunk; });
+                if (g->stopping) return;
+                // A few latecomers are not worth a start of the compiler yet: they wait ten times as long for more.
+                if (g->pending.size() < kFew)
+                    g->wake.wait_for(lock, std::chrono::milliseconds(g->delay_ms) * 9, [] { return g->stopping || g->pending.size() >= kFew; });
                 if (g->stopping) return;
             }
             const std::size_t n = std::min(g->pending.size(), g->chunk);
@@ -729,8 +740,11 @@ void worker_loop() {
                 }
                 if (!built.empty()) g_ready.store(true, std::memory_order_release);
             }
-            say("compiled %zu hot IOP blocks in %.2fs (gen %.2fs, cc %.2fs, ld %.2fs)",
-                built.size(), timing.generate + timing.compile + timing.link, timing.generate, timing.compile, timing.link);
+            ++g->libraries;
+            g->compiler_seconds += timing.generate + timing.compile + timing.link;
+            g->compiler_cpu += timing.cpu;
+            say("compiled %zu hot IOP blocks in %.2fs (gen %.2fs, cc %.2fs, ld %.2fs, processor time %.2fs)",
+                built.size(), timing.generate + timing.compile + timing.link, timing.generate, timing.compile, timing.link, timing.cpu);
         } else {
             if (++g->failures >= 3) {
                 say("stopping IOP live compilation after %d failures", g->failures);
@@ -753,9 +767,18 @@ void stop_worker() {
     g->wake.notify_all();
 }
 
+// PS2_IOP_LIVE_STATS=1: said once, when the run ends
+void print_stats() {
+    say("%llu instructions ran as native code; %d libraries made in %.1f s (%.1f s of processor time), %zu blocks known",
+        static_cast<unsigned long long>(g_native_run), g->libraries, g->compiler_seconds, g->compiler_cpu, g->seen.size());
+}
+
 // os::at_run_end: true once the worker makes no library any more. One that only waits for blocks uses nothing that goes with the process.
 bool stop_at_run_end() {
-    if (!g->end_asked) stop_worker();
+    if (!g->end_asked) {
+        stop_worker();
+        if (g->stats) print_stats();
+    }
     g->end_asked = true;
     return !g->working.load();
 }
@@ -779,11 +802,13 @@ void start(const std::string &cache) {
     if (const std::string v = ps2::os::env("PS2_IOP_LIVE_HOT"); !v.empty())
         g->hot = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(v.c_str(), nullptr, 10)), 1u, 1000000u);
     if (const std::string v = ps2::os::env("PS2_IOP_LIVE_DELAY_MS"); !v.empty())
-        g->delay_ms = std::clamp<int>(std::atoi(v.c_str()), 0, 5000);
+        g->delay_ms = std::clamp<int>(std::atoi(v.c_str()), 0, 600000);
     if (const std::string v = ps2::os::env("PS2_IOP_LIVE_CHUNK"); !v.empty())
         g->chunk = std::clamp<std::size_t>(std::strtoul(v.c_str(), nullptr, 10), 1, 2048);
     lb::use_environment();
     g->stamp = make_stamp(g->flags);
+
+    g->stats = !ps2::os::env("PS2_IOP_LIVE_STATS").empty();
 
     // Load cached cluster libraries from earlier runs and clean up stale versions / unfinished work dirs.
     std::size_t loaded = 0, files = 0;

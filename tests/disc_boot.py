@@ -62,7 +62,7 @@ def main():
         cwd.mkdir()
         env = os.environ.copy()
         env.update(PS2_GS='cpu', SDL_AUDIODRIVER='dummy', PS2_VU_LIVE='0', PS2_EE_LIVE_BG='0',
-                   PS2_EE_LIVE_QUICK='off', PS2_EE_LIVE_OPT='-O1', PS2_EE_LIVE_KEEP='1')
+                   PS2_EE_LIVE_QUICK='off', PS2_EE_LIVE_OPT='-O1', PS2_EE_LIVE_KEEP='1', PS2_EE_LIVE_DRAIN='1')
         env['PS2_EE_LIVE'] = str(work / 'external-cache')
         external = run([exe, elf, '--disc', iso, '--frames', '30'], cwd=cwd, env=env)
         assert 'stopped after 30 frames' in external, external

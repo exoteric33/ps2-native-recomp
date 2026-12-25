@@ -135,6 +135,15 @@ int main(int argc, char **argv) {
                     in[q] = b;
                     check(in, "pair");
                 }
+    // blocks whose pixels are whole eighths (cos(pi/4) squared is a half), so that many lie exactly between two whole numbers
+    for (int n = 0; n < 400000; ++n) {
+        std::fill(in, in + 64, 0);
+        const int reach = n % 2 ? 2047 : 60;
+        for (int p : {0, 4, 32, 36})
+            if (uniform(0, 2)) in[p] = uniform(-reach, reach);
+        if (n % 8 == 0) in[63] = uniform(0, 1) ? 1 : -1;
+        check(in, "eighths");
+    }
     // 3. random blocks: sparse like a video block (few coefficients, mostly low positions), dense, whole rows, saturated, wide values
     for (long long n = 0; n < random_blocks; ++n) {
         std::fill(in, in + 64, 0);

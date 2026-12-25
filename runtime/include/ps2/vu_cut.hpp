@@ -25,7 +25,9 @@ inline float add_cut(float a, float b) {
     if (!std::isfinite(s) || s == 0.0f) return s;
     const float bb = s - a;
     const float err = (a - (s - bb)) + (b - bb);
-    return (err != 0.0f && (err < 0.0f) != (s < 0.0f)) ? step_in(s) : s;
+    // Next to the largest float `bb` can become infinite, but only when s was rounded away from zero by exactly half a unit. err is then no number,
+    // both comparisons are false, and the step is right.
+    return (s > 0.0f ? err >= 0.0f : err <= 0.0f) ? s : step_in(s);
 }
 
 inline float sub_cut(float a, float b) { return add_cut(a, -b); }

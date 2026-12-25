@@ -26,11 +26,14 @@ namespace {
 
 struct Path {
     bool active = false;
+    std::uint8_t reserved[3]{};  // initialize the serialized alignment gap
     std::uint32_t nloop = 0, loop = 0, nreg = 0, reg = 0, flg = 0;
     std::uint64_t regs = 0;
     bool eop = false;
     bool address_data = false;
+    std::uint8_t tail[6]{};
 };
+static_assert(sizeof(Path) == 40);
 
 Path g_paths[4];
 std::uint32_t g_stat = 0;

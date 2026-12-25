@@ -138,11 +138,13 @@ bool g_field_read_early = false;
 
 struct Transfer {
     bool active = false;
+    std::uint8_t reserved[3]{};  // initialize the serialized alignment gap
     std::uint32_t x = 0, y = 0;
     // For a renderer other than the one that saved (Extras). Both stood here unused (zero) before: `mark` is kMarked plus the kMark bits,
     // `cbp` the colour table's CBP0 and CBP1 plus 1, 0 for none.
     std::uint32_t cbp = 0, mark = 0;
 } g_transfer;
+static_assert(sizeof(Transfer) == 20);
 
 constexpr std::uint32_t kMarked = 0x67730000u, kMarkClut = 1, kMarkEarly = 2;
 std::uint32_t g_clut_cbp[2] = {~0u, ~0u};  // CBP0 and CBP1 (TEX0's CLD 2 to 5)

@@ -162,6 +162,7 @@ bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, 
 void write_clock(std::uint32_t p) {
     const std::time_t t = static_cast<std::time_t>(rtc_seconds() + 9 * 3600);
     const std::tm *tm = std::gmtime(&t);
+    if (!tm) { write8(p, 0x80); return; }
     write8(p + 0, 0);
     write8(p + 1, bcd(tm->tm_sec));
     write8(p + 2, bcd(tm->tm_min));

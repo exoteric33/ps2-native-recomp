@@ -341,6 +341,10 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                           const std::function<bool(const std::string &)> &approve_peer) {
     close();
     Impl &p = *impl_;
+    if (role == Role::Host) {
+        p.epoch = preferred_epoch ? preferred_epoch : static_cast<std::uint64_t>(std::time(nullptr));
+        if (!valid_epoch(p.epoch)) { error = "host RTC must be in 2000-2099"; return false; }
+    }
     p.role = role;
     p.pump = pump_events;
     p.running = cancel_wait;
@@ -465,7 +469,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                                                                pal, p.node->listen_port(), p.window,
                                                                kGlobalLobbyVersion, true);
                 }
-                p.epoch = preferred_epoch ? preferred_epoch : static_cast<std::uint64_t>(std::time(nullptr));
                 if (!p.send_control(kWelcome)) {
                     error = "could not send the librats netplay welcome message";
                     p.reset();
@@ -507,7 +510,13 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                     return false;
                 }
                 p.window = std::min(p.window, std::clamp<std::uint32_t>(get_u32(packet.data() + 12), 2, 8));
-                p.epoch = get_u64(packet.data() + 16);
+                const auto epoch = get_u64(packet.data() + 16);
+                if (!valid_epoch(epoch)) {
+                    error = "host supplied an invalid RTC epoch";
+                    p.reset();
+                    return false;
+                }
+                p.epoch = epoch;
                 connected = true;
                 break;
             }

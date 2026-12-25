@@ -13,6 +13,10 @@ namespace ps2::host {
 // player identifies the host by its stable, authenticated librats PeerId.
 class NetplaySession {
 public:
+    // PS2 RTC stores two BCD digits for years 2000 through 2099 (UTC+9).
+    static constexpr bool valid_epoch(std::uint64_t seconds) {
+        return seconds >= 946684800ull - 32400 && seconds < 4102444800ull - 32400;
+    }
     enum class Role { Host, Client };
 
     NetplaySession();

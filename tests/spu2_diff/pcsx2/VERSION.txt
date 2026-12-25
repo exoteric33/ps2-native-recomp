@@ -1,0 +1,2 @@
+PCSX2's SPU2 core, unchanged, from https://github.com/PCSX2/pcsx2 (pcsx2/SPU2) at commit cf68d5193 (2026-12-11), GPL-3.0+.
+Used only by the test in this folder, as the reference our sound chip is compared with. Nothing of it is linked into a game.

@@ -85,16 +85,16 @@ inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uin
     arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
 inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
+    apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
 inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], t); });
+    apply(v, dest, fd, [&](int i) { return fp::max(v.vf[fs].w[i], t); });
 }
 inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], v.vf[ft].w[i]); });
+    apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
 inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
-    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
+    apply(v, dest, fd, [&](int i) { return fp::min(v.vf[fs].w[i], t); });
 }
 
 inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
@@ -241,8 +241,10 @@ inline std::uint32_t rand_next(std::uint32_t r) {
 // sets them (recomp::vu0_flags_dead). The sticky status bits are kept either way.
 #if defined(__clang__) || defined(__GNUC__)
 #define PS2_VU4 inline __attribute__((always_inline))
+#define PS2_VU4_INLINE __attribute__((always_inline))
 #else
 #define PS2_VU4 inline
+#define PS2_VU4_INLINE
 #endif
 // The way out to the old helper (a lane with an exponent of 255, or the one product on the edge of underflow) is rare
 // and stays a call, so the code around an instruction holds the fast path only.
@@ -273,12 +275,36 @@ PS2_VU4 u32x4 lanes(unsigned dest) {
     return m;
 }
 
+// What an instruction leaves in the MAC and status registers, by the lanes that are zero (bits 0 to 3, x first) and negative (bits 4 to 7).
+struct FlagTables {
+    std::uint8_t mac[256], low[256], sticky[256];
+};
+inline constexpr FlagTables kFlags = [] {
+    FlagTables t{};
+    for (unsigned i = 0; i < 256; ++i) {
+        t.mac[i] = static_cast<std::uint8_t>(kRev[i & 15u] | kRev[i >> 4] << 4);
+        t.low[i] = static_cast<std::uint8_t>((i & 15u ? 1u : 0u) | (i >> 4 ? 2u : 0u));
+        t.sticky[i] = static_cast<std::uint8_t>(t.low[i] << 6);
+    }
+    return t;
+}();
+
 // The top bit of every lane, x in bit 0.
 PS2_VU4 unsigned tops(u32x4 m) {
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
     return static_cast<unsigned>(__builtin_ia32_movmskps((f32x4)m));
 #else
     return __builtin_reduce_or((m >> 31) << u32x4{0u, 1u, 2u, 3u});
+#endif
+}
+// The same of three at once: a in bits 0 to 3, b in 4 to 7, c in 8 to 11.
+PS2_VU4 unsigned tops3(u32x4 a, u32x4 b, u32x4 c) {
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    using s8x16 = signed char __attribute__((vector_size(16)));
+    const auto ab = __builtin_ia32_packssdw128((s32x4)a, (s32x4)b), cc = __builtin_ia32_packssdw128((s32x4)c, s32x4{});
+    return static_cast<unsigned>(__builtin_ia32_pmovmskb128((s8x16)__builtin_ia32_packsswb128(ab, cc)));
+#else
+    return tops(a) | tops(b) << 4 | tops(c) << 8;
 #endif
 }
 
@@ -325,6 +351,52 @@ PS2_VU4 u32x4 mul_flushed(u32x4 a, u32x4 b, u32x4 &bad) {
     return flush(r);
 }
 
+#if PS2_GUEST_CUTS
+// The same two with the processor cutting and flushing by itself (GuestFloats, ps2/fpu.hpp): the thread rounds toward zero, reads a denormal
+// as the zero with its sign and writes one as such. What is left of the repairs:
+//   - the add still cuts the smaller operand at the guard bit of the larger one first. ~0 << (difference - 1) is the mask, all of it 0 from a
+//     difference of 25; made as (-128 << difference) >> 8, which is ~0 for the larger operand itself. Both operands take their mask, so
+//     nothing has to be swapped.
+//   - an overflow gives the largest float, and an operand with an exponent of 255 gives an infinity or a NaN. `top` keeps the largest
+//     magnitude an instruction met; put() hands everything from the largest float up to the old helper, which also gives the right answer
+//     when the largest float was right.
+// The compiler assumes the normal rounding, so it must never see a constant operand: it would work the result out itself, or take x + -0 or
+// x * 1 for x and keep a denormal. hide() costs no instruction.
+PS2_VU4 u32x4 hide(u32x4 x) {
+    __asm__("" : "+x"(x));
+    return x;
+}
+PS2_VU4 void met(u32x4 &top, u32x4 r) { top = (u32x4)__builtin_elementwise_max((s32x4)top, (s32x4)(r & 0x7FFFFFFFu)); }
+PS2_VU4 u32x4 add_guest(u32x4 a, u32x4 b, u32x4 &top) {
+    const u32x4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+#if defined(__AVX2__)
+    using u16x8 = std::uint16_t __attribute__((vector_size(16)));
+    const s32x4 over_b = (s32x4)__builtin_elementwise_sub_sat((u16x8)ea, (u16x8)eb), over_a = (s32x4)__builtin_elementwise_sub_sat((u16x8)eb, (u16x8)ea);
+    const s32x4 ones = (s32x4)splat(0xFFFFFF80u);
+    a &= (u32x4)((s32x4)__builtin_ia32_psllv4si(ones, over_a) >> 8);
+    b &= (u32x4)((s32x4)__builtin_ia32_psllv4si(ones, over_b) >> 8);
+#else
+    const u32x4 swap = (u32x4)((s32x4)(b & 0x7FFFFFFFu) > (s32x4)(a & 0x7FFFFFFFu));
+    const u32x4 x = (a ^ b) & swap;
+    a ^= x;
+    b ^= x;
+    const u32x4 diff = ((a >> 23) - (b >> 23)) & 0xFFu;
+    const s32x4 d = (s32x4)__builtin_elementwise_min((s16x8)diff, (s16x8)splat(25u));
+    const u32x4 pow2 = (u32x4)__builtin_convertvector((f32x4)(((u32x4)d + 127u) << 23), s32x4);
+    b &= (u32x4)((s32x4)(0u - pow2) >> 1) & (u32x4)(d < 25);
+    (void)ea, (void)eb;
+#endif
+    const u32x4 r = (u32x4)((f32x4)hide(a) + (f32x4)hide(b));
+    met(top, r);
+    return r;
+}
+PS2_VU4 u32x4 mul_guest(u32x4 a, u32x4 b, u32x4 &top) {
+    const u32x4 r = (u32x4)((f32x4)hide(a) * (f32x4)hide(b));
+    met(top, r);
+    return r;
+}
+#endif
+
 // An operand the recompiler knows to be flushed already (K: a result of the unit's own arithmetic, which never holds a denormal;
 // recomp::vu0_known_flushed in recomp/r5900.hpp) skips flush(). PS2_VU4_CHECK_KNOWN: a build that tests every such claim and reports one
 // that is wrong.
@@ -339,6 +411,26 @@ template <bool K> PS2_VU4 u32x4 fl(u32x4 x, [[maybe_unused]] u32x4 m) {
     return K ? x : flush(x);
 }
 
+#if PS2_GUEST_CUTS
+// The lanes that go to the old helper: the largest float and everything above it.
+PS2_VU4 u32x4 marked(u32x4 top) { return (u32x4)((s32x4)top > 0x7F7FFFFE); }
+PS2_VU4 u32x4 madd_guest(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top) { return add_guest(acc, mul_guest(a, b, top), top); }
+PS2_VU4 u32x4 msub_guest(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top) { return add_guest(acc, mul_guest(a, b, top) ^ 0x80000000u, top); }
+// These five are what compiled VU0 programs call (recomp/vurecomp_gen.cpp): `bad` gets the sign bit of the lanes to do again, as below.
+#define PS2_VU4_MARKS(call) u32x4 top{}; const u32x4 r = call; bad |= marked(top); return r
+PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(add_guest(a, b, top)); }
+PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(add_guest(a, b ^ 0x80000000u, top)); }
+PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(mul_guest(a, b, top)); }
+PS2_VU4 u32x4 madd(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(madd_guest(acc, a, b, top)); }
+PS2_VU4 u32x4 msub(u32x4 acc, u32x4 a, u32x4 b, u32x4 &bad) { PS2_VU4_MARKS(msub_guest(acc, a, b, top)); }
+#undef PS2_VU4_MARKS
+// What the macro instructions below call: `top` goes to put(). Whether an operand is flushed already makes no difference here.
+template <bool KS, bool KT> PS2_VU4 u32x4 add_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return add_guest(a, b, top); }
+template <bool KS, bool KT> PS2_VU4 u32x4 sub_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return add_guest(a, b ^ 0x80000000u, top); }
+template <bool KS, bool KT> PS2_VU4 u32x4 mul_k(u32x4 a, u32x4 b, u32x4 &top, u32x4) { return mul_guest(a, b, top); }
+template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 madd_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top, u32x4) { return madd_guest(acc, a, b, top); }
+template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u32x4 b, u32x4 &top, u32x4) { return msub_guest(acc, a, b, top); }
+#else
 PS2_VU4 u32x4 add(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b), bad); }
 PS2_VU4 u32x4 sub(u32x4 a, u32x4 b, u32x4 &bad) { return add_flushed(flush(a), flush(b) ^ 0x80000000u, bad); }
 PS2_VU4 u32x4 mul(u32x4 a, u32x4 b, u32x4 &bad) { return mul_flushed(flush(a), flush(b), bad); }
@@ -364,47 +456,41 @@ template <bool KA, bool KS, bool KT> PS2_VU4 u32x4 msub_k(u32x4 acc, u32x4 a, u3
     return add_flushed(fl<KA>(acc, m), product ^ 0x80000000u, bad);
 }
 
-// fp::order_key, fp::vu_max and fp::vu_min.
-PS2_VU4 s32x4 order(u32x4 x) {
-    const s32x4 negative = (s32x4)x >> 31;
-    return ((s32x4)(x & 0x7FFFFFFFu) ^ negative) - negative;
-}
+PS2_VU4 u32x4 marked(u32x4 bad) { return bad; }
+#endif
+
+// fp::max and fp::min, as vmax and vmin of the compiled VU1 programs (ps2/vu_ops.hpp): the bits as signed integers, with every bit but the sign
+// turned over where both are negative.
+PS2_VU4 u32x4 turn(u32x4 a, u32x4 b) { return (u32x4)((s32x4)(a & b) >> 31) >> 1; }
 PS2_VU4 u32x4 max(u32x4 a, u32x4 b) {
-    const u32x4 second = (u32x4)(order(a) < order(b));
-    return (b & second) | (a & ~second);
+    const u32x4 t = turn(a, b);
+    return (u32x4)__builtin_elementwise_max((s32x4)(a ^ t), (s32x4)(b ^ t)) ^ t;
 }
 PS2_VU4 u32x4 min(u32x4 a, u32x4 b) {
-    const u32x4 second = (u32x4)(order(a) > order(b));
-    return (b & second) | (a & ~second);
+    const u32x4 t = turn(a, b);
+    return (u32x4)__builtin_elementwise_min((s32x4)(a ^ t), (s32x4)(b ^ t)) ^ t;
 }
 
-// macro_flags for a result of the fast path (zeros and ordinary numbers only, so no overflow bit). With F false only
+// The end of every flag-setting instruction: the lanes of `dest` go into `to` (when `store`), with their flags. A marked lane among them
+// hands the instruction to the old helper instead, before anything was written.
+// The flags are those of macro_flags for a result of the fast path (zeros and ordinary numbers only, so no overflow bit). With F false only
 // the sticky bits are added: the instruction that follows sets the MAC register and the low status bits anew.
-template <bool F>
-PS2_VU4 void flags(Vu0Regs &v, u32x4 r, unsigned dest) {
-    const unsigned d = kRev[dest & 15u];
-    const unsigned z = tops((u32x4)((r & 0x7F800000u) == 0u)) & d, s = tops(r) & d;
-    if (F) {
-        v.mac = static_cast<std::uint32_t>(kRev[z]) | (static_cast<std::uint32_t>(kRev[s]) << 4);
-        const std::uint32_t status = (v.status & 0xFF0u) | (z ? 1u : 0u) | (s ? 2u : 0u);
-        v.status = status | ((status & 0xFu) << 6);
-    } else {
-        v.status |= (z ? 0x40u : 0u) | (s ? 0x80u : 0u);
-    }
-}
-
-// The end of every flag-setting instruction: the lanes of `dest` go into `to` (when `store`), with their flags. A
-// marked lane among them hands the instruction to the old helper instead, before anything was written.
 template <bool F, typename Slow>
 PS2_VU4 void put(Vu0Regs &v, unsigned dest, Reg128 &to, bool store, u32x4 r, u32x4 bad, Slow slow) {
     const u32x4 m = lanes(dest);
-    if (__builtin_expect(tops(bad & m) != 0u, 0)) {
+    const unsigned d = kRev[dest & 15u], all = tops3((u32x4)((r & 0x7F800000u) == 0u), r, marked(bad));
+    if (__builtin_expect((all & d << 8) != 0u, 0)) {
         slow();
         return;
     }
-    r = (r & m) | (to.uw4 & ~m);
-    flags<F>(v, r, dest);
-    if (store) to.uw4 = r;
+    if (store) to.uw4 = (r & m) | (to.uw4 & ~m);
+    const unsigned at = all & (d | d << 4);
+    if (F) {
+        v.mac = kFlags.mac[at];
+        v.status = (v.status & 0xFF0u) | kFlags.low[at] | kFlags.sticky[at];
+    } else {
+        v.status |= kFlags.sticky[at];
+    }
 }
 
 // apply(): the lanes of `dest` go into vf[fd], no flags.
@@ -415,31 +501,47 @@ PS2_VU4 void keep(Vu0Regs &v, unsigned dest, unsigned fd, u32x4 r) {
 
 }
 
+// The way out as calls with plain arguments: a lambda that is a call itself had its captures written to the stack before the test, nine stores for
+// every instruction.
+#define PS2_VU4_OUT(name) \
+    inline PS2_VU4_COLD void name##_out(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { name(v, dest, fd, fs, ft); } \
+    inline PS2_VU4_COLD void name##bc_out(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t bc) { name##bc(v, dest, fd, fs, bc); } \
+    inline PS2_VU4_COLD void name##a_out(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { name##a(v, dest, fs, ft); } \
+    inline PS2_VU4_COLD void name##abc_out(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t bc) { name##abc(v, dest, fs, bc); }
+PS2_VU4_OUT(add)
+PS2_VU4_OUT(sub)
+PS2_VU4_OUT(mul)
+PS2_VU4_OUT(madd)
+PS2_VU4_OUT(msub)
+#undef PS2_VU4_OUT
+inline PS2_VU4_COLD void opmula_out(Vu0Regs &v, unsigned fs, unsigned ft) { opmula(v, fs, ft); }
+inline PS2_VU4_COLD void opmsub_out(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { opmsub(v, fd, fs, ft); }
+
 #define PS2_VU4_FD(name, expr) \
     template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4; \
         const u32x4 r = expr; \
-        v4::put<F>(v, dest, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_COLD { name(v, dest, fd, fs, ft); }); \
+        v4::put<F>(v, dest, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_INLINE { name##_out(v, dest, fd, fs, ft); }); \
     } \
     template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##bc4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t bc) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v4::splat(bc); \
         const u32x4 r = expr; \
-        v4::put<F>(v, dest, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_COLD { name##bc(v, dest, fd, fs, bc); }); \
+        v4::put<F>(v, dest, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_INLINE { name##bc_out(v, dest, fd, fs, bc); }); \
     }
 #define PS2_VU4_ACC(name, expr) \
     template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##a4(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4; \
         const u32x4 r = expr; \
-        v4::put<F>(v, dest, v.acc, true, r, bad, [&]() PS2_VU4_COLD { name##a(v, dest, fs, ft); }); \
+        v4::put<F>(v, dest, v.acc, true, r, bad, [&]() PS2_VU4_INLINE { name##a_out(v, dest, fs, ft); }); \
     } \
     template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void name##abc4(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t bc) { \
         u32x4 bad{}; \
         const u32x4 s = v.vf[fs].uw4, t = v4::splat(bc); \
         const u32x4 r = expr; \
-        v4::put<F>(v, dest, v.acc, true, r, bad, [&]() PS2_VU4_COLD { name##abc(v, dest, fs, bc); }); \
+        v4::put<F>(v, dest, v.acc, true, r, bad, [&]() PS2_VU4_INLINE { name##abc_out(v, dest, fs, bc); }); \
     }
 PS2_VU4_FD(add, (v4::add_k<KS, KT>(s, t, bad, v4::lanes(dest))))
 PS2_VU4_FD(sub, (v4::sub_k<KS, KT>(s, t, bad, v4::lanes(dest))))
@@ -458,13 +560,13 @@ template <bool F, bool KS = false, bool KT = false> PS2_VU4 void opmula4(Vu0Regs
     u32x4 bad{};
     const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4;
     const u32x4 r = v4::mul_k<KS, KT>(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3), bad, v4::lanes(14u));
-    v4::put<F>(v, 14u, v.acc, true, r, bad, [&]() PS2_VU4_COLD { opmula(v, fs, ft); });
+    v4::put<F>(v, 14u, v.acc, true, r, bad, [&]() PS2_VU4_INLINE { opmula_out(v, fs, ft); });
 }
 template <bool F, bool KS = false, bool KT = false, bool KA = false> PS2_VU4 void opmsub4(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
     u32x4 bad{};
     const u32x4 s = v.vf[fs].uw4, t = v.vf[ft].uw4;
     const u32x4 r = v4::msub_k<KA, KS, KT>(v.acc.uw4, __builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3), bad, v4::lanes(14u));
-    v4::put<F>(v, 14u, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_COLD { opmsub(v, fd, fs, ft); });
+    v4::put<F>(v, 14u, v.vf[fd], fd != 0u, r, bad, [&]() PS2_VU4_INLINE { opmsub_out(v, fd, fs, ft); });
 }
 
 PS2_VU4 void max4(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { v4::keep(v, dest, fd, v4::max(v.vf[fs].uw4, v.vf[ft].uw4)); }

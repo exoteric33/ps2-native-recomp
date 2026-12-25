@@ -19,7 +19,8 @@ url="https://github.com/libsdl-org/SDL/releases/download/release-$version/SDL2-d
 fetch_download SDL2 "$target" sdl2.zip "$url" "$sha256" || exit 1
 got=$(fetch_sha256 "$target/sdl2.zip")
 if [ "$got" != "$sha256" ]; then rm -f "$target/sdl2.zip"; echo "SDL2: wrong SHA-256 $got (expected $sha256)" >&2; exit 1; fi
-if command -v unzip > /dev/null; then unzip -o -q "$target/sdl2.zip" -d "$target"; else (cd "$target" && tar -xf sdl2.zip); fi
+# -m: some drives (exFAT, SD cards) cannot set a file's time, and tar then ends with an error. GNU's and BSD's tar both know it.
+if command -v unzip > /dev/null; then unzip -o -q "$target/sdl2.zip" -d "$target"; else (cd "$target" && tar -xmf sdl2.zip); fi
 cp -R "$target/SDL2-$version/x86_64-w64-mingw32/." "$target"
 rm -rf "$target/SDL2-$version" "$target/sdl2.zip"
 echo "SDL2 $version in $target"

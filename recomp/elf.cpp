@@ -6,7 +6,9 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <stdexcept>
+#include <string_view>
 
 namespace recomp {
 
@@ -18,6 +20,40 @@ T read(std::span<const std::uint8_t> data, std::size_t offset) {
     T value;
     std::memcpy(&value, data.data() + offset, sizeof(T));
     return value;
+}
+
+
+// The NUL-terminated string at `offset`, cut at the end of the file.
+std::string_view cstr(std::span<const std::uint8_t> data, std::size_t offset) {
+    if (offset >= data.size()) return {};
+    const char *begin = reinterpret_cast<const char *>(data.data()) + offset;
+    const void *end = std::memchr(begin, 0, data.size() - offset);
+    return {begin, end ? static_cast<std::size_t>(static_cast<const char *>(end) - begin) : data.size() - offset};
+}
+
+// Marker symbols of the tables. ee-gcc: __CTOR_LIST__ is the first word of the table ({-1} or a count) and __CTOR_END__ the last one ({0}),
+// so the table runs to the end of the end marker. The array symbols of newer toolchains end one word after the last pointer.
+struct Markers {
+    const char *family, *first, *last;
+    bool last_is_word;
+};
+constexpr Markers kMarkers[] = {
+    {"ctors", "__CTOR_LIST__", "__CTOR_END__", true},
+    {"dtors", "__DTOR_LIST__", "__DTOR_END__", true},
+    {"init_array", "__init_array_start", "__init_array_end", false},
+    {"fini_array", "__fini_array_start", "__fini_array_end", false},
+    {"preinit_array", "__preinit_array_start", "__preinit_array_end", false},
+};
+constexpr std::uint32_t kMaxTableBytes = 1u << 20;
+
+// The family of a section that holds such a table, or null.
+const char *table_family(std::string_view name, std::uint32_t type) {
+    if (name == ".ctors") return "ctors";
+    if (name == ".dtors") return "dtors";
+    if (name == ".init_array" || type == 14) return "init_array";
+    if (name == ".fini_array" || type == 15) return "fini_array";
+    if (name == ".preinit_array" || type == 16) return "preinit_array";
+    return nullptr;
 }
 
 }
@@ -66,6 +102,7 @@ Image Image::load(std::span<const std::uint8_t> data) {
         throw std::runtime_error("not a little endian ELF32 file");
 
     Image image;
+    image.from_file_ = true;
     image.entry_ = read<std::uint32_t>(data, 24);
     const auto phoff = read<std::uint32_t>(data, 28);
     const auto shoff = read<std::uint32_t>(data, 32);
@@ -105,6 +142,7 @@ Image Image::load(std::span<const std::uint8_t> data) {
     }
 
     const auto shstrndx = read<std::uint16_t>(data, 50);
+    std::map<std::string, std::uint32_t> marker_first, marker_last;
     for (std::uint32_t i = 0; shoff && i < shnum; ++i) {
         const std::size_t sh = shoff + i * shentsize;
         if (read<std::uint32_t>(data, sh + 4) == 1 && shstrndx < shnum) {
@@ -120,9 +158,40 @@ Image Image::load(std::span<const std::uint8_t> data) {
         const auto stroff = read<std::uint32_t>(data, shoff + link * shentsize + 16);
         for (std::size_t s = symoff; s + 16 <= symoff + symsize; s += 16) {
             const auto name = read<std::uint32_t>(data, s), value = read<std::uint32_t>(data, s + 4);
-            if ((data[s + 12] & 15u) != 2u || !value) continue;
+            if (!value) continue;
+            const unsigned type = data[s + 12] & 15u;
+            if (type == 0u || type == 1u) {   // no type or an object: the markers of the constructor tables
+                const std::string_view symbol = cstr(data, static_cast<std::size_t>(stroff) + name);
+                if (symbol.starts_with("__"))
+                    for (const Markers &m : kMarkers) {
+                        if (symbol == m.first) marker_first[m.family] = value;
+                        if (symbol == m.last) marker_last[m.family] = value;
+                    }
+            }
+            if (type != 2u) continue;
             image.symbols_[value] = reinterpret_cast<const char *>(data.data() + stroff + name);
         }
+    }
+
+    // The tables of constructors and destructors: sections first, then the marker symbols of a family without a section.
+    std::set<std::string> found;
+    for (std::uint32_t i = 0; shoff && i < shnum && shstrndx < shnum; ++i) {
+        const std::size_t sh = shoff + i * shentsize;
+        const auto type = read<std::uint32_t>(data, sh + 4);
+        if (type == 8) continue;   // NOBITS
+        const std::string_view name = cstr(data, static_cast<std::size_t>(read<std::uint32_t>(data, shoff + shstrndx * shentsize + 16)) + read<std::uint32_t>(data, sh));
+        const char *family = table_family(name, type);
+        const auto address = read<std::uint32_t>(data, sh + 12), size = read<std::uint32_t>(data, sh + 20);
+        if (!family || !address || !size || size > kMaxTableBytes) continue;
+        image.init_tables_.push_back({address, size, "section " + std::string(name)});
+        found.insert(family);
+    }
+    for (const Markers &m : kMarkers) {
+        const auto first = marker_first.find(m.family), last = marker_last.find(m.family);
+        if (found.count(m.family) || first == marker_first.end() || last == marker_last.end() || last->second < first->second) continue;
+        const std::uint32_t size = last->second - first->second + (m.last_is_word ? 4u : 0u);
+        if (!size || size > kMaxTableBytes) continue;
+        image.init_tables_.push_back({first->second, size, std::string("symbols ") + m.first});
     }
     return image;
 }

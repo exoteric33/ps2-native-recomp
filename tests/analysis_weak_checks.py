@@ -737,10 +737,10 @@ def test_boundary_edge_cases_and_linear_scaling(recomp, tmp):
     direct = u_cnt[ext_start:irq_start]
     interrupted = u_cnt[irq_start:b16_start]
     target = f"c.pc = 0x{BASE - 0x40:08X}u; [[clang::musttail]] return dispatch(c, 0u, depth);"
-    assert target in direct and "preempt(c)" not in direct, \
+    assert target in direct and "preempt_at(c," not in direct, \
         "a backward jump out of the image must preserve dispatch timing (MGS3)"
     assert interrupted.count(target) == 2, "both exits must dispatch the external target"
-    assert "if (c.budget < 0 && preempt(c))" in interrupted[:interrupted.index(target)], \
+    assert "if (c.budget < 0 && preempt_at(c," in interrupted[:interrupted.index(target)], \
         "a failed delay-slot revalidation must check for preemption before handing off"
 
     # 5. Linear-time and linear-size scaling regressions:

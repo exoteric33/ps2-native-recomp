@@ -81,6 +81,14 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
 void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(Cpu &c, std::uint32_t unit_base);
 bool preempt(Cpu &c);
+inline bool preempt_at(Cpu &c, std::uint32_t target) {
+    // Leave c.pc alone: replay hashes it and generated calls can keep their
+    // actual continuation in the host stack across many time slices.
+    c.resume_pc = target;
+    const bool stop = preempt(c);
+    c.resume_pc = 0;
+    return stop;
+}
 
 void syscall(Cpu &c, std::uint32_t pc);
 void breakpoint(Cpu &c, std::uint32_t pc);
@@ -106,6 +114,15 @@ std::uint8_t *vu0_data();
 
 inline void set32(Reg128 &r, std::uint32_t v) { r.sd[0] = static_cast<std::int32_t>(v); }
 inline void set64(Reg128 &r, std::uint64_t v) { r.d[0] = v; }
+
+// QMTC2: mostly the 32-bit result of an MFC1 or an LW from just before goes to VU0, and the other three words of the register are old. Read as
+// 16 bytes, that load would wait until the store of the lower half is in the cache (20 clocks and more). The asm keeps the compiler from
+// joining the two loads again; it costs no instruction.
+inline void qmtc2(Reg128 &to, const Reg128 &from) {
+    std::uint64_t low = from.d[0];
+    __asm__("" : "+r"(low));
+    to.ud2 = u64x2{low, from.d[1]};
+}
 
 inline void fpu_compare(Cpu &c, bool condition) {
     c.fcr31 = condition ? (c.fcr31 | kFpuCondition) : (c.fcr31 & ~kFpuCondition);

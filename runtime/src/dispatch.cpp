@@ -1,7 +1,10 @@
 #include "interp.hpp"
+#include "hw.hpp"
+#include "ee_tier1.hpp"
 
 #include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
+#include "ps2/snapshot.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "dispatch_cache.hpp"
@@ -171,8 +174,12 @@ Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
         for (std::size_t k = 0; k < g_modules.size(); ++k) {
             const ModuleInfo &m = g_modules[k];
             if (g_ranks[k] != rank) continue;
-            if (m.fixed_base && pc - m.fixed_base < m.size && loaded_at(m, m.fixed_base)) {
+            if (m.fixed_base && pc - m.fixed_base < m.size) {
+                // A module that already is an instance was found in place by the first loop of this call (its spot check), so the full check
+                // below could only agree with it or send us on to the next module; skipping it first saves one pass over every check word
+                // (tens of thousands) for each call into code the module has no entry for, which the interpreter makes all the time.
                 if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
+                if (!loaded_at(m, m.fixed_base)) continue;
                 const Instance *added = add_instance(m.fixed_base, &m, rank, &g_soft[k]);
                 if (!needs_entry) return {added, nullptr, 0};
                 if (const std::uint16_t entry = module_entry(*added, pc, unit)) return {added, unit, entry};
@@ -319,6 +326,31 @@ void invalidate_window_instances() {
     g_instances.clear();
     check_program_units();
     ++g_soft_epoch;
+}
+
+// A speculative FlushCache can evict overlays or hide boot units. Restore
+// the matching epoch too, since the calling unit may still be on the stack.
+void checkpoint_dispatch(bool saving) {
+    static decltype(g_instances) instances;
+    static decltype(g_index) index;
+    static std::uint64_t epoch;
+    static std::uint32_t cursor;
+    // Generated units remember successful soft checks in local statics.
+    // Never let a predicted check validate a different real overlay later.
+    static std::uint64_t predicted = 1ull << 63;
+    if (saving) {
+        instances = g_instances;
+        index = g_index;
+        epoch = g_soft_epoch;
+        cursor = g_spot_cursor;
+        g_soft_epoch = predicted;
+    } else {
+        g_instances.swap(instances);
+        g_index.swap(index);
+        predicted = g_soft_epoch + 1;
+        g_soft_epoch = epoch;
+        g_spot_cursor = cursor;
+    }
 }
 
 const std::uint64_t *soft_epoch_ptr() { return &g_soft_epoch; }
@@ -553,6 +585,7 @@ struct InterpRange {
     std::uint32_t lo = 0, hi = 0;
 };
 InterpRange g_forced;
+bool g_force_tier1 = false;
 
 }
 
@@ -566,15 +599,30 @@ void read_dispatch_switches() {
     if (r.on && !(g_forced.on && g_forced.lo == r.lo && g_forced.hi == r.hi))
         std::fprintf(stderr, "[interp] code entered in 0x%08X..0x%08X runs in the interpreter\n", r.lo, r.hi);
     g_forced = r;
+    g_force_tier1 = ee::tier1::supported && os::env("PS2_EE_TIER1") == "all" && !r.on;
 #endif
 }
 
 bool interp_forced_any() { return g_forced.on; }
 bool interp_forced(std::uint32_t pc) { return g_forced.on && pc - g_forced.lo < g_forced.hi - g_forced.lo; }
 
+bool async_for_misses() {
+#ifdef __EMSCRIPTEN__
+    return false;
+#else
+    static const bool on = [] {
+        const char *s = std::getenv("PS2_EE_INTERP");
+        return s && *s && std::string(s) != "0";
+    }();
+    // A headless port.sh exploration still needs its missing-code stop. Once live
+    // translation has started, even absence of a compiler must not prevent tier 1.
+    return on || (ee::tier1::supported && ee::live::started());
+#endif
+}
+
 std::uint32_t modules_epoch() { return g_epoch; }
 
-bool code_translated(std::uint32_t pc) { return !interp_forced(pc) && has_code(pc); }
+bool code_translated(std::uint32_t pc) { return !g_force_tier1 && !interp_forced(pc) && has_code(pc); }
 
 bool same_image(std::uint32_t from, std::uint32_t target) {
     const std::uint32_t end = g_origin + static_cast<std::uint32_t>(g_index.size()) * g_unit_size;
@@ -588,21 +636,47 @@ void call_quiet(Cpu &c, std::uint32_t target, std::uint32_t depth) {
         c.pc = target;
         return;
     }
-    if (!interp_forced(target) && !(target & kUnwind)) {
+    if (!g_force_tier1 && !interp_forced(target) && !(target & kUnwind)) {
         const UnitInfo *u = unit_for(target);
         if (const std::uint16_t id = u ? u->entries[(target - u->base) >> 2] : 0) [[clang::musttail]] return u->function(c, id, depth);
         if (const Resolved r = resolve_instance(target, true); r.instance) {
             c.base = r.instance->base;
+            hw::g_store_probe.changed = hw::g_store_probe.live = true;  // as in dispatch()
             [[clang::musttail]] return r.unit->function(c, r.entry, depth);
         }
-        // nothing translated: the dispatcher's own miss path
+        // Keep c.pc unchanged on a quiet call, including when a worker starts translating the target.
+        if (async_for_misses()) {
+#ifndef __EMSCRIPTEN__
+            if (!snapshot::speculating() && ee::live::translate_missing_async(target)) [[clang::musttail]] return call_quiet(c, target, depth);
+#endif
+            [[clang::musttail]] return interpret_from(c, target, depth);
+        }
         c.pc = target;
         [[clang::musttail]] return dispatch(c, 0u, depth);
     }
     [[clang::musttail]] return interpret_from(c, target, depth);
 }
 
+void interp_note_miss(std::uint32_t pc) {
+#ifndef __EMSCRIPTEN__
+    if (!snapshot::speculating() && !g_force_tier1 && async_for_misses()) ee::live::translate_missing_async(pc);
+#else
+    (void)pc;
+#endif
+}
+
 void delay_slot_at(Cpu &c, std::uint32_t to);   // interp.cpp
+
+void missing_code(Cpu &c, std::uint32_t pc) {
+    record_miss(pc);
+    char reason[64];
+    std::snprintf(reason, sizeof reason, "missing code at 0x%08X (ra 0x%08X)", pc, c.r[31].w[0]);
+    std::fprintf(stderr, "[ee] no translated code at 0x%08X (ra 0x%08X)\n", pc, c.r[31].w[0]);
+    for (int i = 1; i < 32; i += 4)
+        std::fprintf(stderr, "[ee]   r%-2d %08X %08X %08X %08X\n", i, c.r[i].w[0], c.r[i + 1].w[0], c.r[i + 2].w[0], i + 3 < 32 ? c.r[i + 3].w[0] : 0u);
+    halt(reason);
+    c.pc = pc | kUnwind;
+}
 
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
     // Translated code passes `to | 2` to have the instruction at c.pc run as a delay slot whose address it
@@ -615,30 +689,34 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
     if (pc == kHandlerReturn || pc == kIdle) return;
-    if (g_forced.on && interp_forced(pc)) [[clang::musttail]] return interpret(c, 0u, depth);
+    if (g_force_tier1 || (g_forced.on && interp_forced(pc))) [[clang::musttail]] return interpret(c, 0u, depth);
     const UnitInfo *u = unit_for(pc);
     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;
     if (!id) {
         for (bool translated = false;; translated = true) {
             if (const Resolved r = resolve_instance(pc, true); r.instance) {
                 c.base = r.instance->base;
+                hw::g_store_probe.changed = hw::g_store_probe.live = true;  // its stores may not be seen (memory.hpp)
                 // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
                 // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
                 // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,
                 // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp).
                 [[clang::musttail]] return r.unit->function(c, r.entry, depth);
             }
-            // Code the build does not have: translate it now, while the game waits, and look again (ee_live.cpp, docs/ee-live.md).
+#ifndef __EMSCRIPTEN__
+            if (snapshot::speculating()) [[clang::musttail]] return interpret(c, 0u, depth);
+            // Run tier 1 (or the interpreter) while tier 2 builds on a worker thread.
+            // The call looks at what finished; when it brought code for pc, look again.
+            if (async_for_misses()) {
+                if (!translated && ee::live::translate_missing_async(pc)) continue;
+                [[clang::musttail]] return interpret(c, 0u, depth);
+            }
+#endif
+            // Only platforms without a first tier retain synchronous compilation.
+            if constexpr (ee::tier1::supported) break;
             if (translated || !ee::live::translate_missing(pc)) break;
         }
-        record_miss(pc);
-        char reason[64];
-        std::snprintf(reason, sizeof reason, "missing code at 0x%08X (ra 0x%08X)", pc, c.r[31].w[0]);
-        std::fprintf(stderr, "[ee] no translated code at 0x%08X (ra 0x%08X)\n", pc, c.r[31].w[0]);
-        for (int i = 1; i < 32; i += 4)
-            std::fprintf(stderr, "[ee]   r%-2d %08X %08X %08X %08X\n", i, c.r[i].w[0], c.r[i + 1].w[0], c.r[i + 2].w[0], i + 3 < 32 ? c.r[i + 3].w[0] : 0u);
-        halt(reason);
-        c.pc = pc | kUnwind;
+        missing_code(c, pc);
         return;
     }
     // A tail call in every build (an optimised one made it one by itself, a debug build would not)
@@ -669,6 +747,17 @@ void probe(Cpu &c, std::uint32_t pc) {
 }
 
 void breakpoint(Cpu &c, std::uint32_t pc) {
+    // Sony ERX import stubs lie in the program's text as `break 1; addiu $0, $0, <index>` and the loader turns them into `j <target>;
+    // addiu $v1, $0, <index>` in memory (issue #314, Mana Khemia 2), where this unit does not look. When the word in memory is no break
+    // any more, c.pc goes to it, and the translated code, which passed c.pc = pc + 4, goes on there in the interpreter (codegen.cpp). A
+    // break in a delay slot (the compilers' check for a division by zero) does not pass that and stays as it was.
+    if (c.pc == pc + 4u && (pc & 3u) == 0 && pc < kRamSize) {
+        const std::uint32_t insn = ld32(pc);
+        if ((insn >> 26) != 0u || (insn & 0x3Fu) != 0x0Du) {
+            c.pc = pc;
+            return;
+        }
+    }
     std::fprintf(stderr, "[ee] break at 0x%08X (ra 0x%08X)\n", pc, c.r[31].w[0]);
 }
 

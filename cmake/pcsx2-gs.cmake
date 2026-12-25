@@ -185,8 +185,9 @@ if(WIN32)
     set_source_files_properties(${GSP_DX} PROPERTIES COMPILE_OPTIONS "-include;${GSP_SHIM}/include/mingw_extra.h")
 endif()
 
-# Opens the library without a game: tests/pcsx2_gs.cpp.
-add_executable(ps2pcsx2gstest EXCLUDE_FROM_ALL tests/pcsx2_gs.cpp)
+# Opens the library without a game: tests/pcsx2_gs.cpp. (tests/pcsx2_alone.cpp stands in for the runtime.)
+add_executable(ps2pcsx2gstest EXCLUDE_FROM_ALL tests/pcsx2_gs.cpp tests/pcsx2_alone.cpp)
+target_include_directories(ps2pcsx2gstest PRIVATE runtime/include)
 target_link_libraries(ps2pcsx2gstest PRIVATE ps2pcsx2gs_flags)
 ps2_link_pcsx2_gs(ps2pcsx2gstest)
 target_compile_options(ps2pcsx2gstest PRIVATE ${GSP_TEST_FLAGS})
@@ -199,7 +200,8 @@ if(UNIX AND NOT APPLE)
 endif()
 
 # PCSX2's fixes for single games, without a game and without a graphics card: tests/pcsx2_list.cpp (the generator: tests/pcsx2_list.py).
-add_executable(ps2pcsx2listtest EXCLUDE_FROM_ALL tests/pcsx2_list.cpp)
+add_executable(ps2pcsx2listtest EXCLUDE_FROM_ALL tests/pcsx2_list.cpp tests/pcsx2_alone.cpp)
+target_include_directories(ps2pcsx2listtest PRIVATE runtime/include)
 target_link_libraries(ps2pcsx2listtest PRIVATE ps2pcsx2gs_flags)
 ps2_link_pcsx2_gs(ps2pcsx2listtest)
 target_compile_options(ps2pcsx2listtest PRIVATE ${GSP_TEST_FLAGS})

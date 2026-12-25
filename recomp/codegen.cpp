@@ -104,6 +104,9 @@ public:
         return rows;
     }
 
+    const std::set<std::uint32_t> &toggles_used() const { return toggles_used_; }
+    const std::map<std::uint32_t, const char *> &toggles_refused() const { return toggles_refused_; }
+
 private:
     std::string unit_name(std::uint32_t u) const { return std::format("{}unit_{:04X}", prefix_, u); }
     std::string table_name(std::uint32_t u) const { return std::format("{}entries_{:04X}", prefix_, u); }
@@ -367,9 +370,10 @@ private:
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
             const Insn i = at(a);
             const Flow fl = flow(i.op);
+            if (fl != Flow::None) refuse(i, false);
             if (fl == Flow::None) {
-                if (const auto t = options_.toggles.find(a); t != options_.toggles.end()) {
-                    toggled(i, t->second);
+                if (switched(a)) {
+                    plain(i, false);
                 } else {
                     flags_dead_ = vu0_flags_unseen(i);
                     simple(i);
@@ -438,16 +442,50 @@ private:
         }
     }
 
-    // Both versions of a switched instruction, chosen by the game variable when it runs. Only plain instructions can be
-    // switched (no branch, no delay slot).
-    void toggled(const Insn &i, const Toggle &t) {
-        const Insn alt = decode(t.word, i.pc);
-        if (flow(alt.op) != Flow::None || alt.op == Invalid) throw std::runtime_error(std::format("toggle at {:08X}: the other version is not a plain instruction", i.pc));
-        flush();
-        line(std::format("if (ld16({}) == {}u) {{", hex(t.cond_addr), t.value));
-        simple(alt);
+    // The switch for the instruction at a. A relocatable module's own addresses start at 0 and are not places in memory.
+    const Toggle *switched(std::uint32_t a) const {
+        if (relocatable_) return nullptr;
+        const auto it = options_.toggles.find(a);
+        return it == options_.toggles.end() ? nullptr : &it->second;
+    }
+
+    // Why the instruction i cannot be written in both its versions here; nullptr when it can (or is not switched).
+    const char *refusal(const Insn &i, bool in_slot) const {
+        const Toggle *t = switched(i.pc);
+        if (!t) return nullptr;
+        const Insn alt = decode(t->word, i.pc);
+        if (has_delay_slot(i.op) || has_delay_slot(alt.op)) return "one of its versions is a branch, jump or call";
+        if (flow(i.op) != Flow::None || flow(alt.op) != Flow::None) return "one of its versions is no plain instruction";
+        // The code around a system call in a delay slot has another shape (slot_flow), so it cannot be one of two versions there.
+        if (in_slot && (i.op == Syscall || alt.op == Syscall)) return "one of its versions is a system call in a delay slot";
+        // The operand is read from memory, where the game's linker put it, and would be the same for both versions.
+        if (link_at(i.pc)) return "the game links it while it runs";
+        return nullptr;
+    }
+
+    // Remembers a switched instruction that keeps only the version in the ELF; generate() names it. True when it is one.
+    bool refuse(const Insn &i, bool in_slot) {
+        const char *reason = refusal(i, in_slot);
+        if (reason && !collecting_) toggles_refused_.emplace(i.pc, reason);
+        return reason != nullptr;
+    }
+
+    // A plain instruction in its place or in a delay slot. A switched one gets both versions, chosen by the game variable when
+    // it runs. In a delay slot the text goes where the one instruction would: after the branch condition, the jump target and
+    // the return address are taken, and inside the taken path of a likely branch; the budget was charged before the branch, so
+    // nothing is flushed there.
+    void plain(const Insn &i, bool in_slot) {
+        const Toggle *t = switched(i.pc);
+        if (!t || refuse(i, in_slot)) {
+            simple(i, in_slot);
+            return;
+        }
+        if (!collecting_) toggles_used_.insert(i.pc);
+        if (!in_slot) flush();
+        line(std::format("if (ld16({}) == {}u) {{", hex(t->cond_addr), t->value));
+        simple(decode(t->word, i.pc), in_slot);
         line("} else {");
-        simple(i);
+        simple(i, in_slot);
         line("}");
     }
 
@@ -491,11 +529,11 @@ private:
         if (t <= from) {
             if (check_hard_ret(t))
                 check = std::format("if (c.budget < 0) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
-                                    "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                                    "if (preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} "
                                     "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
                                     pc(t));
             else
-                check = std::format("if (c.budget < 0 && preempt(c)) {{ c.pc = {} | kUnwind; return; }} ", pc(t));
+                check = std::format("if (c.budget < 0 && preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} ", pc(t));
         }
         if (in_unit(t) && p_.is_code(t)) {
             // A single straight-line block can repeat without checking its head again.
@@ -726,14 +764,14 @@ private:
         std::string pre;
         if (!back_cond.empty()) {
             const std::string cond = back_cond == "true" ? "c.budget < 0" : std::format("c.budget < 0 && {}", back_cond);
-            pre += std::format("if ({0} && preempt(c)) {{ c.pc = ({1}) | kUnwind; return; }} ", cond, dst);
+            pre += std::format("if ({0} && preempt_at(c, {1})) {{ c.pc = ({1}) | kUnwind; return; }} ", cond, dst);
         }
         return std::format("{}c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pre, dst);
     }
 
     std::string live_jr_check(const std::string &var, std::uint32_t from) const {
         return std::format("if (c.budget < 0 && {0} <= {1}) [[unlikely]] {{ const std::uint64_t e = *g_live_soft_epoch; "
-                           "if (preempt(c)) {{ c.pc = {0} | kUnwind; return; }} "
+                           "if (preempt_at(c, {0})) {{ c.pc = {0} | kUnwind; return; }} "
                            "if (*g_live_soft_epoch != e) [[unlikely]] {{ c.pc = {0}; [[clang::musttail]] return dispatch(c, 0u, depth); }} }} ",
                            var, pc(from));
     }
@@ -776,7 +814,7 @@ private:
         if (ds.op == Invalid) return std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(ds.pc));
         std::string text;
         capture_ = &text;
-        simple(ds, true);
+        plain(ds, true);
         capture_ = nullptr;
         return text;
     }
@@ -869,6 +907,7 @@ private:
             return;
         }
         if (collecting_ && p >= p_.base && p < p_.end) fetched_.insert(p);
+        if (x.op == Invalid || has_delay_slot(x.op) || x.op == Syscall) refuse(x, true);
         if (x.op == Invalid || depth > kMaxNesting || dynamic_jump(p)) {
             line(unsupported);
             return;
@@ -895,7 +934,7 @@ private:
                         line(std::format("if (*g_live_soft_epoch != e) [[unlikely]] {{ {} }} }}", guard));
                     }
                 } else {
-                    simple(x, true);
+                    plain(x, true);
                 }
             } else if (collecting_) {
                 if (next.known()) resumes_.insert(next.pc);
@@ -1272,7 +1311,17 @@ private:
             else
                 line(std::format("c.pc = {}; syscall(c, {}); if (c.pc != {}) return;", pc(i.pc + 4), pc(i.pc), pc(i.pc + 4)));
             break;
-        case Break: line(std::format("breakpoint(c, {});", pc(i.pc))); break;
+        case Break:
+            if (in_slot) {
+                line(std::format("breakpoint(c, {});", pc(i.pc)));
+                break;
+            }
+            // breakpoint() leaves c.pc at the break when memory holds another instruction there by now. The interpreter goes on from it and
+            // charges this block's instructions so far; one more, given back here, because it looks for translated code again at the next
+            // branch only when it takes over a block that has begun (interp.hpp, interpret_from).
+            line(std::format("c.pc = {0}; breakpoint(c, {1}); if (c.pc != {0}) [[unlikely]] {{ ++c.budget; [[clang::musttail]] return dispatch(c, {2}u, depth); }}",
+                             pc(i.pc + 4), pc(i.pc), ((pending_ + 1u) << 2) | 1u));
+            break;
         case Sync: case Cache: case Pref: break;
         case Mfhi: set_d(rd, "c.hi.d[0]"); break;
         case Mflo: set_d(rd, "c.lo.d[0]"); break;
@@ -1552,7 +1601,7 @@ private:
             break;
         case Qmtc2:
             if (i.word & 1u) line("vu0_wait(c);");
-            if (i.fs()) line(std::format("{} = {};", vf(i.fs()), reg(rt)));
+            if (i.fs()) line(std::format("qmtc2({}, {});", vf(i.fs()), reg(rt)));
             break;
         case Cfc2:
             if (i.fs() < 16) set_w(rt, vi(i.fs()));
@@ -1694,6 +1743,8 @@ private:
     const bool known_off_ = [] { const char *e = std::getenv("PS2_VU0_KNOWN"); return e && std::string_view(e) == "0"; }();
     const bool countdown_off_ = [] { const char *e = std::getenv("PS2_EE_COUNTDOWN"); return e && std::string_view(e) == "0"; }();
     std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
+    std::set<std::uint32_t> toggles_used_;  // switched instructions written in both versions
+    std::map<std::uint32_t, const char *> toggles_refused_;  // and those that keep one version somewhere: why
     std::string *capture_{};
     bool collecting_{};
     bool indirect_jump_{};
@@ -1721,8 +1772,13 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
     std::vector<std::string> unit_names;
+    std::set<std::uint32_t> toggles_used;
+    std::map<std::uint32_t, const char *> toggles_refused;
     for (const Translation &t : translations) {
-        const std::vector<UnitRow> rows = Generator(t, options).run();
+        Generator generator(t, options);
+        const std::vector<UnitRow> rows = generator.run();
+        toggles_used.insert(generator.toggles_used().begin(), generator.toggles_used().end());
+        toggles_refused.insert(generator.toggles_refused().begin(), generator.toggles_refused().end());
         written += rows.size();
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
@@ -1789,7 +1845,17 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         const std::string file = entry.path().filename().string();
         if (std::regex_match(file, unit_file) && !kept.contains(file)) fs::remove(entry.path());
     }
-    if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
+    // A switched instruction that did not get both its versions is named: the patch it belongs to works only in part.
+    for (const auto &[a, toggle] : options.toggles)
+        if (!toggles_used.count(a)) toggles_refused.emplace(a, "it is not in the translated code (data, or code that was not found)");
+    std::string summary;
+    if (!options.toggles.empty())
+        summary = std::format(", {} of {} switched instructions in both versions", options.toggles.size() - toggles_refused.size(), options.toggles.size());
+    if (!options.quiet) {
+        for (const auto &[a, reason] : toggles_refused)
+            std::fprintf(stderr, "eerecomp: switched instruction at 0x%08X not used: %s\n", a, reason);
+        std::printf("%zu units written to %s%s\n", written, options.output.c_str(), summary.c_str());
+    }
 }
 
 }

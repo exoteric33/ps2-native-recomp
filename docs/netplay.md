@@ -92,6 +92,7 @@ The initial-state check includes the memory-card image. Rollback checkpoints pre
 
 ## Current limitations
 
+- Run-ahead (`--run-ahead 1` or `2`) cannot be combined with rollback netplay. Disable it before hosting or joining.
 - Both peers must run the same game build and content, runtime switches, boot arguments and initial memory-card state, and start
   from matching machine state. The initial-state check detects a mismatch before play, but it does not continuously hash the
   machine or verify disc contents after the handshake.

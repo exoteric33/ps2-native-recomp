@@ -25,6 +25,17 @@ void stats();
 void describe_vu1();
 void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc);
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count);
+// While one of these lives (a DMA chain, hundreds of messages of a few words), or until end(), VIF1's copy for the vector thread goes there
+// in batches (Ring::hold). Whoever waits for that thread in between shows it the batch first (drain_vu_thread, system.cpp): a chain may
+// read VU1's memory.
+struct Batch {
+    explicit Batch(int unit);
+    ~Batch() { end(); }
+    void end();
+    Batch(const Batch &) = delete;
+    Batch &operator=(const Batch &) = delete;
+    bool on;
+};
 // The depth round trip (gs.cpp): a VIF1 DMA (REF tag) whose qwc quadwords at `data` in main memory are exactly a
 // depth download's bytes, still missing there. When VIF1 waits in a DIRECT for exactly these quadwords, they go to the GIF as the
 // ticket, without being copied (a copy would touch them and wait for the drawing thread), and it returns true; otherwise false, and

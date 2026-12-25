@@ -838,7 +838,8 @@ void GSLocalMemoryFunctions::WriteImageX(GSLocalMemory& mem, int& tx, int& ty, c
 		case PSMZ24:
 			readWriteHelper(tx, ty, len / 3, 1, sx, w, off.assertSizesMatch(GSLocalMemory::swizzle32), [&](GSOffset::PAHelper& pa, int x)
 			{
-				mem.WritePixel24(&vm32[pa.value(x)], *(u32*)pb);
+				// ps2-native-recomp: three bytes; four read one behind the end of the data at the last pixel
+				mem.WritePixel24(&vm32[pa.value(x)], *(u16*)pb | static_cast<u32>(pb[2]) << 16);
 				pb += 3;
 			});
 			break;

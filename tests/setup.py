@@ -410,6 +410,17 @@ chmod +x "$ROOT/bin/ninja"
         self.assertIn('fetch-sdl2', self.log())
         self.assertIn('fetch-dxc', self.log())
 
+    def test_windows_finds_powershell_that_is_not_on_the_path(self):
+        # The app's PATH holds System32 only, and its python crashed (a report from a player): "powershell.exe: command not found"
+        self.command('python', '[ -f "$ROOT/repaired" ] || kill -ILL $$\n')
+        folder = self.root / 'Windows/System32/WindowsPowerShell/v1.0'
+        folder.mkdir(parents=True)
+        self.script(folder / 'powershell.exe', 'echo "powershell $*" >> "$LOG"\ntouch "$ROOT/repaired"\n')
+        result = self.run_setup('--native-only', TEST_OS='MINGW64_NT', SYSTEMROOT=str(self.root / 'Windows'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('scripts/portable.ps1', self.log())
+        self.assertIn('not there or not working: Python 3;', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

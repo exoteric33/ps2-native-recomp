@@ -317,8 +317,17 @@ build_runner() {
   ps2_ninja "$native" ps2run || return 1
 }
 
+# The recorded vector programs (and those the executable holds) as C++ in $generated. Only files whose text changes are written, files of
+# programs that are gone are removed. The last line it prints is the summary.
+translate_vu() {
+  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1
+}
+
 echo "== [4/6] exploring"
 if [ "$explore" = 1 ]; then
+  # The first exploring build must not compile the vu1_*.cpp an earlier version of vurecomp left there: they call functions of the runtime
+  # headers of that time, so after an update the build stopped here ("use of undeclared identifier"), before step 5 wrote them again.
+  translate_vu > /dev/null
   for ((round = 1; round <= rounds; round++)); do
     build_native
     echo "[port] testing round $round of at most $rounds"
@@ -361,13 +370,14 @@ EOF
     [ "$added" -gt 0 ] || [ "$captured" -gt 0 ] || [ "${started:-0}" -gt 0 ] || break
     translate
   done
+  [ "$round" -le "$rounds" ] || echo "[port] the last of $rounds testing rounds still found something new: parts of the game may be missing, build it again to go on"
   echo "frames of the last run are in games/$name/shots, its log in games/$name/explore.log"
 else
   echo "skipped"
 fi
 
 echo "== [5/6] vector unit programs"
-vu_summary=$("$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1)
+vu_summary=$(translate_vu)
 if [[ "$vu_summary" == "0 VU programs,"* ]]; then
   echo "none recorded, the native runner interprets them and the page compiles them on the fly"
 else

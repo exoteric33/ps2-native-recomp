@@ -54,6 +54,10 @@ void setup_core(int core, std::uint32_t master) {
     reg(master_regs + 0x2, master);
     reg(master_regs + 0xC, 0x7FFF);
     reg(master_regs + 0xE, 0x7FFF);
+    if (core == 0) {  // core 0 is heard through core 1, at core 1's master volume too
+        reg(0x788, 0x3FFF);
+        reg(0x78A, 0x3FFF);
+    }
 }
 
 // voice 0 of core 0 at `at`, loud, sent to the left and right mixer, started now

@@ -19,10 +19,14 @@ The recompiler, the runtime and the tools were published under the MIT license b
 those versions; its text and copyright notices are in LICENSE-MIT.txt and have to be kept.
 
 Parts by others in the project's own files, under their own licenses (all allow use in a GPL program):
+  runtime/include/ps2/vu_ops.hpp       EFU arithmetic based on the PS2Float interpreter research (PCSX2 PR 12001),
+                                        Copyright (C) 2002-2024 PCSX2 Dev Team, GPL-3.0-or-later
   runtime/src/ipu/tables.hpp            MPEG tables adapted from Play!, Copyright (c) 2006-2026 Jean-Philip Desjardins,
                                         BSD 2-clause, text in runtime/src/ipu/NOTICE
-  runtime/src/gs/gpu/gpu.cpp            inflate_rfc1951, altered from puff, Copyright (C) 2002-2013 Mark Adler, zlib license,
-                                        text in the file
+  runtime/src/gs/gpu/pcsx2tex.cpp       inflate_rfc1951, altered from puff, Copyright (C) 2002-2013 Mark Adler, zlib license,
+                                        text in the file; the texture names and hashes follow PCSX2, Copyright (C) PCSX2 Dev Team,
+                                        GPL-3.0-or-later
+  runtime/src/gs/gpu/xxh3.hpp           after xxHash, Copyright (C) 2012-2021 Yann Collet, BSD 2-clause, text in the file
   tools/ps2_disc_toolkit/containers.py  CHD format after MAME, Copyright (c) Aaron Giles, MAMEdev and contributors, BSD 3-clause,
                                         text in the file
 The memory card code (scripts/mcformat.py, runtime/src/iop) follows mymc by Ross Ridge, which is in the public domain.

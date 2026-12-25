@@ -9,6 +9,7 @@
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
 #include "GS/GSXXH.h"
+#include "ps2/pace.hpp"
 
 #include "common/Console.h"
 #include "common/BitUtils.h"
@@ -4464,7 +4465,7 @@ bool GSTextureCache::PrepareDownloadTexture(u32 width, u32 height, GSTexture::Fo
 	const u32 new_height = ctex ? std::max(ctex->GetHeight(), height) : height;
 	tex->reset();
 	*tex = g_gs_device->CreateDownloadTexture(new_width, new_height, format);
-	if (!tex)
+	if (!*tex)
 	{
 		Console.WriteLn("TC: Failed to create %ux%u download texture", new_width, new_height);
 		return false;
@@ -6625,8 +6626,12 @@ GSTextureCache::Source* GSTextureCache::CreateSource(const GIFRegTEX0& TEX0, con
 		src->m_unscaled_size = GSVector2i(tw, th);
 		src->m_scale = 1.0f;
 
+		// ps2-native-recomp: decided once, and kept while the source lives. film_active changes at any time (the emulation thread sets it),
+		// and a source that changes its way of updating would keep blocks marked valid that memory has overwritten since.
+		src->m_fmv_texture = ps2::pace::film_active && IsVideoTextureSize(TEX0);
+
 		// try the hash cache
-		if ((src->m_from_hash_cache = LookupHashCache(TEX0, TEXA, paltex, clut, lod, region)) != nullptr)
+		if ((src->m_from_hash_cache = LookupHashCache(TEX0, TEXA, paltex, clut, lod, region, src->m_fmv_texture)) != nullptr)
 		{
 			src->m_texture = src->m_from_hash_cache->texture;
 			src->m_alpha_minmax = src->m_from_hash_cache->alpha_minmax;
@@ -7001,17 +7006,16 @@ GSTextureCache::Source* GSTextureCache::CreateMergedSource(GIFRegTEX0 TEX0, GIFR
 	return src;
 }
 
-// This really needs a better home...
-extern bool FMVstarted;
-
-GSTextureCache::HashCacheEntry* GSTextureCache::LookupHashCache(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, bool& paltex, const u32* clut, const GSVector2i* lod, SourceRegion region)
+GSTextureCache::HashCacheEntry* GSTextureCache::LookupHashCache(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, bool& paltex, const u32* clut, const GSVector2i* lod, SourceRegion region, bool fmv_texture)
 {
 	// don't bother hashing if we're not dumping or replacing.
-	const bool dump = GSConfig.DumpReplaceableTextures && (!FMVstarted || GSConfig.DumpTexturesWithFMVActive) &&
+	const bool dump = GSConfig.DumpReplaceableTextures && (!ps2::pace::film_active || GSConfig.DumpTexturesWithFMVActive) &&
 	                  (clut ? GSConfig.DumpPaletteTextures : GSConfig.DumpDirectTextures);
 	const bool replace = GSConfig.LoadTextureReplacements && GSTextureReplacements::HasAnyReplacementTextures();
 	bool can_cache = (TEX0.PSM >= PSMT8H && TEX0.PSM <= PSMT4HH) ? CanPreloadTextureSize(TEX0.TW, TEX0.TH) : CanCacheTextureSize(TEX0.TW, TEX0.TH);
 	if (!dump && !replace && !can_cache)
+		return nullptr;
+	if (!dump && !replace && fmv_texture)
 		return nullptr;
 
 	// need the hash either for replacing, dumping or caching.
@@ -7622,6 +7626,14 @@ void GSTextureCache::Source::Update(const GSVector4i& rect, int level)
 
 	u32 blocks = 0;
 
+	// ps2-native-recomp: a region can reach past the texture (Metal Gear Solid 3's film: 513 pixels of 512, for the filter). A block there shares its
+	// place in m_valid with the block one row of pages further down on the left, which would then never be loaded, or it is in no page's list
+	// (m_p2t). So a film's blocks there are loaded each time and not marked.
+	const GSVector2i& pgs = GSLocalMemory::m_psm[m_TEX0.PSM].pgs;
+	const int end_x = !m_fmv_texture ? INT_MAX : m_repeating ? tw : std::max(static_cast<int>(m_TEX0.TBW * 64u) / pgs.x, 1) * pgs.x;
+	const int end_y = m_fmv_texture && m_repeating ? th : INT_MAX;
+	const auto beyond = [end_x, end_y](int x, int y) { return x >= end_x || y >= end_y; };
+
 	if (!m_valid)
 		m_valid = std::make_unique<u32[]>(GS_MAX_PAGES);
 
@@ -7637,9 +7649,10 @@ void GSTextureCache::Source::Update(const GSVector4i& rect, int level)
 				const u32 row = addr >> 5u;
 				const u32 col = 1 << (addr & 31u);
 
-				if ((m_valid[row] & col) == 0)
+				if (beyond(x, y) || (m_valid[row] & col) == 0)
 				{
-					m_valid[row] |= col;
+					if (!beyond(x, y))
+						m_valid[row] |= col;
 
 					Write(GSVector4i(x, y, x + bs.x, y + bs.y), level, off);
 
@@ -7658,9 +7671,10 @@ void GSTextureCache::Source::Update(const GSVector4i& rect, int level)
 				const u32 row = block >> 5u;
 				const u32 col = 1 << (block & 31u);
 
-				if ((m_valid[row] & col) == 0)
+				if (beyond(x, y) || (m_valid[row] & col) == 0)
 				{
-					m_valid[row] |= col;
+					if (!beyond(x, y))
+						m_valid[row] |= col;
 
 					Write(GSVector4i(x, y, x + bs.x, y + bs.y), level, off);
 
@@ -8660,6 +8674,15 @@ void GSTextureCache::InjectHashCacheTexture(const HashCacheKey& key, GSTexture* 
 
 	it->second.is_replacement = true;
 	m_src.SwapTexture(it->second.texture, tex);
+
+	// ps2-native-recomp: a source keeps a copy of the alpha range, and one that is drawn in every frame is never made again: it went on with the
+	// range of the game's texture, by which the renderer leaves out blending and alpha tests. Unknown stays unknown (a palette made on the card).
+	for (Source* s : m_src.m_surfaces)
+	{
+		if (s->m_from_hash_cache == &it->second && s->m_valid_alpha_minmax)
+			s->m_alpha_minmax = alpha_minmax;
+	}
+
 	g_gs_device->Recycle(it->second.texture);
 	it->second.texture = tex;
 }

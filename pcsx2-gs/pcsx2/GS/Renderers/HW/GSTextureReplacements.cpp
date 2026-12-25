@@ -136,12 +136,32 @@ namespace GSTextureReplacements
 	static std::unordered_map<TextureName, ReplacementTexture> s_replacement_texture_cache;
 	static std::mutex s_replacement_texture_cache_mutex;
 
+	/// ps2-native-recomp: what the cache above holds is bounded: a small PNG file can unpack to 256 MB, and a pack has thousands of files. Over the
+	/// limit the oldest go; the graphics card keeps its copy, and a texture that comes back later is read from the file again. Same mutex.
+	static constexpr u64 MAX_REPLACEMENT_CACHE_BYTES = 1ull << 30;
+	static u64 s_replacement_texture_cache_bytes = 0;
+	static std::deque<TextureName> s_replacement_texture_cache_order;
+
+	/// ps2-native-recomp: the uncompressed ones on the graphics card at one time, for the same reason; the textures over it stay the game's own.
+	/// Compressed files (BC1 to BC7) are as large as what they take, and are not counted.
+	static constexpr u64 MAX_REPLACEMENT_CARD_BYTES = 2ull << 30;
+
+	/// ps2-native-recomp: files that could not be read. They are not tried again, so each says so once in the log. Same mutex.
+	static std::unordered_set<TextureName> s_failed_replacement_textures;
+
+	static u64 GetReplacementTextureBytes(const ReplacementTexture& rtex);
+	static const ReplacementTexture& CacheReplacementTexture(const TextureName& name, ReplacementTexture rtex);
+	static void ClearReplacementTextureCache();
+
 	/// List of textures that are pending asynchronous load. Second element is whether we're only precaching.
 	static std::unordered_map<TextureName, bool> s_pending_async_load_textures;
 
 	/// List of textures that we have asynchronously loaded and can now be injected back into the TC.
 	/// Second element is whether the texture should be created with mipmaps.
 	static std::vector<std::pair<TextureName, bool>> s_async_loaded_textures;
+
+	/// ps2-native-recomp: optional explicit replacement directory overriding <EmuFolders::Textures>/<serial>/replacements.
+	static std::string s_explicit_dir;
 
 	/// Loader/dumper thread.
 	static std::thread s_worker_thread;
@@ -340,6 +360,16 @@ void GSTextureReplacements::Initialize()
 	ReloadReplacementMap();
 }
 
+void GSTextureReplacements::SetExplicitDirectory(std::string dir)
+{
+	s_explicit_dir = std::move(dir);
+}
+
+u32 GSTextureReplacements::GetReplacementFileCount()
+{
+	return static_cast<u32>(s_replacement_texture_filenames.size());
+}
+
 void GSTextureReplacements::GameChanged()
 {
 	std::string new_serial = VMManager::GetDiscSerial();
@@ -373,6 +403,55 @@ static bool GetWrongCasePath(std::string* output, const char* dir, std::string_v
 	return false;
 }
 
+u64 GSTextureReplacements::GetReplacementTextureBytes(const ReplacementTexture& rtex)
+{
+	u64 bytes = rtex.data.size();
+	for (const ReplacementTexture::MipData& mip : rtex.mips)
+		bytes += mip.data.size();
+	return bytes;
+}
+
+const GSTextureReplacements::ReplacementTexture& GSTextureReplacements::CacheReplacementTexture(const TextureName& name, ReplacementTexture rtex)
+{
+	const u64 bytes = GetReplacementTextureBytes(rtex);
+	while (!s_replacement_texture_cache_order.empty() && s_replacement_texture_cache_bytes + bytes > MAX_REPLACEMENT_CACHE_BYTES)
+	{
+		const auto oldest = s_replacement_texture_cache.find(s_replacement_texture_cache_order.front());
+		s_replacement_texture_cache_bytes -= GetReplacementTextureBytes(oldest->second);
+		s_replacement_texture_cache.erase(oldest);
+		s_replacement_texture_cache_order.pop_front();
+	}
+
+	const auto [it, added] = s_replacement_texture_cache.emplace(name, std::move(rtex));
+	if (added)
+	{
+		s_replacement_texture_cache_bytes += bytes;
+		s_replacement_texture_cache_order.push_back(name);
+	}
+	return it->second;
+}
+
+void GSTextureReplacements::ClearReplacementTextureCache()
+{
+	s_replacement_texture_cache.clear();
+	s_replacement_texture_cache_order.clear();
+	s_replacement_texture_cache_bytes = 0;
+	s_failed_replacement_textures.clear();
+}
+
+/// ps2-native-recomp: is the file in a folder "dumps" below the chosen one? Those are the game's own textures as PCSX2 saved them, in PNG, not
+/// replacements. root is the length of the chosen folder's path.
+static bool IsInDumpsFolder(std::string_view file, size_t root)
+{
+	for (std::string_view dir = Path::GetDirectory(file); dir.size() > root; dir = Path::GetDirectory(dir))
+	{
+		const std::string_view name = Path::GetFileName(dir);
+		if (name.size() == 5 && StringUtil::Strncasecmp(name.data(), TEXTURE_DUMP_SUBDIRECTORY_NAME, 5) == 0)
+			return true;
+	}
+	return false;
+}
+
 void GSTextureReplacements::ReloadReplacementMap()
 {
 	SyncWorkerThread();
@@ -383,24 +462,26 @@ void GSTextureReplacements::ReloadReplacementMap()
 		s_replacement_textures_without_clut_hash.clear();
 
 		std::unique_lock<std::mutex> lock(s_replacement_texture_cache_mutex);
-		s_replacement_texture_cache.clear();
+		ClearReplacementTextureCache();
 		s_pending_async_load_textures.clear();
 		s_async_loaded_textures.clear();
 	}
 
 	// can't replace bios textures.
-	if (s_current_serial.empty() || !GSConfig.LoadTextureReplacements)
+	if ((s_current_serial.empty() && s_explicit_dir.empty()) || !GSConfig.LoadTextureReplacements)
 		return;
 
 	const std::string texture_dir = GetGameTextureDirectory();
-	const std::string replacement_dir(Path::Combine(texture_dir, TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME));
+	const std::string replacement_dir = !s_explicit_dir.empty() ? s_explicit_dir : Path::Combine(texture_dir, TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME);
 
 	FileSystem::FindResultsArray files;
 
 	// For some reason texture pack authors think it's a good idea to rename the replacements directory to something with the wrong case...
 	std::string wrong_case_path;
 	const std::string* right_case_path = nullptr;
-	if (GetWrongCasePath(&wrong_case_path, EmuFolders::Textures.c_str(), s_current_serial, &files))
+	if (!s_explicit_dir.empty())
+		; // ps2-native-recomp: the folder was picked by the player, there is no other spelling to look for
+	else if (GetWrongCasePath(&wrong_case_path, EmuFolders::Textures.c_str(), s_current_serial, &files))
 		right_case_path = &texture_dir;
 	else if (GetWrongCasePath(&wrong_case_path, texture_dir.c_str(), TEXTURE_REPLACEMENT_SUBDIRECTORY_NAME, &files))
 		right_case_path = &replacement_dir;
@@ -424,13 +505,20 @@ void GSTextureReplacements::ReloadReplacementMap()
 		if (!GetLoader(filename))
 			continue;
 
+		if (IsInDumpsFolder(fd.FileName, replacement_dir.size())) // ps2-native-recomp
+			continue;
+
 		// parse the name if it's valid
 		std::optional<TextureName> name = ParseReplacementName(filename);
 		if (!name.has_value())
 			continue;
 
 		DbgCon.WriteLn("Found %ux%u replacement '%.*s'", name->Width(), name->Height(), static_cast<int>(filename.size()), filename.data());
-		s_replacement_texture_filenames.emplace(name.value(), std::move(fd.FileName));
+		// ps2-native-recomp: a .dds goes before a .png of the same name, whichever comes first
+		const bool is_dds = StringUtil::EndsWithNoCase(filename, ".dds");
+		const auto [known, added] = s_replacement_texture_filenames.try_emplace(name.value(), fd.FileName);
+		if (!added && is_dds && !StringUtil::EndsWithNoCase(known->second, ".dds"))
+			known->second = std::move(fd.FileName);
 
 		// zero out the CLUT hash, because we need this for checking if there's any replacements with this hash when using paltex
 		name->CLUTHash = 0;
@@ -523,6 +611,9 @@ GSTexture* GSTextureReplacements::LookupReplacementTexture(const GSTextureCache:
 			*alpha_minmax = it->second.alpha_minmax;
 			return CreateReplacementTexture(it->second, mipmap);
 		}
+
+		if (s_failed_replacement_textures.find(name) != s_failed_replacement_textures.end()) // ps2-native-recomp
+			return nullptr;
 	}
 
 	// load asynchronously?
@@ -539,12 +630,15 @@ GSTexture* GSTextureReplacements::LookupReplacementTexture(const GSTextureCache:
 	{
 		// synchronous load
 		std::optional<ReplacementTexture> replacement(LoadReplacementTexture(name, fnit->second, !mipmap));
+		std::unique_lock<std::mutex> lock(s_replacement_texture_cache_mutex);
 		if (!replacement.has_value())
+		{
+			s_failed_replacement_textures.insert(name);
 			return nullptr;
+		}
 
 		// insert into cache
-		std::unique_lock<std::mutex> lock(s_replacement_texture_cache_mutex);
-		const ReplacementTexture& rtex = s_replacement_texture_cache.emplace(name, std::move(replacement.value())).first->second;
+		const ReplacementTexture& rtex = CacheReplacementTexture(name, std::move(replacement.value()));
 
 		// and upload to gpu
 		*alpha_minmax = rtex.alpha_minmax;
@@ -638,7 +732,8 @@ std::optional<GSTextureReplacements::ReplacementTexture> GSTextureReplacements::
 	ReplacementTexture rtex;
 	if (!loader(filename.c_str(), &rtex, only_base_image))
 	{
-		Console.Warning("Failed to load replacement texture %s", filename.c_str());
+		if (!StringUtil::EndsWithNoCase(filename, ".png")) // ps2-native-recomp: its loader has said why
+			Console.Warning("Failed to load replacement texture %s", std::string(Path::GetFileName(filename)).c_str()); // ps2-native-recomp: without the folder, logs are sent in
 		return std::nullopt;
 	}
 
@@ -686,12 +781,13 @@ void GSTextureReplacements::QueueAsyncReplacementTextureLoad(const TextureName& 
 		// insert into the cache and queue for later injection
 		if (replacement.has_value())
 		{
-			s_replacement_texture_cache.emplace(name, std::move(replacement.value()));
+			CacheReplacementTexture(name, std::move(replacement.value()));
 			s_async_loaded_textures.emplace_back(name, mipmap);
 		}
 		else
 		{
 			// loading failed, so clear it from the pending list
+			s_failed_replacement_textures.insert(name);
 			s_pending_async_load_textures.erase(name);
 		}
 	}, !cache_only);
@@ -722,7 +818,7 @@ void GSTextureReplacements::ClearReplacementTextures()
 	s_replacement_textures_without_clut_hash.clear();
 
 	std::unique_lock<std::mutex> lock(s_replacement_texture_cache_mutex);
-	s_replacement_texture_cache.clear();
+	ClearReplacementTextureCache();
 	s_pending_async_load_textures.clear();
 	s_async_loaded_textures.clear();
 }
@@ -745,6 +841,18 @@ GSTexture* GSTextureReplacements::CreateReplacementTexture(const ReplacementText
 		}
 
 		mipmap = false;
+	}
+
+	// ps2-native-recomp: see MAX_REPLACEMENT_CARD_BYTES
+	const u64 base_bytes = static_cast<u64>(rtex.width) * rtex.height * sizeof(u32);
+	if (rtex.format == GSTexture::Format::Color &&
+		g_texture_cache->GetHashCacheReplacementMemoryUsage() + (mipmap ? base_bytes * 4 / 3 : base_bytes) > MAX_REPLACEMENT_CARD_BYTES)
+	{
+		static bool log_once = false;
+		if (!log_once)
+			Console.Warning("Texture pack: its uncompressed textures on the screen take over 2 GB, the rest stay the game's own.");
+		log_once = true;
+		return nullptr;
 	}
 
 	GSTexture* tex = g_gs_device->CreateTexture(rtex.width, rtex.height, static_cast<int>(rtex.mips.size()) + 1, rtex.format);
@@ -771,7 +879,9 @@ void GSTextureReplacements::ProcessAsyncLoadedTextures()
 {
 	// this holds the lock while doing the upload, but it should be reasonably quick
 	std::unique_lock<std::mutex> lock(s_replacement_texture_cache_mutex);
-	for (const auto& [name, mipmap] : s_async_loaded_textures)
+	std::vector<std::pair<TextureName, bool>> loaded; // ps2-native-recomp: a list of its own, a texture can be queued again below
+	loaded.swap(s_async_loaded_textures);
+	for (const auto& [name, mipmap] : loaded)
 	{
 		// no longer pending!
 		const auto pit = s_pending_async_load_textures.find(name);
@@ -788,14 +898,19 @@ void GSTextureReplacements::ProcessAsyncLoadedTextures()
 		// we should be in the cache now, lock and loaded
 		auto it = s_replacement_texture_cache.find(name);
 		if (it == s_replacement_texture_cache.end())
+		{
+			// ps2-native-recomp: pushed out by the ones after it before it was shown; load it again
+			const auto file = s_replacement_texture_filenames.find(name);
+			if (file != s_replacement_texture_filenames.end())
+				QueueAsyncReplacementTextureLoad(name, file->second, mipmap, false);
 			continue;
+		}
 
 		// upload and inject into TC
 		GSTexture* tex = CreateReplacementTexture(it->second, mipmap);
 		if (tex)
 			g_texture_cache->InjectHashCacheTexture(HashCacheKeyFromTextureName(name), tex, it->second.alpha_minmax);
 	}
-	s_async_loaded_textures.clear();
 }
 
 void GSTextureReplacements::DumpTexture(const GSTextureCache::HashCacheKey& hash, const GIFRegTEX0& TEX0,

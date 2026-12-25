@@ -30,6 +30,11 @@
 #include <thread>
 #include <mutex>
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see BeginPresentFrame
+#include "ps2_loss.h"
+#include "common/Console.h"
+#endif
+
 static void DumpGSPrivRegs(const GSPrivRegSet& r, const std::string& filename);
 
 static constexpr std::array<PresentShader, 8> s_tv_shader_indices = {
@@ -526,7 +531,12 @@ bool GSRenderer::BeginPresentFrame(bool frame_skip)
 {
 	Host::BeginPresentFrame();
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: a test can say that the device is lost
+	const bool test_loss = ps2_gs_test_loss("report") || ps2_gs_test_loss("twice") || ps2_gs_test_loss("gone");
+	const GSDevice::PresentResult res = test_loss ? GSDevice::PresentResult::DeviceLost : g_gs_device->BeginPresent(frame_skip);
+#else
 	const GSDevice::PresentResult res = g_gs_device->BeginPresent(frame_skip);
+#endif
 	if (res == GSDevice::PresentResult::FrameSkipped)
 	{
 		// If we're skipping a frame, we need to reset imgui's state, since
@@ -544,9 +554,20 @@ bool GSRenderer::BeginPresentFrame(bool frame_skip)
 	// endless reset loop.. that'd probably end up leaking memory and/or crashing us for other
 	// reasons. So just abort in such case.
 	const Common::Timer::Value current_time = Common::Timer::GetCurrentValue();
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the program does not end, our own renderer takes over; until then these frames are left out
+	const bool host_takes_over = ps2_gs_lost("the graphics device was lost");
+#endif
 	if (s_last_gpu_reset_time != 0 &&
 		Common::Timer::ConvertValueToSeconds(current_time - s_last_gpu_reset_time) < 15.0f)
 	{
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp
+		if (host_takes_over)
+		{
+			Console.Error("Host GPU lost too many times, device is probably completely wedged.");
+			ps2_gs_dead();
+			return false;
+		}
+#endif
 		pxFailRel("Host GPU lost too many times, device is probably completely wedged.");
 	}
 	s_last_gpu_reset_time = current_time;
@@ -555,6 +576,14 @@ bool GSRenderer::BeginPresentFrame(bool frame_skip)
 	// Let's just toss out everything, and try to hobble on.
 	if (!GSreopen(true, false, GSGetCurrentRenderer(), std::nullopt))
 	{
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp
+		if (host_takes_over)
+		{
+			Console.Error("Failed to recreate GS device after loss.");
+			ps2_gs_dead();
+			return false;
+		}
+#endif
 		pxFailRel("Failed to recreate GS device after loss.");
 		return false;
 	}

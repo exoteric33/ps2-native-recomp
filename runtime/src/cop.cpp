@@ -76,6 +76,7 @@ std::uint32_t g_vi24 = 0;
 // ctc2 to CMSAR1: VU1 starts at once at this microprogram address (in 64-bit instructions), whatever
 // the VIF1 is doing; the EE does not wait for it.
 void start_vu1(std::uint32_t address) {
+    const fp::HostFloats host;  // (ps2/fpu.hpp)
     if (gs::queue::vu_active()) {
         // VU1 runs on its own thread and takes its work from the VIF1 queue, so the start goes through
         // it as a MSCAL (which also latches TOP/ITOP, unlike the real start).

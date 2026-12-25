@@ -6,6 +6,7 @@
 #include "load_stats.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -26,7 +27,7 @@ std::map<std::string, Entry> g_index;
 // A two-layer disc has a file system on each layer, often with the same paths in both. The plain search (cdvdman's sceCdSearchFile,
 // fileio's cdrom0:) reads layer 0's only, so g_index keeps layer 0's entry when both have a path; g_index1 holds layer 1's entries for
 // sceCdLayerSearchFile with layer 1 (ps2sdk cdvdman.c, AFL-2.0: sceCdSearchFile is sceCdLayerSearchFile(..., 0), and only layer 1 adds
-// the layer's start). Before 2026-11-10 layer 1's entry replaced layer 0's, and Champions of Norrath (public issue 57) got the layer 1
+// the layer's start). Before 2026-11-10 layer 1's entry replaced layer 0's, and Champions of Norrath (issue #57) got the layer 1
 // copy of \BG\DATA, read its directory (whose sectors count from layer 1's start) and loaded its data from the wrong layer.
 std::map<std::string, Entry> g_index1;
 bool g_walking_layer1 = false;
@@ -178,8 +179,12 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 
 bool is_open() { return static_cast<bool>(g_reader); }
 
+static std::atomic<std::uint64_t> g_sectors_read{0};
+std::uint64_t sectors_read() { return g_sectors_read.load(std::memory_order_relaxed); }
+
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
+    g_sectors_read.fetch_add(count, std::memory_order_relaxed);
     const cost::Timer time_it(cost::kDisc);
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
     if (cost::on()) cost::g_disc_bytes += want;
@@ -247,8 +252,18 @@ std::string index_key(const std::string &raw) {
 }
 
 std::optional<Entry> find(const std::string &raw) {
-    auto it = g_index.find(index_key(raw));
-    if (it == g_index.end()) return std::nullopt;
+    const std::string key = index_key(raw);
+    auto it = g_index.find(key);
+    if (it != g_index.end()) return it->second;
+    // The console's search compares only the first 12 characters of a file's name (cdvdman_cmpname in ps2sdk's cdvdman.c, AFL-2.0), so a
+    // longer name finds the 8.3 file it starts with. Heroes of Might and Magic: Quest for the DragonBone Staff restarts the IOP with
+    // \IRX\IOPRP214.IMG.IMG;1 and needs \IRX\IOPRP214.IMG (issue #321). Folder names are compared whole.
+    constexpr std::size_t kCompared = 12;
+    const auto slash = key.rfind('/');
+    const std::size_t name = slash == std::string::npos ? 0 : slash + 1;
+    if (key.size() - name <= kCompared) return std::nullopt;
+    it = g_index.find(key.substr(0, name + kCompared));
+    if (it == g_index.end() || it->second.directory) return std::nullopt;
     return it->second;
 }
 

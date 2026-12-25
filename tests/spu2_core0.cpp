@@ -87,6 +87,11 @@ void driver_setup(int core) {
     reg(base + 0x1B0, 1u << core);
 }
 
+void driver_setup_master(int core) {
+    reg(0x760u + core * 0x28u + 0x0, 0x3FFF);
+    reg(0x760u + core * 0x28u + 0x2, 0x3FFF);
+}
+
 struct Run {
     double healthy = 0, wiped = 0, again = 0;
     std::size_t frames = 0;
@@ -102,6 +107,7 @@ Run play(int core) {
     Run r;
     cold_init(core);  // the driver's own sceSdInit
     driver_setup(core);
+    if (!core) driver_setup_master(1);  // core 0 is heard through core 1, at core 1's master volume too
     std::vector<std::int16_t> heard;
     for (int i = 0; i < 20; ++i, half ^= 1) {
         const auto out = block(core, half, phase);

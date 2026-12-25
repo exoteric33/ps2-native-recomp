@@ -61,6 +61,7 @@ struct Options {
     unsigned language = 0;  // --language: the console's language the game reads (1 English ... 7 Portuguese); 0 leaves PS2_LANGUAGE in charge
     bool rate_forced = false;
     std::uint64_t max_frames = 0;
+    int run_ahead = 0;  // 0 (off), 1 or 2 predicted frames
     std::string misses_path;
     std::string disc_path;
     bool trace_iop_modules = false;
@@ -93,6 +94,7 @@ struct Options {
     // supplies this callback so the quick-menu lobby can use the same command-line startup path.
     std::function<bool(bool host, const std::string &address, std::uint16_t port, std::string &error)> netplay_relaunch;
     std::function<void()> on_rollback;      // drop host audio queued from the now-invalid speculative timeline
+    std::function<void()> before_latch;  // sample the window immediately before the committed input latch
     // Called about every 20 ms by the game's own thread while it waits for something long (a live translation, ee_live.cpp). Set by a window run
     // that has the game on the window thread (--frames-dir, PS2_ONE_THREAD): that thread must go on taking window messages, or Windows marks the
     // window "not responding" after 5 s and ends the program when the player closes it (no crash line: nothing crashed). Empty when the window has a thread of its own.
@@ -157,6 +159,7 @@ bool has_code(std::uint32_t pc);
 void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served);
 void raise_intc(unsigned cause);
 void request_reschedule();
+void cut_slice(std::int64_t cycles);  // the slice now running ends at most this many cycles from now
 void request_iop_sync();
 void sync_iop();
 void sync_iop_for_read();  // the same, unless the IOP is only a few cycles behind: before an uncached read of main memory

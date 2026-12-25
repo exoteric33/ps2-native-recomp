@@ -1,6 +1,7 @@
 #include "iop.hpp"
 #include "kernel.hpp"
 #include "ps2/iop_live.hpp"
+#include "ps2/snapshot.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +13,7 @@
 
 namespace ps2::iop {
 
-alignas(64) std::uint8_t g_ram[kRamSize + 16];
+alignas(4096) std::uint8_t g_ram[kRamSize + 16];
 Cpu g_cpu;
 
 namespace {
@@ -35,6 +36,7 @@ bool load_probes() {
 }
 
 void probe(const Cpu &c, std::uint32_t pc) {
+    if (snapshot::speculating()) return;
     const kernel::Thread *t = kernel::current();
     std::fprintf(stderr, "[iop-probe] 0x%08X a0 %08X a1 %08X a2 %08X a3 %08X v0 %08X v1 %08X s0 %08X s1 %08X ra %08X thread %d time %llu\n", pc, c.r[4], c.r[5], c.r[6],
                  c.r[7], c.r[2], c.r[3], c.r[16], c.r[17], c.r[31], t ? t->id : 0, static_cast<unsigned long long>(kernel::now()));
@@ -176,9 +178,10 @@ struct BlockHead {
     std::uint16_t words;         // words kept to check (n, or 1 for an empty block)
     std::uint32_t succ_pc[2];    // the last block that followed it: on falling through [0] or on a jump [1], by virtual pc ...
     std::uint32_t succ_at[2];    // ... and its arena index (0: none)
-    std::uint32_t hits;          // interpreter executions before submitting to iop::live
-    std::uint32_t submitted;     // 1 once submitted to iop::live (or already native)
+    std::uint32_t hits;          // times the interpreter ran it in hot_window, for iop::live
+    std::uint32_t hot_window;    // the stretch of IOP time (live::kHotWindow) `hits` counts, kSubmitted once iop::live has the block
 };
+constexpr std::uint32_t kSubmitted = 0xFFFFFFFFu;
 constexpr std::uint32_t kHeadOps = 7;
 static_assert(sizeof(BlockHead) == kHeadOps * sizeof(BlockOp));
 
@@ -210,7 +213,7 @@ void drain_native() {
             BlockHead &h = head(at);
             if (h.hash == cb.hash) {
                 h.native = cb.fn;
-                h.submitted = 1;
+                h.hot_window = kSubmitted;
             }
         }
     }
@@ -233,6 +236,7 @@ void drop_blocks() {
     std::memset(g_code_lines, 0, sizeof g_code_lines);
     g_arena.resize(1);
     ++g_generation;
+    ++g_epoch;  // the lines above are unmarked now: native code that found a block unchanged before must look (and mark) again
 }
 
 // builds the block that starts at the physical byte offset p (below kRamSize, word aligned) and returns its arena index; `code` maps
@@ -268,7 +272,7 @@ std::uint32_t build_block(std::uint32_t p, const std::int16_t *code) {
     if (hash && !g_native_by_hash.empty()) {
         if (const auto it = g_native_by_hash.find(hash); it != g_native_by_hash.end()) native = it->second;
     }
-    head(at) = BlockHead{g_epoch, hash, native, p, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}, 0u, native ? 1u : 0u};
+    head(at) = BlockHead{g_epoch, hash, native, p, static_cast<std::uint16_t>(n), static_cast<std::uint16_t>(n ? n : 1), {0, 0}, {0, 0}, 0u, native ? kSubmitted : 0u};
     for (std::uint32_t q = p; q < p + (n ? n : 1) * 4; q += 4) g_code_lines[q >> 12] |= std::uint64_t{1} << ((q >> 6) & 63u);
     g_block_at[first] = at;
     return at;
@@ -327,9 +331,10 @@ void execute(Cpu &c, std::int64_t &budget_out) {
         return off;
     }();
     const char *const block_code = static_cast<const char *>(kBlockCode[0]);
-    if (live::g_ready.load(std::memory_order_acquire)) [[unlikely]] drain_native();
-    const bool live_on = live::active();
+    if (live::g_ready.load(std::memory_order_acquire) && !snapshot::speculating()) [[unlikely]] drain_native();
+    const bool live_on = live::active() && !snapshot::speculating();
     const std::uint32_t hot_limit = live_on ? live::hot_threshold() : 0u;
+    const std::uint32_t hot_window = live_on ? static_cast<std::uint32_t>(kernel::now() / live::kHotWindow) : 0u;
     ++g_epoch;  // anything may have written RAM since the last call
     std::int64_t budget = budget_out;
     std::uint32_t next = c.pc, after = c.npc;  // c.pc and c.npc
@@ -454,6 +459,7 @@ enter: {
         // Run this block (and any chained hot successors in the same compiled cluster) as native code.
         live::NativeCtx ctx{r, &c.hi, &c.lo, g_ram, g_code_lines, &g_epoch, &g_watch_hi, budget, next, next + 4u};
         const int rc = h.native(&ctx);
+        live::g_native_run += static_cast<std::uint64_t>(budget - ctx.budget);
         budget = ctx.budget;
         next = ctx.next;
         after = ctx.after;
@@ -461,9 +467,10 @@ enter: {
         from_at = 0;
         goto block;
     }
-    if (live_on && !h.submitted) {
-        if (++h.hits == hot_limit) {
-            h.submitted = 1;
+    if (live_on && h.hot_window != kSubmitted) {
+        if (h.hot_window != hot_window) h.hot_window = hot_window, h.hits = 0;
+        if (++h.hits >= hot_limit) {
+            h.hot_window = kSubmitted;
             submit_hot_block(at);
         }
     }
@@ -764,7 +771,9 @@ op_hle:
     after = next + 4;
     SAVE();
     r[0] = 0;
+    budget_out = budget;  // what is left of the slice, for the clock the function may read (kernel.cpp, clock_now)
     call_hle(c, w & 0x03FFFFFFu);
+    budget = budget_out;  // PS2_IOP_HLE_CYCLES takes from it
     LOAD();
     r[0] = 0;
     if (kernel::switch_pending()) LEAVE();

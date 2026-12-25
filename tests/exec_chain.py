@@ -160,11 +160,11 @@ def main():
         check('it goes on counting there', len(words2) >= 6 and len(words) >= 6 and words2[3] == 0x5EC0D0E1 and words2[5] > words[5], ' '.join('%08X' % w for w in words2))
 
     # The same image built without exploring: SECOND.ELF is not in the build, and the live translation (a C++ compiler on the PATH) makes
-    # it while the game waits, as a player's run does. Its entry goes to entries.txt under its module name, a copy of it to programs\.
+    # it in the background. Finish the cache write after the run. Its entry goes to entries.txt under its module name, a copy of it to programs\.
     code, log = port('exec-chain-live', WORK / 'load.iso', '--no-explore')
     check('port.sh builds the image without exploring', code == 0, log[-400:])
     game = ROOT / 'games' / 'exec-chain-live'
-    text, words = run('exec-chain-live', 'BOOT.ELF', WORK / 'load.iso', '--frames', '60', '--game-dir', str(game), env={'PS2_EE_LIVE': str(WORK / 'ee-live')})
+    text, words = run('exec-chain-live', 'BOOT.ELF', WORK / 'load.iso', '--frames', '60', '--game-dir', str(game), env={'PS2_EE_LIVE': str(WORK / 'ee-live'), 'PS2_EE_LIVE_DRAIN': '1'})
     ok = len(words) >= 6 and words[0] == 2 and words[3] == 0x5EC0D0E1 and words[4] == 0 and words[5] > 0
     check('SECOND.ELF runs from a live translation', ok and 'switched in' in text, ' '.join('%08X' % w for w in words) + ' / ' + text[-600:])
     entries = (game / 'entries.txt').read_text().split()

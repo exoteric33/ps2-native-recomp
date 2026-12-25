@@ -45,6 +45,10 @@ Result play(int core, int voices, std::uint32_t master, std::uint32_t volume) {
     for (int c = 0; c < 2; ++c) reg(static_cast<std::uint32_t>(c) * 0x400u + 0x19A, 0x8000u);  // both cores on
     reg(0x760u + static_cast<std::uint32_t>(core) * 0x28u + 0, master);
     reg(0x760u + static_cast<std::uint32_t>(core) * 0x28u + 2, master);
+    if (core == 0) {  // core 0 is heard through core 1, at core 1's master volume too
+        reg(0x788u + 0, 0x3FFF);
+        reg(0x788u + 2, 0x3FFF);
+    }
     reg(k + 0x188, (1u << voices) - 1u);  // the voices go to the dry mix, left and right
     reg(k + 0x190, (1u << voices) - 1u);
     for (int v = 0; v < voices; ++v) {

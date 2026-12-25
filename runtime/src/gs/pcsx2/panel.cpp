@@ -46,7 +46,7 @@ void upload()
 // Between two presents, on the drawing thread. The picture goes to the graphics card only when it is another one.
 void set_panel(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y)
 {
-	g_panel.on = rgba && width && height && g_gs_device && width <= g_gs_device->GetMaxTextureSize() && height <= g_gs_device->GetMaxTextureSize();
+	g_panel.on = rgba && width && height && g_gs_device && !dead() && width <= g_gs_device->GetMaxTextureSize() && height <= g_gs_device->GetMaxTextureSize();
 	if (!g_panel.on)
 		return;
 	g_panel.x = x;
@@ -65,7 +65,11 @@ void set_panel(const std::uint32_t* rgba, std::uint32_t width, std::uint32_t hei
 using namespace ps2::gs::pcsx2;
 
 // Before the device goes: its textures go with it.
-void ImGuiManager::Shutdown(bool) { drop_texture(); }
+void ImGuiManager::Shutdown(bool)
+{
+	drop_texture();
+	device_closing();
+}
 
 // In a new device, after the old one was lost while the panel was up.
 bool ImGuiManager::Initialize()

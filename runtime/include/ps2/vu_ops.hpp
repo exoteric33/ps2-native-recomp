@@ -16,12 +16,19 @@
 #include <cassert>
 #include <cfenv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <set>
 #include <vector>
 
 #define PS2_VU_INLINE inline __attribute__((always_inline))
+
+namespace ps2 {
+extern std::uint8_t g_vu1_code[16384];
+}
 
 namespace ps2::vuops {
 struct FlagPipe;
@@ -29,27 +36,103 @@ struct FlagPipe;
 
 namespace ps2::vu {
 
+constexpr std::uint32_t kVu1Qwords = 1024;
+constexpr std::uint32_t kStartCycle = 16;
+
+// PATH1 reads the packet while VU1 runs. Before a store reuses a quadword the GIF has read, send that prefix
+// from memory. The tail stays live for stores that reach it first. Most packets go in one piece at the next
+// XGKICK or the end of the program.
+struct Kick {
+    static constexpr std::uint32_t kCycles = 2;  // model one quadword every two issue cycles, the tag first
+    static constexpr std::uint32_t kInactive = 0x80000000u;
+    std::uint32_t address = 0, cycle = kInactive, pc = 0;
+    std::uint32_t sent = 0, end = 0;  // the end of the last tag and its data, in quadwords from address
+    bool eop = false;
+
+    bool active() const { return static_cast<std::int32_t>(cycle) > 0; }
+    void clear() { cycle = kInactive; }
+
+    std::uint32_t progress(std::uint32_t now) const { return (now - cycle) / kCycles; }
+
+    std::uint32_t before_store(std::uint32_t index, std::uint32_t now) const {
+        if (!active()) return 0;
+        const std::uint32_t offset = (index - address) & (kVu1Qwords - 1);
+        const std::uint32_t p = progress(now);
+        return offset >= sent && offset < p ? p : 0;
+    }
+};
+
+constexpr unsigned kPipeVi = 128, kPipeQ = 144, kPipeP = 145, kPipeSize = 146;
+using PipeState = std::array<std::uint8_t, kPipeSize>;
+
+// Flat byte encoding of pending VF/VI exit latencies (pure .rodata, zero pointers/relocations):
+// [0] = pair count, followed by `count` {reg, cycles} byte pairs.
+// Q and P waits travel in `q_wait` and `p_wait` via FlagPipe::q_ready / p_ready so StallPlan
+// never has to track Q/P countdowns across loops solely for jump exits.
+// A jump to another compiled function or the interpreter continues the same VU1 run.
+struct Entry {
+    std::uint32_t pc = 0, cycle = kStartCycle;
+    Kick packet;
+    std::uint8_t q_wait = 0, p_wait = 0;
+    alignas(8) const std::uint8_t *pending = nullptr;
+    // The code memory. A compiled VU1 program reads its float constants (the lower word of a pair with the I bit) from it when it gets to
+    // them (loi): its key does not hold them (program_key_moved), so it stands for the code with whatever constants the game puts there.
+    const std::uint8_t *code = g_vu1_code;
+};
+inline std::uint32_t loi(const std::uint8_t *code, std::uint32_t pc) {
+    std::uint32_t v;
+    std::memcpy(&v, code + pc, 4);
+    return v;
+}
+static_assert(offsetof(Entry, pc) == 0);
+static_assert(offsetof(Entry, cycle) == 4);
+static_assert(offsetof(Entry, packet) == 8);
+static_assert(offsetof(Entry, q_wait) == 32);
+static_assert(offsetof(Entry, p_wait) == 33);
+static_assert(offsetof(Entry, pending) == 40);
+static_assert(offsetof(Entry, code) == 40 + sizeof(void *));
+
+// One store of a run of stores that share a check (vurecomp_gen.cpp, store groups): how many quadwords from the first store of the run,
+// how many cycles after it, and the lanes it writes (8 = x). A note without lanes ends the list.
+struct StoreNote {
+    std::int16_t offset;
+    std::uint8_t cycles, lanes;
+};
+constexpr unsigned kStoreGroup = 16;  // the most stores that share a check
+
+// Send up to `limit` quadwords of an active PATH1 packet (limit == 0 aborts a partially sent packet).
+void kick(Kick &packet, std::uint32_t limit = kVu1Qwords);
 void kick(int unit, std::uint32_t address);
+// The stores of a run, the first of them to quadword `index` in cycle `now`: some of them come after the GIF has read their quadword.
+void late_stores(Kick &packet, std::uint32_t index, const StoreNote *notes, std::uint32_t now);
+// Drop an in-flight packet when a program aborts (step limit or host stop).
+// The runtime ends the packet at the GIF when a prefix was already sent.
+inline void abort_kick(Kick &packet) {
+    if (!packet.active()) return;
+    kick(packet, 0);
+}
 std::uint32_t top();
 std::uint32_t itop();
 std::uint32_t itop(int unit);  // VU0 reads VIF0; the no-argument form retains the VU1 live-library ABI.
 // Where the VU1 program that is running was started in the code memory. A compiled VU1 program stands for every copy of its code at any
 // address (program_key_moved), so it works out how far the copy that runs is from the one it was made from and adds that to the
 // addresses it hands back (the program counter, the return address of a call, the place the interpreter goes on at).
-std::uint32_t entry();
+extern Entry *g_entry;
+inline Entry &entry() { return *g_entry; }
 void interpret(int unit, std::uint32_t pc);
 // Continue from a compiled VU1 JR/JALR exit with the caller's live 4-cycle FlagPipe intact
 // so jump targets that read MAC/STATUS/CLIP within 4 cycles see exact pipeline latency.
 void interpret_pipe(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe);
-// AOT VU0 checks for a host stop at the same interval as the reference loop.
+// Whether the runner stops (ps2::halted(), set when the window is closed). Compiled programs read the flag itself (g_stop) and do not call this.
 bool stopped();
-// The flag stopped() reads (ps2::halted(), set when the window is closed). Compiled VU1 programs read it every 256 rounds of their
-// loops as a plain load (vurecomp_gen.cpp, #177).
+// The flag stopped() reads. Compiled programs of both units read it once in 256 rounds of their loops, as a plain load (vurecomp_gen.cpp,
+// #177, #328).
 extern const std::atomic<bool> *g_stop;
-// The way out of a compiled VU1 program after 1000000 rounds of its loops, or when the runner stops; the first says so with the
-// interpreter's line (vu_micro.cpp).
-inline void give_up(int unit, std::uint32_t address, std::uint32_t rounds) {
-    if (rounds >= 1000000u) std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", unit, address);
+// The way out of a compiled program that does not end, or when the runner stops; the first says so with the interpreter's line (vu_micro.cpp).
+// `count` is what the unit's limit goes by: a VU1 program gives up after 1000000 rounds of its loops, a VU0 program after 4000000 cycles of the
+// console (vurecomp_gen.cpp, back_check), as the main processor waits for it. Both limits reach the 1000000 the line asks for.
+inline void give_up(int unit, std::uint32_t address, std::uint32_t count) {
+    if (count >= 1000000u) std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", unit, address);
 }
 // A compiled VU0 program that calls subroutines (vurecomp_gen.cpp, vu0_calls): the key of the program that starts at `entry` in the VU0
 // code memory as it is now, and the way out when a call goes somewhere the program does not know (the registers and data memory are
@@ -74,11 +157,12 @@ void register_programs(const Program *programs, std::uint32_t count);
 struct LiveHost {
     void (*interpret)(int unit, std::uint32_t pc);
     void (*interpret_pipe)(int unit, std::uint32_t pc, const vuops::FlagPipe *pipe);
-    void (*kick)(int unit, std::uint32_t address);
+    void (*kick)(Kick &packet, std::uint32_t limit);
+    void (*late_stores)(Kick &packet, std::uint32_t index, const StoreNote *notes, std::uint32_t now);
     std::uint32_t (*top)();
     std::uint32_t (*itop)();
     std::uint32_t (*itop_unit)(int unit);
-    std::uint32_t (*entry)();
+    Entry *entry;
     const std::atomic<bool> *stop;
     bool (*stopped)();
     std::uint64_t (*vu0_key)(std::uint32_t entry);
@@ -100,6 +184,8 @@ inline bool branch_delay_exempt(std::uint32_t lo) {
     default: return false;
     }
 }
+// The integer register the lower instruction of a pair writes, 0 for none, as the interpreter does it. FCEQ, FCAND and FCOR always write vi1: their
+// 24 bits of mask stand where the other instructions name the register. FCSET and FSSET write flags and no register.
 inline unsigned vi_written_reg(std::uint32_t lo, std::uint32_t hi) {
     if (hi & 0x80000000u) return 0;
     const unsigned dest = (lo >> 21) & 15u, it = (lo >> 16) & 15u, is = (lo >> 11) & 15u, id = (lo >> 6) & 15u;
@@ -115,14 +201,23 @@ inline unsigned vi_written_reg(std::uint32_t lo, std::uint32_t hi) {
     }
     switch (lo >> 25) {
     case 0x04: return dest ? it : 0;
-    case 0x08: case 0x09: case 0x10: case 0x12: case 0x13: case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: case 0x1C: case 0x21: case 0x25: return it;
-    case 0x11: case 0x15: case 0x19: return 1u;
+    case 0x08: case 0x09: case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: case 0x1C: case 0x21: case 0x25: return it;
+    case 0x10: case 0x12: case 0x13: return 1u;
     default: return 0;
     }
 }
 inline bool is_branch(std::uint32_t lo) {
     const std::uint32_t op = lower_major(lo);
     return op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25 || (op >= 0x28 && op <= 0x2F && op != 0x2A && op != 0x2B);
+}
+// Bitmask of VI registers whose branch VI delay a conditional branch observes.
+inline unsigned cond_branch_vi_reads(std::uint32_t lo, std::uint32_t hi) {
+    if (hi & 0x80000000u) return 0;
+    const std::uint32_t op = lower_major(lo);
+    const unsigned is = (lo >> 11) & 15u, it = (lo >> 16) & 15u;
+    if (op == 0x28 || op == 0x29) return ((1u << is) | (1u << it)) & ~1u;
+    if (op >= 0x2C && op <= 0x2F) return (1u << is) & ~1u;
+    return 0;
 }
 // A VU0 IBEQ/IBNE poll loop that can only make progress when the EE changes a VI register.
 // Matches either the 2-instruction form (IBEQ/IBNE -1; NOP) or the 4-instruction form
@@ -157,45 +252,6 @@ inline bool branch_in_delay_slot(const std::uint8_t *code, std::uint32_t mask, s
     std::memcpy(&next_hi, code + ((pc + 12u) & mask), 4);
     return !(hi & 0x80000000u) && is_branch(lo) && !(next_hi & 0x80000000u) && is_branch(next_lo);
 }
-inline bool is_xgkick(std::uint32_t lo) { return lower_major(lo) == 0x40 && (lo & 0x7FFu) == 0x6FCu; }
-inline bool is_vu_store(std::uint32_t lo) {  // SQ, ISW, SQI, SQD, ISWR
-    if (lower_major(lo) != 0x40) return lower_major(lo) == 0x01 || lower_major(lo) == 0x05;
-    const std::uint32_t special = lo & 0x7FFu;
-    return special == 0x37Du || special == 0x37Fu || special == 0x3FFu;
-}
-
-// After how many pairs the packet of the XGKICK at `pc` is taken from VU1's data memory. The console's GIF starts to read when the kick
-// runs and takes one quadword every two cycles (128 bits at the bus clock, half the VU's) while the program goes on, so what the program
-// stores into the packet behind the point the GIF has reached is still drawn. Programs whose loops overlap their turns count on it:
-// they kick with the last vertices not yet stored (WRC 4, public issue 127: the last one 2 pairs after the kick, or three 2, 3 and 5 pairs
-// after it; before, those vertices were whatever lay there and the triangles reached across the picture). Here a packet is copied
-// in one go, so that is done after the last store that follows the kick in a row: within kKickWindow pairs, up to the next XGKICK, the
-// end of the program or the delay slot of a branch. With no such store it is 1, the pair after the kick. A store can
-// also come too late for the GIF, which the first quadwords of the packet decide (kick_head).
-inline constexpr std::uint32_t kKickWindow = 8;
-inline std::uint32_t kick_delay(const std::uint8_t *code, std::uint32_t mask, std::uint32_t pc) {
-    const auto pair = [&](std::uint32_t at, std::uint32_t &lo, std::uint32_t &hi) {
-        std::memcpy(&lo, code + (at & mask), 4);
-        std::memcpy(&hi, code + ((at + 4u) & mask), 4);
-    };
-    std::uint32_t lo, hi, delay = 1, last = kKickWindow;
-    pair(pc, lo, hi);
-    if (hi & 0x40000000u) return 1;
-    for (std::uint32_t n = 1; n <= last; ++n) {
-        pair(pc + n * 8u, lo, hi);
-        const bool lower = !(hi & 0x80000000u);
-        if (lower && (is_xgkick(lo) || branch_in_delay_slot(code, mask, pc + n * 8u))) break;
-        if (last > n + 1u && ((hi & 0x40000000u) || (lower && is_branch(lo)))) last = n + 1u;  // the pair after it is the last one in a row
-        if (lower && is_vu_store(lo)) delay = n;
-    }
-    return delay;
-}
-// The quadwords at the start of the packet the GIF has read before the store `delay` pairs after the kick (quadword n is read 2 n cycles
-// after it): they go out as they were one pair after the kick, so a tag changed for the next packet does not change this one.
-inline std::uint32_t kick_head(std::uint32_t delay) { return delay > 1u ? (delay + 1u) / 2u : 0u; }
-// In the unit argument of vu::kick: not the kick itself, but "keep that many quadwords of the packet now" (kick_head).
-inline constexpr int kKickHeadShift = 8;
-
 inline bool is_jump_register(std::uint32_t lo) { return lower_major(lo) == 0x24 || lower_major(lo) == 0x25; }
 inline bool is_unconditional(std::uint32_t lo) { return lower_major(lo) == 0x20 || lower_major(lo) == 0x21; }
 inline bool links(std::uint32_t lo) { return lower_major(lo) == 0x21 || lower_major(lo) == 0x25; }
@@ -275,6 +331,7 @@ inline bool waits_p(std::uint32_t lo, std::uint32_t hi) {
 struct VfUse {
     std::uint8_t lanes_read[16] = {}, lanes_written[8] = {};
     std::uint8_t nr = 0, nw = 0, vi_load = 0, q_wait = 0, q_set = 0, p_wait = 0, p_set = 0;
+    bool store = false;
     std::uint16_t vi_reads = 0;
     void read_vi(unsigned r) { vi_reads = static_cast<std::uint16_t>(vi_reads | ((1u << (r & 15u)) & ~1u)); }
     void read(unsigned r, unsigned m) {
@@ -331,6 +388,7 @@ inline VfUse vf_use(std::uint32_t lo, std::uint32_t hi) {
     const unsigned ldest = (lo >> 21) & 15u, lft = (lo >> 16) & 31u, lfs = (lo >> 11) & 31u, fsf = 8u >> ((lo >> 21) & 3u), ftf = 8u >> ((lo >> 23) & 3u);
     const unsigned it = (lo >> 16) & 15u, is = (lo >> 11) & 15u, major = lower_major(lo);
     if (major == 0x00 || major == 0x08 || major == 0x09 || major == 0x18 || major == 0x1A || major == 0x1B || major == 0x24 || major == 0x25 || (major >= 0x2C && major <= 0x2F)) u.read_vi(is);
+    u.store = major == 0x01 || major == 0x05;
     if (major == 0x01) u.read_vi(it);
     if (major == 0x04 || major == 0x05 || major == 0x28 || major == 0x29) u.read_vi(is);
     if (major == 0x05 || major == 0x28 || major == 0x29) u.read_vi(it);
@@ -343,7 +401,8 @@ inline VfUse vf_use(std::uint32_t lo, std::uint32_t hi) {
     if (major == 0x40 && (lo & 0x3Cu) == 0x3Cu) {
         const unsigned index = ((lo >> 6) & 31u) * 4u + (lo & 3u);
         if (index == 0x34 || index == 0x36 || index == 0x3D || index == 0x3E || index == 0x3F || index == 0x6C) u.read_vi(is);
-        if (index == 0x35 || index == 0x37 || index == 0x3F) u.read_vi(it);
+        u.store = index == 0x35 || index == 0x37 || index == 0x3F;
+        if (u.store) u.read_vi(it);
         if (index == 0x3E) u.vi_load = it;
     }
     if (major == 0x00) u.write(lft, ldest);
@@ -397,9 +456,6 @@ inline std::uint32_t issue_cycle(const VfUse &u, std::uint32_t cycle, const std:
 // integer registers 128 to 143, the quotient 144); the stall is the longest of those minus the cycle the instruction gets
 // anyway. Where two paths reach an instruction with different states and the stalls differ, the compiled program keeps the
 // index of the state it is in (`tracked`).
-constexpr unsigned kPipeVi = 128, kPipeQ = 144, kPipeP = 145, kPipeSize = 146;
-using PipeState = std::array<std::uint8_t, kPipeSize>;
-
 inline unsigned pipe_stall(const PipeState &s, const VfUse &u) {
     unsigned wait = 0;
     for (unsigned i = 0; i < u.nr; ++i) wait = std::max<unsigned>(wait, s[u.lanes_read[i]]);
@@ -419,6 +475,192 @@ inline PipeState pipe_step(const PipeState &s, const VfUse &u, unsigned stall) {
     return o;
 }
 
+inline bool is_xgkick(std::uint32_t lo, std::uint32_t hi) {
+    return !(hi & 0x80000000u) && lower_major(lo) == 0x40 && (lo & 0x7FFu) == 0x6FCu;
+}
+
+// Flag pipeline kind written by an upper instruction: bit 0 = MAC/status, bit 1 = CLIP.
+inline unsigned upper_pipe_flag_kind(std::uint32_t hi) {
+    const unsigned dest = (hi >> 21) & 15u, funct = hi & 63u;
+    if (funct < 0x3C) {
+        if (funct == 0x2E) return 1u;  // OPMSUB always writes xyz
+        if (!dest) return 0u;
+        return (funct <= 0x0F || (funct >= 0x18 && funct <= 0x1C) || funct == 0x1E || (funct >= 0x20 && funct <= 0x2A) || funct == 0x2C || funct == 0x2D) ? 1u : 0u;
+    }
+    const unsigned index = ((hi >> 6) & 31u) * 4u + (funct & 3u);
+    if (index == 0x1F) return 2u;  // CLIP
+    if (index == 0x2E) return 1u;  // OPMULA always writes xyz
+    if (!dest) return 0u;
+    return (index <= 0x0F || (index >= 0x18 && index <= 0x1C) || index == 0x1E || (index >= 0x20 && index <= 0x2A) || index == 0x2C || index == 0x2D) ? 1u : 0u;
+}
+
+// Propagate interpreter-handoff sites (`handoff[pc >> 3]`) backward in O(N) time so a handoff never
+// drops a pending E-bit, branch, XGKICK, branch VI delay, or an in-flight MAC/CLIP/VF/ILW/Q write.
+inline void propagate_handoff(const std::uint8_t *code, std::uint32_t mask, const std::vector<std::uint32_t> &pcs,
+                              std::uint32_t entry, const std::array<std::uint8_t, 2048> &in_pcs, std::array<std::uint8_t, 2048> &handoff) {
+    bool any = false;
+    for (std::uint32_t pc : pcs)
+        if (handoff[pc >> 3]) { any = true; break; }
+    if (!any) return;
+    std::array<std::uint8_t, 2048> direct{};
+    direct[(entry & mask) >> 3] = 1;
+    for (std::uint32_t pc : pcs) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        if (!(hi & 0x80000000u) && is_branch(lo)) {
+            if (!is_jump_register(lo)) direct[branch_target(lo, pc, mask) >> 3] = 1;
+            if (links(lo)) direct[((pc + 16u) & mask) >> 3] = 1;
+        }
+    }
+    struct Pred {
+        std::uint16_t src;
+        std::uint8_t via_branch;
+        std::int32_t next;
+    };
+    std::array<std::int32_t, 2048> head;
+    head.fill(-1);
+    std::vector<Pred> edges;
+    edges.reserve(pcs.size() * 2u);
+    const auto add_pred = [&](std::uint32_t dst, std::uint32_t src, std::uint8_t via_branch) {
+        const std::size_t di = dst >> 3;
+        edges.push_back(Pred{static_cast<std::uint16_t>(src), via_branch, head[di]});
+        head[di] = static_cast<std::int32_t>(edges.size() - 1u);
+    };
+    for (std::uint32_t pc : pcs) {
+        const std::uint32_t slot = (pc + 8u) & mask;
+        const std::uint32_t prev = (pc - 8u) & mask;
+        bool continues = true;
+        if (in_pcs[prev >> 3]) {
+            std::uint32_t plo, phi;
+            std::memcpy(&plo, code + prev, 4);
+            std::memcpy(&phi, code + prev + 4, 4);
+            const bool prev_lower = !(phi & 0x80000000u);
+            if ((phi & 0x40000000u) || (prev_lower && (is_jump_register(plo) || is_unconditional(plo))))
+                continues = direct[pc >> 3] != 0;
+            if (prev_lower && is_branch(plo) && !is_jump_register(plo)) {
+                const std::uint32_t tgt = branch_target(plo, prev, mask);
+                if (in_pcs[tgt >> 3]) add_pred(tgt, pc, 1);
+            }
+        }
+        if (continues && in_pcs[slot >> 3]) add_pred(slot, pc, 0);
+    }
+    std::array<std::uint16_t, 2048> vi_need{};
+    std::vector<std::uint16_t> work;
+    work.reserve(pcs.size());
+    std::array<std::uint8_t, 2048> queued{};
+    const auto enqueue = [&](std::uint32_t pc) {
+        const std::size_t idx = pc >> 3;
+        if (!queued[idx]) {
+            queued[idx] = 1;
+            work.push_back(static_cast<std::uint16_t>(pc));
+        }
+    };
+    for (std::uint32_t pc : pcs) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        if (const unsigned rd = cond_branch_vi_reads(lo, hi)) {
+            vi_need[pc >> 3] = static_cast<std::uint16_t>(rd);
+            enqueue(pc);
+        }
+    }
+    for (std::size_t q = 0; q < work.size(); ++q) {
+        const std::uint32_t u = work[q];
+        const std::size_t ui = u >> 3;
+        queued[ui] = 0;
+        const std::uint16_t need = vi_need[ui];
+        for (std::int32_t ei = head[ui]; ei >= 0; ei = edges[ei].next) {
+            const std::uint32_t p = edges[ei].src;
+            const std::size_t pi = p >> 3;
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, code + p, 4);
+            std::memcpy(&hi, code + p + 4, 4);
+            if (hi & 0x80000000u) continue;
+            const unsigned wreg = !branch_delay_exempt(lo) ? vi_written_reg(lo, hi) : 0u;
+            if (wreg && ((need >> wreg) & 1u)) {
+                const std::uint16_t nv = static_cast<std::uint16_t>(vi_need[pi] | (1u << wreg));
+                if (nv != vi_need[pi]) {
+                    vi_need[pi] = nv;
+                    enqueue(p);
+                }
+            }
+        }
+    }
+    work.clear();
+    constexpr std::uint8_t kMaxPipeDist = 12u;  // max Q latency (RSQRT = 13) minus 1
+    std::array<std::uint8_t, 2048> rem_dist{};
+    std::array<std::uint8_t, 2048> need_div_status{};
+    for (std::uint32_t pc : pcs) {
+        const std::size_t idx = pc >> 3;
+        if (!handoff[idx]) continue;
+        rem_dist[idx] = kMaxPipeDist;
+        need_div_status[idx] = 1;
+        enqueue(pc);
+    }
+    for (std::size_t q = 0; q < work.size(); ++q) {
+        const std::uint32_t u = work[q];
+        const std::size_t ui = u >> 3;
+        queued[ui] = 0;
+        const std::uint8_t d = rem_dist[ui];
+        const bool u_hop = handoff[ui] != 0;
+        const bool u_div_st = need_div_status[ui] != 0;
+        const std::uint16_t u_vi = vi_need[ui];
+        const unsigned step = kMaxPipeDist + 1u - d;
+        for (std::int32_t ei = head[ui]; ei >= 0; ei = edges[ei].next) {
+            const std::uint32_t p = edges[ei].src;
+            const std::size_t pi = p >> 3;
+            if (handoff[pi]) continue;
+            const bool via_branch = edges[ei].via_branch != 0;
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, code + p, 4);
+            std::memcpy(&hi, code + p + 4, 4);
+            const bool has_lower = !(hi & 0x80000000u);
+            const unsigned wreg = has_lower && !branch_delay_exempt(lo) ? vi_written_reg(lo, hi) : 0u;
+            bool pull = u_hop && wreg != 0u && ((u_vi >> wreg) & 1u) != 0u;
+            if (!pull && u_hop) {
+                const bool has_kick = is_xgkick(lo, hi);
+                if (!via_branch) {
+                    const bool has_e = (hi & 0x40000000u) != 0u;
+                    const bool has_pending = has_lower && (is_branch(lo) || has_kick);
+                    if (has_e || has_pending) pull = true;
+                } else if (has_kick) {
+                    pull = true;
+                }
+            }
+            const unsigned fkind = upper_pipe_flag_kind(hi);
+            const bool flushes_status = (fkind & 1u) != 0u || (has_lower && lower_major(lo) == 0x15u);
+            if (!pull && (d > 0 || u_div_st)) {
+                if (d > 0 && step <= 3u && fkind != 0u) {
+                    pull = true;
+                } else {
+                    const VfUse fu = vf_use(lo, hi);
+                    if ((d > 0 && ((step <= 3u && (fu.nw > 0 || fu.vi_load)) || (fu.q_set > 0 && step < fu.q_set))) ||
+                        (u_div_st && fu.q_set > 0 && !flushes_status))
+                        pull = true;
+                }
+            }
+            if (pull) {
+                handoff[pi] = 1;
+                rem_dist[pi] = kMaxPipeDist;
+                need_div_status[pi] = 1;
+                enqueue(p);
+            } else {
+                bool changed = false;
+                if (d > 1u && rem_dist[pi] < d - 1u) {
+                    rem_dist[pi] = static_cast<std::uint8_t>(d - 1u);
+                    changed = true;
+                }
+                if (u_div_st && !flushes_status && !need_div_status[pi]) {
+                    need_div_status[pi] = 1;
+                    changed = true;
+                }
+                if (changed) enqueue(p);
+            }
+        }
+    }
+}
+
 struct StallPlan {
     struct Edge {
         std::uint32_t from, to;
@@ -428,10 +670,11 @@ struct StallPlan {
     bool any_tracked = false;
     unsigned start = 0;                                // the state index at the entry
     std::vector<std::uint8_t> stall;                   // by pc / 8: the stall, for the instructions every path agrees on
-    std::vector<std::uint8_t> tracked;                 // by pc / 8: the stall depends on the path
-    std::vector<std::vector<std::uint8_t>> by_state;   // by pc / 8, tracked ones: the stall in each state
+    std::vector<std::uint8_t> tracked;                 // by pc / 8: this pc has multiple pipeline states
+    std::vector<std::uint8_t> stall_varies;            // by pc / 8: the stall depends on the path
+    std::vector<std::vector<std::uint8_t>> by_state;   // by pc / 8, varying ones: the stall in each state
     std::vector<Edge> edges;                           // the edges into tracked instructions
-    std::vector<std::vector<PipeState>> exit_pipe;     // by pc / 8 (JR/JALR delay slots when keep_exit_pipe=true): post-slot PipeState per state
+    std::vector<std::vector<PipeState>> exits;         // remaining latencies when handing off to another program or the interpreter
 
     const Edge *edge(std::uint32_t from, std::uint32_t to) const {
         for (const Edge &e : edges)
@@ -441,16 +684,19 @@ struct StallPlan {
 };
 
 // `jump_targets` (VU0 programs compiled with their subroutines, vurecomp_gen.cpp): where a jump through a register (JR, JALR) can go
-// from its delay slot. Without it such a jump leaves the program, as for VU1.
+// from its delay slot. Without it such a jump leaves the program, as for VU1. `returns` (VU1 programs that call their own subroutines, vu1_returns
+// there): the same by the pair of the jump, for programs in which each JR has targets of its own; `jump_targets` then holds all of them.
 inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const std::vector<std::uint32_t> &pcs, std::uint32_t entry,
-                            const std::vector<std::uint32_t> *jump_targets = nullptr, bool keep_exit_pipe = false) {
+                            const std::vector<std::uint32_t> *jump_targets = nullptr, const std::set<std::uint32_t> &handoffs = {},
+                            const std::map<std::uint32_t, std::vector<std::uint32_t>> *returns = nullptr) {
     constexpr std::size_t kMaxStates = 24, kMaxSteps = 200000;
     const std::size_t slots = (mask + 1u) / 8u;
     StallPlan plan;
     plan.stall.assign(slots, 0);
     plan.tracked.assign(slots, 0);
+    plan.stall_varies.assign(slots, 0);
     plan.by_state.resize(slots);
-    if (keep_exit_pipe) plan.exit_pipe.resize(slots);
+    plan.exits.resize(slots);
     entry &= mask;
     std::vector<VfUse> use(slots);
     std::vector<std::uint32_t> lower(slots, 0), upper(slots, 0);
@@ -494,7 +740,11 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             if (upper[p] & 0x40000000u || (lower_op && is_jump_register(lower[p]))) {
                 slot = true;
                 continues = false;
-                if (!(upper[p] & 0x40000000u) && !dynamic.empty()) s.more = &dynamic;
+                if (!(upper[p] & 0x40000000u) && returns) {
+                    if (const auto own = returns->find(prev); own != returns->end()) s.more = &own->second;
+                } else if (!(upper[p] & 0x40000000u) && !dynamic.empty()) {
+                    s.more = &dynamic;
+                }
             } else if (lower_op && is_branch(lower[p])) {
                 slot = true;
                 continues = !is_unconditional(lower[p]);
@@ -516,6 +766,10 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             for (int i = 0; i < 3; ++i) w[i] |= o.w[i];
         }
     };
+    const auto jump_slot = [&](std::uint32_t pc) {
+        const auto prev = ((pc - 8u) & mask) >> 3;
+        return mask == 16383u && in[prev] && !(upper[prev] & 0xC0000000u) && is_jump_register(lower[prev]) && !(returns && returns->count((pc - 8u) & mask));
+    };
     std::vector<Need> reads(slots), near1(slots), near2(slots);
     std::vector<std::uint8_t> q_distance(slots, 255), p_distance(slots, 255);
     for (std::uint32_t pc : pcs) {
@@ -525,19 +779,10 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         for (unsigned m = u.vi_reads; m; m &= m - 1u) reads[at].set(kPipeVi + static_cast<unsigned>(__builtin_ctz(m)));
         if (u.q_wait) q_distance[at] = 0;
         if (u.p_wait) p_distance[at] = 0;
-    }
-    // When preserving register-stall latencies across JR/JALR pipe hops, treat every VF lane, VI reg, and P as live at the JR/JALR delay slot.
-    std::vector<std::uint8_t> jr_slot;
-    if (keep_exit_pipe) {
-        jr_slot.assign(slots, 0);
-        for (std::uint32_t pc : pcs) {
-            const std::uint32_t prev = (pc - 8u) & mask;
-            const std::size_t p = prev >> 3, at = pc >> 3;
-            if (in[p] && !(upper[p] & 0xC0000000u) && is_jump_register(lower[p])) {
-                jr_slot[at] = 1;
-                for (unsigned i = 0; i < kPipeQ; ++i) reads[at].set(i);
-                p_distance[at] = 0;
-            }
+        // The next program can read any VF/VI register. Keep their 3-cycle window until the handoff;
+        // Q and P waits are tracked dynamically via FlagPipe::q_ready / p_ready without expanding states.
+        if (jump_slot(pc) || handoffs.count(pc)) {
+            for (auto &word : reads[at].w) word = ~0ull;
         }
     }
     for (int round = 0; round < 2; ++round) {
@@ -607,14 +852,31 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
         std::vector<std::uint8_t> stalls;
         for (const PipeState &s : v) stalls.push_back(static_cast<std::uint8_t>(pipe_stall(s, use[at])));
         plan.stall[at] = stalls[0];
+        if (jump_slot(pc) || handoffs.count(pc)) {
+            bool busy = false;
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                // A register jump runs its slot here. At an unsupported pair the interpreter runs the pair itself.
+                auto pending = handoffs.count(pc) ? v[i] : pipe_step(v[i], use[at], stalls[i]);
+                pending[kPipeQ] = 0;
+                pending[kPipeP] = 0;
+                for (unsigned r = 0; r < kPipeQ; ++r) {
+                    if (pending[r] <= 1) pending[r] = 0;
+                    else busy = true;
+                }
+                plan.exits[at].push_back(pending);
+            }
+            if (!busy) {
+                plan.exits[at].clear();
+            } else if (std::all_of(plan.exits[at].begin() + 1, plan.exits[at].end(), [&](const PipeState &p) { return p == plan.exits[at][0]; })) {
+                plan.exits[at].resize(1);
+            }
+        }
         if (v.size() > 1) {
             plan.tracked[at] = 1;
-            plan.any_tracked = true;
-            plan.by_state[at] = stalls;
-        }
-        if (keep_exit_pipe && jr_slot[at]) {
-            plan.exit_pipe[at].reserve(v.size());
-            for (std::size_t i = 0; i < v.size(); ++i) plan.exit_pipe[at].push_back(pipe_step(v[i], use[at], stalls[i]));
+            if (std::any_of(stalls.begin() + 1, stalls.end(), [&](std::uint8_t x) { return x != stalls[0]; })) {
+                plan.stall_varies[at] = 1;
+                plan.by_state[at] = stalls;
+            }
         }
         const Next s = successors(pc);
         for (unsigned k = 0; k < s.size(); ++k) {
@@ -630,6 +892,17 @@ inline StallPlan stall_plan(const std::uint8_t *code, std::uint32_t mask, const 
             }
             plan.edges.push_back(std::move(e));
         }
+    }
+    for (std::uint32_t pc : pcs) {
+        const std::size_t at = pc >> 3;
+        if (plan.stall_varies[at] || plan.exits[at].size() > 1) {
+            plan.any_tracked = true;
+            break;
+        }
+    }
+    if (!plan.any_tracked) {
+        std::fill(plan.tracked.begin(), plan.tracked.end(), 0);
+        plan.edges.clear();
     }
     for (std::size_t i = 0; i < states[entry >> 3].size(); ++i)
         if (states[entry >> 3][i] == PipeState{}) plan.start = static_cast<unsigned>(i);
@@ -775,6 +1048,9 @@ inline QRead q_read_kind(const std::uint8_t *code, std::uint32_t mask, const std
 // pieces laid one after another, so one piece stands at hundreds of addresses), and the old key made every place its own program, hundreds
 // of compiles for one piece of code. Code that holds an address in its words (a constant that is a jump target) differs in those words and so
 // keeps a key of its own per place. The start value differs from program_key's so that no key of the old kind is ever taken for a new one.
+// The lower word of a pair with the I bit is a float constant, not an instruction, and it does not count either: some games write new
+// constants into the same small program for everything they draw (Crash Tag Team Racing: 82,000 sets of them on one PC, #310). The program
+// reads them when it runs (Entry::code). The upper word stays in the key, so a pair that gains or loses its I bit makes another program.
 inline std::uint64_t program_key_moved(const std::uint8_t *code, const std::vector<std::uint32_t> &pcs, std::uint32_t entry, std::uint32_t mask) {
     std::uint64_t h = 0xCBF29CE484222325ull ^ 0x4D4F564544ull;
     const auto mix = [&](std::uint32_t v) {
@@ -792,7 +1068,14 @@ inline std::uint64_t program_key_moved(const std::uint8_t *code, const std::vect
         std::memcpy(&lo, code + pc, 4);
         std::memcpy(&hi, code + pc + 4, 4);
         mix((pc - entry) & mask);
-        mix(lo);
+        if (hi & 0x80000000u) {
+            // In place of the word a step that no word makes, so that the program with some constant does not have the key it had while
+            // the constants still counted.
+            h ^= 0x100u;
+            h *= 0x100000001B3ull;
+        } else {
+            mix(lo);
+        }
         mix(hi);
     }
     return h;
@@ -845,8 +1128,8 @@ PS2_VU_INLINE std::uint32_t sub(std::uint32_t a, std::uint32_t b) { return fout(
 PS2_VU_INLINE std::uint32_t mul(std::uint32_t a, std::uint32_t b) { return fout(fin(a) * fin(b)); }
 PS2_VU_INLINE std::uint32_t madd(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return fout(fin(acc) + norm(fin(a) * fin(b))); }
 PS2_VU_INLINE std::uint32_t msub(std::uint32_t acc, std::uint32_t a, std::uint32_t b) { return fout(fin(acc) - norm(fin(a) * fin(b))); }
-PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::vu_max(a, b); }
-PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::vu_min(a, b); }
+PS2_VU_INLINE std::uint32_t max(std::uint32_t a, std::uint32_t b) { return fp::max(a, b); }
+PS2_VU_INLINE std::uint32_t min(std::uint32_t a, std::uint32_t b) { return fp::min(a, b); }
 
 typedef std::uint32_t v4u __attribute__((vector_size(16)));
 typedef std::int32_t v4i __attribute__((vector_size(16)));
@@ -918,19 +1201,18 @@ PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmadd(v4u acc, v4u a, v4u b) { return vmaddn(vfix(acc), vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmsub(v4u acc, v4u a, v4u b) { return vmsubn(vfix(acc), vfix(a), vfix(b)); }
-// The order of MAX and MINI (fp::order_key): sign and magnitude, -0 equal to +0, denormals not flushed (they must come out as they went in).
-PS2_VU_INLINE v4i vkey(v4u x) {
-    const v4i m = (v4i)(x & 0x7FFFFFFFu);
-    const v4i negative = (v4i)((x & 0x80000000u) != 0u);
-    return (m & ~negative) | (-m & negative);
-}
+// MAX and MINI go by the bits, as MAX.S and MIN.S of the main processor do (hardware test, fp::max): -0 is below +0, and a denormal is not
+// flushed (it must come out as it went in). As signed integers two floats stand in the right order, but for two negative ones, which stand
+// the other way round: those get every bit but the sign turned over for the comparison. With a register against 0 or 1 of vf00, the most common
+// form (a clamp), the compiler sees that this never happens and one instruction is left.
+PS2_VU_INLINE v4u vturn(v4u a, v4u b) { return (v4u)((v4i)(a & b) >> 31) >> 1; }
 PS2_VU_INLINE v4u vmax(v4u a, v4u b) {
-    const v4u ge = (v4u)(vkey(a) >= vkey(b));
-    return (a & ge) | (b & ~ge);
+    const v4u t = vturn(a, b);
+    return (v4u)__builtin_elementwise_max((v4i)(a ^ t), (v4i)(b ^ t)) ^ t;
 }
 PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
-    const v4u le = (v4u)(vkey(a) <= vkey(b));
-    return (a & le) | (b & ~le);
+    const v4u t = vturn(a, b);
+    return (v4u)__builtin_elementwise_min((v4i)(a ^ t), (v4i)(b ^ t)) ^ t;
 }
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {
@@ -945,14 +1227,18 @@ PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {
 // CVTTPS2DQ truncates, and answers 0x80000000 for everything that does not fit, which is the right answer below -2^31 (and for
 // -2^31 itself); a number from 2^31 up wants 0x7FFFFFFF, which is that answer turned over bit by bit. Checked against vftoi_generic
 // on every one of the 2^32 inputs for each of the four fractions.
-PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
-    const __m128 f = _mm_mul_ps((__m128)vfix(x), _mm_set1_ps(static_cast<float>(1u << fraction)));
+// vftoi_clean: of a value without an exponent of 255. A denormal, or a zero in its place, is far below 1 after the multiply, so it gives 0 in
+// every mode of MXCSR; an overflow of the multiply is at least 2^31 whatever it is rounded to.
+PS2_VU_INLINE v4u vftoi_clean(v4u x, int fraction) {
+    const __m128 f = _mm_mul_ps((__m128)x, _mm_set1_ps(static_cast<float>(1u << fraction)));
     const __m128i t = _mm_cvttps_epi32(f);
     const __m128 big = _mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f));
     return (v4u)_mm_xor_si128(t, _mm_castps_si128(big));
 }
+PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_clean(vfix(x), fraction); }
 #else
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction); }
+PS2_VU_INLINE v4u vftoi_clean(v4u x, int fraction) { return vftoi_generic(x, fraction); }
 #endif
 PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     const v4i v = (v4i)x;
@@ -1059,7 +1345,7 @@ PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
 // The MAC, status and clip flags an instruction sets can be read four cycles later, and `t` counts cycles, not instructions:
 // it is the cycle the current pair issued at, after the stalls of ps2::vu::issue_cycle (or of the compiled program's plan).
 struct FlagPipe {
-    std::uint32_t t = 16;
+    std::uint32_t t = vu::kStartCycle;
     std::uint32_t mac_ts[8] = {}, mac_v[8] = {}, status_v[8] = {}, clip_ts[8] = {}, clip_v[8] = {};
     unsigned mh = 0, ch = 0;
     std::uint32_t q_value = 0, q_ready = 0;
@@ -1085,6 +1371,18 @@ struct FlagPipe {
         if (!q_pending) return;
         r.q = q_value;
         q_pending = false;
+    }
+    // The same for a program that keeps Q as an operand of its arithmetic too (vurecomp_gen.cpp): `now` belongs to r.q, `next` to q_value.
+    PS2_VU_INLINE std::uint32_t begin_q(Vu0Regs &r, v4u &now, v4u next) {
+        flush_q(r, now, next);
+        return r.q;
+    }
+    PS2_VU_INLINE void sync_q(Vu0Regs &r, v4u &now, v4u next) {
+        if (q_pending && t >= q_ready) flush_q(r, now, next);
+    }
+    PS2_VU_INLINE void flush_q(Vu0Regs &r, v4u &now, v4u next) {
+        if (q_pending) now = next;
+        flush_q(r);
     }
 
     void start(const Vu0Regs &r) {
@@ -1144,8 +1442,8 @@ struct FlagPipe {
 //    bits of that result; so after n results it is (status at the start & 0xFF0) | (OR of every low) << 6 | the last low.
 //    The OR of every low is kept as two running lanes: the smallest magnitude (zero: one below 2^-126, the exponent
 //    field is 0) and the OR of the sign bits. The overflow bit needs no lane: no value a compiled VU1 program gives a flag
-//    site has the largest magnitude 0x7FFFFFFF in a lane it writes (every result goes through fout, vfix or vclamp_result,
-//    which clamp to 0x7F7FFFFF, or is a sum or product of such a value with 0 or 1), so its overflow and sticky overflow
+//    site has the largest magnitude 0x7FFFFFFF in a lane it writes (the largest result is 0x7F7FFFFF,
+//    see "The float arithmetic" below), so its overflow and sticky overflow
 //    bits are never set.
 //  - The sticky bits only ever go from 0 to 1 in such a program (no FSSET). The generator makes every program body a
 //    template on kSticky and runs it with kSticky false when the status already has the sticky zero and sign bits (0xC0)
@@ -1263,7 +1561,7 @@ struct FlagPipeV : FlagPipe {
     }
 };
 
-template <std::uint32_t Mask = 1023u>
+template <std::uint32_t Mask = vu::kVu1Qwords - 1>
 PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & Mask) * 16u; }
 PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
@@ -1271,163 +1569,286 @@ PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
 PS2_VU_INLINE void set_vi(std::uint16_t &dst, std::uint32_t v) { dst = static_cast<std::uint16_t>(v); }
 PS2_VU_INLINE void drop_vi(std::uint32_t) {}
 
-// The elementary function unit works on the same floats as the multipliers: no infinities or NaNs (the exponent 255
-// holds ordinary numbers, a result too large is the largest number) and denormals are zero. The sums go through the
-// truncating multiplier and adder, as on the console (vu/lower/efu matches them bit for bit). Sine, exp and arctangent
-// are the console's own polynomials, built from that multiplier and adder, and all three overflow into the same odd
-// values as the console for huge arguments.
+// The VU1 elementary function unit. Keep this integer-only so compiled programs can call it in their own rounding
+// mode. The instruction sequences follow the VU User's Manual, section 7.2. The order of the operands matters.
 //
-// What is exact and what is not (ps2autotests vu/lower/efu, 16 inputs per instruction):
-//   - exp and arctangent give the console's result on all their inputs; sine on 9 of 16 (the coefficients are right,
-//     but how the console orders its sums and products is not known, see efu_sine);
-//   - the reciprocal and the square root are exact roots and quotients with a rounding rule; the console's own units
-//     are not exact (ERCPR on 0xDEADBEEF and 0x4096CBE4 is one step above the nearest float, the reciprocal root is
-//     off by one in some cases), so ERCPR, ERSQRT and ERLENG still differ in a few last bits (6 lines);
-//   - the rules marked FIT below were chosen so that this test passes. They are not derived from the hardware.
-inline std::uint32_t efu_nearest(double d) {
-    const std::uint64_t bits = std::bit_cast<std::uint64_t>(d);
-    const std::uint32_t sign = static_cast<std::uint32_t>(bits >> 32) & fp::kSign;
-    int e = static_cast<int>((bits >> 52) & 0x7FFu);
-    if (!e) return sign;
-    std::uint32_t m = static_cast<std::uint32_t>((bits >> 29) & 0x7FFFFFu);
-    const std::uint32_t rest = static_cast<std::uint32_t>(bits & 0x1FFFFFFFu);
-    if (rest > 0x10000000u || (rest == 0x10000000u && (m & 1u))) {
-        if (++m == 0x800000u) {
-            m = 0;
-            ++e;
+// Arithmetic below uses the carry-save and digit selection rules from the PS2Float interpreter research
+// (PCSX2 PR 12001, PS2Float.cpp), adapted here for the EFU.
+// SPDX-FileCopyrightText: 2002-2024 PCSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0+
+
+struct EfuPartial {
+    std::uint32_t sum, carry;
+
+    // Add a third row without propagating carries to the top of the word.
+    EfuPartial add(std::uint32_t row) const {
+        return {sum ^ carry ^ row, ((sum & carry) | (row & (sum ^ carry))) << 1};
+    }
+};
+
+// The two rows at the end of the Booth multiplier each lose bits 0..14 before they are added.
+// Reconstruct just bit 15 from the eight partial products that reach it. Higher columns cannot affect it.
+inline __attribute__((noinline)) std::uint32_t efu_product_bit(std::uint32_t a, std::uint32_t b) {
+    constexpr int digits[] = {0, 1, 1, 2, -2, -1, -1, 0};
+    std::uint32_t row[8], correction[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned shift = 2 * i;
+        const int d = digits[((b << 1) >> shift) & 7u];
+        // Negative rows are complemented. The +1 goes into a separate column of the tree.
+        row[i] = (a * static_cast<std::uint32_t>(d) - (d < 0)) << shift;
+        correction[i] = static_cast<std::uint32_t>(d < 0) << shift;
+    }
+    const auto low = EfuPartial{row[1], row[2]}.add(row[3]).add(row[0]);
+    // The upper group starts at column 11. The spare columns below rows 6 and 7 take the
+    // corrections for rows 6 and 5. Earlier corrections cannot reach bit 15 in the remaining stages.
+    auto high = EfuPartial{row[4] & ~0x7FFu, row[5] & ~0xFFFu}.add(row[6]);
+    high.carry |= correction[6] | (row[5] & 0x800u);
+    const auto last = row[7] | ((row[5] & 0x400u) + correction[5]);
+    const auto product = high.add(last).add(low.carry).add(low.sum);
+    return (product.sum ^ (product.carry + correction[7])) & 0x8000u;
+}
+
+inline std::uint32_t efu_mul(std::uint32_t x, std::uint32_t y) {
+    const auto sign = (x ^ y) & fp::kSign;
+    if (!fp::exponent(x) || !fp::exponent(y)) return sign;
+    const auto a = fp::mantissa(x), b = fp::mantissa(y);
+    auto product = static_cast<std::uint64_t>(a) * b;
+    // Losing the carry matters only within 2^15 of a truncation boundary.
+    if ((product & 0x7FFFFFu) < 0x8000u && (b & 0xFFFFu))
+        product -= (product & 0x8000u) ^ efu_product_bit(a, b);
+    const int high = static_cast<int>(product >> 47);
+    const int e = static_cast<int>(fp::exponent(x) + fp::exponent(y)) - 127 + high;
+    return fp::pack(sign, e, static_cast<std::uint32_t>(product >> (23 + high)));
+}
+
+// A divide subtracts a multiple of the divisor. A square root subtracts the change in the square of the partial root when
+// a signed bit is added. Both take 25 digits of 1, 0 or -1 (radix-2 SRT), with no remainder correction, so the last digit
+// can leave the result one too high. The next digit comes from an estimate that adds only the high columns of the two rows
+// of the remainder: 1 when that sum is above 0, or 0 with bit 23 set in either row; -1 when it is below -1 (in units of
+// bit 24); else 0. A full subtraction or a final rounding step changes the last digit. tests/test_vu_efu.cpp has the loop
+// written out like that.
+//
+// After every step the remainder is in [-D, D) (D is the divisor, two to four units), so the 25 digits give the exact result
+// cut to 25 bits, or one more. One of the two is even and one is odd, and the number is odd if the last digit is not 0. This
+// function only says whether it is not 0; the callers work out the exact result.
+//
+// The rows are kept as x = sum ^ carry and y = 2 * (sum & carry). The next digit is chosen from x, y and the row t that is
+// about to be added, so choosing it and adding the row run side by side. `up` is the sum of the high columns with bit 23 of
+// both rows added in, which is at least kUp when the next digit is 1. `down` has bit 23 of the sum row only, which is below
+// kDown when the next digit is -1. After a digit 0 the console looks at the rows from before the adder: then `down` is at
+// least kUp for a 1, and the `up` of the step before is below -kUp for a -1. The digits are close to random, so
+// everything is a select and never a branch.
+// Bit 0 of x is always set. With an odd t (digit 1) it puts the +1 of two's complement into the carry row; t | 1 keeps it out
+// of the sum row.
+template <bool Root>
+inline __attribute__((noinline)) bool efu_last_digit(std::uint32_t dividend, std::uint32_t divisor) {
+    constexpr std::uint32_t k22 = ~0u << 22, k23 = ~0u << 23, k24 = ~0u << 24;
+    constexpr std::int32_t kUp = 1 << 23, kDown = -(1 << 24);
+    std::uint32_t x = dividend | 1u, y = 0, twice = 1u << 25;  // twice: two times the partial root
+    std::uint32_t t = Root ? ~(1u << 24) : ~divisor;           // the first digit is 1
+    std::int32_t before = 0;
+    for (std::uint32_t bit = 1u << 23;; bit >>= 1) {
+        const auto up = static_cast<std::int32_t>((x & k22) + (y & k23) + (t & k22));
+        const auto down = static_cast<std::int32_t>((x & k23) + (y & k24) + (t & k23));
+        const std::int32_t high = __builtin_unpredictable(t != 0) ? up : down;
+        const std::int32_t low = __builtin_unpredictable(t != 0) ? down : before - kUp;
+        const bool one = high >= kUp, minus = low < kDown;
+        if (bit == 1) return one | minus;
+        const std::uint32_t sum = x ^ (t | 1u), carry = y + 2 * (x & t);
+        const std::uint32_t add = Root ? twice - bit : divisor, subtract = Root ? ~(twice | bit) : ~divisor;
+        before = up;
+        x = 2 * (sum ^ carry) + 1;
+        y = 4 * (sum & carry);
+        t = __builtin_unpredictable(minus) ? add : 0u;
+        t = __builtin_unpredictable(one) ? subtract : t;
+        if (Root) {
+            const std::uint32_t less = twice - 2 * bit, more = twice + 2 * bit;
+            twice = __builtin_unpredictable(minus) ? less : twice;
+            twice = __builtin_unpredictable(one) ? more : twice;
         }
     }
-    return fp::pack(sign, e - 1023 + 127, m);
+}
+
+// The 25 digits of n / d (significands). `exact` is the quotient cut to 25 bits. The double is right in every rounding mode:
+// a quotient that is not a whole number is much farther from the next one than a double's last bit.
+// The exact remainder r before the last digit settles nearly half of the cases. The console's remainder there is r or r - D.
+// - One unit <= r < D - one unit: both are too far from 0 for the digit 0, so the result is odd.
+// - r below half a unit: r gives the digit 0 (result exact), r - D the digit -1 (one more). It is r if the console was exact
+//   at the lowest set bit of the quotient, since only digits 0 followed from there on. It was exact there if the remainder
+//   before that bit was more than a unit below D (`margin`).
+// Here a unit is 1 << 23 and D is 2 * d. Everything else depends on how the rows happen to be split, so on every digit.
+inline std::uint32_t efu_quotient_digits(std::uint32_t n, std::uint32_t d) {
+    const auto dividend = static_cast<std::int64_t>(n) << 24;
+    const auto exact = static_cast<std::uint32_t>(static_cast<double>(dividend) / static_cast<double>(d));
+    const auto left = static_cast<std::uint32_t>(dividend) - exact * d;
+    const std::uint32_t rest = left + ((0u - (exact & 1u)) & d);
+    if (rest - 0x800000u < 2 * d - 0x1000000u) return exact | 1u;
+    const std::uint64_t margin = static_cast<std::uint64_t>(d - 0x800000u) * (exact & (0u - exact));
+    if (!(exact & 1u) & (rest < 0x400000u) & (rest < margin)) return exact;
+    return exact + ((exact ^ efu_last_digit<false>(n << 2, d << 2)) & 1u);
+}
+
+// The console's root of n (a significand times 2 or 4): 25 digits cut to 24 bits. The first 24 digits give the exact root cut to
+// 24 bits, or one more, and then the last digit is -1 or 0. A -1 takes the one back. The digit can only be 0 if the remainder that
+// belongs to one more is not below -1 unit (1 << 23 here), which settles two thirds of the cases.
+inline std::uint32_t efu_root_digits(std::uint32_t n) {
+    const auto square = static_cast<std::int64_t>(n) << 22;
+    const auto exact = static_cast<std::uint32_t>(__builtin_sqrt(static_cast<double>(square)));
+    const auto next = static_cast<std::int64_t>(exact) + 1;
+    if (next * next - square > 0x800000u) return exact;
+    return exact + !efu_last_digit<true>(n, 0);
+}
+
+inline std::uint32_t efu_quotient(std::uint32_t num, std::uint32_t den) {
+    const auto sign = (num ^ den) & fp::kSign;
+    if (!fp::exponent(den)) return sign | fp::kAbs;
+    if (!fp::exponent(num)) return sign;
+    const int e = static_cast<int>(fp::exponent(num)) - static_cast<int>(fp::exponent(den)) + 127;
+    const auto q = efu_quotient_digits(fp::mantissa(num), fp::mantissa(den));
+    const int high = static_cast<int>(q >> 24);
+    return fp::pack(sign, e - 1 + high, q >> high);
 }
 
 inline std::uint32_t efu_reciprocal(std::uint32_t x) {
-    x = fp::flush(x);
-    if (!(x & fp::kAbs)) return (x & fp::kSign) | fp::kAbs;
-    return efu_nearest(1.0 / fp::to_double(x));
+    return efu_quotient(fp::kOne, x);
 }
 
-// FIT: the root is rounded to nearest when the (unbiased) exponent of the operand is even and cut off when it is odd.
-// All the odd-exponent operands of the test (3, 2, pi, 14 and 12) came out cut off, and for two of them (pi and 14)
-// the nearest float is the other one; the even-exponent operands whose root has a fraction above one half (0.72 to 0.92)
-// came out rounded up. That is two deciding cases on one side and four on the other, and the console's reason for it is
-// not known. The reciprocal root (ERSQRT, ERLENG) takes this root and rounds its reciprocal to nearest, which is still
-// off by one for 4 of the 32 inputs of the two instructions.
 inline std::uint32_t efu_root(std::uint32_t x) {
-    x = fp::flush(x) & fp::kAbs;
-    if (!x) return 0u;
-    const double root = std::sqrt(fp::to_double(x));
-    return (fp::exponent(x) & 1u) ? efu_nearest(root) : fp::from_double(root);
+    const auto e = fp::exponent(x);
+    if (!e) return 0;
+    return fp::pack(0, (e + 127) >> 1, efu_root_digits(fp::mantissa(x) << (2 - (e & 1u))));
 }
 
+inline __attribute__((noinline, cold)) std::uint32_t efu_squares_long(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    return fp::add(fp::add(efu_mul(x, x), efu_mul(y, y)), efu_mul(z, z));
+}
+
+// x * x + y * y + z * z, cut to 24 bits after every step. A double holds each product whole, and its sum of two cut numbers is
+// right down to the bit where the cut is made, in every rounding mode. The products that may lose a carry (see efu_mul), numbers of
+// 2^128 and more and sums near the ends of the range go the long way. A product too small for a float counts as 0 on the console;
+// next to the smallest sum taken here it is far below the cut.
 inline std::uint32_t efu_squares(const Reg128 &v) {
-    return fp::add(fp::add(fp::mul(v.w[0], v.w[0]), fp::mul(v.w[1], v.w[1])), fp::mul(v.w[2], v.w[2]));
+    typedef double Double4 __attribute__((vector_size(32)));
+    typedef double Double2 __attribute__((vector_size(16)));
+    typedef std::int64_t Long4 __attribute__((vector_size(32)));
+    typedef std::uint64_t Long2 __attribute__((vector_size(16)));
+    constexpr std::uint64_t kCut = ~0ull << 29;
+    const auto word = __builtin_bit_cast(v4u, v);
+    const Double4 value = __builtin_convertvector((v4f)word, Double4), square = value * value;
+    // Bits 15 to 22 of the product are bits 20 to 27 or 21 to 28 here. A number with 16 zero bits at its end has an exact product.
+    const Long4 near = ((Long4)square & 0x0FE00000) == 0, whole = __builtin_convertvector((v4i)((word & 0xFFFFu) == 0), Long4);
+    if (!__builtin_reduce_or(near & ~whole & Long4{-1, -1, -1, 0})) {
+        const auto cut = [](Double2 x) { return (Double2)((Long2)x & kCut); };
+        const Double2 xy = cut(__builtin_shufflevector(square, square, 0, 1)), z = cut(__builtin_shufflevector(square, square, 2, 3));
+        const auto sum = ((Long2)cut(cut(xy + __builtin_shufflevector(xy, xy, 1, 1)) + z))[0];
+        if ((sum >> 52) - (1023 - 90) < 90 + 127) return static_cast<std::uint32_t>(sum >> 29) - ((1023u - 127u) << 23);
+    }
+    return efu_squares_long(v.w[0], v.w[1], v.w[2]);
 }
 
-// The quotient of the arctangent argument is the numerator times the reciprocal of the denominator, the reciprocal
-// rounded to nearest and the product cut off, both with the exponent range of a double (a huge denominator must not
-// turn the reciprocal into zero before the product). A plain quotient cannot give the console's arguments: -2 / 6 needs
-// the 0xBEAAAAAB the nearest reciprocal gives (a cut-off quotient is 0xBEAAAAAA), while (4.712389 - 1) / (4.712389 + 1)
-// needs the cut-off value (the nearest quotient is one step higher). All 48 arctangent lines of the test agree.
-inline std::uint32_t efu_quotient(std::uint32_t num, std::uint32_t den) {
-    std::uint64_t r = std::bit_cast<std::uint64_t>(1.0 / fp::to_double(den));
-    const std::uint64_t rest = r & 0x1FFFFFFFull;
-    r &= ~0x1FFFFFFFull;
-    if (rest > 0x10000000ull || (rest == 0x10000000ull && ((r >> 29) & 1u))) r += 1ull << 29;
-    return fp::from_double(fp::to_double(num) * std::bit_cast<double>(r));
-}
-
-// atan(y / x) as the console forms it, pi/4 + atan((y - x) / (y + x)), which is also how EATAN gets its argument
-// (y = the argument, x = 1). The arctangent is an odd polynomial of degree 15 in that argument; the constant pi/4 is
-// the truncated 0x3F490FDA. A zero (y + x) leaves a result that is a number only in its low bits.
+// The constant term enters the accumulator just before the last product. In particular at t = -1,
+// adding pi/4 after the last product would lose the nonzero low bits left by cancellation.
 inline std::uint32_t efu_arctangent(std::uint32_t y, std::uint32_t x) {
     constexpr std::uint32_t kCoef[8] = {0x3F7FFFF5u, 0xBEAAA61Cu, 0x3E4C40A6u, 0xBE0E6C63u,
                                         0x3DC577DFu, 0xBD6501C4u, 0x3CB31652u, 0xBB84D7E7u};
-    const std::uint32_t num = fp::flush(fp::sub(y, x)), den = fp::flush(fp::add(y, x));
-    if (!(den & fp::kAbs)) return ((num ^ den) & fp::kSign) | 0x7FC90FD7u;
-    const std::uint32_t t = efu_quotient(num, den);
-    // The polynomial does not cancel pi/4 exactly at t = -1: atan(0) reads 1.07e-7.
-    if (t == 0xBF800000u) return 0x33E60000u;
-    const std::uint32_t t2 = fp::mul(t, t);
-    std::uint32_t power = t, sum = fp::mul(t, kCoef[0]);
-    for (int i = 1; i < 8; ++i) {
-        power = fp::mul(power, t2);
-        sum = fp::add(sum, fp::mul(power, kCoef[i]));
+    const auto t = efu_quotient(fp::sub(y, x), fp::add(y, x));
+    const auto t2 = efu_mul(t, t);
+    auto power = efu_mul(t2, t), sum = efu_mul(kCoef[0], t);
+    for (int i = 1; i < 7; ++i) {
+        sum = fp::add(sum, efu_mul(power, kCoef[i]));
+        power = efu_mul(power, t2);
     }
-    return fp::add(sum, 0x3F490FDAu);
+    sum = fp::add(sum, 0x3F490FDAu);
+    return fp::add(sum, efu_mul(power, kCoef[7]));
 }
 
-// sin(x) = x + S2 x^3 + S3 x^5 + S4 x^7 + S5 x^9, one term after the other. This gives the console's result for x = 0,
-// pi/2 and the huge and tiny values, but is a last bit or more off for 1, 2, 3, 1.9999999, pi and 3 pi/2.
-// Not solved: no order of the five sums with any order of the products behind the terms (6.8 million combinations of
-// both, tried) gives the console's value for pi; and the inputs 1, 2 and 3, whose powers are exact so that only the sums
-// matter, want the x^5 term added last, while the largest float (saturated powers) wants it added early.
 inline std::uint32_t efu_sine(std::uint32_t x) {
-    constexpr std::uint32_t kCoef[4] = {0xBE2AAAA4u, 0x3C08873Eu, 0xB94FB222u, 0x362E9C14u};
-    const std::uint32_t x2 = fp::mul(x, x);
-    std::uint32_t power = x, sum = x;
-    for (const std::uint32_t c : kCoef) {
-        power = fp::mul(power, x2);
-        sum = fp::add(sum, fp::mul(power, c));
+    constexpr std::uint32_t kCoef[4] = {0xBE2AAAA4u, 0x3C08873Eu, 0xB94FB21Fu, 0x362E9C14u};
+    const auto x2 = efu_mul(x, x);
+    auto power = efu_mul(x2, x), sum = x;
+    for (int i = 0; i < 4; ++i) {
+        sum = fp::add(sum, efu_mul(power, kCoef[i]));
+        if (i != 3) power = efu_mul(power, x2);
     }
     return sum;
 }
 
-// exp(-x) = 1 / (1 + E1 x + E2 x^2 + ... + E6 x^6)^4, the powers of x one multiplication after the other, the sum
-// squared twice and the reciprocal rounded to nearest.
-//
-// FIT: the order of the sums. It is not known from the hardware; it was found by trying all 10395 ways to add the
-// seven terms. The inputs 1, -1, 2 and 3 have exact powers, so only the order can matter there: 440 orders give the
-// console's four results. Four of those 440 also give the console's result for the other twelve inputs (pi/2, pi,
-// 3 pi/2, 1.9999999 and the huge, tiny and garbage values), where the powers are rounded and which were not used to
-// choose. The one used here is the first of the four: (E1 x + E3 x^3) + (E2 x^2 + E4 x^4) first, then 1 +, then
-// E5 x^5, then E6 x^6. The other three swap E5 and E6, or add E3 x^3 after E1 x + (E2 x^2 + E4 x^4); they give the same
-// results on this test, so the test cannot tell the four apart.
+// exp(-x) = 1 / (1 + E1 x + ... + E6 x^6)^4. As for EATAN, add the constant before the final term.
 inline std::uint32_t efu_exponential(std::uint32_t x) {
     constexpr std::uint32_t kCoef[6] = {0x3E7FFFA8u, 0x3D0007F4u, 0x3B29D3FFu, 0x3933E553u, 0x36B63510u, 0x353961ACu};
-    std::uint32_t term[6], power = x;
-    term[0] = fp::mul(x, kCoef[0]);
-    for (int i = 1; i < 6; ++i) {
-        power = fp::mul(power, x);
-        term[i] = fp::mul(power, kCoef[i]);
+    auto power = efu_mul(x, x), sum = efu_mul(x, kCoef[0]);
+    for (int i = 1; i < 5; ++i) {
+        sum = fp::add(sum, efu_mul(power, kCoef[i]));
+        power = efu_mul(power, x);
     }
-    std::uint32_t sum = fp::add(fp::add(term[0], term[2]), fp::add(term[1], term[3]));
-    sum = fp::add(fp::add(fp::kOne, sum), term[4]);
-    sum = fp::add(sum, term[5]);
-    sum = fp::mul(sum, sum);
-    sum = fp::mul(sum, sum);
-    return efu_reciprocal(sum);
+    sum = fp::add(fp::add(sum, fp::kOne), efu_mul(power, kCoef[5]));
+    sum = efu_mul(sum, sum);
+    return efu_reciprocal(efu_mul(sum, sum));
 }
 
-inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+// 1 / sqrt(x), the same as efu_reciprocal(efu_root(x)): the exponent stays far inside the range, and a quotient of 1 << 24 (the root was
+// a power of two) carries into it.
+inline std::uint32_t efu_inverse_root(std::uint32_t x) {
+    const auto e = fp::exponent(x);
+    if (!e) return fp::kAbs;
+    const auto root = efu_root_digits(fp::mantissa(x) << (2 - (e & 1u)));
+    return ((252 - ((e + 127) >> 1)) << 23) + efu_quotient_digits(0x800000u, root);
+}
+
+// The finished results of functions of one number, because games feed them the same numbers again and again: the corners that
+// triangles share, normals of length one. One atomic word holds a number and its result, so another thread never sees half of an
+// entry, and no state of the machine depends on what is in here. An empty entry looks like the number 0, which never gets this far.
+template <std::uint32_t (*Function)(std::uint32_t)>
+PS2_VU_INLINE std::uint32_t efu_known(std::uint32_t x) {
+    static std::atomic<std::uint64_t> known[1024]{};
+    if (!fp::exponent(x)) return Function(x);
+    auto &entry = known[(x * 0x9E3779B9u) >> 22];
+    const auto word = entry.load(std::memory_order_relaxed);
+    if (static_cast<std::uint32_t>(word) == x) return static_cast<std::uint32_t>(word >> 32);
+    const auto result = Function(x);
+    entry.store((static_cast<std::uint64_t>(result) << 32) | x, std::memory_order_relaxed);
+    return result;
+}
+
+inline __attribute__((noinline)) void efu_other(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     const Reg128 &v = r.vf[fs];
     switch (index) {
     case 0x70: r.p = efu_squares(v); break;
-    case 0x71: r.p = efu_reciprocal(efu_squares(v)); break;
-    case 0x72: r.p = efu_root(efu_squares(v)); break;
-    case 0x73: r.p = efu_reciprocal(efu_root(efu_squares(v))); break;
+    case 0x71: r.p = efu_known<efu_reciprocal>(efu_squares(v)); break;
+    case 0x72: r.p = efu_known<efu_root>(efu_squares(v)); break;
     case 0x74: r.p = efu_arctangent(v.w[1], v.w[0]); break;
     case 0x75: r.p = efu_arctangent(v.w[2], v.w[0]); break;
     case 0x76: r.p = fp::add(fp::add(fp::add(v.w[0], v.w[1]), v.w[2]), v.w[3]); break;
-    case 0x78: r.p = efu_root(v.w[fsf]); break;
-    case 0x79: r.p = efu_reciprocal(efu_root(v.w[fsf])); break;
-    case 0x7A: r.p = efu_reciprocal(v.w[fsf]); break;
+    case 0x78: r.p = efu_known<efu_root>(v.w[fsf]); break;
+    case 0x79: r.p = efu_known<efu_inverse_root>(v.w[fsf]); break;
+    case 0x7A: r.p = efu_known<efu_reciprocal>(v.w[fsf]); break;
     case 0x7C: r.p = efu_sine(v.w[fsf]); break;
     case 0x7D: r.p = efu_arctangent(v.w[fsf], fp::kOne); break;
-    case 0x7E: r.p = efu_exponential(v.w[fsf]); break;
+    case 0x7E: r.p = efu_known<efu_exponential>(v.w[fsf]); break;
     default: break;
     }
 }
 
-// ---- The clean-up of the compiled VU1 programs, done late ----
+// ERLENG (1 / length) is nearly the only one that games use much. Between two of them runs a lot of other code, so what
+// counts is how little code and data this path touches: it stands alone, and its rare parts are calls.
+inline __attribute__((noinline)) void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
+    if (index != 0x73) return efu_other(r, index, fs, fsf);
+    r.p = efu_known<efu_inverse_root>(efu_squares(r.vf[fs]));
+}
+
+// ---- The float arithmetic of the compiled VU1 programs ----
 //
-// vfix does two things: an exponent of 255 becomes the largest float, and a denormal becomes a zero with its sign. The processor can do
-// the second one by itself: with the DAZ bit of MXCSR set ("denormals are zero"), every float instruction reads a denormal operand as a
-// zero with its sign. So inside a compiled program, which runs with DAZ set, a result only needs the first half at once (vclamp, two
-// instructions instead of six); a denormal may stay in the value, because every add, subtract and multiply that reads it sees the zero
-// it stands for. The flags see the same too (zero is "exponent 0", the sign bit is the same). Only where the bits themselves are read
-// (a store to memory, MAX, MINI, ABS, ITOF, MOVE, MTIR, the end of the program ...) the generator puts the second half first (vflush),
-// for exactly the lanes an add, subtract or multiply wrote since. DAZ changes how operands are read, never how a result is rounded (the
-// flush-to-zero bit, which does, stays off: it disagrees with vfix for products just below the smallest normal number).
+// The console has no denormals (one is a zero with its sign) and no infinities or NaNs: a result that is too large becomes the largest
+// float. vfix does both to a value with six integer instructions. A compiled program leaves both to the processor: its body runs with
+// MXCSR set so that every add, subtract and multiply gives the console's bits at once, with nothing to put right afterwards:
+//  - "denormals are zero" (DAZ): a denormal operand is read as the zero with its sign;
+//  - rounding toward zero: an overflow gives the largest float with the sign of the result, never an infinity (IEEE 754, 7.4), and as no
+//    operand is an infinity or a NaN (loaded values go through vclamp first), no result is one;
+//  - "flush to zero" (FTZ): a result below the smallest normal number becomes a zero with its sign. The processor decides that on the
+//    rounded result, and rounded toward zero it is below exactly when the exact one is, so this is vfix of the cut result. (With rounding to
+//    nearest the two disagree for products just below the smallest normal number.)
+// So the register file and the operands kept in locals hold the same bits. tests/test_vu_cleanup.cpp compares all of it with the eager
+// helpers.
 //
 // The rounding: the vector units cut a sum, difference or product to 24 bits instead of rounding it to nearest (fp::add and fp::mul
 // in fpu.hpp, the model the interpreters and VU0 use). So the body also runs with the rounding control of MXCSR set to "toward zero".
@@ -1439,13 +1860,14 @@ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
 //
 // What keeps this exact against the compiler, which assumes the default MXCSR:
 //  - every float instruction of a program is in its body function, which is never inlined into the function that sets and restores
-//    MXCSR, and the calls that leave the body (XGKICK, the elementary-function unit) go through functions that put MXCSR back for the
+//    MXCSR, and XGKICK goes through a function that restores the caller's MXCSR for the
 //    time of the call; a hop to the interpreter is done after the body has returned;
 //  - the compiler works out arithmetic on constants with the default rules, so no denormal constant may reach a float instruction:
 //    every value that becomes an operand goes through vopaque (no instruction, but the compiler no longer knows the value), except the
 //    constant vf00 and what comes from it alone (whole numbers). The same keeps the compiler from working out a sum or product of
-//    constants with its own rounding (to nearest) instead of the body's (toward zero).
-// Without SSE4.1 (and on other processors) nothing changes: the helpers below are the old eager ones and vflush does nothing.
+//    constants with its own rounding (to nearest) instead of the body's (toward zero);
+//  - the compiler takes x - 0 and x * 1 for x, which leaves a denormal in the result, so there the constant goes through vopaque too.
+// Without SSE4.1 (and on other processors) every result goes through vfix: the helpers below are the eager ones.
 #if defined(__SSE4_1__) && !defined(PS2_VU_NO_DAZ)
 #define PS2_VU_DAZ 1
 #else
@@ -1462,7 +1884,8 @@ PS2_VU_INLINE void vhop(std::uint32_t &hop, std::uint32_t pc) { hop = pc; }
 #define PS2_VU_BODY static __attribute__((noinline))
 inline constexpr unsigned kMxcsrDaz = 0x0040u;
 inline constexpr unsigned kMxcsrRoundZero = 0x6000u;  // rounding control 11: toward zero
-inline constexpr unsigned kMxcsrVu = kMxcsrDaz | kMxcsrRoundZero;  // what a body runs with
+inline constexpr unsigned kMxcsrFlush = 0x8000u;
+inline constexpr unsigned kMxcsrVu = kMxcsrDaz | kMxcsrRoundZero | kMxcsrFlush;  // what a body runs with
 PS2_VU_INLINE v4u vopaque(v4u x) {
     __m128i t = (__m128i)x;
     __asm__("" : "+x"(t));
@@ -1470,45 +1893,17 @@ PS2_VU_INLINE v4u vopaque(v4u x) {
 }
 // An exponent of 255 (any mantissa) becomes the largest float with the same sign; everything else, denormals included, is left alone.
 // Unsigned, only a negative number with exponent 255 is above 0xFF7FFFFF; signed, only a positive one is above 0x7F7FFFFF.
-// vflush_value(vclamp(x)) is vfix(x) on every one of the 2^32 inputs (tests/test_vu_cleanup.cpp).
+// For every value that comes from a register or from memory before it becomes an operand; DAZ does the other half of vfix.
 PS2_VU_INLINE v4u vclamp(v4u x) {
     return (v4u)_mm_min_epi32(_mm_min_epu32((__m128i)x, _mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))), _mm_set1_epi32(0x7F7FFFFF));
 }
-// The same for the result of an add, subtract or multiply, done with float instructions (MINPS, MAXPS), so that a result on its way
-// from one float instruction to the next does not go through the integer side of the processor and back (a cycle each way on
-// today's processors; measured on a Zen 3, a multiply-add chain takes 9.1 instead of 13.0 ticks per step). Such a result is never
-// a NaN: no operand of the arithmetic has an exponent of 255 (every one of them went through vclamp, vfix or this), and without an
-// infinity among the operands a sum or product is a finite number or an infinity. So the two instructions only pick: plus infinity
-// becomes the largest float, minus infinity the largest negative one, everything else is below and above the limits and stays (a
-// zero keeps its sign; a denormal counts as zero in the comparison and comes out as itself or as that zero, which is the same to
-// everything after it). vflush_value(vclamp_result(x)) is vfix(x) on every input that is not a NaN, with the denormals-are-zero
-// bit set (tests/test_vu_cleanup.cpp). Never for a value loaded from a register or from memory: that may be a NaN, which MINPS
-// would turn into the positive limit whatever its sign.
-PS2_VU_INLINE v4u vclamp_result(v4f x) {
-    return (v4u)_mm_max_ps(_mm_min_ps((__m128)x, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF))), _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))));
-}
-// The second half, for the lanes in `lanes` (all bits of a lane set): exponent 0 becomes a zero with its sign.
-PS2_VU_INLINE v4u vflush_value(v4u x, v4u lanes) {
-    const __m128i xi = (__m128i)x;
-    const __m128i tiny = _mm_cmpgt_epi32(_mm_set1_epi32(0x00800000), _mm_and_si128(xi, _mm_set1_epi32(0x7FFFFFFF)));
-    return (v4u)_mm_andnot_si128(_mm_and_si128(tiny, (__m128i)(lanes & 0x7FFFFFFFu)), xi);
-}
-PS2_VU_INLINE void vflush(Reg128 &r, v4u lanes) { vstore(r, vflush_value(vload(r), lanes)); }
-// The second half done by the processor itself, where the generator knows the "denormals are zero" bit is set (`daz_in`): a
-// multiply by one reads a denormal as the zero with its sign it stands for and gives that zero; every other number comes out as
-// it went in (a multiply by one is exact, and the value is never a NaN or an infinity: the lanes flushed hold results of vclamp_result
-// only). One float instruction, and a blend for some of the lanes, instead of four integer ones. The one is opaque, or the
-// compiler would drop the multiply. vflush_mul_value(x, lanes) is vflush_value(x, lanes) on every input whose exponent is not 255,
-// with the bit set (tests/test_vu_cleanup.cpp).
-PS2_VU_INLINE v4u vflush_mul_value(v4u x, v4u lanes) { return vsel(x, (v4u)((v4f)x * (v4f)vopaque(vsplat(0x3F800000u))), lanes); }
-PS2_VU_INLINE void vflushd(Reg128 &r, v4u lanes) { vstore(r, vflush_mul_value(vload(r), lanes)); }
 PS2_VU_INLINE v4u vshadow(const Reg128 &r) { return vopaque(vclamp(vload(r))); }
 PS2_VU_INLINE v4u vqd(std::uint32_t q) { return vopaque(vclamp(vsplat(q))); }
-PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a + (v4f)b)); }
-PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a - (v4f)b)); }
-PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vopaque(vclamp_result((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vaddd(acc, vclamp_result((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_result((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vopaque((v4u)((v4f)a + (v4f)b)); }
+PS2_VU_INLINE v4u vsubd(v4u a, v4u b) { return vopaque((v4u)((v4f)a - (v4f)b)); }
+PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vopaque((v4u)((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vaddd(acc, (v4u)((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, (v4u)((v4f)a * (v4f)b)); }
 // DIV in a body, at a pair where MXCSR is the body's for certain (the generator's `daz_in`): the processor's own single-precision
 // divide, a few instructions in line instead of the call to vu::div (the biggest single piece of the vector-unit thread in the
 // God of War fights: about 12 %). With the rounding toward zero, the quotient of two normal numbers comes out cut to 24 bits, as
@@ -1519,16 +1914,28 @@ PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vsubd(acc, vclamp_resul
 // range, no overflow and no result below the smallest normal number. All of that goes to vu::div, as before. Such a division sets
 // neither I nor D: both are cleared, the sticky bits stay. The operands go through an empty asm, so that the compiler can never
 // divide two constants itself with its own rounding (to nearest). tests/test_vu_cleanup.cpp part 3 compares it with vu::div.
-PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) {
+// `operand` is the quotient as the operand the arithmetic takes (vqd), without a way through an integer register. `divisor` holds `t` in all
+// lanes, as vshadow has it.
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t, v4u &operand, v4u divisor) {
     const std::uint32_t es = (s >> 23) & 0xFFu, et = (t >> 23) & 0xFFu;
     if (es - 1u < 254u && et - 1u < 254u && es - et + 125u <= 252u) [[likely]] {
-        float a = std::bit_cast<float>(s), b = std::bit_cast<float>(t);
-        __asm__("" : "+x"(a), "+x"(b));
-        r.q = std::bit_cast<std::uint32_t>(a / b);
+        const __m128 q = _mm_div_ss((__m128)vopaque((v4u)_mm_cvtsi32_si128(static_cast<int>(s))), (__m128)vopaque(divisor));
+        operand = (v4u)_mm_shuffle_ps(q, q, 0);
+        r.q = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_castps_si128(q)));
         r.status &= ~0x30u;
     } else {
         vu::div(r, s, t);
+        operand = vqd(r.q);
     }
+}
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) {
+    v4u operand;
+    vdivz(r, s, t, operand, vsplat(t));
+}
+// ITOF in a body, at a pair where MXCSR is the body's for certain: CVTDQ2PS cuts a number of more than 24 bits itself. The scale is a power
+// of two and no number but 0 is below 1 before it, so the product is exact.
+PS2_VU_INLINE v4u vitofd(v4u x, int fraction) {
+    return (v4u)(__builtin_convertvector((v4i)vopaque(x), v4f) * (1.0f / static_cast<float>(1u << fraction)));
 }
 // MXCSR as the caller of a program has it. Reading it (STMXCSR) costs far more than the instruction: it has to wait until every float
 // instruction before it has left the processor, and with the value coming out of it the program's own float instructions cannot start
@@ -1555,22 +1962,22 @@ struct VuDaz {
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
-inline __attribute__((noinline)) void vkick(unsigned csr, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick(unsigned csr, vu::Kick &packet, std::uint32_t limit = vu::kVu1Qwords) {
     _mm_setcsr(csr);
-    vu::kick(unit, address);
+    vu::kick(packet, limit);
+    _mm_setcsr(csr | kMxcsrVu);
+}
+inline __attribute__((noinline)) void vlate_stores(unsigned csr, vu::Kick &packet, std::uint32_t index, const vu::StoreNote *notes, std::uint32_t now) {
+    _mm_setcsr(csr);
+    vu::late_stores(packet, index, notes, now);
     _mm_setcsr(csr | kMxcsrVu);
 }
 // The last XGKICK of a run: no add, subtract or multiply follows it on any path (the generator says so), so MXCSR stays as the caller
 // has it for the rest of the body.
-inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     _mm_setcsr(daz.csr);
     daz.on = false;
-    vu::kick(unit, address);
-}
-inline __attribute__((noinline)) void vefu(unsigned csr, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    _mm_setcsr(csr);
-    efu(r, index, fs, fsf);
-    _mm_setcsr(csr | kMxcsrVu);
+    vu::kick(packet);
 }
 #else
 #define PS2_VU_BODY static __attribute__((noinline))  // not inlined into the function that sets the rounding, as above
@@ -1591,11 +1998,6 @@ PS2_VU_INLINE v4u vopaque(v4u x) {
 PS2_VU_INLINE v4u vopaque(v4u x) { return x; }
 #endif
 PS2_VU_INLINE v4u vclamp(v4u x) { return vfix(x); }
-PS2_VU_INLINE v4u vclamp_result(v4f x) { return vfix((v4u)x); }
-PS2_VU_INLINE v4u vflush_value(v4u x, v4u) { return x; }
-PS2_VU_INLINE void vflush(Reg128 &, v4u) {}
-PS2_VU_INLINE v4u vflush_mul_value(v4u x, v4u) { return x; }
-PS2_VU_INLINE void vflushd(Reg128 &, v4u) {}
 PS2_VU_INLINE v4u vshadow(const Reg128 &r) { return vfix(vload(r)); }
 PS2_VU_INLINE v4u vqd(std::uint32_t q) { return vfix(vsplat(q)); }
 PS2_VU_INLINE v4u vaddd(v4u a, v4u b) { return vaddn(a, b); }
@@ -1604,8 +2006,13 @@ PS2_VU_INLINE v4u vmuld(v4u a, v4u b) { return vmuln(a, b); }
 PS2_VU_INLINE v4u vmaddd(v4u acc, v4u a, v4u b) { return vmaddn(acc, a, b); }
 PS2_VU_INLINE v4u vmsubd(v4u acc, v4u a, v4u b) { return vmsubn(acc, a, b); }
 PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t) { vu::div(r, s, t); }  // no rounding control to rely on
+PS2_VU_INLINE void vdivz(Vu0Regs &r, std::uint32_t s, std::uint32_t t, v4u &operand, v4u) {
+    vu::div(r, s, t);
+    operand = vqd(r.q);
+}
+PS2_VU_INLINE v4u vitofd(v4u x, int fraction) { return vitof(x, fraction); }
 // No DAZ here, but the same rounding as above: toward zero for the body, the caller's (round to nearest, which nothing in the runtime
-// changes) for XGKICK and the elementary-function unit. Through <cfenv>, which also reaches the rounding mode of other processors.
+// changes) for XGKICK. Through <cfenv>, which also reaches the rounding mode of other processors.
 #if defined(FE_TOWARDZERO) && defined(FE_TONEAREST)
 inline void vround_body() { std::fesetround(FE_TOWARDZERO); }
 inline void vround_caller() { std::fesetround(FE_TONEAREST); }
@@ -1623,21 +2030,117 @@ struct VuDaz {
     VuDaz(const VuDaz &) = delete;
     VuDaz &operator=(const VuDaz &) = delete;
 };
-inline __attribute__((noinline)) void vkick(unsigned, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vkick(unsigned, vu::Kick &packet, std::uint32_t limit = vu::kVu1Qwords) {
     vround_caller();
-    vu::kick(unit, address);
+    vu::kick(packet, limit);
     vround_body();
 }
-inline __attribute__((noinline)) void vkick_last(VuDaz &daz, int unit, std::uint32_t address) {
+inline __attribute__((noinline)) void vlate_stores(unsigned, vu::Kick &packet, std::uint32_t index, const vu::StoreNote *notes, std::uint32_t now) {
+    vround_caller();
+    vu::late_stores(packet, index, notes, now);
+    vround_body();
+}
+inline __attribute__((noinline)) void vkick_last(VuDaz &daz, vu::Kick &packet) {
     vround_caller();
     daz.on = false;
-    vu::kick(unit, address);
-}
-inline __attribute__((noinline)) void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    vround_caller();
-    efu(r, index, fs, fsf);
-    vround_body();
+    vu::kick(packet);
 }
 #endif
+// Older generated programs pass MXCSR to the EFU. All its arithmetic now uses integers.
+inline void vefu(unsigned, Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) { efu(r, index, fs, fsf); }
+
+// Aliasing a packet already in flight is rare. Save live vectors in the callee on that path only.
+// C linkage avoids Clang's MSVC C++ mangling restriction on preserve_all.
+#if defined(__clang__) && __has_attribute(preserve_all) && \
+    (defined(__x86_64__) || (defined(__aarch64__) && __clang_major__ >= 17))
+#define PS2_VU_PRESERVE_ALL __attribute__((preserve_all))
+#define PS2_VU_HAS_PRESERVE_ALL 1
+#else
+#define PS2_VU_PRESERVE_ALL
+#define PS2_VU_HAS_PRESERVE_ALL 0
+#endif
+#if !defined(_WIN32)
+#define PS2_VU_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define PS2_VU_HIDDEN
+#endif
+
+// Under AVX/AVX-512 on x86-64, Clang's X86VZeroUpper pass emits a trailing vzeroupper before ret on
+// void preserve_all callees (zeroing upper YMM/ZMM lanes and, on Win64, breaking the SEH epilogue).
+// Returning a dummy vector of the active AVX width suppresses the trailing vzeroupper while keeping
+// all other vector registers preserved and distinct per-ISA symbol names ODR-safe across TUs.
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX512F__)
+using KickPrefixRet = float __attribute__((vector_size(64)));
+#define PS2_VU_KICK_PREFIX_FN ps2_vu_kick_prefix_avx512
+#elif PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+using KickPrefixRet = float __attribute__((vector_size(32)));
+#define PS2_VU_KICK_PREFIX_FN ps2_vu_kick_prefix_avx
+#else
+using KickPrefixRet = void;
+#define PS2_VU_KICK_PREFIX_FN ps2_vu_kick_prefix
+#endif
+
+extern "C" PS2_VU_PRESERVE_ALL PS2_VU_HIDDEN inline __attribute__((noinline, cold))
+KickPrefixRet PS2_VU_KICK_PREFIX_FN(vu::Kick *packet, std::uint32_t offset, std::uint32_t count, VuDaz *daz) {
+    if (packet->active() && offset >= packet->sent) {
+        if (daz && daz->on) vkick(daz->csr, *packet, count);
+        else vu::kick(*packet, count);
+    }
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+    // Keep the address taken so LTO/ThinLTO DeadArgumentElimination cannot rewrite the return type back to void.
+    __asm__ volatile("" : : "X"(&PS2_VU_KICK_PREFIX_FN));
+    return KickPrefixRet{};
+#endif
+}
+
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX512F__)
+#define PS2_VU_LATE_STORES_FN ps2_vu_late_stores_avx512
+#elif PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+#define PS2_VU_LATE_STORES_FN ps2_vu_late_stores_avx
+#else
+#define PS2_VU_LATE_STORES_FN ps2_vu_late_stores
+#endif
+extern "C" PS2_VU_PRESERVE_ALL PS2_VU_HIDDEN inline __attribute__((noinline, cold))
+KickPrefixRet PS2_VU_LATE_STORES_FN(vu::Kick *packet, std::uint32_t index, const vu::StoreNote *notes, std::uint32_t now, VuDaz *daz) {
+    if (packet->active()) {
+        if (daz && daz->on) vlate_stores(daz->csr, *packet, index, notes, now);
+        else vu::late_stores(*packet, index, notes, now);
+    }
+#if PS2_VU_HAS_PRESERVE_ALL && defined(__x86_64__) && defined(__AVX__)
+    __asm__ volatile("" : : "X"(&PS2_VU_LATE_STORES_FN));
+    return KickPrefixRet{};
+#endif
+}
+
+// The first store of a run (vu::StoreNote): one check for all of it. kLow and kHigh are the lowest and the highest quadword of the run
+// seen from the first store, kLast the cycles to the last one. The offset of the lowest quadword in the packet comes out negative
+// when the run goes over the start of the packet, so that counts as read by the GIF too; with no packet on its way `p` is far below zero.
+template <int kLow, int kHigh, unsigned kLast>
+PS2_VU_INLINE std::uint8_t *store_group(std::uint8_t *mem, vu::Kick &packet, std::uint32_t now, VuDaz *daz, const vu::StoreNote *notes, std::uint32_t index) {
+    const std::int32_t low = static_cast<std::int32_t>((index + static_cast<std::uint32_t>(kHigh) - packet.address) & (vu::kVu1Qwords - 1)) - (kHigh - kLow);
+    const std::int32_t p = static_cast<std::int32_t>(now + kLast - packet.cycle) >> 1;
+    if (low < p) [[unlikely]] (void)PS2_VU_LATE_STORES_FN(&packet, index, notes, now, daz);
+    return qword(mem, index);
+}
+
+PS2_VU_INLINE std::uint8_t *store_qword(std::uint8_t *mem, vu::Kick &packet, std::uint32_t now, VuDaz *daz, std::uint32_t index) {
+    const std::uint32_t offset = (index - packet.address) & (vu::kVu1Qwords - 1);
+    const std::int32_t p = static_cast<std::int32_t>(now - packet.cycle) >> 1;
+    if (static_cast<std::int32_t>(offset) < p) [[unlikely]] (void)PS2_VU_KICK_PREFIX_FN(&packet, offset, static_cast<std::uint32_t>(p), daz);
+    return qword(mem, index);
+}
+
+// Decrement incoming Q/P countdowns across a compiled function that has no Q/P instructions of its own,
+// keeping fl.q_ready / fl.p_ready out of registers across the body.
+template <bool kQ, bool kP>
+PS2_VU_INLINE void advance_waits(vu::Entry &start, std::uint32_t now) {
+    if constexpr (kQ || kP) {
+        if ((kQ && start.q_wait) || (kP && start.p_wait)) [[unlikely]] {
+            const std::uint32_t dt = now - start.cycle;
+            if constexpr (kQ) start.q_wait = start.q_wait > 1u && dt < static_cast<std::uint32_t>(start.q_wait - 1u) ? static_cast<std::uint8_t>(start.q_wait - dt) : 0u;
+            if constexpr (kP) start.p_wait = start.p_wait > 1u && dt < static_cast<std::uint32_t>(start.p_wait - 1u) ? static_cast<std::uint8_t>(start.p_wait - dt) : 0u;
+        }
+    }
+}
 
 }

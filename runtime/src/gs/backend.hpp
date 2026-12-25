@@ -47,6 +47,9 @@ struct BackendOptions {
     int blending = -1;         // PS2_GS_BLEND: how exact blending is, 0 (fast) to 5 (all in the shader); -1: the renderer's default
     std::string fixes;         // PS2_GS_FIXES: "autoFlush=1,halfPixelOffset=5", names and values as in PCSX2's game list, to try them
     bool stats = false;        // measure the graphics chip's time
+    // The renderer calls it on the drawing thread, once, when its graphics device is lost; it only notes it. `stays` is
+    // called on the emulation thread when the classic renderer cannot take over. Null: nobody can.
+    void (*lost)(const char *why, void (*stays)(const char *why)) = nullptr;
 };
 
 struct BackendStats {

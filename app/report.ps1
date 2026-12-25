@@ -13,12 +13,17 @@ $ReportLogMaxChars = 26000   # the log part of it
 $ReportLineMaxChars = 400    # one log line
 $ReportHeadLines = 45        # the start of the log: how the game was started, the PC, the graphics card
 $ReportTailLines = 80        # the end of the log: what happened last (a crash report, the thread list of a hang)
+$ReportCrashLines = 12       # the lines right after a stop: the main thread, who called it (ra, its stack) and the other threads
 
 # Lines worth keeping wherever they stand in the log: problems, and the summary lines that tell what the game did.
 $ReportImportant = New-Object Text.RegularExpressions.Regex(
     '(?i)unhandled|missing|unknown|unsupported|not supported|not implemented|unimplemented|error|fail|crash|stuck|\bhang|exception|assert|' +
     'warning|unmapped|invalid|illegal|timed? ?out|gave up|no answer|abort|overflow|cannot|could not|can''t|not found|stopped|dropped|' +
     'ran dry|too slow|^\[(sys|mem|ee|interp|crash|switches|env|run|wait-stats|batch|spin|pace|stats|vif[01]|xgkick)\]|^\[dma\] stall',
+    [Text.RegularExpressions.RegexOptions]'CultureInvariant')
+
+# The lines a stop begins with. What follows them is always kept: a game with many IOP threads pushes it out of the last 80 lines.
+$ReportStop = New-Object Text.RegularExpressions.Regex('^\[ee\] (halted:|stopped at |no translated code at )',
     [Text.RegularExpressions.RegexOptions]'CultureInvariant')
 
 # Disc code -> region, from the code's prefix (the second letter pair of SLUS, SCES, ...).
@@ -87,6 +92,13 @@ function Select-LogLines([string[]]$lines, [int]$head = $ReportHeadLines, [int]$
         if ($at.Count -ge 2) { $keep[$at[$at.Count - 1]] = $true }
         if ($at.Count -ge 3) { $keep[$at[$at.Count - 2]] = $true }
         if ($at.Count -gt 3) { $more[$at[$at.Count - 2]] = $at.Count - 3 }
+    }
+    # what follows a stop, and the line before it (where the game jumped to), for the first three such lines (a crash writes one to three)
+    $stops = 0
+    for ($i = 0; $i -lt $n -and $stops -lt 3; $i++) {
+        if (-not $ReportStop.IsMatch($lines[$i])) { continue }
+        $stops++
+        for ($k = [Math]::Max(0, $i - 1); $k -le [Math]::Min($n - 1, $i + $ReportCrashLines); $k++) { $keep[$k] = $true }
     }
     # a single line between two kept ones is shown: its marker would be longer than the line
     for ($i = 1; $i -lt $n - 1; $i++) { if (-not $keep[$i] -and $keep[$i - 1] -and $keep[$i + 1] -and -not $more.ContainsKey($i + 1)) { $keep[$i] = $true } }

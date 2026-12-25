@@ -45,7 +45,9 @@ bool image_progress(std::uint32_t &x, std::uint32_t &y, std::uint8_t (&part)[4],
 void image_resume(const State &s, std::uint32_t x, std::uint32_t y, const std::uint8_t *part, std::uint32_t part_bytes);
 void flush();
 void texflush();
-void wait_idle();
+// Waits for the work already handed to the GPU. submit_pending false leaves the batch in the making alone, so the caller can reuse a
+// range of the texture arena while the draws of the frames before still read from it.
+void wait_idle(bool submit_pending = true);
 void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);
 bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial);
 bool finish_download(std::uint32_t serial);

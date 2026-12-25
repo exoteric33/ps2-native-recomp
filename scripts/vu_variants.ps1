@@ -4,9 +4,11 @@
 
 .DESCRIPTION
   The game's vector programs are recorded as games\<name>\vu1\<key>_<entry>.bin (a 16 KiB snapshot of the vector unit's code memory each).
-  The key covers everything the program can reach from its entry (runtime/include/ps2/vu_ops.hpp, reachable() and program_key()), so
-  several files at one entry mean the reachable code differs between the recordings. For the busiest entries this script walks the code
-  of every file exactly like the runner does and reports:
+  The key covers everything the program can reach from its entry (runtime/include/ps2/vu_ops.hpp, reachable() and program_key_moved()), so
+  several files at one entry mean the reachable code differs between the recordings. (Before vurecomp 32 the key also held the float constants
+  of I-bit pairs, and before vurecomp 16 the entry address: files recorded then may be one program today.) For the busiest entries this
+  script walks the code of every file exactly like the runner does and reports:
+    - how many programs the files are for the runner now;
     - how many variants there are, and the reachable instruction pairs (union, and common to all) as address ranges;
     - which pair addresses differ between the variants (ranges), whether the upper word, the lower word or both differ, whether the
       lower word is a constant of an I-bit pair (LOI), whether only the immediate field of an otherwise equal instruction differs
@@ -244,7 +246,26 @@ public class VuVariants
         return "?";
     }
 
-    // The key as the runner makes it (level 0), or with parts ignored to see how many variants would be left:
+    // The key in the name of a recorded file, as the runner makes it. kind 0: now, the entry address and the constants of I-bit pairs are left out
+    // (program_key_moved); 1: vurecomp 16 to 31, only the entry address is left out; 2: before, everything counts (program_key)
+    static ulong RunnerKey(byte[] code, uint[] pcs, uint entry, int kind)
+    {
+        if (kind == 2) return Hash(code, pcs, entry, 0, false);
+        ulong h = 0xCBF29CE484222325UL ^ 0x4D4F564544UL;
+        int first = 0;
+        while (first < pcs.Length && pcs[first] < (entry & Mask)) first++;
+        for (int k = 0; k < pcs.Length; k++)
+        {
+            uint pc = pcs[(first + k) % pcs.Length], lo = W(code, pc), hi = W(code, pc + 4);
+            h = Fnv(h, unchecked(pc - entry) & Mask);
+            if (kind == 0 && (hi & 0x80000000u) != 0) h = unchecked((h ^ 0x100UL) * 0x100000001B3UL);
+            else h = Fnv(h, lo);
+            h = Fnv(h, hi);
+        }
+        return h;
+    }
+
+    // A key for this script's own counts: every word (level 0), or with parts ignored to see how many variants would be left:
     // 1 = constants of I-bit pairs ignored, 2 = also the immediates of non-branch instructions, 3 = also branch offsets,
     // 4 = no instruction word at all (only which pairs are reachable)
     static ulong Hash(byte[] code, uint[] pcs, uint entry, int level, bool relative)
@@ -314,6 +335,7 @@ public class VuVariants
         int take = maxFiles > 0 && maxFiles < recs.Count ? maxFiles : recs.Count;
         List<Var> vs = new List<Var>();
         int keyOk = 0, keyBad = 0, badSize = 0;
+        HashSet<ulong> now = new HashSet<ulong>();
         for (int i = 0; i < take; i++)
         {
             byte[] code = File.ReadAllBytes(recs[i].Path);
@@ -321,7 +343,9 @@ public class VuVariants
             Var v = new Var();
             v.Code = code;
             v.W = Reach(code, entry);
-            v.Key = Hash(code, v.W.Pcs, entry, 0, false);
+            v.Key = RunnerKey(code, v.W.Pcs, entry, 0);
+            now.Add(v.Key);
+            for (int kind = 1; kind <= 2 && v.Key != recs[i].Key; kind++) v.Key = RunnerKey(code, v.W.Pcs, entry, kind);
             v.Ticks = recs[i].Ticks;
             v.Build = BuildPairs(code, v.W.Pcs);
             if (v.Key == recs[i].Key) keyOk++; else keyBad++;
@@ -334,6 +358,7 @@ public class VuVariants
         if (badSize > 0) o.Add("  " + badSize + " files are not 16384 bytes and were skipped");
         if (n == 0) return o.ToArray();
         o.Add("  key check: " + keyOk + " of " + n + " keys recomputed from the code equal the file names" + (keyBad > 0 ? "  <-- " + keyBad + " DIFFER: this walk is not the runner's, do not trust the rest" : ""));
+        o.Add("  programs as the runner counts them now (LOI constants do not count): " + now.Count);
 
         int[] presence = new int[Slots];
         List<int> sizes = new List<int>();

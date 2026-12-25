@@ -1,22 +1,19 @@
-// Checks of the late float clean-up of the compiled VU1 programs (ps2/vu_ops.hpp, "done late"). No game data.
+// Checks of the float arithmetic of the compiled VU1 programs (ps2/vu_ops.hpp, "The float arithmetic"). No game data.
 //
-//   1. vclamp and vflush_value against vfix_generic on every one of the 2^32 bit patterns: the two halves together are the old
-//      clean-up, and the first half alone leaves everything but an exponent of 255 as it was.
-//   1b. vclamp_result (the first half done with float MIN and MAX, as the arithmetic does it) the same way, with the "denormals
-//      are zero" bit set, on every bit pattern that is not a NaN.
-//   1c. The flush done as a multiply by one (vflush_mul_value), with that bit set, against the integer one on every bit pattern
-//      whose exponent is not 255.
-//   2. With the processor's "denormals are zero" bit set and rounding toward zero, as inside a compiled program: add, subtract, multiply, multiply-add and
-//      multiply-subtract done the late way give, after the flush, the bits of the old functions that clean at once; the flags taken
-//      from the unflushed result are the flags of the clean one; and a second operation fed with the unflushed result gives what it
-//      gives fed with the clean one. On every pair of a pool of edge values, on products and sums aimed at the edges (just below the
-//      smallest normal number, where the product rounds up to it; exact denormals; overflow) and on random bit patterns.
-//
-//   3. DIV in line (vdivz), run with the body's MXCSR, against vu::div run with the caller's: Q and the status, on every pair of
-//      exponents (0 to 255 each) with signs and mantissas at random and at the edges, and on random bit patterns.
+//   1. vclamp on every one of the 2^32 bit patterns: only an exponent of 255 changes, into what vfix makes of it.
+//   1b. ITOF as a body does it (vitofd) against vitof, and FTOI of a clamped value (vftoi_clean) against vftoi, on every bit pattern, for
+//      the four fractions, with the body's MXCSR; FTOI also with the caller's.
+//   2. With the body's MXCSR (denormals read and written as zeros, rounding toward zero): add, subtract, multiply, multiply-add and multiply-subtract
+//      give the bits and the flags of the old functions, which clean every operand and every result with integer instructions and run with
+//      nothing but the rounding set; and so does a second operation fed with the result. On every pair of a pool of edge values, on
+//      products and sums aimed at the edges (just below the smallest normal number, exact denormals, overflow) and on random bit patterns.
+//   3. DIV in line (vdivz), run with the body's MXCSR, against vu::div run with the caller's: Q, the status and the quotient as an operand,
+//      on every pair of exponents (0 to 255 each) with signs and mantissas at random and at the edges, and on random bit patterns.
+//   4. MAX and MINI (vmax, vmin) against the order of the bits written out (-0 below +0, denormals as they are), on every pair of the edge values
+//      and on random bit patterns.
 //
 // Build and run: c++ -std=c++20 -O2 -msse4.1 -Iruntime/include tests/test_vu_cleanup.cpp -o t && ./t     (or: ninja ps2vucleanuptest)
-// Without SSE4.1 the late helpers are the old ones and the test only shows that; it says which of the two it ran.
+// Without SSE4.1 the helpers are the old ones and the test only shows that; it says which of the two it ran.
 #include "ps2/vu_ops.hpp"
 
 #include <cstdint>
@@ -46,16 +43,16 @@ struct Out {
     std::uint32_t mac[kResults], status[kResults];
 };
 
-void take_flags(Out &o, int i, v4u unflushed) {
+void take_flags(Out &o, int i, v4u value) {
     static Vu0Regs r;
     r.mac = 0;
     r.status = 0x555u;
-    flags(r, unflushed, 0xFu);
+    flags(r, value, 0xFu);
     o.mac[i] = r.mac;
     o.status[i] = r.status;
 }
 
-// The old way: every operand cleaned, every result cleaned at once. Runs with the default MXCSR.
+// The old way: every operand cleaned, every result cleaned at once with integer instructions. The caller has set the rounding.
 __attribute__((noinline)) void eager(const std::uint32_t *a, const std::uint32_t *b, const std::uint32_t *c, Out *out, std::size_t quads) {
     for (std::size_t i = 0; i < quads; ++i) {
         const v4u A = load4(a + i * 4), B = load4(b + i * 4), C = load4(c + i * 4);
@@ -73,10 +70,9 @@ __attribute__((noinline)) void eager(const std::uint32_t *a, const std::uint32_t
     }
 }
 
-// The late way, as the generated code does it. The caller has set "denormals are zero".
-__attribute__((noinline)) void late(const std::uint32_t *a, const std::uint32_t *b, const std::uint32_t *c, Out *out, std::size_t quads) {
+// As the generated code does it. The caller has set the body's MXCSR.
+__attribute__((noinline)) void body(const std::uint32_t *a, const std::uint32_t *b, const std::uint32_t *c, Out *out, std::size_t quads) {
     Reg128 ra, rb, rc;
-    const v4u all = vsplat(0xFFFFFFFFu);
     for (std::size_t i = 0; i < quads; ++i) {
         std::memcpy(&ra, a + i * 4, 16);
         std::memcpy(&rb, b + i * 4, 16);
@@ -95,7 +91,7 @@ __attribute__((noinline)) void late(const std::uint32_t *a, const std::uint32_t 
         Out &o = out[i];
         for (int k = 0; k < kResults; ++k) {
             take_flags(o, k, v[k]);
-            o.value[k] = vflush_value(v[k], all);
+            o.value[k] = v[k];
         }
     }
 }
@@ -104,15 +100,21 @@ int compare(const char *what, const std::vector<std::uint32_t> &a, const std::ve
     const std::size_t quads = a.size() / 4;
     std::vector<Out> want(quads), got(quads);
     {
-        // both inside VuDaz: the body of every compiled VU1 program with arithmetic cuts toward zero (issue #128), the old
-        // functions included (the build without SSE4.1); the operands of the old ones are clean, so "denormals are zero" changes nothing
+        // only the rounding toward zero: denormals and overflow are left to the integer clean-up
+#if PS2_VU_DAZ
+        const unsigned csr = _mm_getcsr();
+        _mm_setcsr(csr | kMxcsrRoundZero);
+        eager(a.data(), b.data(), c.data(), want.data(), quads);
+        _mm_setcsr(csr);
+#else
         VuDaz daz;
         eager(a.data(), b.data(), c.data(), want.data(), quads);
         (void)daz;
+#endif
     }
     {
         VuDaz daz;
-        late(a.data(), b.data(), c.data(), got.data(), quads);
+        body(a.data(), b.data(), c.data(), got.data(), quads);
         (void)daz;
     }
     int bad = 0;
@@ -123,7 +125,7 @@ int compare(const char *what, const std::vector<std::uint32_t> &a, const std::ve
             std::uint32_t w[4], g[4];
             std::memcpy(w, &want[i].value[k], 16);
             std::memcpy(g, &got[i].value[k], 16);
-            std::printf("%s, %s: a %08X %08X %08X %08X  b %08X %08X %08X %08X  c %08X %08X %08X %08X\n  at once %08X %08X %08X %08X mac %04X status %03X\n  late    %08X %08X %08X %08X mac %04X status %03X\n",
+            std::printf("%s, %s: a %08X %08X %08X %08X  b %08X %08X %08X %08X  c %08X %08X %08X %08X\n  old  %08X %08X %08X %08X mac %04X status %03X\n  body %08X %08X %08X %08X mac %04X status %03X\n",
                         what, kNames[k], a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3], b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3], c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3],
                         w[0], w[1], w[2], w[3], want[i].mac[k], want[i].status[k], g[0], g[1], g[2], g[3], got[i].mac[k], got[i].status[k]);
         }
@@ -133,64 +135,62 @@ int compare(const char *what, const std::vector<std::uint32_t> &a, const std::ve
 
 }
 
-__attribute__((noinline)) int clamp_of_results_body() {
-    const v4u all = vsplat(0xFFFFFFFFu);
-    std::uint64_t wrong = 0, done = 0;
-    for (std::uint64_t x = 0; x < 0x100000000ull; x += 4) {
-        const std::uint32_t x0 = static_cast<std::uint32_t>(x);
-        if ((x0 & 0x7F800000u) == 0x7F800000u && (x0 & 0x7FFFFCu)) continue;  // a quad of NaNs
-        v4u v = v4u{x0, x0 + 1u, x0 + 2u, x0 + 3u};
-        if ((x0 & 0x7FFFFFFCu) == 0x7F800000u) v = vsplat(x0);  // the quad with an infinity in it: the infinity alone
-        const v4u clamped = vclamp_result((v4f)vopaque(v));
-        if (!same(vflush_value(clamped, all), vfix_generic(v))) ++wrong;
-#if PS2_VU_DAZ
-        const v4u high = (v4u)((v & 0x7F800000u) == 0x7F800000u), tiny = (v4u)((v & 0x7F800000u) == 0u);
-        // only an infinity changes; a denormal may come out as itself or as the zero it stands for
-        if (!same(clamped | tiny, ((vfix_generic(v) & high) | (v & ~high)) | tiny)) ++wrong;
-        if (!same(clamped & tiny & 0x80000000u, v & tiny & 0x80000000u)) ++wrong;
-#endif
-        done += 4;
+// 1b. The conversions, over every bit pattern.
+constexpr int kFractions[4] = {0, 4, 12, 15};
+constexpr std::uint64_t kAll = 0x100000000ull;
+v4u four(std::uint64_t x) { return vsplat(static_cast<std::uint32_t>(x)) + v4u{0u, 1u, 2u, 3u}; }
+
+__attribute__((noinline)) void conversions_body(std::vector<std::uint64_t> &sums) {
+    for (int k = 0; k < 4; ++k)
+        for (std::uint64_t x = 0; x < kAll; x += 4) {
+            const v4u i = vitofd(four(x), kFractions[k]), f = vftoi_clean(vclamp(four(x)), kFractions[k]);
+            // a sum per 2^20 inputs that depends on the place of every bit
+            std::uint64_t *const s = &sums[(static_cast<std::size_t>(k) << 13) + ((x >> 20) << 1)];
+            for (int lane = 0; lane < 4; ++lane) {
+                s[0] = s[0] * 0x100000001B3ull + i[lane];
+                s[1] = s[1] * 0x100000001B3ull + f[lane];
+            }
+        }
+}
+int conversions() {
+    std::vector<std::uint64_t> body_sums(4u << 13), sums(4u << 13), calm(4u << 13);
+    {
+        VuDaz daz;
+        conversions_body(body_sums);
     }
-    std::printf("%-28s %9llu values, %llu quads differ\n", "float MIN/MAX against vfix", static_cast<unsigned long long>(done), static_cast<unsigned long long>(wrong));
-    return wrong != 0;
-}
-
-// 1c. The flush done by the processor (vflush_mul_value, a multiply by one with "denormals are zero" set) against the one done with
-// integer instructions, for all lanes and for some, on every bit pattern whose exponent is not 255 (what the lanes it is used on
-// can hold: results of vclamp_result).
-__attribute__((noinline)) int flush_by_multiply_body() {
-    const v4u all = vsplat(0xFFFFFFFFu), xz = v4u{0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0u}, w = v4u{0u, 0u, 0u, 0xFFFFFFFFu};
-    std::uint64_t wrong = 0, done = 0;
-    for (std::uint64_t x = 0; x < 0x100000000ull; x += 4) {
-        const std::uint32_t x0 = static_cast<std::uint32_t>(x);
-        if ((x0 & 0x7F800000u) == 0x7F800000u) continue;  // a quad with exponent 255
-        const v4u v = vopaque(v4u{x0, x0 + 1u, x0 + 2u, x0 + 3u});
-        if (!same(vflush_mul_value(v, all), vflush_value(v, all))) ++wrong;
-        if (!same(vflush_mul_value(v, xz), vflush_value(v, xz))) ++wrong;
-        if (!same(vflush_mul_value(v, w), vflush_value(v, w))) ++wrong;
-        done += 4;
+    for (int k = 0; k < 4; ++k)
+        for (std::uint64_t x = 0; x < kAll; x += 4) {
+            const v4u i = vitof(four(x), kFractions[k]), f = vftoi_generic(four(x), kFractions[k]), c = vftoi_clean(vclamp(four(x)), kFractions[k]);
+            const std::size_t at = (static_cast<std::size_t>(k) << 13) + ((x >> 20) << 1);
+            for (int lane = 0; lane < 4; ++lane) {
+                sums[at] = sums[at] * 0x100000001B3ull + i[lane];
+                sums[at + 1] = sums[at + 1] * 0x100000001B3ull + f[lane];
+                calm[at + 1] = calm[at + 1] * 0x100000001B3ull + c[lane];
+            }
+            calm[at] = sums[at];
+        }
+    int itof = 0, ftoi = 0;
+    for (std::size_t n = 0; n < sums.size(); n += 2) {
+        itof += sums[n] != body_sums[n];
+        ftoi += (sums[n + 1] != body_sums[n + 1]) + (sums[n + 1] != calm[n + 1]);
     }
-    std::printf("%-28s %9llu values, %llu quads differ\n", "flush by multiply", static_cast<unsigned long long>(done), static_cast<unsigned long long>(wrong));
-    return wrong != 0;
-}
-
-int flush_by_multiply() {
-    VuDaz daz;
-    return flush_by_multiply_body();
-}
-
-int clamp_of_results() {
-    VuDaz daz;
-    return clamp_of_results_body();
+    std::printf("%-28s %9s values x 4, blocks that differ: %d ITOF, %d FTOI\n", "conversions in a body", "2^32", itof, ftoi);
+    return itof + ftoi != 0;
 }
 
 // 3. vdivz with the body's MXCSR (the pairs where the generator uses it) against vu::div with the caller's.
 __attribute__((noinline)) void div_in_line_body(const std::vector<std::uint32_t> &s, const std::vector<std::uint32_t> &t, std::vector<std::uint32_t> &q,
-                                                std::vector<std::uint32_t> &status) {
+                                                std::vector<std::uint32_t> &status, std::uint64_t &operands) {
     Vu0Regs r{};
     for (std::size_t i = 0; i < s.size(); ++i) {
         r.status = static_cast<std::uint32_t>(i * 2654435761u) & 0xFFFu;
+        v4u operand;
+        vdivz(r, s[i], t[i], operand, vsplat(t[i]));
+        operands += !same(operand, vqd(r.q));
+        const std::uint32_t q4 = r.q, status4 = r.status;
+        r.status = static_cast<std::uint32_t>(i * 2654435761u) & 0xFFFu;
         vdivz(r, s[i], t[i]);
+        operands += r.q != q4 || r.status != status4;
         q[i] = r.q;
         status[i] = r.status;
     }
@@ -220,11 +220,11 @@ int div_in_line() {
         q0[i] = r.q;
         st0[i] = r.status;
     }
+    std::uint64_t wrong = 0, fast = 0;
     {
         VuDaz daz;
-        div_in_line_body(s, t, q1, st1);
+        div_in_line_body(s, t, q1, st1, wrong);
     }
-    std::uint64_t wrong = 0, fast = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const std::uint32_t es = (s[i] >> 23) & 0xFFu, et = (t[i] >> 23) & 0xFFu;
         fast += es - 1u < 254u && et - 1u < 254u && es - et + 125u <= 252u;
@@ -240,36 +240,21 @@ int div_in_line() {
 
 int main() {
     int bad = 0;
-    std::printf("the late clean-up is %s in this build\n", PS2_VU_DAZ ? "on (SSE4.1, denormals are zero)" : "off (the old functions)");
+    std::printf("the processor's own clean-up is %s in this build\n", PS2_VU_DAZ ? "on (SSE4.1)" : "off (the old functions)");
 
-    // 1. the two halves on every bit pattern
+    // 1. the clamp of operands on every bit pattern
     {
-        const v4u all = vsplat(0xFFFFFFFFu), none = vsplat(0u), xz = v4u{0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0u};
         std::uint64_t wrong = 0;
-        for (std::uint64_t x = 0; x < 0x100000000ull; x += 4) {
-            const std::uint32_t x0 = static_cast<std::uint32_t>(x);
-            const v4u v = v4u{x0, x0 + 1u, x0 + 2u, x0 + 3u};
-            const v4u want = vfix_generic(v), clamped = vclamp(v);
-            if (!same(vflush_value(clamped, all), want)) ++wrong;
-#if PS2_VU_DAZ
-            // the first half alone: only an exponent of 255 changes
-            const v4u high = (v4u)((v & 0x7F800000u) == 0x7F800000u);
-            if (!same(clamped, (want & high) | (v & ~high))) ++wrong;
-            // the second half only touches the lanes it is told to
-            if (!same(vflush_value(clamped, none), clamped)) ++wrong;
-            if (!same(vflush_value(clamped, xz), (want & xz) | (clamped & ~xz))) ++wrong;
-#endif
+        for (std::uint64_t x = 0; x < kAll; x += 4) {
+            const v4u v = four(x), want = vfix_generic(v), high = (v4u)((v & 0x7F800000u) == 0x7F800000u);
+            if (!same(vclamp(v), PS2_VU_DAZ ? (want & high) | (v & ~high) : want)) ++wrong;
         }
-        std::printf("%-28s %9s values, %llu quads differ\n", "the two halves against vfix", "2^32", static_cast<unsigned long long>(wrong));
+        std::printf("%-28s %9s values, %llu quads differ\n", "clamp of operands", "2^32", static_cast<unsigned long long>(wrong));
         bad += wrong != 0;
     }
+    bad += conversions();
 
-    // 1b. the first half as the arithmetic does it (float MIN and MAX), with "denormals are zero" set as inside a program, on every
-    // bit pattern that is not a NaN (a sum or product of numbers without an exponent of 255 never is one)
-    bad += clamp_of_results();
-    bad += flush_by_multiply();
-
-    // 2. arithmetic with "denormals are zero"
+    // 2. arithmetic
     static const std::uint32_t kEdge[] = {
         0x00000000, 0x00000001, 0x00000002, 0x00000005, 0x00400000, 0x007FFFFE, 0x007FFFFF, 0x00800000, 0x00800001, 0x00800002, 0x00C00000, 0x00FFFFFF,
         0x01000000, 0x01000001, 0x017FFFFF, 0x1F000000, 0x1F7FFFFF, 0x1F800000, 0x1F800001, 0x1FFFFFFF, 0x20000000, 0x33800000, 0x34000000, 0x3EFFFFFF,
@@ -339,6 +324,23 @@ int main() {
         bad += compare("random bit patterns", a, b, c);
     }
     bad += div_in_line();
-    std::puts(bad ? "FAILED" : "the late clean-up gives the bits and flags of the old one");
+    {
+        // 4. MAX and MINI
+        const auto order = [](std::uint32_t x) { return x >> 31 ? -static_cast<std::int64_t>(x & 0x7FFFFFFFu) * 2 - 1 : static_cast<std::int64_t>(x) * 2; };
+        std::uint64_t pairs = 0, wrong = 0;
+        const auto check = [&](v4u a, v4u b) {
+            const v4u high = vmax(a, b), low = vmin(a, b);
+            for (int i = 0; i < 4; ++i, ++pairs) {
+                const bool first = order(a[i]) >= order(b[i]);
+                wrong += high[i] != (first ? a[i] : b[i]) || low[i] != (first ? b[i] : a[i]);
+            }
+        };
+        for (std::uint32_t x : pool)
+            for (std::size_t j = 0; j < pool.size(); ++j) check(vsplat(x), v4u{pool[j], pool[(j + 1) % pool.size()], pool[(j + 2) % pool.size()], x ^ 0x80000000u});
+        for (int n = 0; n < 2000000; ++n) check(v4u{g(), g(), g(), g()}, v4u{g(), g(), g(), g()});
+        std::printf("%-28s %9llu pairs, %llu differ\n", "MAX and MINI by the bits", static_cast<unsigned long long>(pairs), static_cast<unsigned long long>(wrong));
+        bad += wrong != 0;
+    }
+    std::puts(bad ? "FAILED" : "the processor gives the bits and flags of the old clean-up");
     return bad ? 1 : 0;
 }

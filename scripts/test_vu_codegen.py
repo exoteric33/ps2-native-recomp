@@ -74,7 +74,7 @@ constexpr std::uint32_t kPool[12] = {0x00000000, 0x80000000, 0x3F800000, 0xBF800
 // sums and products land on the edges (0x3F7FFFFF * 0x00800000 is just below the smallest normal number and rounds up to it,
 // 2^-64 * 2^-64 is a denormal with no rounding, 0x00800001 - 0x00800000 is the smallest denormal, 2^64 * 2^64 overflows). Each wide
 // program runs from kInits register and memory states (run index = program + 100000 * state) and is compared with unit 1 only.
-constexpr unsigned kClassic = 150, kInits = 4, kRunStep = 100000;
+constexpr unsigned kClassic = 150, kConstants = 360, kInits = 4, kRunStep = 100000;
 constexpr std::uint32_t kEdge[] = {0x00000000, 0x80000000, 0x3F800000, 0xBF800000, 0x00000001, 0x80000001, 0x007FFFFF, 0x807FFFFF, 0x00800000, 0x80800000,
                                    0x00800001, 0x80800001, 0x00FFFFFF, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFFFFFFF, 0x7FFFFFFF,
                                    0x7F800001, 0x3F7FFFFF, 0xBF7FFFFF, 0x3F800001, 0x3F000000, 0x40000000, 0x1F800000, 0x9F800000, 0x20000000, 0x5F800000,
@@ -171,13 +171,12 @@ inline std::vector<Pair> random_program(unsigned seed) {
     std::mt19937 g(seed * 2654435761u + 12345u);
     const auto R = [&](unsigned n) { return static_cast<unsigned>(g() % n); };
     const bool wide = seed >= kClassic;
+    // The last programs of the wide ones read vf00 in half of their operands: the compiler knows its value and may leave out more than the
+    // vector unit does (x - 0 and x * 1 are x, but the instruction flushes a denormal).
+    const bool constants = seed >= kConstants;
+    const auto operand = [&]() { const unsigned r = R(7); return constants && R(2) ? 0u : r; };
     const auto wide_upper = [&]() -> Word {
-        const unsigned k = R(22), dest = 1 + R(15), fd = R(7), fs = R(7), ft = R(7), bc = R(4);
-        // The interpreter of the micro programs and the compiled code order a -0 against a +0 differently in MAX and MINI (fp::max
-        // against fp::vu_max; older than this test). The programs with an odd number are compared with the
-        // interpreter and only take the forms that cannot show it (a register against itself: the bits are read and come out as
-        // they are); the even ones take every form and are compared between the builds of the compiled code only.
-        if (k < 6 && (seed & 1u)) return fmac(k & 1u ? 0x2F : 0x2B, dest, fd, fs, fs);
+        const unsigned k = R(22), dest = 1 + R(15), fd = R(7), fs = operand(), ft = operand(), bc = R(4);
         switch (k) {
         case 0: return fmac(0x2B, dest, fd, fs, ft);          // MAX
         case 1: return fmac(0x2F, dest, fd, fs, ft);          // MINI
@@ -225,7 +224,7 @@ inline std::vector<Pair> random_program(unsigned seed) {
     };
     const auto upper = [&]() -> Word {
         if (wide && R(3) == 0) return wide_upper();
-        const unsigned c = R(100), dest = 1 + R(15), fd = R(7), fs = R(7), ft = R(7), bc = R(4);
+        const unsigned c = R(100), dest = 1 + R(15), fd = R(7), fs = operand(), ft = operand(), bc = R(4);
         if (c < 16) return kUnop;
         if (c < 46) {
             static const unsigned f[] = {0x28, 0x2C, 0x2A, 0x28, 0x2C};
@@ -481,7 +480,8 @@ int main(int argc, char **argv) {
     const fs::path out = argv[1];
     std::ofstream native(out / "native.cpp");
     native << "#include <stdexcept>\n#include <chrono>\n#include <cstdio>\n#include <cstdlib>\n#include \"cases.h\"\n"
-              "namespace ps2::vu { std::uint32_t entry() { return 0; } void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
+              "namespace ps2 { std::uint8_t g_vu1_code[16384]; }\n"
+              "namespace ps2::vu { void kick(Kick &, std::uint32_t) { std::abort(); } void late_stores(Kick &, std::uint32_t, const StoreNote *, std::uint32_t) { std::abort(); } Entry g_entry_obj; Entry *g_entry = &g_entry_obj; void interpret(int, std::uint32_t) { throw std::runtime_error(\"unexpected fallback\"); } std::atomic<bool> g_stop_flag{false}; const std::atomic<bool> *g_stop = &g_stop_flag; }\n"
               "using namespace ps2; using namespace ps2::vuops;\n";
     constexpr std::uint32_t nop = 0x8000033C, unop = 0x000002FF, end = 0x40000000;
     const auto addi = [](unsigned it, unsigned is, unsigned imm) { return (8u << 25) | (it << 16) | (is << 11) | imm; };
@@ -524,7 +524,7 @@ int main(int argc, char **argv) {
         if (text.find("steps") != std::string::npos) { std::fprintf(stderr, "regression %d has no loop but counts steps\n", test); return 1; }
         native << text;
         std::vector<std::uint8_t> wasm;
-        if (!ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm)) return 1;
+        if (!ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm)) return 1;
         std::ofstream(out / std::format("{}.wasm", test), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
     }
 
@@ -569,10 +569,15 @@ int main(int argc, char **argv) {
         put(72, nop, unop | end);
         if (!ps2::vu::branch_in_delay_slot(p.code.data(), kMask, at)) { std::fprintf(stderr, "branch_in_delay_slot misses the double branch\n"); return 1; }
         std::vector<std::uint8_t> wasm;
-        if (ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm) == at_entry) { std::fprintf(stderr, "Wasm translation of a double branch %s\n", at_entry ? "worked at the entry" : "failed further in"); return 1; }
+        if (ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm) == at_entry) { std::fprintf(stderr, "Wasm translation of a double branch %s\n", at_entry ? "worked at the entry" : "failed further in"); return 1; }
         std::string name;
         const std::string text = generate(p, name);
-        if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) { std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at); return 1; }
+        if (at_entry) {
+            if (!text.empty()) { std::fprintf(stderr, "the double branch at 0 was compiled instead of left to the interpreter\n"); return 1; }
+        } else if (text.find(std::format("vhop(hop, (({}u + sh) & 16383u))", at)) == std::string::npos && text.find(std::format("vu::interpret(1, (({}u + sh) & 16383u))", at)) == std::string::npos) {
+            std::fprintf(stderr, "the double branch at %u is not left to the interpreter\n", at);
+            return 1;
+        }
     }
 
     // A VU1 JR/JALR with pending MAC/STATUS/CLIP flag writes in its 4-cycle pipeline is left to the interpreter only when a
@@ -720,6 +725,16 @@ int main(int argc, char **argv) {
         }
         return p;
     };
+    // The function a table holds for a program. One with float constants (pairs with the I bit) reads them from the code memory, so it gets a
+    // small function around it that points the unit at the program's own code.
+    const auto callable = [&](const Program &p, const std::string &name) {
+        const auto pcs = ps2::vu::reachable(p.code.data(), kMask, 0);
+        if (std::none_of(pcs.begin(), pcs.end(), [&](std::uint32_t pc) { return (word(p.code, pc + 4) & 0x80000000u) != 0; })) return name;
+        native << "static void " << name << "_k(Vu0Regs &r, std::uint8_t *mem) {\n    static const std::uint32_t code[] = {";
+        for (std::uint32_t pc = 0; pc <= pcs.back(); pc += 8) native << word(p.code, pc) << "u, " << word(p.code, pc + 4) << "u, ";
+        native << "};\n    vu::g_entry->code = reinterpret_cast<const std::uint8_t *>(code);\n    " << name << "(r, mem);\n}\n";
+        return name + "_k";
+    };
     const std::vector<tc::Case> cases = tc::cases();
     std::string case_table = "static void (*const kCaseFns[])(Vu0Regs &, std::uint8_t *) = {\n", rand_table = "static void (*const kRandFns[])(Vu0Regs &, std::uint8_t *) = {\n";
     std::ofstream json(out / "cases.json");
@@ -729,9 +744,10 @@ int main(int argc, char **argv) {
         std::string name;
         native << generate(p, name);
         if (name.empty()) { std::fprintf(stderr, "case %zu: no plan\n", i); return 1; }
-        case_table += "    " + name + ",\n";
+        case_table += "    " + callable(p, name) + ",\n";
+        std::ofstream(out / std::format("case{}.bin", i), std::ios::binary).write(reinterpret_cast<const char *>(p.code.data()), p.code.size());
         std::vector<std::uint8_t> wasm;
-        const bool jit = ps2::vu::jit::translate(p.code.data(), 0, {0x1000}, wasm);
+        const bool jit = ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm);
         if (jit != cases[i].jit) { std::fprintf(stderr, "case %zu: Wasm translation %d, expected %d\n", i, jit, cases[i].jit); return 1; }
         if (jit) std::ofstream(out / std::format("case{}.wasm", i), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
         json << std::format("{}{{\"name\":\"{}\",\"jit\":{},\"vi1\":{},\"check\":{},\"want\":{},\"mac\":{},\"status\":{},\"stub_mac\":{},\"stub_status\":{},\"file\":\"case{}.wasm\"}}", i ? "," : "", cases[i].name, jit ? "true" : "false", cases[i].vi1, cases[i].check, cases[i].want, cases[i].mac == tc::kAny ? -1 : static_cast<int>(cases[i].mac), cases[i].status == tc::kAny ? -1 : static_cast<int>(cases[i].status), cases[i].stub_mac, cases[i].stub_status, i);
@@ -743,7 +759,7 @@ int main(int argc, char **argv) {
         std::string name;
         native << generate(p, name);
         if (name.empty()) { std::fprintf(stderr, "random program %u: no plan\n", i); return 1; }
-        rand_table += "    " + name + ",\n";
+        rand_table += "    " + callable(p, name) + ",\n";
         const auto pcs = ps2::vu::reachable(p.code.data(), kMask, 0);
         if (ps2::vu::stall_plan(p.code.data(), kMask, pcs, 0).any_tracked) ++tracked;
     }
@@ -763,11 +779,11 @@ int main(int argc, char **argv) {
         if (name.empty()) { std::fprintf(stderr, "MAC-only random program %u: no plan\n", j); return 1; }
         (j < RANDOM_PROGRAMS ? late : late_low) += text.find("FlagPipeV fl;") != std::string::npos;
         native << text;
-        late_table += "    " + name + ",\n";
+        late_table += "    " + callable(programs(pairs, 300000 + j), name) + ",\n";
         g_eager_flags = true;
         native << generate(programs(pairs, 400000 + j), name);
         g_eager_flags = false;
-        eager_table += "    " + name + ",\n";
+        eager_table += "    " + callable(programs(pairs, 400000 + j), name) + ",\n";
     }
     if (late < RANDOM_PROGRAMS / 2) { std::fprintf(stderr, "only %u MAC-only random programs work out their flags late\n", late); return 1; }
     std::fprintf(stderr, "%u of %u MAC-only random programs work out their flags late\n", late, static_cast<unsigned>(RANDOM_PROGRAMS));
@@ -784,7 +800,7 @@ int main(int argc, char **argv) {
         if (name.empty()) { std::fprintf(stderr, "flagless random program %u: no plan\n", i); return 1; }
         ends += text.find("fl.push_last<") != std::string::npos;
         native << text;
-        end_table += "    " + name + ",\n";
+        end_table += "    " + callable(programs(tc::no_flags(tc::random_program(i)), 500000 + i), name) + ",\n";
     }
     if (ends < RANDOM_PROGRAMS / 2) { std::fprintf(stderr, "only %u flagless random programs keep their last flags\n", ends); return 1; }
     std::fprintf(stderr, "%u of %u random programs reading no flags keep the flags of their last results\n", ends, static_cast<unsigned>(RANDOM_PROGRAMS));
@@ -911,8 +927,8 @@ static void bench() {
     native << "std::puts(\"2 native VU runaway programs gave up\");\n";
     native << "std::puts(\"8 native VU regressions passed\"); }\n";
     std::ofstream offsets(out / "offsets.json");
-    offsets << std::format("{{\"vi\":{},\"vf\":{},\"clip\":{},\"mac\":{},\"status\":{},\"tpc\":{},\"fl_t\":{},\"fl_ch\":{},\"fl_clip_ts\":{},\"fl_clip_v\":{}}}", offsetof(ps2::Vu0Regs, vi), offsetof(ps2::Vu0Regs, vf), offsetof(ps2::Vu0Regs, clip), offsetof(ps2::Vu0Regs, mac), offsetof(ps2::Vu0Regs, status), offsetof(ps2::Vu0Regs, tpc),
-                          offsetof(ps2::vuops::FlagPipe, t), offsetof(ps2::vuops::FlagPipe, ch), offsetof(ps2::vuops::FlagPipe, clip_ts), offsetof(ps2::vuops::FlagPipe, clip_v));
+    offsets << std::format("{{\"vi\":{},\"vf\":{},\"clip\":{},\"mac\":{},\"status\":{},\"tpc\":{},\"fl_t\":{},\"fl_ch\":{},\"fl_clip_ts\":{},\"fl_clip_v\":{},\"entry_code\":{}}}", offsetof(ps2::Vu0Regs, vi), offsetof(ps2::Vu0Regs, vf), offsetof(ps2::Vu0Regs, clip), offsetof(ps2::Vu0Regs, mac), offsetof(ps2::Vu0Regs, status), offsetof(ps2::Vu0Regs, tpc),
+                          offsetof(ps2::vuops::FlagPipe, t), offsetof(ps2::vuops::FlagPipe, ch), offsetof(ps2::vuops::FlagPipe, clip_ts), offsetof(ps2::vuops::FlagPipe, clip_v), offsetof(ps2::vu::Entry, code));
 }
 '''
 
@@ -1086,6 +1102,8 @@ for (const c of cases) {
   for (let k = 0; k < 4; ++k) view.setUint32(r + off.vf + 4 * k, k === 3 ? 0x3F800000 : 0, true);
   view.setUint32(r + off.clip, 0x2A, true);
   view.setUint16(r + off.vi + 2, c.vi1, true);
+  new Uint8Array(memory.buffer).set(fs.readFileSync(path.join(dir, c.file.replace('.wasm', '.bin'))), 0x8000);  // the code memory, for the float constants
+  view.setUint32(0x2000 + off.entry_code, 0x8000, true);
   const mod = new WebAssembly.Module(fs.readFileSync(path.join(dir, c.file)));
   const env = {memory};
   for (const imp of WebAssembly.Module.imports(mod)) {
@@ -1217,9 +1235,6 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
     bad = []
     skipped = 0
     for i in sorted(want):
-        program = i % 100000
-        if program >= CLASSIC and program % 2 == 0:
-            continue  # the wide programs with every form of MAX and MINI: compared between the builds above (see wide_upper)
         if got.get((1, i)) != want[i]:
             bad.append((i, 1))
         if i < CLASSIC and got.get((0, i)) != want[i]:
@@ -1236,14 +1251,12 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
                 if x != y:
                     print(f'  compiled    {x}\n  interpreter {y}')
         sys.exit(f'{len(bad)} random program runs differ')
-    compared = len([i for i in want if i % 100000 < CLASSIC or i % 2])
-    print(f'{compared} runs of the random microprograms (of {len(want)}; the others have MAX and MINI forms the interpreter orders differently) leave the same state compiled and in the interpreters ({skipped} not compared with unit 0: its truncating arithmetic gives other numbers)')
+    print(f'{len(want)} runs of the random microprograms leave the same state compiled and in the interpreters ({skipped} not compared with unit 0: its truncating arithmetic gives other numbers)')
     # The random programs reading no flags (no_flags): the compiled ones must leave the MAC and status the interpreter of unit 1
-    # leaves, with everything else (the wide programs with every form of MAX and MINI left out, as above).
+    # leaves, with everything else.
     end_c = {l.split()[0]: l.split()[1:] for l in subprocess.run([str(tmp / 'native'), 'endflags'], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines() if l.strip()}
     end_i = {l.split()[0]: l.split()[1:] for l in subprocess.run([str(tmp / 'interp'), 'endflags'], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines() if l.strip()}
-    keep = [i for i in end_c if int(i) % 100000 < CLASSIC or int(i) % 2]
-    bad = [i for i in keep if end_c[i] != end_i.get(i)]
+    bad = [i for i in end_c if end_c[i] != end_i.get(i)]
     for i in bad[:5]:
         a = subprocess.run([str(tmp / 'native'), 'endflags', i], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
         b = subprocess.run([str(tmp / 'interp'), 'endflags', i], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
@@ -1253,6 +1266,6 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
                 print(f'  compiled    {x}\n  interpreter {y}')
     if bad:
         sys.exit(f'{len(bad)} runs of the random programs reading no flags differ')
-    print(f'{len(keep)} runs of the random programs reading no flags leave the same flags and state compiled and in the interpreter')
+    print(f'{len(end_c)} runs of the random programs reading no flags leave the same flags and state compiled and in the interpreter')
     (tmp / 'wasm.cjs').write_text(WASM_TEST)
     run('node', str(tmp / 'wasm.cjs'), str(tmp))

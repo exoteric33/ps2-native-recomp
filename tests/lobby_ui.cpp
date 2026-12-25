@@ -6,7 +6,7 @@
 int main() {
     quickmenu::Menu menu;
     menu.open();
-    menu.move(-1); // Netplay sessions is the final quick-menu item.
+    menu.move(-5); // Netplay sessions precedes Sound.
     if (menu.choose() != quickmenu::Command::lobby) return 1;
 
     quickmenu::Values values;
@@ -52,6 +52,16 @@ int main() {
     menu.move(1); // Back remains the final row after scrolling.
     menu.draw(1280, 800, values, picture);
     if (menu.choose() != quickmenu::Command::lobby_back) return 7;
+
+    menu.move(1); // Sound remains available alongside the lobby.
+    if (menu.choose() != quickmenu::Command::sound || !menu.on_sound_page()) return 8;
+    menu.move(-1);
+    if (menu.choose() != quickmenu::Command::none || menu.on_sound_page()) return 9;
+    menu.move(2);
+    if (menu.choose() != quickmenu::Command::change_keys || !menu.on_keys_page()) return 10;
+    if (!menu.back() || menu.on_keys_page()) return 11;
+    menu.move(-3);
+    if (menu.choose() != quickmenu::Command::lobby || !menu.on_lobby_page()) return 12;
 
     std::puts("PASS: lobby UI lists all rooms, classifies compatibility/full state and scrolls without changing selection");
     return 0;

@@ -154,6 +154,12 @@ bool vu_active() { return g_vu.active(); }
 void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) { outbox().post(type, arg0, arg1, data, bytes); }
 
 void Ring::start(std::size_t capacity) {
+    if (this == &g_vu && !g_render.active()) {   // every program starts the drawing thread's queue first; a test must too
+        // Without it each thread draws what it reads: two threads in one GS, and the SIGNAL, FINISH and LABEL of PATH2 are carried out
+        // twice, by the emulation thread and again, later and at the same time as others, by the vector-unit thread.
+        std::fprintf(stderr, "[queue] the vector-unit thread needs the drawing thread's queue: start that one first\n");
+        std::abort();
+    }
     while (capacity & (capacity - 1)) capacity &= capacity - 1;   // a power of two (8 MiB for the drawing thread, 32 MiB for the vector-unit thread), so a position is a mask away
     buffer_ = std::make_unique<std::uint8_t[]>(capacity);
     capacity_ = capacity;
@@ -334,6 +340,10 @@ void Ring::wait_for_space(std::uint64_t until_tail) {
 void Ring::flush() {
     holding_ = false;
     if (write_ != published_ || wake_owed_) publish();
+}
+
+void Ring::show() {
+    if (write_ != published_ || wake_owed_) publish(true);
 }
 
 void Ring::wake_producer() {

@@ -338,9 +338,7 @@ void record_start(const fs::path &file, const fs::path &state, CardAt card_at) {
     else g_rec.buffer += "start state " + os::utf8(state.filename()) + " frame " + std::to_string(g_frames) + "\n";
     g_rec.buffer += "recorded " + stamp() + "\n";
     if (g_options.rtc_epoch) g_rec.buffer += "rtc " + std::to_string(g_options.rtc_epoch) + "\n";
-    // refreshes per picture (ps2/pace.hpp), with 'copy' when the hold follows the game's drawing into the shown buffer; a replay holds the
-    // game the same way
-    g_rec.buffer += "pace " + std::to_string(kernel::pace_every()) + (kernel::pace_sign() == pace::Sign::copy ? " copy" : "") + "\n";
+    g_rec.buffer += pace::line_of(kernel::pace_setting()) + "\n";  // how the game is held (ps2/pace.hpp); a replay holds it the same way
     const char *card_line = "card none\n";
     if (!g_options.memcard_path.empty()) {
         if (card_at == CardAt::state) {
@@ -668,6 +666,7 @@ void load() {
     // the emulation goes on from this point at once, not at the next frame boundary where the patches would be put back.
     program_after_load();
     apply_patches(false);
+    check_program_units();   // as load_state(): look at the units again now that the patches are back
     g_resumed = true;
     record_for_state(file, CardAt::own);  // a new recording from this state; the card is the one in use now, not the copy beside the state
     std::fprintf(stderr, "[state] quick load %s (frame %llu)\n", os::utf8(file).c_str(), static_cast<unsigned long long>(g_frames));
@@ -1001,7 +1000,19 @@ bool vblank_tick() {
             }
             if (g_requests.fetch_or(k.bits) == 0) g_asked_at.store(now_ms());
         }
-    return g_requests.load(std::memory_order_relaxed) != 0;
+    return g_requests.load(std::memory_order_relaxed) != 0 || gs::backend_is_lost();
+}
+
+// PCSX2's renderer lost the graphics device: the same change, not asked for by the player, so keys.ini keeps the choice
+void leave_lost_renderer() {
+    sync_vu_thread();
+    const bool was_on = gs::backend_on();
+    std::string why;
+    if (!gs::leave_lost_backend(why)) notice(4, "The graphics driver lost the device, and the classic renderer could not start: " + why);
+    else if (was_on) {
+        std::fprintf(stderr, "[keys] the graphics driver lost the device: the classic renderer draws now\n");
+        notice(4, "The graphics driver lost the device: the classic renderer draws now. F1 = menu");
+    }
 }
 
 // the game goes on with the other renderer
@@ -1015,9 +1026,14 @@ void change_renderer() {
 
 // on the emulation thread, at the safe point
 void service() {
-    const unsigned want = g_requests.exchange(0);
-    if (!want) return;
+    const bool lost = gs::backend_is_lost();
+    unsigned want = g_requests.exchange(0);
+    if (!want && !lost) return;
     const auto start = Clock::now();
+    if (lost) {  // before a save reads the renderer's state
+        leave_lost_renderer();
+        want &= ~kRenderer;  // a player who pressed it as well wanted to leave, too
+    }
     if (want & kReport) report(false);
     if (want & kSave) save();
     if (want & kLoad) load();
@@ -1050,8 +1066,7 @@ bool replay_begin() {
     quick::Replay &r = quick::g_rep;
     char line[256];
     bool magic = false;
-    unsigned pace_every = 1;  // a recording without a 'pace' line was made before the picture pace existed: off
-    pace::Sign pace_sign = pace::Sign::flip;  // 'pace 2' with no word after it: the hold followed the shown buffer's changes
+    pace::Setting held{1};  // a recording without a 'pace' line was made before the picture pace existed: off
     while (std::fgets(line, sizeof line, f)) {
         unsigned long long frame = 0, begin = 0;
         unsigned buttons, a0, a1, a2, a3, l2, r2, conn;
@@ -1077,9 +1092,7 @@ bool replay_begin() {
             r.end = std::max<std::uint64_t>(r.end, frame);
         } else if (std::sscanf(line, "start state %199s frame %llu", name, &begin) == 2 || std::sscanf(line, "start power-on frame %llu", &begin) == 1) {
             r.began = begin;
-        } else if (std::sscanf(line, "pace %u", &a0) == 1 && a0 >= 1 && a0 <= 8) {
-            pace_every = a0;
-            pace_sign = std::sscanf(line, "pace %u %199s", &a0, name) == 2 && std::strcmp(name, "copy") == 0 ? pace::Sign::copy : pace::Sign::flip;
+        } else if (pace::read_line(line, held)) {
         } else if (std::sscanf(line, "rtc %llu", &begin) == 1) {
             if (!g_options.rtc_epoch) g_options.rtc_epoch = begin;  // the clock the game read when this was recorded (--rtc wins)
         } else if (std::sscanf(line, "check-every %u slices %u", &a0, &a1) == 2 && a0 == quick::kCheckEvery && a1 >= 1 && a1 <= 4096 && kRamSize % a1 == 0) {
@@ -1093,8 +1106,7 @@ bool replay_begin() {
         return false;
     }
     r.active = true;
-    if (static_cast<int>(pace_every) != kernel::pace_every() || pace_sign != kernel::pace_sign())
-        kernel::pace_setup(static_cast<int>(pace_every), pace_sign, "as the recording was made");
+    if (held != kernel::pace_setting()) kernel::pace_setup(held, "as the recording was made");
     std::fprintf(stderr, "[replay] %s: frames %llu to %llu, %zu checkpoints\n", g_options.replay_path.c_str(), static_cast<unsigned long long>(r.began),
                  static_cast<unsigned long long>(r.end), r.checks.size());
     return true;

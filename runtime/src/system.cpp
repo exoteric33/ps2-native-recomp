@@ -7,7 +7,9 @@
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
+#ifdef PS2_GPU
 #include "gs/gpu/hwdraw.hpp"
+#endif
 #include "interp.hpp"
 #include "iop/iop.hpp"
 #include "iop/sif.hpp"
@@ -1688,7 +1690,9 @@ bool present_frame() { return gs::present(); }
 void read_switches() {
     kernel::g_trace_irq = std::getenv("PS2_TRACE_INTC") != nullptr;  // PS2_TRACE_INTC=1: the interrupt trace
     read_dispatch_switches();                                          // PS2_INTERP_RANGE
+#ifdef PS2_GPU
     gs::gpu::hw::read_switches();                                      // PS2_GPU_HW_MEMLOG
+#endif
     iop::sio2::read_switches();                                        // PS2_MULTITAP
 }
 void init_graphics() { gs::init(); }

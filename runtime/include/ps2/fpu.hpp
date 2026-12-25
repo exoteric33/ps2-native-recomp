@@ -24,12 +24,8 @@ namespace ps2::fp {
 inline constexpr unsigned kGuestFloats = 0xE040u;  // flush to zero, rounding control 11 (toward zero), denormals are zero
 struct GuestFloats {
     unsigned was = __builtin_ia32_stmxcsr();
-    GuestFloats() {
-        if ((was & kGuestFloats) != kGuestFloats) __builtin_ia32_ldmxcsr(was | kGuestFloats);
-    }
-    ~GuestFloats() {
-        if ((was & kGuestFloats) != kGuestFloats) __builtin_ia32_ldmxcsr(was);
-    }
+    GuestFloats() { __builtin_ia32_ldmxcsr(was | kGuestFloats); }
+    ~GuestFloats() { __builtin_ia32_ldmxcsr(was); }
     GuestFloats(const GuestFloats &) = delete;
     GuestFloats &operator=(const GuestFloats &) = delete;
 };

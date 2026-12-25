@@ -757,6 +757,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // VU0 poll loops (2-insn or 4-insn): map back-edge delay slot PC -> (loop_pc, vi_wait_mask).
     // Compiled VU0 programs yield back to the EE at these loops and resume via switch(r.tpc) on CTC2.
     std::map<std::uint32_t, std::pair<std::uint32_t, unsigned>> poll_back;
+    std::set<std::uint32_t> poll_exit;  // the delay slot of the branch that leaves a 4-insn loop
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         if (p.unit == 0) {
@@ -765,6 +766,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const bool self_poll = (lo & 0x7ffu) == 0x7ffu;
                 const std::uint32_t ds = (pc + (self_poll ? 8u : 24u)) & kMask;
                 poll_back[ds] = {pc, pmask};
+                if (!self_poll) poll_exit.insert((pc + 8u) & kMask);
             }
         }
         Lower l;
@@ -804,6 +806,7 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
             const std::uint32_t phi = word(p.code, prev + 4);
             if (pl.branch) s.push_back(pl.target);
             if (pl.jump || (phi & 0x40000000u)) s.push_back(-1);
+            if (poll_back.count(pc)) s.push_back(-1);  // the wait of a poll loop is a way out too: the EE may read the flags there
             if (pl.jump && dyn)
                 for (std::uint32_t t : calls.targets) s.push_back(t);
         }
@@ -899,6 +902,15 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     const ps2::vu::StallPlan plan = ps2::vu::stall_plan(p.code.data(), kMask, pcs, p.entry, dyn ? &calls.targets : nullptr, e_handoff);
     if (!plan.ok) return {};
     for (std::uint32_t pc : pcs) live_in[pc] = false;
+    // Is there a flag read within `depth` pairs, on any way? From the delay slot of a taken branch the way goes on at its target.
+    const auto read_soon = [&](const auto &self, std::uint32_t pc, int depth) -> bool {
+        for (std::int64_t s : successors(pc)) {
+            if (s < 0 || !in.count(static_cast<std::uint32_t>(s))) continue;
+            const std::uint32_t next = static_cast<std::uint32_t>(s);
+            if (lowers[next].reads_flags || (depth > 1 && self(self, next, depth - 1))) return true;
+        }
+        return false;
+    };
     for (bool changed = true; changed;) {
         changed = false;
         for (auto it = pcs.rbegin(); it != pcs.rend(); ++it) {
@@ -911,7 +923,8 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 const std::uint32_t q = (pc + 8u * k) & kMask;
                 if (in.count(q) && (lowers[q].reads_flags || lowers[q].branch || lowers[q].jump)) reader_near = true;
             }
-            const bool kills = !hops_interp(pc) && upper_sets_flags(hi) && !reader_near;
+            // A site within the four cycles before a read does not hide the sites before it: the read still sees one of those.
+            const bool kills = !hops_interp(pc) && upper_sets_flags(hi) && !reader_near && !read_soon(read_soon, pc, 3);
             const bool v = hops_interp(pc) || lowers[pc].reads_flags || (!kills && out);
             if (v != live_in[pc]) {
                 live_in[pc] = v;
@@ -1103,6 +1116,9 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
     // the run. It is read as the flag itself (vu::g_stop, the one vu::stopped() reads): a call there, after which the loop goes on,
     // would make the compiler keep every vector register the loop holds safe across it. Both go to one way out per program
     // (give_up), which writes the registers back like every other way out.
+    // A VU0 program with a loop (or a jump through a register) counts every pair instead (`stop` below), so it stops where the interpreter
+    // does; it has no give_up and keeps its integer registers in the register file, because it can stop at any pair. The same test finds
+    // the loop. A poll loop alone needs no count: it waits for the EE at its second round. A VU0 program without a loop always ends.
     const auto back = [&](std::uint32_t pc) {
         const std::uint32_t prev = (pc - 8u) & kMask;
         return !hops_interp(pc) && in.count(prev) && !(word(p.code, prev + 4) & 0x80000000u) && lowers[prev].branch &&
@@ -1468,11 +1484,13 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
                 if (const auto pit = poll_back.find(pc); pit != poll_back.end()) {
                     const std::uint32_t loop_pc = pit->second.first;
                     const unsigned pmask = pit->second.second;
-                    // Yield after seeing the poll back-edge taken twice so any delayed VI write entering the loop settles first.
+                    // Yield after seeing the poll back-edge taken twice so any delayed VI write entering the loop settles first. Twice in a
+                    // row: a loop that was left forgets it (last_poll), so when it is entered again later it goes round twice again.
                     o += std::format("    if (pend) {{ pend = false; if (last_poll == {}u) {{ {}r.tpc = {}u; vu::vu0_yield({}u); return; }} last_poll = {}u; {}goto {}; }}\n",
                                      loop_pc, leave(false), loop_pc, pmask, loop_pc, edge(pl.target & kMask), label(pl.target));
+                    if (loop_pc == prev) o += "    last_poll = ~0u;\n";
                 } else {
-                    const std::string count = back(pc) ? back_check() : std::string();
+                    const std::string count = (poll_exit.count(pc) ? "last_poll = ~0u; " : "") + (back(pc) ? back_check() : std::string());
                     o += std::format("    if (pend) {{ pend = false; {}{}goto {}; }}\n", count, edge(pl.target & kMask), label(pl.target));
                 }
             }
@@ -1616,7 +1634,10 @@ namespace ps2::vurecomp {
 // 32: VU1 programs read their float constants (pairs with the I bit) from the code memory; their key does not hold them (#310).
 // 33: the EFU uses integer arithmetic and can run under the body's rounding mode.
 // 34: the processor rounds toward zero and flushes tiny results, so no result is cleaned any more; Q stays in a vector register.
-const char *const kGeneratorVersion = "vurecomp 34";
+// 35: VU0 programs without a loop keep the integer registers in local variables and count no steps, the sticky flags of VU0 programs are a
+//     template as in VU1 ones (PR #324). The flags are right where a VU0 program waits for the EE, a poll loop that was left starts
+//     anew when it is entered again, and a flag read just after a taken branch sees the sites from before the branch (both units).
+const char *const kGeneratorVersion = "vurecomp 35";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

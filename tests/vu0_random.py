@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Random VU0 programs, compiled against the interpreter, with everything that makes a compiled VU0 program stop or go on.
+
+A compiled VU0 program keeps the integer registers in local variables and leaves work out (the step count of a program without a loop, the
+sticky flags the status already holds), so what can go wrong is a way out or a way back in. The programs here are made of counted loops
+(nested, too), branches forward, poll loops that wait for the main processor (the program gives control back there and goes on when a CTC2
+writes the register), flag reads and FSSET, an end in several places, and pieces that stand in memory in another order than they run,
+often over the end of the 4 KiB. Every program runs from several states, half of them with the sticky zero and sign bits already set; at each stop
+the registers, the data memory, the wait mask and the address to go on at must be those of the interpreter, and before the program goes on
+the main processor writes the same random registers and memory in both. Half of the runs start with the float settings translated code has.
+
+After that: programs that never end (a branch back, B to itself, a fall over the end of the memory, a branch forward over it, two subroutines that call each
+other) must stop at the interpreter's limit and at once when the runner closes. And fp::GuestFloats / HostFloats inside each other must leave MXCSR as they found it.
+
+    python tests/vu0_random.py [--programs 240] [--runs 24] [--seed 1] [--jobs 3] [--generator recomp/vurecomp_gen.cpp] [--fpu runtime/include/ps2/fpu.hpp]
+
+--generator tests another copy of the translator (an older one, or one with a fault put in on purpose). Needs clang++ on the PATH; no game data.
+"""
+import argparse
+import ast
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CXX = os.environ.get('CXX', 'clang++')
+
+
+def literals(path):
+    module = ast.parse((ROOT / path).read_text())
+    return {n.targets[0].id: ast.literal_eval(n.value) for n in module.body
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)}
+
+
+PROGRAMS_H = r'''
+#pragma once
+#include "cases.h"
+#include <algorithm>
+namespace rnd {
+using namespace tc;
+struct Prog { std::vector<std::uint8_t> code; unsigned entry = 0, polls = 0, loops = 0; };
+struct Ins { Word lo, hi; int target = -1; unsigned op = 0, is = 0, it = 0; bool tied = false; };  // target: a label; tied: stays with the pair before
+
+inline Prog make(unsigned seed) {
+    std::mt19937 g(seed * 2654435761u + 77u);
+    const auto R = [&](unsigned n) { return static_cast<unsigned>(g() % n); };
+    const unsigned flags = seed % 4;      // 0: nothing reads the flags, 1: MAC reads, 2: status reads too, 3: FSSET too
+    const unsigned shape = seed / 4 % 4;  // 0: no loop at all, 1: poll loops only, 2: counted loops, 3: both
+    const bool divides = R(3) == 0;
+    // vi12 and vi13 count the loops and vi1 to vi3 are polled; the random pairs write vi4 to vi11 (SQI and SQD vi1 to vi3, too) and read all of them.
+    const auto up = [&]() -> Word {
+        const unsigned c = R(20), dest = 1 + R(15), fd = R(7), fs = R(7), ft = R(7), bc = R(4);
+        static const unsigned whole[] = {0x28, 0x2C, 0x2A, 0x29, 0x2D}, one[] = {0x00, 0x04, 0x08, 0x0C, 0x18}, acc[] = {0x28, 0x2A, 0x29, 0x2D, 0x2C};
+        if (c < 4) return kUnop;
+        if (c < 9) return fmac(whole[R(5)], dest, fd, fs, ft);
+        if (c < 12) return fmac(one[R(5)] + bc, dest, fd, fs, ft);
+        if (c < 14) return special(acc[R(5)], dest, ft, fs);
+        if (c < 15) return R(2) ? special(0x2E, 0xE, ft, fs) : fmac(0x2E, 0xE, fd, fs, ft);
+        if (c < 16) return clip(fs, ft);
+        if (c < 17) return special(0x10 + R(8), dest, ft, fs);  // ITOF, FTOI
+        if (c < 18) return special(0x1D, dest, ft, fs);         // ABS
+        if (c < 19) return fmac(R(2) ? 0x2B : 0x10 + bc, dest, fd, fs, ft);
+        static const unsigned with_q[] = {0x1C, 0x20, 0x24, 0x1E, 0x22, 0x26};
+        return fmac(with_q[divides ? R(6) : 3 + R(3)], dest, fd, fs, 0);
+    };
+    const auto low = [&]() -> Word {
+        const unsigned c = R(30), dest = 1 + R(15), f = R(7), h = R(7), v = 1 + R(13), w = 1 + R(13), res = 4 + R(8);
+        switch (c) {
+        case 0: case 1: case 2: case 3: return kLnop;
+        case 4: case 5: return lq(dest, f, R(2) ? 0 : v, R(60));
+        case 6: case 7: return sq(dest, f, R(2) ? 0 : v, R(60));
+        case 8: return ialu(0x30 + R(2), res, v, w);
+        case 9: return ialu(0x34 + R(2), res, v, w);
+        case 10: return iaddi(res, v, static_cast<int>(R(32)) - 16);
+        case 11: return iaddiu(res, v, R(400));
+        case 12: return ilw(8u >> R(4), res, R(2) ? 0 : v, R(60));
+        case 13: return lower_special(0x34 + R(4), dest, R(2) ? f : res, res);  // LQI, SQI, LQD, SQD
+        case 14: return lower_special(0x30 + R(2), dest, f, h);                                      // MOVE, MR32
+        case 15: return lower_special(0x3D, dest, f, v);                                             // MFIR
+        case 16: return lower_special(0x3C, R(4), res, f);                                           // MTIR
+        case 17: return R(2) ? lower_special(0x40 + R(2), dest, f, 0) : lower_special(0x42 + R(2), R(4), 0, f);  // the random number
+        case 18: return fcget(res);
+        case 19: return lower_special(0x69, 0, res, 0);                                              // XITOP
+        case 20: return !divides ? kLnop : R(3) == 0 ? waitq() : R(3) == 0 ? root(R(4), h) : R(2) ? rsqrt(R(4), f, R(4), h) : divide(R(4), f, R(4), h);
+        case 21: case 22: return flags >= 1 ? fmflag(R(3) == 0 ? 0x18 : 0x1A + R(2), res, v) : kLnop;
+        case 23: case 24: return flags >= 2 ? fsflag(R(3) == 0 ? 0x14 : 0x16 + R(2), res, R(2) ? R(16) : R(4096)) : kLnop;
+        case 25: return flags >= 3 ? fsflag(0x15, 0, R(2) ? 0 : R(4096)) : kLnop;
+        default: return kLnop;
+        }
+    };
+    std::vector<Ins> p;
+    std::vector<std::size_t> labels;
+    const auto label = [&]() { labels.push_back(p.size()); return static_cast<int>(labels.size()) - 1; };
+    const auto pair = [&](bool tied = false) {
+        Ins i{low(), up()};
+        i.tied = tied;
+        if (R(25) == 0) { i.lo = R(2) ? kEdge[R(kEdges)] : kPool[R(12)]; i.hi |= kLoi; }
+        p.push_back(i);
+    };
+    const auto jump = [&](unsigned op, unsigned is, unsigned it, int to, bool plain = false, bool tied = false) {
+        Ins i{0, plain ? kUnop : up()};
+        i.target = to, i.op = op, i.is = is, i.it = it, i.tied = tied;
+        p.push_back(i);
+    };
+    const auto nop = [&] { p.push_back({kLnop, kUnop, -1, 0, 0, 0, true}); };
+    const auto run = [&](unsigned n) { while (n--) pair(); };
+    std::vector<int> open;  // labels set later: forward branches out to the ends
+    Prog out;
+    static const unsigned conditions[] = {0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F};
+    const auto skip = [&] {
+        const int to = static_cast<int>(labels.size());
+        labels.push_back(0);
+        const unsigned op = conditions[R(6)];
+        jump(op, 1 + R(13), op < 0x2C ? R(14) : 0, to);
+        pair(true);
+        run(R(4));
+        labels[to] = p.size();
+    };
+    const auto poll = [&] {
+        ++out.polls;
+        const unsigned a = 1 + R(3), b = R(3) ? 0 : 1 + a % 3, op = 0x28 + R(2);
+        if (R(2)) p.push_back({iaddiu(a, 0, R(2)), up()});  // written right before the loop reads it
+        if (R(2)) run(R(3));
+        const int top = label();
+        if (R(2)) {
+            jump(op, a, b, top, true);
+            nop();
+        } else {
+            const int to = static_cast<int>(labels.size());
+            labels.push_back(0);
+            jump(op, a, b, to, true);
+            nop();
+            jump(0x20, 0, 0, top, true, true);
+            nop();
+            labels[to] = p.size();
+        }
+    };
+    const auto exits = [&] {
+        const unsigned op = conditions[R(6)];
+        jump(op, 1 + R(13), op < 0x2C ? R(14) : 0, -2 - static_cast<int>(open.size()));
+        open.push_back(0);
+        pair(true);
+    };
+    const auto piece = [&](bool polls) {
+        const unsigned c = R(10);
+        if (c < 5) run(1 + R(6));
+        else if (c < 8) skip();
+        else if (polls) poll();
+        else if (c == 8) exits();
+        else run(2);
+    };
+    const bool polls = shape & 1, loops = shape & 2;
+    run(1 + R(3));
+    for (unsigned n = 2 + R(3); n--;) piece(polls);
+    if (loops) {
+        for (unsigned n = 1 + R(2); n--;) {
+            ++out.loops;
+            p.push_back({iaddiu(12, 0, 1 + R(4)), up()});
+            const int top = label();
+            piece(polls && R(2));
+            if (R(3) == 0) {
+                p.push_back({iaddiu(13, 0, 1 + R(3)), up()});
+                const int inner = label();
+                piece(polls && R(3) == 0);
+                p.push_back({iaddi(13, 13, -1), up()});
+                if (R(2)) pair();
+                jump(0x29, 13, 0, inner);
+                pair(true);
+            }
+            p.push_back({iaddi(12, 12, -1), up()});
+            if (R(2)) pair();
+            jump(R(2) ? 0x29 : 0x2D, 12, 0, top);
+            pair(true);
+            piece(false);
+        }
+    }
+    if (polls) poll();
+    piece(polls);
+    // the ends: the last one, and one for each way out in the middle
+    const auto end = [&] {
+        run(R(3));
+        pair();
+        p.back().hi |= kEnd;
+        if (R(6) == 0 && !(p.back().hi & kLoi)) p.back().op = 0x28, p.back().is = 1 + R(13), p.back().it = R(14), p.back().target = 0;  // a branch in the pair with the E bit
+        pair(true);
+    };
+    labels.insert(labels.begin(), 0);  // label 0: the start (every other label moves up by one below)
+    for (std::size_t &l : labels) (void)l;
+    end();
+    std::vector<std::size_t> ends;
+    for (std::size_t i = 0; i < open.size(); ++i) { ends.push_back(p.size()); end(); }
+    // Cut into parts that stand in memory in another order, each going on to the next with a B.
+    std::vector<std::pair<std::size_t, std::size_t>> parts;
+    const unsigned cuts = R(3) ? R(5) : 0;
+    std::vector<std::size_t> at{0};
+    for (unsigned i = 0; i < cuts; ++i) {
+        const std::size_t c = 1 + R(static_cast<unsigned>(p.size()) - 1);
+        if (!p[c].tied) at.push_back(c);
+    }
+    at.push_back(p.size());
+    std::sort(at.begin(), at.end());
+    at.erase(std::unique(at.begin(), at.end()), at.end());
+    for (std::size_t i = 0; i + 1 < at.size(); ++i) parts.emplace_back(at[i], at[i + 1]);
+    std::vector<std::size_t> order(parts.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::shuffle(order.begin(), order.end(), g);
+    std::vector<unsigned> place(p.size());
+    std::vector<unsigned> tail(parts.size(), 0);
+    unsigned pos = R(3) ? 512u - R(120) : R(300);  // most programs run over the end of the memory
+    const auto address = [&](unsigned pair_index) { return (pair_index & 511u) * 8u; };
+    for (std::size_t i : order) {
+        for (std::size_t k = parts[i].first; k < parts[i].second; ++k) place[k] = pos++;
+        if (i + 1 < parts.size() && !(p[parts[i].second - 1].tied && parts[i].second >= 2 && (p[parts[i].second - 2].hi & kEnd))) tail[i] = pos + 1, pos += 2;
+        pos += R(3);
+    }
+    out.code.assign(4096, 0);
+    const auto put = [&](unsigned pc, Word lo, Word hi) {
+        std::memcpy(out.code.data() + pc, &lo, 4);
+        std::memcpy(out.code.data() + pc + 4, &hi, 4);
+    };
+    for (std::size_t k = 0; k < p.size(); ++k) {
+        Word lo = p[k].lo;
+        const unsigned pc = address(place[k]);
+        if (p[k].op) {
+            const std::size_t to = p[k].target <= -2 ? ends[static_cast<std::size_t>(-2 - p[k].target)] : (p[k].hi & kEnd) ? 0 : labels[static_cast<std::size_t>(p[k].target) + 1];
+            lo = branch(p[k].op, p[k].is, p[k].it, pc, address(place[to]));
+        }
+        put(pc, lo, p[k].hi);
+    }
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (!tail[i]) continue;
+        const unsigned pc = address(tail[i] - 1);
+        put(pc, branch(0x20, 0, 0, pc, address(place[parts[i + 1].first])), kUnop);
+        put(address(tail[i]), kLnop, kUnop);
+    }
+    out.entry = address(place[0]);
+    return out;
+}
+
+// A poll loop that is entered twice (a counted loop around it) and each time goes round once, because its branch still reads the old value of the
+// register written just before it: it never waits.
+inline std::vector<Prog> entered_again() {
+    std::vector<Prog> all;
+    for (const bool four : {false, true}) {
+        std::vector<Pair> p{{iaddiu(12, 0, 2), kUnop}, {iaddiu(1, 0, 1), kUnop}, kNop, kNop, kNop, kNop, {iaddiu(1, 0, 0), kUnop}};
+        if (four) p.insert(p.end(), {{branch(0x28, 1, 0, 56, 88), kUnop}, kNop, {branch(0x20, 0, 0, 72, 56), kUnop}, kNop});
+        else p.insert(p.end(), {{branch(0x29, 1, 0, 56, 56), kUnop}, kNop});
+        p.push_back({iaddi(12, 12, -1), kUnop});
+        p.push_back(kNop);
+        p.push_back({branch(0x29, 12, 0, static_cast<unsigned>(p.size()) * 8u, 8), kUnop});
+        p.insert(p.end(), {kNop, {iaddiu(4, 4, 1), kUnop | kEnd}, kNop});
+        Prog r;
+        r.code.assign(4096, 0);
+        for (std::size_t i = 0; i < p.size(); ++i) std::memcpy(r.code.data() + i * 8, p[i].data(), 8);
+        all.push_back(r);
+    }
+    return all;
+}
+
+// Programs that never end.
+inline std::vector<Prog> endless() {
+    std::vector<Prog> all;
+    const auto add = [&](std::vector<std::pair<unsigned, Pair>> pairs, unsigned entry) {
+        Prog p;
+        p.code.assign(4096, 0);
+        for (unsigned pc = 0; pc < 4096; pc += 8) std::memcpy(p.code.data() + pc, kNop.data(), 8);
+        for (const auto &[pc, pair] : pairs) std::memcpy(p.code.data() + pc, pair.data(), 8);
+        p.entry = entry;
+        all.push_back(p);
+    };
+    const Pair count = {iaddiu(4, 4, 1), add_(3)};
+    add({{0, count}, {8, {branch(0x20, 0, 0, 8, 0), kUnop}}}, 0);                                             // a branch back
+    add({{16, {branch(0x20, 0, 0, 16, 16), kUnop}}, {24, count}}, 0);                                         // B to itself, work in its delay slot
+    add({{64, count}}, 64);                                                                                   // no branch at all: over the end of the memory for ever
+    add({{0x100, count}, {4088, {branch(0x20, 0, 0, 4088, 0x100), kUnop}}, {0, count}}, 0x100);               // the branch is the last pair, its delay slot the first
+    add({{0x100, count}, {4080, {branch(0x20, 0, 0, 4080, 8), kUnop}}, {4088, count}}, 0x100);                // over the end with a branch
+    add({{0, {branch(0x28, 1, 1, 0, 0x200), kUnop}}, {0x208, count}, {0x210, {branch(0x28, 0, 0, 0x210, 0xFF0), kUnop}}}, 0x208);  // only branches forward and the fall over the end
+    {   // a subroutine called for ever: JALR and JR
+        const Word jalr = (0x25u << 25) | (15u << 16) | (5u << 11), jr = (0x24u << 25) | (15u << 11);
+        add({{0, {iaddiu(5, 0, 0x300 / 8), kUnop}}, {8, {jalr, kUnop}}, {16, count}, {24, {branch(0x20, 0, 0, 24, 0), kUnop}},
+             {0x300, count}, {0x308, {jr, kUnop}}, {0x310, count}, {0x2F0, {kLnop, kUnop | kEnd}}}, 0);
+        // a return that goes to itself: no branch in the program, only the jump through the register
+        add({{0, {iaddiu(5, 0, 0x300 / 8), kUnop}}, {8, {jalr, kUnop}}, {16, count}, {24, {jr, kUnop}}, {32, count},
+             {0x300, count}, {0x308, {jr, kUnop}}, {0x310, count}, {0x2F0, {kLnop, kUnop | kEnd}}}, 0);
+    }
+    return all;
+}
+}
+'''
+
+GENERATOR = r'''
+#include GENERATOR_FILE
+#include "programs.h"
+int main(int argc, char **argv) {
+    std::vector<ps2::vurecomp::Input> inputs;
+    std::vector<unsigned> refused;
+    const auto add = [&](const rnd::Prog &r) {
+        ps2::vurecomp::Input p{0, r.entry, r.code, 0};
+        p.key = ps2::vu::program_key(p.code.data(), ps2::vu::reachable(p.code.data(), 4095u, r.entry), r.entry);
+        inputs.push_back(p);
+    };
+    for (unsigned i = 0; i < PROGRAMS; ++i) add(rnd::make(SEED * 100000u + i));
+    for (const rnd::Prog &p : rnd::entered_again()) add(p);
+    for (const rnd::Prog &p : rnd::endless()) add(p);
+    const auto result = ps2::vurecomp::generate_files(inputs, argv[1], 0, (inputs.size() + 11u) / 12u, false);
+    std::printf("%zu of %zu programs compiled\n", static_cast<std::size_t>(result.programs), inputs.size());
+    return 0;
+}
+'''
+
+DRIVER = r'''
+#include "programs.h"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+namespace ps2::vu { extern std::uint64_t g_vu0_compiled; std::uint32_t test_wait_mask(); }
+void register_generated_vu();
+namespace {
+unsigned control() {
+#if PS2_GUEST_CUTS
+    return __builtin_ia32_stmxcsr() & ~0x3Fu;  // without the bits that only say which exceptions there were
+#else
+    return 0;
+#endif
+}
+struct Stop { Vu0Regs regs; std::vector<std::uint8_t> mem; std::uint32_t mask; };
+// Everything the main processor can read. A program that never ends is stopped in the middle of its loop: there the MAC and the low status bits may be
+// those of an earlier pair, as the generator leaves out flags that the next pair sets again.
+std::vector<std::uint8_t> flat(Vu0Regs r, bool endless) {
+    if (endless) r.mac = 0, r.status &= 0xFC0u;
+    std::vector<std::uint8_t> b;
+    const auto add = [&](const auto &x) { const auto *p = reinterpret_cast<const std::uint8_t *>(&x); b.insert(b.end(), p, p + sizeof x); };
+    add(r.vf); add(r.acc); add(r.vi); add(r.q); add(r.i); add(r.r); add(r.mac); add(r.status); add(r.clip); add(r.tpc);
+    return b;
+}
+constexpr std::uint32_t kStatus[] = {0x0C0u, 0xFC0u, 0x0C3u, 0x000u, 0x040u, 0x080u, 0xF3Fu, 0x0C0u};
+// One program from one state to its end, every stop on the way. What the main processor writes while the program waits comes from the seed only.
+std::vector<Stop> scenario(const rnd::Prog &p, unsigned seed, bool compiled, bool guest) {
+    std::mt19937 g(seed * 69069u + 5u);
+    auto &r = vu::regs(0);
+    vu::cancel_vu0_poll();
+    tc::random_init(r, g_vu0_mem, 150u + seed);
+    r.tpc = p.entry;
+    r.status = seed & 1u ? kStatus[g() % 8u] : 0x0C0u | (g() & 0xFFFu);
+    std::vector<Stop> stops;
+    const auto stop = [&] { stops.push_back({r, std::vector<std::uint8_t>(g_vu0_mem, g_vu0_mem + 4096), vu::test_wait_mask()}); };
+    const auto run = [&](auto &&what) {
+        if (!guest) { what(); return; }
+        const fp::GuestFloats settings;
+        what();
+    };
+    const unsigned before = control();
+    run([&] { if (compiled) vu::run(0, p.entry); else vu::interpret(0, p.entry); });
+    stop();
+    for (unsigned i = 0; vu::vu0_polling() && i < 40; ++i) {
+        for (unsigned n = g() % 4; n--;) {
+            const std::uint32_t x = tc::kEdge[g() % tc::kEdges];
+            switch (g() % 6) {
+            case 0: r.vf[1 + g() % 6].w[g() % 4] = x; break;
+            case 1: r.vi[1 + g() % 11] = static_cast<std::uint16_t>(g() % 3); break;  // CTC2 of a register the loop does not read
+            case 2: r.status = (r.status & 0x3Fu) | (g() & 0xFC0u); break;           // CTC2 of the status: the sticky bits
+            case 3: r.clip = g() & 0xFFFFFFu; break;
+            case 4: std::memcpy(g_vu0_mem + (g() % 1024u) * 4u, &x, 4); break;
+            default: r.i = x; break;
+            }
+        }
+        unsigned reg = 1;
+        while (!(vu::test_wait_mask() >> reg & 1u) || (vu::test_wait_mask() >> (reg + 1) && g() % 2)) ++reg;
+        r.vi[reg] = static_cast<std::uint16_t>(g() % 2 ? 0 : g() % 3);
+        run([&] { vu::vu0_vi_written(reg); });
+        stop();
+    }
+    if (control() != before) { std::fprintf(stderr, "seed %u: MXCSR %X before, %X after\n", seed, before, control()); std::exit(1); }
+    vu::cancel_vu0_poll();
+    return stops;
+}
+void load(const rnd::Prog &p) {
+    std::memcpy(g_vu0_code, p.code.data(), 4096);
+    vu::code_changed(0);
+}
+unsigned long long g_stops = 0, g_waits = 0;
+int g_wrong = 0;
+bool compare(const rnd::Prog &p, unsigned number, unsigned seed, bool endless = false) {
+    const std::uint64_t before = vu::g_vu0_compiled;
+    const std::vector<Stop> want = scenario(p, seed, false, false), got = scenario(p, seed, true, seed & 2u);
+    const bool compiled = vu::g_vu0_compiled != before;
+    for (std::size_t i = 0; i < std::min(want.size(), got.size()); ++i) {
+        const Stop &a = want[i], &b = got[i];
+        if (flat(a.regs, endless) == flat(b.regs, endless) && a.mem == b.mem && a.mask == b.mask) continue;
+        if (g_wrong++ < 3) {
+            std::fprintf(stderr, "program %u state %u, stop %zu: compiled code and interpreter differ (wait %X/%X, address %X/%X)\n", number, seed, i, a.mask, b.mask, a.regs.tpc, b.regs.tpc);
+            const auto differ = [](const std::string &name, std::uint32_t x, std::uint32_t y) { if (x != y) std::fprintf(stderr, "  %-6s interpreter %08X, compiled %08X\n", name.c_str(), x, y); };
+            for (int n = 0; n < 128; ++n) differ("vf" + std::to_string(n / 4) + "." + "xyzw"[n % 4], a.regs.vf[n / 4].w[n % 4], b.regs.vf[n / 4].w[n % 4]);
+            for (int n = 0; n < 4; ++n) differ(std::string("acc.") + "xyzw"[n], a.regs.acc.w[n], b.regs.acc.w[n]);
+            for (int n = 0; n < 16; ++n) differ("vi" + std::to_string(n), a.regs.vi[n], b.regs.vi[n]);
+            differ("Q", a.regs.q, b.regs.q), differ("I", a.regs.i, b.regs.i), differ("R", a.regs.r, b.regs.r);
+            differ("MAC", a.regs.mac, b.regs.mac), differ("status", a.regs.status, b.regs.status), differ("clip", a.regs.clip, b.regs.clip);
+            if (a.mem != b.mem) std::fprintf(stderr, "  the data memory differs\n");
+        }
+        return compiled;
+    }
+    if (want.size() != got.size() && g_wrong++ < 3) std::fprintf(stderr, "program %u state %u: %zu stops in the interpreter, %zu compiled\n", number, seed, want.size(), got.size());
+    g_stops += got.size();
+    g_waits += got.size() - 1;
+    return compiled;
+}
+void check_float_settings() {
+#if PS2_GUEST_CUTS
+    const auto expect = [](unsigned want, const char *where) {
+        if (control() != want) { std::fprintf(stderr, "float settings %s: MXCSR %X, expected %X\n", where, control(), want); std::exit(1); }
+    };
+    const unsigned host = control(), guest = host | fp::kGuestFloats;
+    for (const unsigned start : {host, guest, host | 0x8000u, host | 0x2000u, host | 0x40u}) {  // the console's, none, and only one of them
+        __builtin_ia32_ldmxcsr(start);
+        {
+            const fp::GuestFloats a;
+            expect(guest, "in GuestFloats");
+            {
+                const fp::GuestFloats b;
+                expect(guest, "in GuestFloats twice");
+                {
+                    const fp::HostFloats c;
+                    expect(host, "in HostFloats");
+                    { const fp::GuestFloats d; expect(guest, "in GuestFloats in HostFloats"); }
+                    expect(host, "back in HostFloats");
+                    { const fp::HostFloats d; expect(host, "in HostFloats twice"); }
+                    expect(host, "back in HostFloats again");
+                }
+                expect(guest, "back in the inner GuestFloats");
+            }
+            expect(guest, "back in GuestFloats");
+        }
+        expect(start, "after GuestFloats");
+        { const fp::HostFloats a; expect(host, "in HostFloats alone"); { const fp::GuestFloats b; expect(guest, "in GuestFloats in HostFloats alone"); } expect(host, "back in HostFloats alone"); }
+        expect(start, "after HostFloats");
+    }
+    __builtin_ia32_ldmxcsr(host);
+#endif
+}
+}
+int main() {
+    register_generated_vu();
+    check_float_settings();
+    unsigned programs = 0, polls = 0, loops = 0;
+    for (unsigned i = 0; i < PROGRAMS; ++i) {
+        const rnd::Prog p = rnd::make(SEED * 100000u + i);
+        load(p);
+        bool compiled = false;
+        for (unsigned k = 0; k < RUNS; ++k) compiled = compare(p, i, i * 64u + k);
+        programs += compiled, polls += compiled && p.polls, loops += compiled && p.loops;
+    }
+    unsigned number = 900;
+    for (const rnd::Prog &p : rnd::entered_again()) {
+        load(p);
+        for (unsigned k = 0; k < 4; ++k)
+            if (!compare(p, number, k)) { std::fprintf(stderr, "program %u was not compiled\n", number); return 1; }
+        ++number;
+    }
+    if (g_wrong) { std::fprintf(stderr, "%d runs differ\n", g_wrong); return 1; }
+    std::printf("%u programs ran compiled (%u with loops, %u that wait for the main processor), %u states each: %llu stops, %llu of them waits, all as in the interpreter\n",
+                programs, loops, polls, RUNS, g_stops, g_waits);
+    if (programs < PROGRAMS * 9 / 10 || polls < PROGRAMS / 4 || loops < PROGRAMS / 4 || g_waits < PROGRAMS) { std::fprintf(stderr, "too few programs of one kind: the test shows little\n"); return 1; }
+    // The programs that never end: a watch ends the test when one really does not.
+    const auto endless = rnd::endless();
+    for (unsigned number = 0; number < endless.size(); ++number) {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        std::thread watch([&] {
+            std::unique_lock lock(m);
+            if (cv.wait_for(lock, std::chrono::seconds(30), [&] { return done; })) return;
+            std::fprintf(stderr, "endless program %u does not stop\n", number);
+            std::_Exit(1);
+        });
+        load(endless[number]);
+        for (const bool closing : {false, true}) {
+            test_halted = closing;
+            if (compare(endless[number], 1000 + number, number, true)) continue;
+            std::fprintf(stderr, "endless program %u was not compiled\n", number);
+            std::_Exit(1);
+        }
+        test_halted = false;
+        { const std::lock_guard lock(m); done = true; }
+        cv.notify_one();
+        watch.join();
+    }
+    if (g_wrong) return 1;
+    std::printf("%zu programs that never end stop at the interpreter's limit and when the runner closes\n", endless.size());
+    return 0;
+}
+'''
+
+
+def run(args, **kw):
+    result = subprocess.run([str(a) for a in args], cwd=ROOT, text=True, capture_output=True, errors='replace', **kw)
+    if result.returncode:
+        sys.exit((result.stdout + result.stderr)[-6000:] or '%s: exit %X' % (args[0], result.returncode & 0xFFFFFFFF))
+    return result.stdout
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--programs', type=int, default=240)
+    parser.add_argument('--runs', type=int, default=24)
+    parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--jobs', type=int, default=3)
+    parser.add_argument('--generator', type=Path, default=ROOT / 'recomp/vurecomp_gen.cpp')
+    parser.add_argument('--fpu', type=Path, help='another copy of ps2/fpu.hpp')
+    args = parser.parse_args()
+    shared, vu0 = literals('scripts/test_vu_codegen.py'), literals('scripts/test_vu0_codegen.py')
+    with tempfile.TemporaryDirectory(prefix='vu0-random-') as tmp:
+        tmp = Path(tmp)
+        includes = ['-I.', '-Iruntime/include', '-Iruntime/src', '-Irecomp', '-I' + str(tmp)]
+        if args.fpu:  # the headers include each other by name, so all of them come from the copy
+            shutil.copytree(ROOT / 'runtime/include', tmp / 'include')
+            (tmp / 'include/ps2/fpu.hpp').write_bytes(args.fpu.read_bytes())
+            includes[1] = '-I' + str(tmp / 'include')
+        (tmp / 'cases.h').write_text(shared['CASES_H'])
+        (tmp / 'programs.h').write_text(PROGRAMS_H.replace('add_(3)', 'tc::add(3, 1, 2)'))
+        (tmp / 'generator.cpp').write_text(GENERATOR)
+        (tmp / 'driver.cpp').write_text('#define RANDOM_PROGRAMS 150\n' + vu0['STUBS'] + shared['INTERP'].split('int main(int argc, char **argv) {')[0] + DRIVER)
+        (tmp / 'micro.cpp').write_text('#include "runtime/src/vu_micro.cpp"\nnamespace ps2::vu { std::uint32_t test_wait_mask() { return vu0_wait_mask; } }\n')
+        base = [CXX, '-std=c++20', '-O1', '-DPROGRAMS=%du' % args.programs, '-DRUNS=%du' % args.runs, '-DSEED=%du' % args.seed] + includes
+        out = tmp / 'out'
+        with ThreadPoolExecutor(max(1, args.jobs)) as pool:
+            rest = [pool.submit(run, base + ['-c', src, '-o', tmp / obj]) for src, obj in
+                    ((tmp / 'driver.cpp', 'driver.o'), (tmp / 'micro.cpp', 'micro.o'), ('runtime/src/vu_jit_web.cpp', 'web.o'))]
+            run(base + ['-DGENERATOR_FILE="%s"' % args.generator.resolve().as_posix(), tmp / 'generator.cpp', '-o', tmp / 'generator'])
+            print(run([tmp / 'generator', out], timeout=300), end='')
+            files = sorted(out.glob('*.cpp'))
+            rest += [pool.submit(run, base + ['-c', f, '-o', f.with_suffix('.o')]) for f in files]
+            for job in rest:
+                job.result()
+        run(base + [tmp / 'driver.o', tmp / 'micro.o', tmp / 'web.o'] + [f.with_suffix('.o') for f in files] + ['-o', tmp / 'check'])
+        environment = {k: v for k, v in os.environ.items() if not k.startswith('PS2_VU0_')}
+        print(run([tmp / 'check'], env=environment, timeout=600), end='')
+
+
+if __name__ == '__main__':
+    main()

@@ -96,6 +96,7 @@ bool *block_end(const Voice &v) {
 }
 std::uint16_t g_spdif_out = 0, g_spdif_mode = 0, g_spdif_media = 0;
 std::function<void(const std::int16_t *, std::size_t)> g_sink;
+bool g_output_suppressed = false;  // rollback replay advances the sound chip but must not publish speculative audio
 std::uint64_t g_next_tick = 0;
 bool g_reverb_off = false;  // PS2_SPU2_REVERB=0 leaves the reverb out (to compare with the sound from before it existed)
 bool g_tick_pending = false;
@@ -967,6 +968,8 @@ void tick() {
     if (output) {
         if (!g_first_tick) g_first_tick = kernel::now();
         g_last_tick = kernel::now();
+    }
+    if (output && !g_output_suppressed) {
         g_chip_wav.write(out, kBatch);
         g_out_wav.write(out, kBatch);
         if (g_sink) g_sink(out, kBatch);
@@ -1447,6 +1450,7 @@ void dma_stop(int core) {
 }
 
 void set_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { g_sink = std::move(sink); }
+void set_output_suppressed(bool suppressed) { g_output_suppressed = suppressed; }
 
 void dump_voices() {
     for (int c = 0; c < 2; ++c) {

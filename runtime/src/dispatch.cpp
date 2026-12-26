@@ -794,6 +794,9 @@ void checkpoint_dispatch(bool saving) {
         index = g_index;
         epoch = g_soft_epoch;
         cursor = g_spot_cursor;
+        // A live checkpoint may be committed. Never reuse its validation
+        // stamps when beginning the next branch.
+        if (predicted <= epoch) predicted = epoch + 1;
         g_soft_epoch = predicted;
     } else {
         g_instances.replace(instances);

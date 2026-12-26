@@ -6,6 +6,7 @@
 // window lays over the game's picture: the WebGPU present pass (runtime/src/gs/gpu/overlay.hpp) or the SDL renderer. The game itself,
 // its saved pictures and its save states never see it.
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,7 +21,8 @@ enum class Command {
     key_edit,           // controls page: the highlighted cell waits for input (capturing() is true)
     key_defaults,       // controls page: confirmed restore defaults from modal popup
     sound,              // the main menu's entry that opens the Sound page (the menu switches page by itself)
-    volume, mute, mute_background, sound_device, sound_slow  // the Sound page's rows
+    volume, mute, mute_background, sound_device, sound_slow,  // the Sound page's rows
+    lobby, lobby_host, lobby_refresh, lobby_join, lobby_back, lobby_incompatible, lobby_full
 };
 
 enum class CaptureColumn : std::uint8_t { None = 0, KeyboardMouse = 1, Controller = 2 };
@@ -58,6 +60,18 @@ struct Values {
     };
     std::vector<KeyRow> key_rows;
     std::string key_note;
+    std::string lobby_game_id;
+    bool lobby_pal = true;
+    std::string lobby_status;
+    struct LobbyRoom {
+        std::string title, address, game_id;
+        int port = 28960;
+        int rollback_frames = 8;
+        bool pal = true;
+        bool compatible = true;
+        bool in_progress = false;
+    };
+    std::vector<LobbyRoom> lobby_rooms;
     // the Sound page
     int volume = 100;              // percent
     bool mute = false, mute_background = false;
@@ -95,6 +109,15 @@ public:
     void set_picture_entries(bool usable);
     void set_bilinear_entry(bool usable);  // the look uses the filter (soft and crisp; the sharp looks enlarge in another way); else the entry is dim
     void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim
+    bool on_lobby_page() const { return page_ == Page::lobby; }
+    int lobby_room_index() const { return selected_ - 2; }
+    void set_lobby_rooms(int count) {
+        // Keep the Back row selected as advertisements arrive or expire; otherwise a moving row could become Join.
+        if (page_ == Page::lobby && selected_ == lobby_rooms_ + 2) selected_ = count + 2;
+        lobby_rooms_ = count;
+        selected_ = std::clamp(selected_, 0, lobby_rooms_ + 2);
+        fit_lobby();
+    }
     void set_tex_pack_row(bool shown);  // a texture pack was chosen for this game (PS2_TEX_PACK); else the menu has no such row
     void set_tex_pack_usable(bool usable) { tex_pack_usable_ = usable; }  // left/right on the texture pack row switch it only when a pack is in use
     std::string row_text(Command c, const Values &v) const;              // the main page's line for `c` as it is drawn; "" when hidden
@@ -132,7 +155,12 @@ private:
     bool usable(int entry) const;
     bool visible(int entry) const;
     bool quit_armed_ = false;  // Quit was chosen once; the next Enter ends the game, anything else takes it back
-    enum class Page { main, keys, sound } page_ = Page::main;
+    enum class Page { main, keys, sound, lobby } page_ = Page::main;
+    int lobby_rooms_ = 0;
+    int lobby_top_ = 0, lobby_shown_ = 0;
+    std::vector<bool> lobby_compatible_, lobby_in_progress_;
+    void fit_lobby();          // scrolls the discovered-session list around the highlighted session
+    void draw_lobby(int window_width, int window_height, const Values &values, Picture &out);
     int main_selected_ = 0;    // the main page's highlight while another page is shown
     int input_mode_ = 0;       // 0 KeyboardMouse, 1 Controller
     int key_rows_ = 0, top_ = 0;  // controls page: number of binding actions, first action row shown

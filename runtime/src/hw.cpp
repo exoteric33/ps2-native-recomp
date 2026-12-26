@@ -48,9 +48,12 @@ void report(const char *what, std::uint32_t a, std::uint64_t v) {
 
 struct Timer {
     std::uint32_t mode = 0, comp = 0, hold = 0;
+    std::uint32_t reserved = 0;  // initialize the serialized alignment gap
     std::uint64_t base = 0;
     std::uint32_t frozen = 0;
+    std::uint32_t tail = 0;
 };
+static_assert(sizeof(Timer) == 32);
 
 Timer g_timers[4];
 

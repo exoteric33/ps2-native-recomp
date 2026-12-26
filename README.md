@@ -38,6 +38,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 - **Windows and Linux**, drawing through Direct3D 12 or Vulkan.
 - **Keyboard and mouse or a game controller**, with a quick menu (F1) and keys you can change.
 - **Saving:** quick saves (F5 and F8) and the game's own memory card saves.
+- **Rollback netplay (experimental):** two players can connect over librats P2P transport; the in-game quick menu includes a no-API-key LAN/Internet session browser for discovering, hosting and joining rooms. See [Netplay](docs/netplay.md).
 - **A clearer picture:** sharper text and HUD, smoother edges, picture styles to switch between (F2), and twice the
   resolution on a strong graphics card.
 - **Widescreen and other patches** from PCSX2's community, picked in the app.
@@ -432,6 +433,20 @@ Your PC runs three main threads, joined by queues:
 
 The game may run up to two pictures ahead of the drawing. The sound device sets the pace: the game waits when more than about
 80 ms of sound is queued. Input is taken once per frame, so the same input gives the same game, however fast your PC is.
+
+### Rollback netplay (experimental)
+
+The native runner supports two-player rollback netplay. One player hosts and uses controller 1; the connecting player uses
+controller 2. Both peers must use the same game build, disc, boot arguments, region and initial memory-card contents. The
+connection checks that the initial machine states match before starting. The host's clock is shared with the client.
+
+Build with `-DPS2_NETPLAY=ON` to enable the network code and fetch the pinned librats dependency.
+The default build skips both. Start a private session with `--window --netplay-host` and connect using
+`--window --netplay-connect HOST`. For public discovery use **F1 → Active netplay sessions** and approve
+address sharing. The host can accept or decline each joining player.
+
+Netplay uses single-threaded CPU graphics. Both peers confirm each window of 2–8 frames before advancing
+and compare state hashes about once per second. See the [netplay guide](docs/netplay.md) for setup and tests.
 
 ### Sound and films
 

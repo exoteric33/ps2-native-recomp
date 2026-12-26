@@ -124,6 +124,7 @@ void install_cdvdfsv() {
             // in Japan time (UTC+9) as the console's clock chip keeps it, the whole date shifted (cdvd.cpp write_clock)
             const std::time_t t = static_cast<std::time_t>(rtc_seconds() + 9 * 3600);
             const std::tm *tm = std::gmtime(&t);
+            if (!tm) { set_ee32(ret, 0); break; }
             set_ee32(ret, 1);
             std::uint8_t *clock = ps2::g_ram + ret + 4;
             clock[0] = 0;

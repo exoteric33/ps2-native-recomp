@@ -116,6 +116,38 @@ void game(Cpu &c, std::uint32_t, std::uint32_t) {
     }
 }
 
+int rewind_test(int mode) {
+    static std::uint16_t entries[1024] = {1};
+    const UnitInfo unit{entry, 4096, game, entries};
+    register_units(&unit, 1);
+    g_options.max_frames = 60;
+    g_options.pal = false;
+    g_options.rtc_epoch = 1700000000;
+    const auto buttons = [](std::uint64_t n) { return (n * 17 % 7) < 3 ? 1 : 0; };
+    unsigned rewinds = 0, presents = 0;
+    g_options.on_vblank = [&] { ++presents; };
+    if (!mode) {
+        g_options.before_latch = [&] { set_pad_buttons(buttons(frame_count())); };
+    } else {
+        g_options.netplay_rollback_frames = 4;
+        g_options.netplay_frame = [&](auto n, bool replay, NetplayPad &a, NetplayPad &b, auto &) {
+            a.connected = b.connected = true;
+            a.buttons = buttons(n) ^ (mode == 2 && !replay);
+            return true;
+        };
+        g_options.netplay_confirm = [mode](auto first, auto, bool &changed) {
+            changed = mode != 3 || first > 30;
+            return true;
+        };
+        g_options.on_rollback = [&] { ++rewinds; };
+    }
+    run();
+    check(presents == 60 && (!mode || rewinds == (mode == 3 ? 7u : 15u)), "incomplete four-frame replay");
+    std::printf("%llu %u %u\n", static_cast<unsigned long long>(now()), g_cpu.r[9].w[0],
+                gs::read_pixel(gs::PSMCT32, 0, 1, 0, 0));
+    return 0;
+}
+
 int playback(int depth, const char *inputs, const char *state) {
     static std::uint16_t entries[1024] = {1};
     const UnitInfo unit{entry, 4096, game, entries};
@@ -157,6 +189,12 @@ int playback(int depth, const char *inputs, const char *state) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 3 && std::strcmp(argv[1], "rewind") == 0) {
+        g_options.netplay_enabled = true;
+        init_graphics();
+        boot(entry, {});
+        return rewind_test(std::atoi(argv[2]));
+    }
     check(argc == 1 || argc == 4, "usage: ps2snapshottest [depth inputs state]");
     g_options.run_ahead = argc == 1 ? 1 : std::atoi(argv[1]);
     init_graphics();

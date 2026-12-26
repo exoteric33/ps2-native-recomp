@@ -41,7 +41,8 @@ quickmenu::Menu open_keys_page(int mode) {
     m.set_input_mode(mode);
     for (int i = 0; i < 20 && !m.on_keys_page(); ++i) {
         m.move(1);
-        if (m.choose() == quickmenu::Command::change_keys) break;
+        auto probe = m;
+        if (probe.choose() == quickmenu::Command::change_keys) m.choose();
     }
     return m;
 }

@@ -15,6 +15,7 @@ namespace {
 // Keep the small register / device image allocated across frames. The backing
 // arrays registered by pages() have static lifetimes or stable allocations.
 Pages memory;
+bool active = false;
 std::vector<std::pair<void *, std::size_t>> regions;
 std::vector<std::uint8_t> image;
 
@@ -56,13 +57,14 @@ struct Checkpoint final : state::Stream {
 
 } // namespace
 
-bool save() {
-    if (predicting) return false;
+bool save(bool live) {
+    if (active) return false;
     try {
         Checkpoint(true).transfer();
         if (!memory.begin()) throw std::runtime_error("page tracking unavailable");
         checkpoint_dispatch(true);
-        predicting = true;
+        active = true;
+        predicting = !live;
         return true;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[snapshot] %s\n", e.what());
@@ -72,15 +74,21 @@ bool save() {
 }
 
 void restore() {
-    if (!predicting) throw std::logic_error("no active checkpoint");
+    if (!active) throw std::logic_error("no active checkpoint");
     memory.rollback();
     Checkpoint(false).transfer();
     checkpoint_dispatch(false);
-    predicting = false;
+    predicting = active = false;
+}
+
+void commit() {
+    if (!active || predicting) throw std::logic_error("no live checkpoint");
+    memory.discard();
+    active = false;
 }
 
 void discard() {
-    if (predicting) restore();
+    if (active) restore();
     memory.discard();
 }
 

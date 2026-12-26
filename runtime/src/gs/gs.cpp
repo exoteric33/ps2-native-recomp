@@ -138,11 +138,13 @@ bool g_field_read_early = false;
 
 struct Transfer {
     bool active = false;
+    std::uint8_t reserved[3]{};  // initialize the serialized alignment gap
     std::uint32_t x = 0, y = 0;
     // For a renderer other than the one that saved (Extras). Both stood here unused (zero) before: `mark` is kMarked plus the kMark bits,
     // `cbp` the colour table's CBP0 and CBP1 plus 1, 0 for none.
     std::uint32_t cbp = 0, mark = 0;
 } g_transfer;
+static_assert(sizeof(Transfer) == 20);
 
 constexpr std::uint32_t kMarked = 0x67730000u, kMarkClut = 1, kMarkEarly = 2;
 std::uint32_t g_clut_cbp[2] = {~0u, ~0u};  // CBP0 and CBP1 (TEX0's CLD 2 to 5)
@@ -803,7 +805,7 @@ void init() {
     build_tables();
     built = true;
     // Run-ahead rewinds the CPU painter's own VRAM. A card's commands and private memory cannot be rolled back with it.
-    if (g_options.run_ahead) return;
+    if (g_options.run_ahead || g_options.netplay_enabled) return;
     const std::string chosen = os::env("PS2_GS");
     if (const int scale = std::atoi(os::env("PS2_SCALE").c_str()); scale > 4) g_scale_beyond = static_cast<std::uint32_t>(scale);
     if (g_offered && chosen == g_offered->name) {
@@ -1567,7 +1569,7 @@ namespace trip {
 constexpr std::uint32_t kSlots = gpu::kTripSlots;
 
 bool enabled() {
-    if (g_options.run_ahead) return false;  // the snapshot already owns the RAM page protections
+    if (g_options.run_ahead || g_options.netplay_enabled) return false;  // the snapshot already owns the RAM page protections
     static const bool on = [] {
         const char *v = std::getenv("PS2_DEPTH_TRIP");
         if (!v || !*v) {  // the default: on on Windows, off on Linux for now (read on first use, so switches.txt is seen)
@@ -2861,8 +2863,8 @@ bool change_renderer(bool other, std::string &why) {
         return false;
     }
     if (other == backend_on()) return true;
-    if (g_options.run_ahead) {
-        why = "run-ahead uses the software renderer";
+    if (g_options.run_ahead || g_options.netplay_enabled) {
+        why = "rollback and run-ahead use the software renderer";
         return false;
     }
     const auto start = std::chrono::steady_clock::now();

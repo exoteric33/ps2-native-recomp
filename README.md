@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 100 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 101 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -47,7 +47,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 
 ## How far it is
 
-Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 99
+Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 100
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. All 55 programs of a free PS2 test suite print exactly what a
@@ -195,6 +195,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Heroes of Might and Magic: Quest for the DragonBone Staff (USA) | runs, not played through yet: first a black screen; since the update of 2026-12-25 it works (Windows 10, an RTX 4070 Ti Super; [#321](https://github.com/exoteric33/ps2-native-recomp/issues/321)) | 2r1zt-byte |
 | Dirge of Cerberus: Final Fantasy VII (Europe) | runs, not played through yet: first a black screen after the Square Enix logo; since the update of 2026-12-24 it "plays without any issues" (Windows 10, an RTX 4070 Ti Super; [#322](https://github.com/exoteric33/ps2-native-recomp/issues/322)); the USA version was tried up to its title screen | 2r1zt-byte, ripsnortntear |
 | Rule of Rose (USA) | runs, not played through yet: first a black screen; since the update of 2026-12-24 it works, with the opening film (Windows 10, an RTX 4070 Ti Super; [#320](https://github.com/exoteric33/ps2-native-recomp/issues/320)) | 2r1zt-byte, ripsnortntear |
+| Capcom Fighting Jam (Europe) | runs, not played through yet: fights at full speed with the new renderer at 3x; the characters' voices were missing until the update of 2026-12-26 ([#333](https://github.com/exoteric33/ps2-native-recomp/issues/333)) | Hellzio, ripsnortntear |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

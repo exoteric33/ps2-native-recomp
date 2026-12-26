@@ -697,6 +697,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2sifsprtest PRIVATE synchronization)
     endif()
+    # sceSifGetOtherData aligns EE source to 16 bytes and IOP destination to 4 bytes (issue #333, no game needed): ninja ps2sifotherdatatest
+    add_executable(ps2sifotherdatatest EXCLUDE_FROM_ALL tests/sif_get_other_data.cpp)
+    target_include_directories(ps2sifotherdatatest PRIVATE runtime/src)
+    target_link_libraries(ps2sifotherdatatest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2sifotherdatatest PRIVATE synchronization)
+    endif()
     # an IOP reset with no image (SifIopReset("", 0), Need for Speed) and the waits after it, no game needed: ninja ps2iopresettest
     add_executable(ps2iopresettest EXCLUDE_FROM_ALL tests/iop_reboot_empty.cpp)
     target_include_directories(ps2iopresettest PRIVATE runtime/src)

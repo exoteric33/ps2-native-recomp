@@ -179,8 +179,9 @@ int main() {
     call("sifcmd", 12, {0x1234, 0x9000, 16, 0x8000, kEe - 8, 0x1000});
     check(padding_intact(), "the extra data of a command stops at the end of EE memory");
     std::memset(iop::g_ram + 0xA000, 0x77, 0x2000);
+    // the EE address counts from its quadword (the DMA drops the low four bits), so kEe - 8 reads the last 16 bytes
     call("sifcmd", 23, {0, kEe - 8, 0xA000, 0x1000});
-    check(iop::g_ram[0xA007] != 0x77 && iop::g_ram[0xA008] == 0x77 && iop::g_ram[0xB000] == 0x77, "sceSifGetOtherData stops at the end of EE memory");
+    check(iop::g_ram[0xA00F] != 0x77 && iop::g_ram[0xA010] == 0x77 && iop::g_ram[0xB000] == 0x77, "sceSifGetOtherData stops at the end of EE memory");
 
 
     // ---- the EE side: sceSifSetDma (EE to IOP) ----

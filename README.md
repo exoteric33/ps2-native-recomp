@@ -44,6 +44,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 - **Smooth sound** when a game runs below full speed: it is stretched instead of chopped.
 - **Nothing left out:** game code the first build did not see is translated while you play and kept for the next start.
 - **One file to take along:** *Make one file* packs your built game and its disc into one file for another PC.
+- **Two players over the network (experimental, off by default):** each at their own PC, in the same game. See [Netplay](docs/netplay.md).
 
 ## How far it is
 
@@ -432,6 +433,28 @@ Your PC runs three main threads, joined by queues:
 
 The game may run up to two pictures ahead of the drawing. The sound device sets the pace: the game waits when more than about
 80 ms of sound is queued. Input is taken once per frame, so the same input gives the same game, however fast your PC is.
+
+### Two players over the network (experimental)
+
+Two people can play the same game together, each at their own PC. The host has controller 1, the other player controller 2.
+Both PCs run the whole game and only send each other the button presses. When a press arrives late, the game goes back a few
+frames and plays them again with the right buttons.
+
+So far I have only tested it with two copies of a game on one PC and with a delay put in on purpose, not yet in a real game over
+the Internet. If you try that, please tell me how it went.
+
+It is off by default, and the app has no switch for it yet: you have to build the runner yourself with `-DPS2_NETPLAY=ON`,
+which also downloads [librats](https://github.com/librats/librats), the network library. Both players need the same build,
+disc, settings and memory card. The picture is drawn by the processor then, in the PS2's own resolution, so a heavy game needs
+a fast PC.
+
+You can connect to a friend by address; nothing is made public then. Or you put your game into a public list
+(**F1 → Active netplay sessions**). It asks you first, because everybody can see your IP address there. The host is also asked
+about every player who wants to join.
+
+A slow connection costs speed. In my test, without a game's own work, it ran at 57 of 60 frames a second with a ping of 60 ms,
+at 43 with 120 ms and at 33 with 200 ms. The [netplay guide](docs/netplay.md) says how to set it up. Thanks to
+[Zero3K20](https://github.com/Zero3K20), who wrote it.
 
 ### Sound and films
 

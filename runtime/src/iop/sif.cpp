@@ -1223,7 +1223,11 @@ void install_iop_side() {
         rpc_loop(c);
     });
     def("sifcmd", 23, "sceSifGetOtherData", [](iop::Cpu &c) {
-        const std::uint32_t src = arg(c, 1), dst = arg(c, 2), size = arg(c, 3);
+        // On PS2 hardware, sceSifGetOtherData asks the EE to run SIF1 DMA (D6_MADR, 16-byte aligned)
+        // into IOP SIF1 DMA (4-byte aligned). Capcom Fighting Jam's CSELIB00 passes 4-byte-offset EE
+        // addresses (e.g. 0xC87EE4 for an ADPCM bank at 0xC87EE0), relying on EE SIF1 DMA dropping
+        // the low 4 bits of src; without masking, every ADPCM block lands shifted by 12 bytes.
+        const std::uint32_t src = arg(c, 1) & ~15u, dst = arg(c, 2) & ~3u, size = arg(c, 3);
         iop::watch_copy("sceSifGetOtherData", dst, src, size, c.r[31]);
         std::memcpy(iop::ram_ptr(dst), g_ram + (src & (kRamSize - 1)), fit_copy("sceSifGetOtherData", src, dst, size));
         c.r[2] = 0;

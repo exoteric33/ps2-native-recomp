@@ -131,6 +131,7 @@ struct LobbyBrowser::Impl {
     std::chrono::steady_clock::time_point started{};
 
     void queue(const librats::PeerId &peer, librats::ByteView bytes) {
+        if (bytes.size() > kHeaderSize + 1 + 2 * kMaxText) return;  // longer than any room's notice
         std::lock_guard<std::mutex> lock(inbox_mutex);
         if (inbox.size() >= 512) inbox.erase(inbox.begin(), inbox.begin() + 128);
         inbox.push_back({peer, bytes.to_bytes()});

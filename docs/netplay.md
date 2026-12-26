@@ -20,6 +20,7 @@ memory hashes. A mismatch stops play and logs the affected frame.
 
 When a game is running in its native window, press **F1** (or open the quick menu with the controller Guide button) and select
 **Active netplay sessions**. Discovery shares your network address and PeerId on the public DHT and LAN.
+It also asks a public STUN server (stun.l.google.com) which address the Internet sees.
 Declining the prompt returns to the menu without starting discovery. Hosting a public room requires
 approval to advertise after relaunch. The host also sees the connecting PeerId and can accept or decline.
 The browser lists responding sessions across
@@ -50,9 +51,10 @@ catalog of every running game. The browser can only display sessions advertised 
 The room list and controller traffic use librats channels, so the selected PeerId is the same authenticated identity used for
 the netplay connection.
 
-Selecting Host or Join replaces the currently running runner process in-place, using the original command-line boot settings.
-The process ID, process group and launcher relationship are retained; this is important for Steam and Steam Deck, which may
-terminate child processes when the originally launched game process exits. Progress that exists only in RAM is therefore lost;
+Selecting Host or Join restarts the runner with the original command-line boot settings. On Linux and macOS the new runner
+replaces the old one in-place: the process ID, process group and launcher relationship stay, which is important for Steam and
+Steam Deck. On Windows a new process takes over, so a launcher that waits for the old one may think that the game has ended.
+Progress that exists only in RAM is lost;
 the memory card is flushed before restarting. Start from matching game/content, runtime switches, boot arguments, video region
 and initial memory-card contents. A machine-state hash is checked before play starts.
 
@@ -108,9 +110,11 @@ The initial-state check includes the memory-card image. Rollback checkpoints pre
   from matching machine state. The initial and periodic checks do not verify disc contents.
 - The host listens on librats UDP and TCP transports on `28960` by default; change this with `--netplay-port`. Clients joining by PeerId use librats DHT/mDNS discovery and do not need the host IP address or a manually configured forwarding rule when peer-to-peer NAT traversal succeeds.
 - mDNS room discovery is local-network only; Mainline DHT discovery is used for Internet peers and does not require a project-owned lobby server or API key. DHT discovery is best-effort and does not provide a central, exhaustive catalog; only sessions advertised by currently discovered/connected peers appear. DHT discovery needs Internet access to bootstrap, and NAT traversal is not guaranteed on every router. When peer-to-peer traversal fails, use a VPN or a directly reachable address with the configured listening port forwarded.
-- Choosing Host or Join from the quick menu uses `exec` to replace the current runner in-place from its original command-line boot configuration. This preserves the PID that Steam/Steam Deck tracks instead of spawning a child and exiting the original game process. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart. Both peers still need identical initial state.
+- Choosing Host or Join from the quick menu restarts the runner from its original command-line boot configuration. On Linux and macOS `exec` keeps the PID that Steam/Steam Deck tracks; on Windows the PID changes. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart. Both peers still need identical initial state.
 - librats uses its Noise-based encrypted and mutually authenticated peer connection by default. This protects the transport from passive interception and unauthenticated peer impersonation; it is not an anti-cheat system, and a peer you willingly connect to can still send malformed or hostile application data.
 - A larger window allows more prediction, but replaying a full window can cause a visible hitch.
+- Both peers wait for each other's inputs at the end of every window, so a slow connection costs frame rate. Two sessions on one PC with added delay
+  reached 57 frames a second at a ping of 60 ms, 43 at 120 ms and 33 at 200 ms (8-frame window, without a game's own work).
 - Quick-menu pause/save/load actions, input recording/replay, scripted inputs and scheduled state saves are disabled or rejected
   during netplay. Memory-card writes are held until the session exits so speculative rollback frames do not commit a card image.
 - Replay suppresses duplicate audio and clears queued speculative sound. Already presented frames and audio
@@ -129,7 +133,8 @@ BUILD_DIR/ps2rollbackstatetest
 ```
 
 For a netplay-enabled build, the direct test uses localhost port 38961. It pauses a peer for 0.5 and
-1.5 seconds, checks corrected inputs and verifies that both peers detect a deliberate mismatch.
+1.5 seconds, checks corrected inputs, lets a third party flood the host and verifies that both peers detect a
+deliberate mismatch.
 
 ```sh
 cmake --build BUILD_DIR --target ps2netplaytest ps2lobbytest ps2lobbyuitest

@@ -1482,6 +1482,7 @@ bool run_window_checked() {
         }
     }
     if (g_halted) return false;
+#ifndef __EMSCRIPTEN__  // the web build has no netplay, and leaves these hashes out (quick_keys.inc)
     if (g_frames % rate == 0 && g_options.netplay_check) {
         auto digest = quick::mix(quick::frame_digest(), quick::hash_bytes(g_ram, kRamSize));
         digest = quick::mix(digest, quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize));
@@ -1489,6 +1490,7 @@ bool run_window_checked() {
         digest = quick::mix(digest, quick::hash_bytes(iop::spu2::ram(), 2u << 20));
         if (!g_options.netplay_check(g_frames, digest)) return false;
     }
+#endif
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     return true;
 }

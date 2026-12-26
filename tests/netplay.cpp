@@ -2,6 +2,8 @@
 #include "netplay_args.hpp"
 #include "lobby.hpp"
 
+#include <librats/node/node.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +12,7 @@
 #include <string>
 #include <thread>
 #include <atomic>
+#include <vector>
 
 namespace {
 void set_data_dir(const std::string &path) {
@@ -60,6 +63,31 @@ int direct_test(const std::filesystem::path &root) {
     verify.join();
     if (!ok || !verified) return fail("verification", he, ce);
 
+    // Somebody else who is connected too, as anybody from the session list can be: junk must neither end the game nor be stored.
+    librats::NodeConfig config;
+    config.listen_port = 0;
+    config.bind_address = "127.0.0.1";
+    config.protocol = "ps2-native-recomp/netplay/1";
+    config.data_dir = (root / "stranger").string();
+    config.reactor_threads = 1;
+    librats::Node stranger(config);
+    if (!stranger.start()) return fail("the third party could not start");
+    stranger.connect("127.0.0.1", port);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    const auto late = [&] { return std::chrono::steady_clock::now() > deadline; };
+    while (stranger.peers().empty() && !late()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (stranger.peers().empty()) return fail("the third party could not connect");
+    const auto target = stranger.peers().front().id;
+    const std::vector<std::uint8_t> junk(36, 0x5A), big(1u << 20, 0x5A);
+    const auto throw_at_host = [&](const std::vector<std::uint8_t> &bytes) {
+        while (!stranger.send(target, "ps2-native-recomp/netplay-v1", librats::ByteView(bytes)) && !late())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    throw_at_host(big);
+    for (int i = 0; i < 3000; ++i) throw_at_host(junk);
+    if (late()) return fail("the third party could not send");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // until it has arrived
+
     auto play = [](NetplaySession &s, bool slow, std::string &error) {
         ps2::NetplayPad local, remote;
         std::uint64_t from;
@@ -84,7 +112,7 @@ int direct_test(const std::filesystem::path &root) {
     const bool slow = play(client, true, ce);
     fast.join();
     if (!ok || !slow) return fail("confirmed input or hash mismatch handling", he, ce);
-    std::puts("PASS: direct handshake, stalled peers, confirmed inputs and desync detection");
+    std::puts("PASS: direct handshake, stalled peers, confirmed inputs, a third party's junk and desync detection");
     return 0;
 }
 

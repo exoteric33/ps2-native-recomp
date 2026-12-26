@@ -1143,9 +1143,8 @@ int main(int argc, char **argv) {
             // alive so the new runner does not inherit a pipe whose reader thread has disappeared.
             g_log.stop();
             std::fflush(nullptr);
-            // Replace this process instead of spawning a detached child. Game launchers (including Steam)
-            // commonly track the original PID and may tear down descendants when that process exits.
-            // _wexecv keeps the launcher-visible process alive as the netplay runner and returns only on error.
+            // Windows cannot replace a process: _wexecv starts a new one and ends this one, so the process ID
+            // changes, and a launcher that waits for the old one (Steam) sees the game end. It returns only on error.
             _wexecv(executable.c_str(), wide_argv.data());
             why = "Windows could not restart the netplay runner in-place: " + std::string(std::strerror(errno));
             g_log.start(ps2::os::path(ps2::quick_folder("logs")));

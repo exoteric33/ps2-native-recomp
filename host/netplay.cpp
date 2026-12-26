@@ -30,6 +30,7 @@ constexpr std::array<std::uint8_t, 8> kMagic{'P', 'S', '2', 'R', 'N', 'P', '0', 
 constexpr std::uint8_t kVersion = 3;
 constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7, kDigest = 8;
 constexpr std::size_t kControlSize = 36, kInputHeaderSize = 16, kInputEntrySize = 17, kRedundancy = 8;
+constexpr std::size_t kMaxPacket = kInputHeaderSize + kRedundancy * kInputEntrySize;  // the longest message of this protocol
 constexpr auto kHandshakeRetry = std::chrono::milliseconds(300);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(45);
 constexpr std::array<std::uint8_t, 8> kLobbyMagic{'P', 'S', '2', 'L', 'B', 'R', '0', '2'};
@@ -158,6 +159,7 @@ struct NetplaySession::Impl {
     std::optional<librats::PeerId> requested_peer;
     mutable std::mutex inbox_mutex;
     std::deque<Inbound> inbox;
+    std::optional<librats::PeerId> only;  // the other player, once there is one (guarded by inbox_mutex)
     std::atomic<bool> overflow{false};
     std::map<std::uint64_t, std::uint64_t> digests;
     std::function<void()> pump;
@@ -175,10 +177,20 @@ struct NetplaySession::Impl {
     std::string game_id;
     std::map<std::uint64_t, NetplayPad> local_inputs, remote_inputs, used_remote;
 
+    // Everybody who is connected can send here, strangers from the session list too: nothing long is stored, and nothing from
+    // anybody else once the other player is known, so that a third party can neither fill the memory nor end the game.
     void queue(const librats::PeerId &source, librats::ByteView bytes) {
+        if (bytes.size() > kMaxPacket) return;
         std::lock_guard<std::mutex> lock(inbox_mutex);
-        if (inbox.size() >= 2048) { overflow = true; return; }
+        if (only && source != *only) return;
+        if (inbox.size() >= 2048) { if (only) overflow = true; return; }
         inbox.push_back({source, bytes.to_bytes()});
+    }
+    void play_with(const librats::PeerId &other) {
+        peer = other;
+        std::lock_guard<std::mutex> lock(inbox_mutex);
+        only = other;
+        std::erase_if(inbox, [&](const Inbound &message) { return message.peer != other; });
     }
     std::vector<Inbound> take_inbox() {
         std::vector<Inbound> out;
@@ -211,6 +223,7 @@ struct NetplaySession::Impl {
         {
             std::lock_guard<std::mutex> lock(inbox_mutex);
             inbox.clear();
+            only.reset();
             overflow = false;
         }
         peer.reset();
@@ -460,7 +473,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                     p.send_control_to(message.peer, kReject, 0, 3);
                     continue;
                 }
-                p.peer = message.peer;
+                p.play_with(message.peer);
                 p.window = std::min(p.window, std::clamp<std::uint32_t>(get_u32(packet.data() + 12), 2, 8));
                 if (p.advertise_lobby.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
@@ -479,11 +492,11 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
             }
         } else {
             if (!p.peer && p.requested_peer && p.node->peer(*p.requested_peer).has_value()) {
-                p.peer = p.requested_peer;
+                p.play_with(*p.requested_peer);
             }
             if (!p.peer && !p.requested_peer) {
                 const auto peers = p.node->peers();
-                if (!peers.empty()) p.peer = peers.front().id;
+                if (!peers.empty()) p.play_with(peers.front().id);
             }
             if (p.peer && std::chrono::steady_clock::now() >= next_retry) {
                 if (!p.send_control(kHello, game_id_hash(game_id))) {

@@ -4,6 +4,7 @@
 #include "io.hpp"
 #include "sio2.hpp"
 #include "spu2.hpp"
+#include "../hw.hpp"
 #include "../load_stats.hpp"
 
 #include "checkpoint.hpp"
@@ -893,14 +894,26 @@ void soft_reset() {
 
 std::uint64_t cycles() { return kernel::g_now; }
 
-void run(std::uint64_t ee_cycles) {
+namespace {
+
+std::uint64_t run_impl(std::uint64_t ee_cycles, bool stop_on_ee_interrupt) {
     using namespace kernel;
     const cost::Timer whole(cost::kIopRun);
+    const std::uint64_t start_now = g_now;
+    const std::uint64_t start_rem = g_ee_remainder;
+    const std::uint32_t dmac0 = stop_on_ee_interrupt ? ps2::hw::dmac_pending() : 0u;
+    const std::uint32_t intc0 = stop_on_ee_interrupt ? ps2::hw::intc_pending() : 0u;
+    auto ee_woken = [&]() {
+        return stop_on_ee_interrupt && g_now > start_now &&
+               ((ps2::hw::dmac_pending() & ~dmac0) != 0u || (ps2::hw::intc_pending() & ~intc0) != 0u);
+    };
     g_ee_remainder += ee_cycles;
-    g_target += g_ee_remainder / kClockDivider;
+    const std::uint64_t orig_target = g_target + g_ee_remainder / kClockDivider;
+    g_target = orig_target;
     g_ee_remainder %= kClockDivider;
     std::vector<Event> deferred;
     const Slice outer = std::exchange(g_slice, Slice{});  // a SIF call answered inside a library call brings the IOP up to date: run() in run()
+    bool stopped_early = false;
     while (g_now < g_target) {
         deferred.clear();
         const Thread *running = g_suspended ? current() : nullptr;
@@ -930,6 +943,10 @@ void run(std::uint64_t ee_cycles) {
             deliver_interrupts();
             if (g_switch) do_switch();
         }
+        if (ee_woken()) {
+            stopped_early = true;
+            break;
+        }
         // Jobs and interrupt handlers can fault or change the current thread.
         if (!current()) {
             const std::uint64_t next = g_events.empty() ? g_target : std::min(g_target, g_events.top().at);
@@ -948,9 +965,26 @@ void run(std::uint64_t ee_cycles) {
         const std::uint64_t used = std::exchange(g_slice, Slice{}).used();
         if (cost::on()) cost::g_exec_cycles += used;
         g_now += std::max<std::uint64_t>(1, used);
+        if (ee_woken()) {
+            stopped_early = true;
+            break;
+        }
     }
     g_slice = outer;
+    if (stopped_early && g_now < orig_target) {
+        g_target = g_now;
+        g_ee_remainder = 0;
+        const std::uint64_t advanced = (g_now - start_now) * kClockDivider;
+        return advanced > start_rem ? std::min(ee_cycles, advanced - start_rem) : 0u;
+    }
+    return ee_cycles;
 }
+
+}  // namespace
+
+void run(std::uint64_t ee_cycles) { (void)run_impl(ee_cycles, false); }
+
+std::uint64_t run_until_ee_interrupt(std::uint64_t ee_cycles) { return run_impl(ee_cycles, true); }
 
 bool idle() { return !kernel::current() && kernel::g_events.empty(); }
 

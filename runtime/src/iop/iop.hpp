@@ -71,6 +71,7 @@ void reset();
 // semaphore, timer, interrupt handler, file and RPC server of the game is gone and the SIF state is new. The clock goes on.
 void soft_reset();
 void run(std::uint64_t ee_cycles);
+std::uint64_t run_until_ee_interrupt(std::uint64_t ee_cycles);
 std::uint64_t cycles();
 void raise_interrupt(unsigned line);
 void vblank(bool start);

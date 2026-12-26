@@ -413,6 +413,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2iopclocktest PRIVATE synchronization)
     endif()
+    # iop::run_until_ee_interrupt() wakes an idle EE as soon as the IOP raises a new EE interrupt (issue #332): ninja ps2iopeewaketest
+    add_executable(ps2iopeewaketest EXCLUDE_FROM_ALL tests/iop_ee_wake.cpp)
+    target_include_directories(ps2iopeewaketest PRIVATE runtime/src)
+    target_link_libraries(ps2iopeewaketest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iopeewaketest PRIVATE synchronization)
+    endif()
     # the IOP's current thread across switches, faults and save states, no game needed: ninja ps2iopcurrenttest
     add_executable(ps2iopcurrenttest EXCLUDE_FROM_ALL tests/iop_current.cpp)
     target_include_directories(ps2iopcurrenttest PRIVATE runtime/src)

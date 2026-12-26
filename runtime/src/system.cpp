@@ -597,8 +597,20 @@ void idle(Cpu &c) {
         halt("deadlock: every thread waits and no event is pending");
         return;
     }
-    next = std::min(next, now() + kEeClock / 2000);
-    g_base = std::max(now(), next);
+    const std::uint64_t start = now();
+    next = std::min(next, start + kEeClock / 2000);
+    std::uint64_t target = std::max(start, next);
+    // Stop advancing the IOP as soon as it raises a new EE interrupt (e.g. SIF0 RPC_END)
+    // so an idle EE wakes immediately instead of letting the IOP run for the rest of the
+    // 500 us idle quantum and queue follow-up commands behind RPC_END (issue #332).
+    if (target > g_iop_synced) {
+        const fp::HostFloats host;
+        const cost::Timer whole(cost::kSync);
+        const std::uint64_t ran = iop::run_until_ee_interrupt(target - g_iop_synced);
+        g_iop_synced += ran;
+        target = std::max(start, g_iop_synced);
+    }
+    g_base = target;
     g_given = 0;
     c.budget = 0;
     run_due_events();

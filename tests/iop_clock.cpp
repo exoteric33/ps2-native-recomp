@@ -4,11 +4,12 @@
 // its sound driver then leaves its loop without giving its semaphore back and the game never starts).
 //   (a) two reads with 200 instructions between them are 200 to 1,000 cycles apart, in every phase of a slice
 //   (b) no read ever gives less than the one before it: in a thread, in a timer handler, in a guest call out of a library call, over many
-//       short runs of the IOP, and over a saved and loaded state
+//       short runs of the IOP, also those that stop at an interrupt for the main processor, and over a saved and loaded state
 //   (c) the same for a hardware timer's counter, which also starts at 0 when it is started or set
 //   (d) PS2_IOP_HLE_CYCLES=100: ten library calls take at least 1,000 cycles; without the switch they take none of their own
 //   (e) the interpreter one instruction at a time, its blocks and the compiled blocks give the same numbers
 // Build: ninja ps2iopclocktest, run build/.../ps2iopclocktest (prints "iop clock: 0 failed").
+#include "hw.hpp"
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
 #include "ps2/iop_live.hpp"
@@ -241,6 +242,7 @@ std::vector<Read> g_reads;
 u32 g_read_stub, g_nest_stub, g_nested_at, g_scratch, g_count_timer;
 u64 g_count_from;
 unsigned g_disagree, g_far;
+bool g_raise = false;  // a handler that has read the clock the second time interrupts the main processor
 
 u64 read_clock(u32 at) { return iop::ram32(at) | static_cast<u64>(iop::ram32(at + 4)) << 32; }
 
@@ -261,6 +263,7 @@ void order_programs(unsigned loops, bool ticks = true, bool calls = true, unsign
         g_disagree += call("thbase", 43) != static_cast<u32>(time) || call("timrman", 10, g_count_timer) != static_cast<u32>(time - g_count_from);
         g_far += time < iop::cycles() || time - iop::cycles() > 512 + 512;  // a slice and a handler
         g_reads.push_back(Read{c.r[4], time});
+        if (g_raise && (c.r[4] == 11 || c.r[4] == 21)) ps2::hw::dmac_raise(5);
     });
     g_nest_stub = kernel::hle_stub([](iop::Cpu &) { kernel::call_guest(g_nested_at); });
     const auto handler = [&](int who, u32 answer) {  // read, 300 nops, read
@@ -352,6 +355,31 @@ void in_order(Numbers &n) {
     iop::run(kEe - given % kEe);  // a reset keeps the part of a cycle that is left over; the next pass starts without one
     check_order("4,000 short runs", 0, 0);
     check(!off, "after " + std::to_string(off) + " of 4,000 runs the clock was not the IOP's own time");
+    keep();
+
+    // the same for runs that stop at an interrupt for the main processor (idle() in system.cpp), and they say exactly how far they came
+    order_programs(4000);
+    ps2::hw::dmac_set_mask(5, true);
+    g_raise = true;
+    off = 0;
+    given = 0;
+    unsigned stopped = 0, wrong = 0;
+    const u64 began = iop::cycles();
+    for (int i = 0; i < 4000; ++i) {
+        const u64 ee = 1 + rng() % (kEe * 3000), ran = iop::run_until_ee_interrupt(ee);
+        given += ran;
+        stopped += ran < ee;
+        wrong += ran > ee || iop::cycles() - began != given / kEe;
+        off += call("thbase", 43) != static_cast<u32>(iop::cycles());
+        ps2::hw::dmac_ack(5);
+    }
+    g_raise = false;
+    ps2::hw::dmac_set_mask(5, false);
+    iop::run(kEe - given % kEe);
+    check_order("4,000 runs up to an interrupt", 0, 0);
+    check(stopped > 1000, "more than 1,000 of them stop early (" + std::to_string(stopped) + ")");
+    check(!off, "after " + std::to_string(off) + " of 4,000 runs up to an interrupt the clock was not the IOP's own time");
+    check(!wrong, std::to_string(wrong) + " of 4,000 runs up to an interrupt say another time than they took");
     keep();
 }
 

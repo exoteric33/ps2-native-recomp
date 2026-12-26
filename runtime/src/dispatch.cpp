@@ -10,13 +10,15 @@
 #include "dispatch_cache.hpp"
 
 #include <algorithm>
-#include <cstdio>
+#include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <deque>
 #include <fstream>
 #include <set>
 #include <unordered_map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ps2 {
@@ -42,11 +44,66 @@ constexpr std::uint32_t kModuleMagic = 0x32524E53u;
 constexpr std::uint32_t kXffMagic = 0x32666678u;
 
 struct Instance {
-    std::uint32_t base;
     const ModuleInfo *module;
+    const SoftIndex *soft;
+    std::uint32_t base;
     int rank;
-    const SoftIndex *soft = nullptr;
-    std::uint64_t verified_epoch = 0;
+    std::uint64_t verified_epoch;
+    // The words in_place() looks at one by one, beside the rest of what a lookup reads of an instance. Null when it does not do that:
+    // no words to check, or a module that is checked in full every time.
+    const std::uint32_t *checks = module->fixed_base && module->check_count ? module->checks : nullptr;
+    std::uint32_t check_count = module->check_count;
+};
+
+// Faults that tests/module_lookup.cpp puts into the remembered walks on purpose, one at a time, to see that each is noticed. Only its own
+// copy of this file is built with them.
+#ifdef PS2_DISPATCH_FAULTS
+}
+int g_dispatch_fault = 0;
+namespace {
+bool fault(int n) { return g_dispatch_fault == n; }
+#else
+constexpr bool fault(int) { return false; }
+#endif
+
+// The modules found in place so far, the best rank first. Every change of the list gives it a new number, and what dispatch remembers
+// about a walk over it (Route, below) is void when the number is another one: a change that forgets the walks cannot be written.
+class InstanceList {
+public:
+    std::size_t size() const { return list_.size(); }
+    Instance &operator[](std::size_t k) { return list_[k]; }
+    auto begin() const { return list_.begin(); }
+    auto end() const { return list_.end(); }
+    std::uint64_t number() const { return number_; }
+
+    Instance *insert(std::size_t k, const Instance &i) {
+        if (!fault(1)) ++number_;
+        return &*list_.insert(list_.begin() + static_cast<std::ptrdiff_t>(k), i);
+    }
+    void erase(std::size_t k) {
+        if (!fault(2)) ++number_;
+        list_.erase(list_.begin() + static_cast<std::ptrdiff_t>(k));
+    }
+    void clear() {
+        if (!fault(3)) ++number_;
+        list_.clear();
+    }
+    void replace(const std::vector<Instance> &with) {
+        if (!fault(4)) ++number_;
+        list_ = with;
+    }
+    void forget_walks() { ++number_; }
+
+    // For PS2_DISPATCH_CHECK, which looks the same thing up twice: the list as it was, with the number it had.
+    const std::vector<Instance> &copy() const { return list_; }
+    void put_back(const std::vector<Instance> &was, std::uint64_t number) {
+        list_ = was;
+        number_ = number;
+    }
+
+private:
+    std::vector<Instance> list_;
+    std::uint64_t number_ = 1;
 };
 
 // Every module there is: the ones the build was translated with and the ones translated while the game ran (ee_live.cpp, added by
@@ -68,7 +125,16 @@ std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while 
 std::uint64_t g_soft_epoch = 1;   // bumped on invalidations/module updates/frame ticks for live soft-check caching
 std::uint32_t g_module_span = 0;
 bool g_relocatable = false;   // some module has no fixed base, so a header may sit anywhere before the pc asked for
-std::vector<Instance> g_instances;
+InstanceList g_instances;
+
+// PS2_DISPATCH_STATS=1: what the module lookup costs, printed with the verbose line of ee_live.cpp every 300 frames.
+// `on` is set by read_dispatch_switches() at the start of main(), after the switch file.
+struct DispatchStats {
+    bool on = false;
+    std::uint64_t calls = 0, erased = 0, slow = 0, full_checks = 0, words = 0, slow_ns = 0, scanned = 0;
+    std::uint64_t walked = 0, soft = 0, soft_words = 0, routes = 0;
+};
+DispatchStats g_stats;
 
 bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
     if (m.fixed_base) {
@@ -76,8 +142,19 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
     } else if (ld32(base + (ld32(base) == kXffMagic ? 0x14u : 0x2Cu)) != m.size) {
         return false;
     }
-    for (std::uint32_t k = 0; k < m.check_count; ++k)
-        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) return false;
+    std::uint32_t k = 0;
+    for (; k < m.check_count; ++k)
+        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) {
+            if (g_stats.on) {
+                ++g_stats.full_checks;
+                g_stats.words += k + 1;
+            }
+            return false;
+        }
+    if (g_stats.on) {
+        ++g_stats.full_checks;
+        g_stats.words += k;
+    }
     return true;
 }
 
@@ -86,8 +163,67 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
 // cheap while even a one word change of the image is caught in time.
 std::uint32_t g_spot_cursor = 0;
 
-const Instance *in_place(Instance &i) {
+// PS2_WINDOW_AUDIT=1: the decision stays the spot check's, but the full check runs beside it on every call. A
+// fixed base module that the spot check lets run while the full check refuses it is stale: its memory changed and its code still runs.
+// One record per module and base; its line is printed when the spot check drops the module (or the memory is as translated again), and
+// at the end of the run for one that is still running.
+struct StaleRecord {
+    const ModuleInfo *module;
+    std::uint32_t base;
+    std::uint64_t audited = 0;        // calls of this module and base that were checked fully
+    std::uint64_t calls = 0;          // calls served stale in the episode that is going on (0: none)
+    std::uint32_t episodes = 0;
+    std::uint32_t differing = 0;      // check words that differ at the first sight of the episode
+    std::uint32_t zeroed = 0;         // of them, the ones that are zero now
+    std::uint32_t first_word = 0;     // the first of them (an address)
+    std::uint32_t first_pc = 0;       // the pc asked for at that call
+};
+std::deque<StaleRecord> g_stale;
+std::uint64_t g_audit_calls = 0, g_audit_stale_calls = 0;
+
+void print_stale(const StaleRecord &r, const char *note) {
+    std::fprintf(stderr, "[window] stale: module %s at 0x%08X served %llu calls after its memory changed (first changed word at 0x%08X, %u of %u check words differ, %u of them zero now, pc 0x%08X)%s\n",
+                 r.module->name, r.base, static_cast<unsigned long long>(r.calls), r.first_word, r.differing, r.module->check_count, r.zeroed, r.first_pc, note);
+}
+
+void audit_summary() {
+    std::uint32_t episodes = 0;
+    for (const StaleRecord &r : g_stale) {
+        std::fprintf(stderr, "[window] audit: module %s at 0x%08X, %u check words: %llu calls checked fully, %u stale episodes\n", r.module->name, r.base,
+                     r.module->check_count, static_cast<unsigned long long>(r.audited), r.episodes);
+        if (r.calls) print_stale(r, " [open at the last audited call]");
+        episodes += r.episodes;
+    }
+    std::fprintf(stderr, "[window] audit: %llu calls checked fully, %llu of them served stale code (%u episodes in %zu module/base pairs)\n",
+                 static_cast<unsigned long long>(g_audit_calls), static_cast<unsigned long long>(g_audit_stale_calls), episodes, g_stale.size());
+}
+
+StaleRecord &stale_record(const ModuleInfo *m, std::uint32_t base) {
+    for (StaleRecord &r : g_stale)
+        if (r.module == m && r.base == base) return r;
+    g_stale.push_back(StaleRecord{m, base});
+    return g_stale.back();
+}
+
+// PS2_WINDOW_AUDIT=<n>: n is how many calls pass between two full checks (1, or anything that is not a number: every call; a long run
+// of a fight makes tens of thousands of calls a frame, so a bigger n keeps it playable). Zero when the audit is off. The first call
+// (register_modules, at start) hooks the summary line to the end of the run.
+std::uint32_t audit_interval() {
+    static const std::uint32_t every = [] {
+        const char *text = std::getenv("PS2_WINDOW_AUDIT");
+        if (!text) return 0u;
+        ps2::os::at_exit(audit_summary);
+        const unsigned long n = std::strtoul(text, nullptr, 10);
+        return n > 1 ? static_cast<std::uint32_t>(n) : 1u;
+    }();
+    return every;
+}
+
+[[gnu::noinline]] const Instance *in_place(Instance &i, std::uint32_t pc) {
     static const bool full = std::getenv("PS2_WINDOW_FULL") != nullptr;
+    static const std::uint32_t every = audit_interval();
+    static std::uint32_t countdown = 0;
+    // A module's first use after its memory may have changed (the epoch moved) is checked in full, later calls spot check.
     if (full || !i.module->fixed_base || i.verified_epoch != g_soft_epoch) {
         if (!loaded_at(*i.module, i.base)) return nullptr;
         i.verified_epoch = g_soft_epoch;
@@ -95,7 +231,36 @@ const Instance *in_place(Instance &i) {
     }
     if (!i.module->check_count) return &i;
     const std::uint32_t c = g_spot_cursor++ % i.module->check_count;
-    return ld32(i.base + i.module->checks[2 * c]) == i.module->checks[2 * c + 1] ? &i : nullptr;
+    const bool spot = ld32(i.base + i.module->checks[2 * c]) == i.module->checks[2 * c + 1];
+    if (every && ++countdown >= every) [[unlikely]] {
+        countdown = 0;
+        ++g_audit_calls;
+        std::uint32_t differing = 0, zeroed = 0, first = 0;
+        for (std::uint32_t k = 0; k < i.module->check_count; ++k)
+            if (const std::uint32_t now = ld32(i.base + i.module->checks[2 * k]); now != i.module->checks[2 * k + 1]) {
+                if (!differing++) first = i.module->checks[2 * k];
+                zeroed += now == 0;
+            }
+        StaleRecord &r = stale_record(i.module, i.base);
+        ++r.audited;
+        if (spot && differing) {
+            ++g_audit_stale_calls;
+            if (!r.calls) {
+                r.differing = differing;
+                r.zeroed = zeroed;
+                r.first_word = i.base + first;
+                r.first_pc = pc;
+                if (!r.episodes++)   // said at once, so that a run that is cut short still has it
+                    std::fprintf(stderr, "[window] stale: module %s at 0x%08X runs although %u of %u check words changed (first at 0x%08X, %u of them zero now, pc 0x%08X)\n",
+                                 r.module->name, r.base, differing, r.module->check_count, r.first_word, zeroed, pc);
+            }
+            ++r.calls;
+        } else if (r.calls) {
+            print_stale(r, spot ? " [the memory is as translated again]" : "");
+            r.calls = 0;
+        }
+    }
+    return spot ? &i : nullptr;
 }
 
 // The boot program's units serve its addresses without looking at memory. Some boot programs are only a packed loader: they unpack the real
@@ -116,10 +281,10 @@ constexpr std::uint32_t kUnitSamples = 8, kSampleWords = 4;          // function
 // Adds an instance, keeping g_instances in order of rank (higher first, the earlier one first among equals): the first one in place that
 // has an entry is the one that runs.
 Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const SoftIndex *soft = nullptr) {
-    auto at = g_instances.begin();
-    while (at != g_instances.end() && at->rank >= rank) ++at;
+    std::size_t at = 0;
+    while (at < g_instances.size() && g_instances[at].rank >= rank) ++at;
     check_program_units();
-    return &*g_instances.insert(at, Instance{base, m, rank, soft && !soft->groups.empty() ? soft : nullptr, g_soft_epoch});
+    return g_instances.insert(at, Instance{m, soft && !soft->groups.empty() ? soft : nullptr, base, rank, g_soft_epoch});
 }
 
 const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
@@ -147,26 +312,287 @@ struct Resolved {
     std::uint16_t entry = 0;
 };
 
+Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving);
+Resolved resolve_header(std::uint32_t pc, bool needs_entry);
+
+// An instance whose memory is another now. Nothing that was checked before holds any longer: the epoch moves on.
+void drop_instance(std::size_t k) {
+    if (g_stats.on) ++g_stats.erased;
+    g_instances.erase(k);
+    ++g_soft_epoch;
+}
+
 // The module that serves a window or relocatable module at pc. With `needs_entry` the first module in place that has code for pc
 // itself (returning its validated unit and entry so callers do not check soft_ok() twice): a window can hold several modules of
 // the same content, the ones the build was translated with and the ones added while the game ran, each knowing different entry points.
-Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
+// The walk begins at instance k; `serving`: a module in place before it covers pc, but has no code for it.
+Resolved walk_instances(std::uint32_t pc, bool needs_entry, std::size_t k = 0, bool serving = false) {
     const UnitInfo *unit = nullptr;
-    bool serving = false;  // a module in place covers pc, but has no code for it
-    for (std::size_t k = 0; k < g_instances.size(); ++k) {
+    while (k < g_instances.size()) {
         Instance &i = g_instances[k];
-        if (pc - i.base >= i.module->size) continue;
-        if (!in_place(i)) {
-            g_instances.erase(g_instances.begin() + static_cast<std::ptrdiff_t>(k));
-            --k;
-            ++g_soft_epoch;
+        if (pc - i.base >= i.module->size) {
+            ++k;
+            continue;
+        }
+        if (!in_place(i, pc)) {
+            drop_instance(k);
             continue;
         }
         if (!needs_entry) return {&i, nullptr, 0};
         if (const std::uint16_t entry = module_entry(i, pc, unit)) return {&i, unit, entry};
         serving = true;
+        ++k;
     }
+    return resolve_modules(pc, needs_entry, serving);
+}
+
+// The walk for an entry, remembered. A game that runs from code windows looks thousands of targets up in every
+// frame, mostly the same ones, and of the modules that cover one of them most have no code for it: finding that out again (a search
+// through the units of each, a hash table for its soft checks) was 18 % of the main processor's thread in Metal Gear Solid 3's jungle.
+// What does not change as long as the lists of instances and modules are the same is kept per target: which instances cover it, which one of
+// them has code for it, and where. What depends on the memory is asked at every lookup as before: every instance of the walk gets
+// its check (the same word at the same call, or all of them after the epoch moved), and the words of a soft entry are compared.
+//
+// When no instance answers, the modules that cover the target and are none are asked whether they are in place now. While a new window is
+// being translated tier 1 runs its code and asks for every call it makes (25,000 a frame in the same game), so these are kept too.
+struct alignas(64) Route {             // one line of the cache
+    std::uint64_t list = 0;            // g_instances.number() when it was made
+    std::uint32_t pc = 0;
+    std::uint32_t asked = 0, before = 0;   // the instances asked before the one with code for it: their places, from g_asked[asked] on
+    std::uint32_t instance = 0;        // the place of the one that has
+    std::uint32_t entry = 0;           // its entry; zero when none has, and then
+    std::uint32_t modules = 0, later = 0;  // the modules that cover the target and are no instances, from g_asked[modules] on
+    const UnitInfo *unit = nullptr;
+    const std::uint32_t *group = nullptr;  // the soft checks of the entry, if it has any
+};
+constexpr std::uint32_t kRouteBits = 12;
+constexpr std::size_t kMaxAsked = 1u << 16, kMaxAskedLists = 64;
+Route g_routes[1u << kRouteBits];
+std::vector<std::uint32_t> g_asked;
+std::vector<std::pair<std::uint32_t, std::uint32_t>> g_asked_lists;   // first and count of those that targets share
+std::uint64_t g_asked_number = 0;      // the list of instances they belong to
+
+Route &route_of(std::uint32_t pc) { return g_routes[(pc * 0x9E3779B1u) >> (32 - kRouteBits)]; }
+
+// The targets of one window ask the same instances first: g_asked keeps such a list once, so that it stays in the cache. Hands back
+// where the last `count` numbers of g_asked are now.
+std::uint32_t share_asked(std::uint32_t count) {
+    const std::uint32_t first = static_cast<std::uint32_t>(g_asked.size()) - count;
+    for (const auto &[at, n] : g_asked_lists)
+        if (n >= count && std::equal(g_asked.begin() + first, g_asked.end(), g_asked.begin() + at)) {
+            g_asked.resize(first);
+            return at;
+        }
+    if (g_asked_lists.size() < kMaxAskedLists) g_asked_lists.emplace_back(first, count);
+    return first;
+}
+
+// False when walks cannot be remembered: the debugging switches of in_place() need its every call.
+[[gnu::noinline]] bool make_route(Route &r, std::uint32_t pc) {
+    static const bool plain = std::getenv("PS2_WINDOW_FULL") == nullptr && audit_interval() == 0;
+    if (!plain) return false;
+    if (g_asked.size() >= kMaxAsked) g_instances.forget_walks();
+    if (g_asked_number != g_instances.number()) {
+        g_asked.clear();
+        g_asked_lists.clear();
+        g_asked_number = g_instances.number();
+    }
+    if (g_stats.on) ++g_stats.routes;
+    r = Route{};
+    r.list = g_instances.number();
+    r.pc = pc;
+    for (std::size_t k = 0; k < g_instances.size(); ++k) {
+        const Instance &i = g_instances[k];
+        const std::uint32_t offset = pc - i.base;
+        if (offset >= i.module->size) continue;
+        const UnitInfo *unit = module_unit(*i.module, offset);
+        const std::uint16_t entry = unit ? unit->entries[(offset - unit->base) >> 2] : 0;
+        if (entry) {
+            r.instance = static_cast<std::uint32_t>(k);
+            r.entry = entry;
+            r.unit = unit;
+            if (i.soft && !fault(6))
+                if (const auto at = i.soft->groups.find(offset); at != i.soft->groups.end()) r.group = at->second;
+            break;
+        }
+        if (fault(5)) continue;
+        g_asked.push_back(static_cast<std::uint32_t>(k));
+        ++r.before;
+    }
+    r.asked = share_asked(r.before);
+    if (r.entry || pc >= kRamSize) return true;
+    r.modules = static_cast<std::uint32_t>(g_asked.size());
+    for (int rank = g_max_rank; rank >= 0; --rank)   // the order of resolve_modules()
+        for (std::size_t k = 0; k < g_modules.size(); ++k) {
+            const ModuleInfo &m = g_modules[k];
+            if (g_ranks[k] != rank || !m.fixed_base || pc - m.fixed_base >= m.size) continue;
+            if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
+            g_asked.push_back(static_cast<std::uint32_t>(k));
+            ++r.later;
+        }
+    if (fault(14) && r.later) --r.later;
+    r.modules = share_asked(static_cast<std::uint32_t>(g_asked.size()) - r.modules);
+    return true;
+}
+
+// in_place() without its debugging switches (make_route saw that they are off): the same words, the same cursor. The word this instance
+// will be asked for at the next lookup lies `ahead` checks further on if that one walks as far as this one; its cache lines are fetched now.
+inline bool still_in_place(Instance &i, std::uint32_t pc, std::uint32_t ahead) {
+    if (!i.checks || (i.verified_epoch != g_soft_epoch && !fault(7))) [[unlikely]] return in_place(i, pc) != nullptr;
+    const std::uint32_t *check = i.checks + 2 * (g_spot_cursor % i.check_count);
+    if (!fault(8)) ++g_spot_cursor;
+    const std::uint32_t at = i.base + check[0];
+    __builtin_prefetch(check + 2 * ahead);
+    __builtin_prefetch(g_ram + ((at + 4 * ahead) & (kRamSize - 1)));
+    return ld32(at) == check[1];
+}
+
+// soft_ok() with eight words compared at once.
+bool soft_same(std::uint32_t base, const std::uint32_t *group) {
+    for (std::uint32_t r = 0; r < group[1]; ++r) {
+        const std::uint32_t *range = group + 2 + 3 * r;
+        const std::uint32_t at = base + range[0], words = range[1];
+        const std::uint32_t *expected = group + range[2];
+        if (at >= kRamSize || words > (kRamSize - at) / 4u) [[unlikely]] return soft_ok(base, group);
+        const std::uint8_t *now = g_ram + at;
+        std::uint32_t k = 0;
+        for (; k + 8 <= words; k += 8) {
+            std::uint32_t differ = 0;
+            for (std::uint32_t n = k; n < k + 8; ++n) differ |= load<std::uint32_t>(now + 4 * n) ^ expected[n];
+            if (differ) return false;
+        }
+        if (fault(9)) continue;
+        for (; k < words; ++k)
+            if (load<std::uint32_t>(now + 4 * k) != expected[k]) return false;
+    }
+    return true;
+}
+
+// The walk ends at instance k, whose memory is another now, or whose soft entry does not fit: on from there the long way, as if the walk
+// had come this far without help.
+[[gnu::noinline]] Resolved walk_on(std::uint32_t pc, std::size_t k, bool gone, bool serving) {
+    if (gone) drop_instance(k);
+    return walk_instances(pc, true, k + (gone ? fault(11) : 1), serving);
+}
+
+// No instance has code for the target.
+[[gnu::noinline]] Resolved resolve_later(const Route &r, std::uint32_t pc) {
+    const bool serving = r.before != 0 && !fault(12);
+    if (g_stats.on) return resolve_modules(pc, true, serving);   // it counts and takes the time
+    for (std::uint32_t n = 0; n < r.later; ++n)
+        if (const ModuleInfo &m = g_modules[g_asked[r.modules + n]]; loaded_at(m, m.fixed_base)) return resolve_modules(pc, true, serving);
+    return serving || !g_relocatable || pc >= kRamSize ? Resolved{} : resolve_header(pc, true);
+}
+
+Resolved resolve_entry(std::uint32_t pc) {
+    Route &r = route_of(pc);
+    if (r.list != g_instances.number() || (r.pc != pc && !fault(10))) [[unlikely]]
+        if (!make_route(r, pc)) return walk_instances(pc, true);
+    __builtin_prefetch(r.group);
+    __builtin_prefetch(r.unit);
+    const std::uint32_t *asked = g_asked.data() + r.asked;
+    const std::uint32_t before = r.before, walk = before + (r.entry != 0);
+    for (std::uint32_t n = 0; n < walk; ++n) {
+        const std::uint32_t k = n < before ? asked[n] : r.instance;
+#ifdef PS2_DISPATCH_FAULTS
+        if (k >= g_instances.size()) return {};   // a fault left the places of a longer list: another answer, not a crash
+#endif
+        if (!still_in_place(g_instances[k], pc, walk)) [[unlikely]] return walk_on(pc, k, true, n != 0);
+    }
+    if (!r.entry) return resolve_later(r, pc);
+    const Instance &i = g_instances[r.instance];
+    if (r.group && !soft_same(i.base, r.group)) [[unlikely]] return walk_on(pc, r.instance, false, true);
+    return {&i, r.unit, static_cast<std::uint16_t>(r.entry)};
+}
+
+// PS2_DISPATCH_CHECK=1: every lookup of an entry is made twice, the long way and with the remembered walk, from the same state, and the run
+// stops at the first difference in the answer or in what the lookup left behind (the list, the cursor, the epoch).
+struct LookupCheck {
+    bool on = false;
+    std::uint64_t compared = 0, differences = 0;
+};
+LookupCheck g_lookup_check;
+bool g_lookup_watched = false;   // PS2_DISPATCH_CHECK or PS2_DISPATCH_STATS
+
+void lookup_check_summary() {
+    std::fprintf(stderr, "[lookup] %llu lookups made twice, %llu differences\n", static_cast<unsigned long long>(g_lookup_check.compared),
+                 static_cast<unsigned long long>(g_lookup_check.differences));
+}
+
+Resolved resolve_twice(std::uint32_t pc) {
+    const std::vector<Instance> before = g_instances.copy();
+    const std::uint64_t number = g_instances.number(), epoch = g_soft_epoch;
+    const std::uint32_t cursor = g_spot_cursor;
+    const DispatchStats stats = g_stats;
+    const auto place = [](const Resolved &r) { return r.instance ? r.instance - &g_instances[0] : -1; };
+
+    const Resolved old = walk_instances(pc, true);
+    const auto old_place = place(old);
+    const std::vector<Instance> old_list = g_instances.copy();
+    const std::uint64_t old_epoch = g_soft_epoch;
+    const std::uint32_t old_cursor = g_spot_cursor;
+
+    g_instances.put_back(before, number);
+    g_soft_epoch = epoch;
+    g_spot_cursor = cursor;
+    g_stats = stats;
+    const Resolved now = resolve_entry(pc);
+
+    const char *what = nullptr;
+    if (place(now) != old_place || now.unit != old.unit || now.entry != old.entry) what = "answer";
+    else if (g_soft_epoch != old_epoch) what = "epoch";
+    else if (g_spot_cursor != old_cursor) what = "cursor";
+    else if (!std::equal(old_list.begin(), old_list.end(), g_instances.begin(), g_instances.end(), [](const Instance &a, const Instance &b) {
+                 return a.base == b.base && a.module == b.module && a.rank == b.rank && a.soft == b.soft && a.verified_epoch == b.verified_epoch;
+             })) what = "list";
+    ++g_lookup_check.compared;
+    if (what && !g_lookup_check.differences++) {
+        std::fprintf(stderr, "[lookup] another %s for 0x%08X: the long way %s entry %u, remembered %s entry %u (epoch %llu and %llu, cursor %u and %u, %zu and %zu instances)\n", what, pc,
+                     old_place >= 0 ? old_list[static_cast<std::size_t>(old_place)].module->name : "nothing", old.entry, now.instance ? now.instance->module->name : "nothing", now.entry,
+                     static_cast<unsigned long long>(old_epoch), static_cast<unsigned long long>(g_soft_epoch), old_cursor, g_spot_cursor, old_list.size(), g_instances.size());
+        halt("the module lookup's check found a difference");
+    }
+    return now;
+}
+
+Resolved resolve_watched(std::uint32_t pc) {
+    if (g_stats.on) {
+        ++g_stats.calls;
+        g_stats.scanned += g_instances.size();
+    }
+    const Resolved now = g_lookup_check.on ? resolve_twice(pc) : resolve_entry(pc);
+    if (const Route &r = route_of(pc); g_stats.on && r.pc == pc && r.list == g_instances.number()) {
+        g_stats.walked += r.before + (r.entry != 0);
+        if (r.group) {
+            ++g_stats.soft;
+            for (std::uint32_t g = 0; g < r.group[1]; ++g) g_stats.soft_words += r.group[3 + 3 * g];
+        }
+    }
+    return now;
+}
+
+Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
+    if (!needs_entry) return walk_instances(pc, false);
+    if (g_lookup_watched) [[unlikely]] return resolve_watched(pc);
+    return resolve_entry(pc);
+}
+
+// No instance answered: the modules that are none, and headers in memory.
+Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving) {
+    const UnitInfo *unit = nullptr;
     if (g_modules.empty() || pc >= kRamSize) return {};
+    struct SlowTimer {
+        std::chrono::steady_clock::time_point began;
+        SlowTimer() {
+            if (g_stats.on) {
+                ++g_stats.slow;
+                began = std::chrono::steady_clock::now();
+            }
+        }
+        ~SlowTimer() {
+            if (g_stats.on) g_stats.slow_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+        }
+    } slow_timer;
     // A code window rewritten by the game holds fixed base modules, each an
     // image of one content. The ones whose check words are in place serve it,
     // the best ones first.
@@ -188,9 +614,14 @@ Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
         }
     }
     if (serving) return {};
-    // Only a module without a fixed base is found by its header. With fixed base modules alone (loaded_at refuses one at any other base,
-    // and the loop above has been through them) the search backwards over up to g_module_span bytes (megabytes) can find nothing, and
-    // it ran for every pc that no module covers.
+    return resolve_header(pc, needs_entry);
+}
+
+Resolved resolve_header(std::uint32_t pc, bool needs_entry) {
+    const UnitInfo *unit = nullptr;
+    // Only a module without a fixed base is found by its header. With windows alone (loaded_at refuses a fixed base module at any other
+    // base, and the loop above has been through them) the search backwards over up to g_module_span bytes (megabytes) can find nothing, and
+    // the interpreter makes this call at every branch target of code that no module covers (it took 16 s in the first 300 frames of one game).
     if (!g_relocatable) return {};
     for (std::uint32_t at = pc & ~15u; pc - at < g_module_span; at -= 16) {
         if (const std::uint32_t magic = ld32(at); magic == kModuleMagic || magic == kXffMagic) {
@@ -236,7 +667,26 @@ void record_miss(std::uint32_t pc) {
 
 }
 
+#ifdef PS2_DISPATCH_FAULTS
+std::pair<std::uint64_t, std::uint64_t> dispatch_check_counts() { return {g_lookup_check.compared, g_lookup_check.differences}; }
+#endif
+
+std::string dispatch_stats_line() {
+    if (!g_stats.on) return {};
+    char text[480];
+    const double each = g_stats.calls ? 1.0 / static_cast<double>(g_stats.calls) : 0.0;
+    std::snprintf(text, sizeof text, "module lookup: %llu calls (%.1f instances in the list, %.1f of them walked, %.2f soft entries with %.1f words compared each), %llu walks remembered, %llu instances dropped, %llu went on to the module list taking %.1f ms, %llu full checks over %llu words",
+                  static_cast<unsigned long long>(g_stats.calls), static_cast<double>(g_stats.scanned) * each, static_cast<double>(g_stats.walked) * each,
+                  static_cast<double>(g_stats.soft) * each, static_cast<double>(g_stats.soft_words) * each, static_cast<unsigned long long>(g_stats.routes),
+                  static_cast<unsigned long long>(g_stats.erased), static_cast<unsigned long long>(g_stats.slow), static_cast<double>(g_stats.slow_ns) / 1e6,
+                  static_cast<unsigned long long>(g_stats.full_checks), static_cast<unsigned long long>(g_stats.words));
+    g_stats = DispatchStats{};
+    g_stats.on = true;
+    return text;
+}
+
 void register_units(const UnitInfo *units, std::uint32_t count) {
+    audit_interval();   // a game without modules says so in the summary line
     g_units.assign(units, units + count);
     if (g_units.empty()) return;
     std::sort(g_units.begin(), g_units.end(), [](const UnitInfo &a, const UnitInfo &b) { return a.base < b.base; });
@@ -314,6 +764,7 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_instances.clear();
     g_module_span = 0;
     g_relocatable = false;
+    audit_interval();
     for (std::uint32_t k = 0; k < count; ++k) {
         g_module_span = std::max(g_module_span, modules[k].size);
         g_relocatable = g_relocatable || !modules[k].fixed_base;
@@ -331,7 +782,7 @@ void invalidate_window_instances() {
 // A speculative FlushCache can evict overlays or hide boot units. Restore
 // the matching epoch too, since the calling unit may still be on the stack.
 void checkpoint_dispatch(bool saving) {
-    static decltype(g_instances) instances;
+    static std::vector<Instance> instances;
     static decltype(g_index) index;
     static std::uint64_t epoch;
     static std::uint32_t cursor;
@@ -339,13 +790,13 @@ void checkpoint_dispatch(bool saving) {
     // Never let a predicted check validate a different real overlay later.
     static std::uint64_t predicted = 1ull << 63;
     if (saving) {
-        instances = g_instances;
+        instances = g_instances.copy();
         index = g_index;
         epoch = g_soft_epoch;
         cursor = g_spot_cursor;
         g_soft_epoch = predicted;
     } else {
-        g_instances.swap(instances);
+        g_instances.replace(instances);
         g_index.swap(index);
         predicted = g_soft_epoch + 1;
         g_soft_epoch = epoch;
@@ -389,6 +840,18 @@ bool parse_soft_index(const ModuleInfo &m, const SoftChecks &sc, SoftIndex &out)
     return at == groups_end;
 }
 
+// One module more, and what goes with it. The walks remembered so far do not know it.
+void push_module(const ModuleInfo &m, int rank, ModuleKind kind, std::vector<std::uint32_t> &&served, SoftIndex &&soft) {
+    g_modules.push_back(m);
+    g_ranks.push_back(rank);
+    g_kinds.push_back(kind);
+    g_view_served.push_back(std::move(served));
+    g_soft.push_back(std::move(soft));
+    g_module_span = std::max(g_module_span, m.size);
+    g_relocatable = g_relocatable || !m.fixed_base;
+    if (!fault(13)) g_instances.forget_walks();
+}
+
 }  // namespace
 
 bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank, const SoftChecks *soft) {
@@ -402,15 +865,7 @@ bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
             }
         }
     }
-    for (std::uint32_t k = 0; k < count; ++k) {
-        g_modules.push_back(modules[k]);
-        g_ranks.push_back(rank);
-        g_kinds.push_back(kModule);
-        g_view_served.emplace_back();
-        g_soft.push_back(std::move(parsed[k]));
-        g_module_span = std::max(g_module_span, modules[k].size);
-        g_relocatable = g_relocatable || !modules[k].fixed_base;
-    }
+    for (std::uint32_t k = 0; k < count; ++k) push_module(modules[k], rank, kModule, {}, std::move(parsed[k]));
     ++g_epoch;
     ++g_soft_epoch;
     // A module of a better rank than the ones in use must be looked at first: the instances made so far are made again when they are
@@ -421,13 +876,7 @@ bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
 }
 
 void add_view_module(const ModuleInfo &view, int rank, bool covers, std::vector<std::uint32_t> served_offs) {
-    g_modules.push_back(view);
-    g_ranks.push_back(rank);
-    g_kinds.push_back(covers ? kViewCovers : kViewPartial);
-    g_view_served.push_back(std::move(served_offs));
-    g_soft.emplace_back();
-    g_module_span = std::max(g_module_span, view.size);
-    g_relocatable = g_relocatable || !view.fixed_base;
+    push_module(view, rank, covers ? kViewCovers : kViewPartial, std::move(served_offs), {});
     ++g_epoch;
     ++g_soft_epoch;
     if (rank > g_max_rank) g_max_rank = rank;
@@ -518,14 +967,12 @@ bool has_code(std::uint32_t pc) {
 void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served) {
     if (addrs.empty()) return;
     const std::uint32_t end = base + size;
-    // Some module has no fixed base: such a module is only found by the header before it (see instance_for()).
-    const bool relocatable = std::any_of(g_modules.begin(), g_modules.end(), [](const ModuleInfo &m) { return !m.fixed_base; });
     // Validate existing instances overlapping [base, end) once.
     for (std::size_t k = 0; k < g_instances.size(); ++k) {
         Instance &i = g_instances[k];
         if (i.base >= end || i.base + i.module->size <= base) continue;
-        if (!in_place(i)) {
-            g_instances.erase(g_instances.begin() + static_cast<std::ptrdiff_t>(k));
+        if (!in_place(i, i.base)) {
+            g_instances.erase(k);
             --k;
             ++g_soft_epoch;
         }
@@ -563,9 +1010,9 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
         }
     }
     // A module without a fixed base (relocatable SNR2 / xff2) is only found by its header: ask has_code() for the addresses left, so the
-    // answer stays the per-address one. Games with code windows alone skip this (relocatable is false). It runs after the loop above
+    // answer stays the per-address one. Games with code windows alone skip this (g_relocatable is false). It runs after the loop above
     // because instance_for() adds and drops instances, which would leave the pointers in `active` dangling.
-    if (relocatable)
+    if (g_relocatable)
         for (std::size_t n = 0; n < addrs.size(); ++n)
             if (!served[n]) served[n] = has_code(addrs[n]);
     std::size_t kept = 0;
@@ -590,6 +1037,12 @@ bool g_force_tier1 = false;
 }
 
 void read_dispatch_switches() {
+    g_stats.on = std::getenv("PS2_DISPATCH_STATS") != nullptr;
+    if (!g_lookup_check.on && std::getenv("PS2_DISPATCH_CHECK") != nullptr) {
+        g_lookup_check.on = true;
+        ps2::os::at_exit(lookup_check_summary);
+    }
+    g_lookup_watched = g_stats.on || g_lookup_check.on;
 #ifndef __EMSCRIPTEN__
     InterpRange r;
     if (const char *s = std::getenv("PS2_INTERP_RANGE"); s && *s) {
@@ -700,7 +1153,8 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
                 // A tail call, as for the program's own units below: translated code comes here for every jump its unit does not serve, and
                 // a plain call would keep this frame (224 bytes) until the game's function returns. A loop that jumps between a code window and
                 // other code then grows the stack by that much a round and overflowed even the emulation thread's 64 MB (issue #114,
-                // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp).
+                // Medal of Honor: Vanguard's loader window; tests/dispatch_stack.cpp). module_entry() takes mu by reference, so the
+                // compiler did not make this a tail call by itself.
                 [[clang::musttail]] return r.unit->function(c, r.entry, depth);
             }
 #ifndef __EMSCRIPTEN__

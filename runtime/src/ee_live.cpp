@@ -61,6 +61,10 @@ void frame_tick() {}
 // layouts this runner has, whatever sits next to it.
 extern const char kLiveHdrCpu[], kLiveHdrFpu[], kLiveHdrVu[], kLiveHdrMemory[], kLiveHdrMmi[], kLiveHdrGenerated[], kLiveHdrEeLiveAbi[];
 
+namespace ps2 {
+std::string dispatch_stats_line();   // dispatch.cpp, PS2_DISPATCH_STATS=1
+}
+
 namespace lb = ::ps2::live;
 namespace fs = std::filesystem;
 
@@ -2088,6 +2092,8 @@ void frame_tick() {
     bump_soft_epoch();
     if (!g || !g->ready) return;
     g->log_frame.store(ps2::frame_count(), std::memory_order_relaxed);
+    if (g->verbose && ps2::frame_count() % 300 == 0)
+        if (const std::string line = ps2::dispatch_stats_line(); !line.empty()) say("%s", line.c_str());
     if (g->verbose && ps2::async_for_misses() && ps2::frame_count() % 300 == 0) {
         static std::uint64_t last = 0;
         const std::uint64_t now = ps2::interp_instructions();

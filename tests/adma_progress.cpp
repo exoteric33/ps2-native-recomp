@@ -56,6 +56,7 @@ int main() {
     for (unsigned i = 0; i < 2048; ++i) data[i] = static_cast<std::uint16_t>(0x100 * (i / 256 + 1) + i % 256);
     reg(0x19A, 0x8000);  // core 0 on
     reg(0x1B0, 1);       // ADMA on for core 0
+    hw::write(kDicr, 1u << 20, 4);   // channel 4's interrupt on, as libsd has it: only then does the channel note its end
     // libsd's block transfer: 16-word blocks, 64 of them (4096 bytes), from the IOP to the chip, start
     hw::write(kBcr4, (64u << 16) | 16u, 4);
     hw::write(kMadr4, kBuffer, 4);
@@ -90,6 +91,8 @@ int main() {
     check((hw::read(kChcr4, 4) & 0x01000000u) == 0, "the channel has finished after the last piece", hw::read(kChcr4, 4));
     check((hw::read(kDicr, 4) & (1u << 28)) != 0, "channel 4 raised its done flag", hw::read(kDicr, 4));
 
+    hw::write(kDicr, 1u << 28, 4);   // takes the flag back and switches the interrupt off
+
     // a plain upload (ADMA off) still goes in at once and finishes
     reg(0x1B0, 0);
     reg(0x1A8, 0);
@@ -100,6 +103,7 @@ int main() {
     run_samples(8);
     check(ram[0x8000] == 0x100 && ram[0x8000 + 127] == 0x17F, "a plain upload copies its data at once", ram[0x8000 + 127]);
     check((hw::read(kChcr4, 4) & 0x01000000u) == 0, "a plain upload finishes", hw::read(kChcr4, 4));
+    check((hw::read(kDicr, 4) & (1u << 28)) == 0, "with its interrupt off the channel does not note its end", hw::read(kDicr, 4));
 
     // 4096 bytes take 64 samples (one 64-byte block each): a driver that puts its end-of-transfer handler in after the start has time to
     // (#258). A transfer that is stopped half way does not end the next one early.

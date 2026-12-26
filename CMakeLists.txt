@@ -300,13 +300,20 @@ if(NOT EMSCRIPTEN)
         target_link_libraries(ps2dispatchmoduletest PRIVATE synchronization)
     endif()
     # The module lookup remembers its walks and still answers as if it did not: made-up code windows rewritten in every way, a random run
-    # against the trace of the lookup before, fourteen faults put in on purpose, no game needed: ninja ps2modulelookuptest
+    # against the trace of the lookup before, fifteen faults put in on purpose, no game needed: ninja ps2modulelookuptest
     add_executable(ps2modulelookuptest EXCLUDE_FROM_ALL tests/module_lookup.cpp runtime/src/dispatch.cpp)
     target_include_directories(ps2modulelookuptest PRIVATE runtime/src recomp)
     target_compile_definitions(ps2modulelookuptest PRIVATE PS2_DISPATCH_FAULTS)
     target_link_libraries(ps2modulelookuptest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2modulelookuptest PRIVATE synchronization)
+    endif()
+    # Fixed-base overlay loaded_at() fail hint keeps repeated misses O(1) without skipping live RAM checks: ninja ps2dispatchfailhinttest
+    add_executable(ps2dispatchfailhinttest EXCLUDE_FROM_ALL tests/dispatch_fail_hint.cpp)
+    target_include_directories(ps2dispatchfailhinttest PRIVATE runtime/src)
+    target_link_libraries(ps2dispatchfailhinttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2dispatchfailhinttest PRIVATE synchronization)
     endif()
     # dispatch() into a code window keeps no stack per jump (issue #114): made-up window and program code jumping to each other a
     # million times on the emulation thread's 64 MB stack, no game needed: ninja ps2dispatchstacktest

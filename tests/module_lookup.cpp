@@ -6,7 +6,7 @@
 //   2. A long random run of all of that. Every answer, the base handed over and the epoch after every step go into one number, which must be the one
 //      the lookup gave before it remembered anything (kTrace, from the dispatch.cpp before, built with -DMODULE_LOOKUP_OLD).
 //   3. The same with PS2_DISPATCH_CHECK=1, which makes every lookup the long way too and compares.
-//   4. Fourteen faults put in on purpose (PS2_DISPATCH_FAULTS builds them into this test's own copy of dispatch.cpp), each in a program of
+//   4. Fifteen faults put in on purpose (PS2_DISPATCH_FAULTS builds them into this test's own copy of dispatch.cpp), each in a program of
 //      its own: 1 and 2 must notice every one of them, and so must 3.
 //
 // `ps2modulelookuptest speed` prints what a lookup costs with a list as in Metal Gear Solid 3's jungle.
@@ -39,7 +39,7 @@ namespace ps2 {
 extern int g_dispatch_fault;
 std::pair<std::uint64_t, std::uint64_t> dispatch_check_counts();   // lookups made twice, differences
 }
-constexpr int kFaults = 14;
+constexpr int kFaults = 15;
 #endif
 
 namespace {

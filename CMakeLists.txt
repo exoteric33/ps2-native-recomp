@@ -244,6 +244,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2dispatchmoduletest PRIVATE synchronization)
     endif()
+    # Fixed-base overlay loaded_at() fail hint keeps repeated misses O(1) without skipping live RAM checks: ninja ps2dispatchfailhinttest
+    add_executable(ps2dispatchfailhinttest EXCLUDE_FROM_ALL tests/dispatch_fail_hint.cpp)
+    target_include_directories(ps2dispatchfailhinttest PRIVATE runtime/src)
+    target_link_libraries(ps2dispatchfailhinttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2dispatchfailhinttest PRIVATE synchronization)
+    endif()
     # dispatch() into a code window keeps no stack per jump (issue #114): made-up window and program code jumping to each other a
     # million times on the emulation thread's 64 MB stack, no game needed: ninja ps2dispatchstacktest
     add_executable(ps2dispatchstacktest EXCLUDE_FROM_ALL tests/dispatch_stack.cpp)

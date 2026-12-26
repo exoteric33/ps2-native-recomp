@@ -63,6 +63,11 @@ enum ModuleKind : std::uint8_t { kModule, kViewCovers, kViewPartial };
 std::deque<std::uint8_t> g_kinds;
 // Sorted module-relative offsets of standalone executed instructions reached by each view (empty for kModule).
 std::deque<std::vector<std::uint32_t>> g_view_served;
+// Index of the check word that most recently failed loaded_at() for each fixed-base module in g_modules.
+// Checking that word first turns repeated misses against a 4 MiB near-matching overlay (e.g. Ratchet: Deadlocked
+// planet overlays where 800k+ leading words match before a late mismatch) from O(check_count) into O(1) without
+// ever skipping a live RAM check.
+std::deque<std::uint32_t> g_fail_hint;
 int g_max_rank = 0;
 std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while the game runs
 std::uint64_t g_soft_epoch = 1;   // bumped on invalidations/module updates/frame ticks for live soft-check caching
@@ -70,14 +75,21 @@ std::uint32_t g_module_span = 0;
 bool g_relocatable = false;   // some module has no fixed base, so a header may sit anywhere before the pc asked for
 std::vector<Instance> g_instances;
 
-bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
+bool loaded_at(const ModuleInfo &m, std::uint32_t base, std::uint32_t *fail_hint = nullptr) {
     if (m.fixed_base) {
         if (base != m.fixed_base) return false;
     } else if (ld32(base + (ld32(base) == kXffMagic ? 0x14u : 0x2Cu)) != m.size) {
         return false;
     }
+    if (fail_hint && *fail_hint < m.check_count) {
+        const std::uint32_t h = *fail_hint;
+        if (ld32(base + m.checks[2 * h]) != m.checks[2 * h + 1]) return false;
+    }
     for (std::uint32_t k = 0; k < m.check_count; ++k)
-        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) return false;
+        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) {
+            if (fail_hint) *fail_hint = k;
+            return false;
+        }
     return true;
 }
 
@@ -179,7 +191,7 @@ Resolved resolve_instance(std::uint32_t pc, bool needs_entry = false) {
                 // below could only agree with it or send us on to the next module; skipping it first saves one pass over every check word
                 // (tens of thousands) for each call into code the module has no entry for, which the interpreter makes all the time.
                 if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
-                if (!loaded_at(m, m.fixed_base)) continue;
+                if (!loaded_at(m, m.fixed_base, &g_fail_hint[k])) continue;
                 const Instance *added = add_instance(m.fixed_base, &m, rank, &g_soft[k]);
                 if (!needs_entry) return {added, nullptr, 0};
                 if (const std::uint16_t entry = module_entry(*added, pc, unit)) return {added, unit, entry};
@@ -308,6 +320,7 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_soft.assign(count, SoftIndex{});
     g_kinds.assign(count, kModule);
     g_view_served.assign(count, {});
+    g_fail_hint.assign(count, 0u);
     g_max_rank = 0;
     ++g_epoch;
     ++g_soft_epoch;
@@ -407,6 +420,7 @@ bool add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
         g_ranks.push_back(rank);
         g_kinds.push_back(kModule);
         g_view_served.emplace_back();
+        g_fail_hint.push_back(0u);
         g_soft.push_back(std::move(parsed[k]));
         g_module_span = std::max(g_module_span, modules[k].size);
         g_relocatable = g_relocatable || !modules[k].fixed_base;
@@ -425,6 +439,7 @@ void add_view_module(const ModuleInfo &view, int rank, bool covers, std::vector<
     g_ranks.push_back(rank);
     g_kinds.push_back(covers ? kViewCovers : kViewPartial);
     g_view_served.push_back(std::move(served_offs));
+    g_fail_hint.push_back(0u);
     g_soft.emplace_back();
     g_module_span = std::max(g_module_span, view.size);
     g_relocatable = g_relocatable || !view.fixed_base;
@@ -444,7 +459,7 @@ std::vector<CoveringModule> modules_covering(std::uint32_t pc) {
 bool window_reused(std::uint32_t base, std::uint32_t size) {
     for (std::size_t k = 0; k < g_modules.size(); ++k) {
         const ModuleInfo &m = g_modules[k];
-        if (g_kinds[k] == kViewCovers && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base)) return true;
+        if (g_kinds[k] == kViewCovers && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
     }
     return false;
 }
@@ -462,7 +477,7 @@ bool view_in_place(std::uint32_t pc, UnitFn unit) {
         if (!u || u->function != unit) continue;
         const std::uint32_t off = pc - m.fixed_base;
         const auto &served = g_view_served[k];
-        if (std::binary_search(served.begin(), served.end(), off) && loaded_at(m, m.fixed_base)) return true;
+        if (std::binary_search(served.begin(), served.end(), off) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
     }
     return false;
 }
@@ -478,7 +493,7 @@ bool window_covered(std::uint32_t base, std::uint32_t size) {
     // A view that serves only part of its module (ee_live.cpp, add_view_module) does not count: the window still wants a translation of its own.
     for (std::size_t k = 0; k < g_modules.size(); ++k) {
         const ModuleInfo &m = g_modules[k];
-        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base)) return true;
+        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
     }
     return false;
 }
@@ -537,7 +552,7 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
             if (g_ranks[k] != rank || !m.fixed_base) continue;
             if (m.fixed_base >= end || m.fixed_base + m.size <= base) continue;
             if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
-            if (loaded_at(m, m.fixed_base)) add_instance(m.fixed_base, &m, rank, &g_soft[k]);
+            if (loaded_at(m, m.fixed_base, &g_fail_hint[k])) add_instance(m.fixed_base, &m, rank, &g_soft[k]);
         }
     }
     // Collect active instances overlapping [base, end).

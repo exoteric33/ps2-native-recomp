@@ -959,6 +959,30 @@ void GSDevice::Merge(GSTexture* sTex[3], GSVector4* sRect, GSVector4* dRect, con
 	m_current = m_merge;
 }
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see GSRenderer::Merge
+// The rows above from.y and the columns left of from.x in the finished picture take the colours of that row and column.
+void GSDevice::FillPictureEdge(const GSVector4i& picture, const GSVector2i& from)
+{
+	GSTexture* const target = m_current;
+	const GSVector4i r = picture.rintersect(GSVector4i(0, 0, target ? target->GetWidth() : 0, target ? target->GetHeight() : 0));
+	if (r.width() <= from.x || r.height() <= from.y)
+		return;
+
+	if (GSTexture* const row = CreateRenderTarget(r.width(), 1, target->GetFormat(), false))
+	{
+		CopyRect(target, row, GSVector4i(r.x, r.y + from.y, r.z, r.y + from.y + 1), 0, 0);
+		StretchRect(row, target, GSVector4(GSVector4i(r.x, r.y, r.z, r.y + from.y)), ShaderConvert::COPY, Nearest);
+		Recycle(row);
+	}
+	if (GSTexture* const column = CreateRenderTarget(1, r.height(), target->GetFormat(), false))
+	{
+		CopyRect(target, column, GSVector4i(r.x + from.x, r.y, r.x + from.x + 1, r.w), 0, 0);
+		StretchRect(column, target, GSVector4(GSVector4i(r.x, r.y, r.x + from.x, r.w)), ShaderConvert::COPY, Nearest);
+		Recycle(column);
+	}
+}
+#endif
+
 void GSDevice::Interlace(const GSVector2i& ds, int field, int mode, float yoffset)
 {
 	static int bufIdx = 0;

@@ -161,6 +161,9 @@ bool GSRenderer::Merge(int field)
 
 	GSVector4 src_gs_read[2];
 	GSVector4 dst[3];
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: how far down a field's picture starts, see below
+	int field_offset[2] = {0, 0};
+#endif
 
 	// Use offset for bob deinterlacing always, extra offset added later for FFMD mode.
 	const bool scanmask_frame = m_scanmask_used && abs(PCRTCDisplays.PCRTCDisplays[0].displayRect.y - PCRTCDisplays.PCRTCDisplays[1].displayRect.y) != 1;
@@ -210,6 +213,9 @@ bool GSRenderer::Merge(int field)
 		}
 
 		dst[i] += GSVector4(0.0f, interlace_offset, 0.0f, interlace_offset);
+#ifdef PCSX2_GS_LIBRARY
+		field_offset[i] = static_cast<int>(interlace_offset);
+#endif
 	}
 
 	if (feedback_merge && tex[2])
@@ -241,7 +247,31 @@ bool GSRenderer::Merge(int field)
 	}
 
 	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the half-pixel offset "Native" lets the first half pixel at the top and on the left uncovered
+	const int shown = (tex[1] && PCRTCDisplays.PCRTCDisplays[1].enabled) ? 1 : 0;
+	GSVector2i edge(0, 0);
+	if (GSConfig.UserHacks_HalfPixelOffset == GSHalfPixelOffset::Native && tex[shown] && tex_scale[shown] > 1.0f)
+	{
+		// One line more than the uncovered ones: the first covered line is already blended with the empty edge wherever the game draws its
+		// last picture over the new one. In lines of the output, where a field's lines are shown twice.
+		const float lines = static_cast<float>(static_cast<int>(tex_scale[shown] * 0.5f) + 1);
+		const float read_width = (src_gs_read[shown].z - src_gs_read[shown].x) * static_cast<float>(tex[shown]->GetWidth());
+		const float read_height = (src_gs_read[shown].w - src_gs_read[shown].y) * static_cast<float>(tex[shown]->GetHeight());
+		if (read_width > 0.0f && read_height > 0.0f)
+			edge = GSVector2i(static_cast<int>(lines * (dst[shown].z - dst[shown].x) / read_width + 0.5f), static_cast<int>(lines * (dst[shown].w - dst[shown].y) / read_height + 0.5f));
+	}
 	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
+	if (edge.x > 0 && edge.y > 0)
+	{
+		// Every other field starts one line further down, and the lines above it are empty as well: filled along with the edge.
+		GSVector4i picture(dst[shown]);
+		picture.y -= field_offset[shown];
+		edge.y += field_offset[shown];
+		g_gs_device->FillPictureEdge(picture, edge);
+	}
+#else
+	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
+#endif
 
 	if (isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)
 	{

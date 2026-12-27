@@ -1701,6 +1701,9 @@ public:
 
 	void ClearCurrent();
 	void Merge(GSTexture* sTex[3], GSVector4* sRect, GSVector4* dRect, const GSVector2i& fs, const GSRegPMODE& PMODE, const GSRegEXTBUF& EXTBUF, u32 c);
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see GSRenderer::Merge
+	void FillPictureEdge(const GSVector4i& picture, const GSVector2i& from);
+#endif
 	void Interlace(const GSVector2i& ds, int field, int mode, float yoffset);
 	void FXAA();
 	void ShadeBoost();

@@ -86,6 +86,9 @@ For upscaled pictures with the half-pixel offset "Native". It leaves the first h
   pcsx2/GS/Renderers/HW/GSRendererHW.cpp
                                     a game that reads its own picture back with CLAMP no longer reads the empty half pixel (with REGION_CLAMP
                                     PCSX2 keeps off it already)
+  pcsx2/GS/Renderers/Common/GSRenderer.cpp, GSDevice.h, GSDevice.cpp
+                                    the empty half pixel of the finished picture (4 of 1792 lines at 4x) is filled from the picture beside it,
+                                    after the merge
 
 Mistakes in the original that only show in a build like ours
   pcsx2/GS/Renderers/DX11/D3D.cpp   includes the Vulkan header only when Vulkan is built

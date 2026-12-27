@@ -174,7 +174,9 @@ struct PS2GSStateAccess
 		GSTexture* tmp = down ? g_gs_device->CreateRenderTarget(w, h, format, false) : nullptr;
 		if (!tmp)
 			return false;
-		g_gs_device->StretchRect(c.texture, GSVector4(c.rect) * GSVector4(c.scale) / GSVector4(c.size).xyxy(), tmp, GSVector4(all),
+		// the same samples as GSTextureCache::Read (see there)
+		const float behind = (GSConfig.UserHacks_HalfPixelOffset == GSHalfPixelOffset::Native && c.scale > 1.0f) ? 0.25f : 0.0f;
+		g_gs_device->StretchRect(c.texture, (GSVector4(c.rect) * GSVector4(c.scale) + GSVector4(behind)) / GSVector4(c.size).xyxy(), tmp, GSVector4(all),
 			wide ? ShaderConvert::DEPTH32_TO_32_BITS : ShaderConvert::DEPTH32_TO_16_BITS, Nearest);
 		down->CopyFromTexture(all, tmp, all, 0, true);
 		g_gs_device->Recycle(tmp);

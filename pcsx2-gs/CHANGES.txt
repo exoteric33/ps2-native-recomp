@@ -79,6 +79,11 @@ For a graphics device that is lost (the calls are in runtime/src/gs/pcsx2/includ
                                     copies, uploads and readbacks past a texture's edge are cut to fit (Direct3D 12 refuses the whole command
                                     list for one of them) and named in the log
 
+For upscaled pictures with the half-pixel offset "Native". It leaves the first half pixel of a target empty, at the top and on the left
+  pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+                                    a readback at an even scale takes the pixel behind the middle of a console pixel, not the one before it, which
+                                    at the edge is the empty half pixel
+
 Mistakes in the original that only show in a build like ours
   pcsx2/GS/Renderers/DX11/D3D.cpp   includes the Vulkan header only when Vulkan is built
   pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp

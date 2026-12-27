@@ -7407,7 +7407,10 @@ void GSTextureCache::Read(Target* t, const GSVector4i& r)
 
 	GL_PERF("TC: Read Back Target: (0x%x)[fmt: 0x%x]. Size %dx%d", TEX0.TBP0, TEX0.PSM, r.width(), r.height());
 
-	const GSVector4 src(GSVector4(r) * GSVector4(t->m_scale) / GSVector4(t->m_texture->GetSize()).xyxy());
+	// ps2-native-recomp: at an even scale the middle of a console pixel lies between two of the target's. With the half-pixel offset "Native"
+	// the one before it is still the console pixel before (at the left and upper edge the empty half pixel), so the one behind it is read.
+	const float behind = (GSConfig.UserHacks_HalfPixelOffset == GSHalfPixelOffset::Native && t->m_scale > 1.0f) ? 0.25f : 0.0f;
+	const GSVector4 src((GSVector4(r) * GSVector4(t->m_scale) + GSVector4(behind)) / GSVector4(t->m_texture->GetSize()).xyxy());
 	const GSVector4i drc(0, 0, r.width(), r.height());
 	const bool direct_read = t->m_type == RenderTarget && t->m_scale == 1.0f && ps_shader == ShaderConvert::COPY;
 

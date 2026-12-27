@@ -83,6 +83,9 @@ For upscaled pictures with the half-pixel offset "Native". It leaves the first h
   pcsx2/GS/Renderers/HW/GSTextureCache.cpp
                                     a readback at an even scale takes the pixel behind the middle of a console pixel, not the one before it, which
                                     at the edge is the empty half pixel
+  pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+                                    a game that reads its own picture back with CLAMP no longer reads the empty half pixel (with REGION_CLAMP
+                                    PCSX2 keeps off it already)
 
 Mistakes in the original that only show in a build like ours
   pcsx2/GS/Renderers/DX11/D3D.cpp   includes the Vulkan header only when Vulkan is built

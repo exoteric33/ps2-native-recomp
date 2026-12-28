@@ -11,6 +11,8 @@
 #include <cctype>
 #include <cstdio>
 #include <map>
+#include <set>
+#include <tuple>
 
 namespace ps2::iop::io {
 
@@ -171,6 +173,69 @@ void reset() {
     g_devices.clear();
 }
 
+bool is_disc_device(const std::string &path) { return device_of(path) == "cdrom"; }
+
+// The requests and answers follow ps2sdk's cdrom_devctl (iop/cdvd/cdvdman/src/cdvdman.c, names from common/include/cdvd-ioctl.h, AFL-2.0): most
+// of them are one call of the disc library, so they go to that library's own function here (by its number) and share its state.
+Devctl disc_devctl(std::uint32_t request, const std::uint32_t (&in)[3]) {
+    constexpr std::int32_t kIoError = -5;  // EIO
+    Devctl d;
+    const auto library = [&in](std::uint32_t index) {
+        Cpu c{};
+        c.r[4] = in[0]; c.r[5] = in[1]; c.r[6] = in[2];
+        return kernel::call_library(c, "cdvdman", index) && c.r[2] == 1;
+    };
+    const auto answer = [&d](std::uint32_t value) { d.out[0] = value; d.out_size = 4; };
+    const auto command = [&](std::uint32_t index) {  // a command of the drive: refused while another one runs
+        if (library(index)) d.wait = true;
+        else d.result = kIoError;
+    };
+    switch (request) {
+    case 0x430C:  // CDIOC_READCLOCK
+        if (kernel::cd_clock(reinterpret_cast<std::uint8_t *>(d.out))) d.out_size = 8;
+        else d.result = kIoError;
+        break;
+    case 0x431F: answer(0x14); break;                    // CDIOC_GETDISKTYP: a PS2 DVD, as sceCdGetDiskType says
+    case 0x4320: answer(kernel::cd_error()); break;      // CDIOC_GETERROR
+    case 0x4321: answer(kernel::cd_tray_req(in[0])); break;  // CDIOC_TRAYREQ
+    case 0x4322: answer(kernel::cd_status()); break;     // CDIOC_STATUS
+    case 0x4323: answer(0); break;                       // CDIOC_POWEROFF: nothing to switch off, as in sceCdPowerOff
+    case 0x4324: break;                                  // CDIOC_MMODE: the kind of disc to expect, as in sceCdMmode
+    case 0x4325:                                         // CDIOC_DISKRDY: sceCdDiskReady, whose mode 0 waits and then says ready (2), else 6: not ready
+        d.wait = in[0] == 0;
+        answer(!d.wait && in[0] != 8 && kernel::cd_status() == 0x06u ? 6u : 2u);
+        break;
+    case 0x4327: if (!library(56)) d.result = kIoError; break;  // CDIOC_STREAMINIT: sceCdStInit(sectors, banks, buffer)
+    case 0x4328: kernel::cd_break(); d.wait = true; break;  // CDIOC_BREAK: sceCdBreak
+    // CDIOC_SPINNOM, CDIOC_SPINSTM, CDIOC_TRYCNT and the drive speeds 1, 2, 4, 12 and the fastest: how to read files; a read here has one speed
+    // and does not fail.
+    case 0x4380: case 0x4381: case 0x4382: case 0x438C: case 0x438D: case 0x438E: case 0x438F: case 0x4390: break;
+    case 0x4383: command(7); break;                      // sceCdSeek
+    case 0x4384: command(5); break;                      // CDIOC_STANDBY
+    case 0x4385: command(15); break;                     // CDIOC_STOP
+    case 0x4386: command(38); break;                     // CDIOC_PAUSE
+    case 0x4387: break;                                  // CDIOC_GETTOC: only a CD has one; for a DVD the console writes nothing and answers 0
+    case 0x4388: break;                                  // CDIOC_SETTIMEOUT: no command takes too long here
+    case 0x4389: answer(disc::layer1_start()); break;    // CDIOC_READDVDDUALINFO: where the second layer starts
+    case 0x438A: break;                                  // CDIOC_INIT: nothing to set up, as in sceCdInit
+    case 0x4391: answer(0); break;                       // the interrupt's event flag: none here, as sceCdSC 0xFFFFFFF5 says
+    // CDIOC_FSCACHEINIT and CDIOC_FSCACHEDELETE: a table of the disc's folders that makes the search faster. The search here needs none.
+    case 0x4395: case 0x4397: break;
+    // Not done: 0x431D, 0x431E and 0x4326 (console and disc ids; a cdvdman without them answers the same) and 0x4392 (a raw command to the
+    // drive's second processor). They and every number cdvdman does not know get its answer for an unknown request.
+    default: d.result = kIoError; break;
+    }
+    return d;
+}
+
+void log_devctl(const char *who, const std::string &path, std::uint32_t request, std::uint32_t in_size, std::uint32_t out_size, std::int32_t result, std::uint32_t ra) {
+    static std::set<std::tuple<std::string, std::string, std::uint32_t>> said;
+    if (snapshot::speculating() || said.size() >= 64 || !said.emplace(who, path, request).second) return;
+    std::fprintf(stderr, "[io] %s devctl(%s) request 0x%X (%u bytes in, %u out) answered %d (shown once", who, path.c_str(), request, in_size, out_size, result);
+    if (ra) std::fprintf(stderr, ", ra 0x%08X", ra);  // the EE's call has no caller on the IOP
+    std::fprintf(stderr, ")\n");
+}
+
 }
 
 namespace ps2::iop {
@@ -283,7 +348,7 @@ void install_io() {
     };
     static const Missing kMissing[] = {{9, "ioctl", false},  {10, "remove", true}, {11, "mkdir", true}, {12, "rmdir", true},
                                        {13, "dopen", true},  {14, "dclose", false}, {15, "dread", false}, {17, "chstat", true},
-                                       {25, "rename", true}, {27, "sync", true},   {31, "devctl", true}};
+                                       {25, "rename", true}, {27, "sync", true}};
     for (const Missing &m : kMissing)
         def("ioman", m.index, m.name, [&m](Cpu &c) {
             static bool said[64] = {};
@@ -294,6 +359,29 @@ void install_io() {
             }
             c.r[2] = static_cast<std::uint32_t>(-1);
         });
+    // devctl(name, request, argument, its size, buffer, its size): the disc's device answers, any other one -1 as before.
+    def("ioman", 31, "devctl", [](Cpu &c) {
+        const std::string path = ram_string(arg(c, 0));
+        const std::uint32_t request = arg(c, 1), from = arg(c, 2), in_size = arg(c, 3), to = arg(c, 4), out_size = arg(c, 5);
+        if (!io::is_disc_device(path)) {
+            c.r[2] = static_cast<std::uint32_t>(-1);
+            io::log_devctl("ioman", path, request, in_size, out_size, -1, c.r[31]);
+            return;
+        }
+        std::uint32_t in[3] = {};
+        if (from) for (std::uint32_t i = 0; i < 3; ++i) in[i] = read32(from + 4 * i);
+        const io::Devctl d = io::disc_devctl(request, in);
+        io::log_devctl("ioman", path, request, in_size, out_size, d.result, c.r[31]);
+        if (to) for (std::uint32_t i = 0; i < d.out_size; ++i) write8(to + i, reinterpret_cast<const std::uint8_t *>(d.out)[i]);
+        c.r[2] = static_cast<std::uint32_t>(d.result);
+        // sceCdSync(0): the thread sleeps until the drive is free and wakes with 0, which is this call's own answer whenever it waits. An
+        // interrupt handler cannot sleep: the console starts the command there too, then turns in sceCdSync for ever, since WaitEventFlag
+        // refuses to wait. Here the handler gets its answer at once.
+        if (d.wait && !in_interrupt()) {
+            c.r[4] = 0;
+            call_library(c, "cdvdman", 11);
+        }
+    });
 }
 
 // The return stubs of AddDrv and DelDrv. The boot hands out the kernel area's stubs one after the other, and a saved state keeps

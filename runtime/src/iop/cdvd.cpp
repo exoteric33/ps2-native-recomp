@@ -516,7 +516,7 @@ void install_cdvd() {
 std::uint32_t cd_status() {
     // Only reads keep these N commands outstanding. An open stream can sit full between transfers.
     const auto method = sif::held_method(0x80000595u);
-    const bool reading = g_cd.busy || method == 0x01 || method == 0x09 || method == 0x0D;
+    const bool reading = g_cd.busy || method == 0x01 || method == 0x09 || method == 0x0D || method == 0x0F;
     return reading ? 0x06u : 0x0Au;  // SCECdStatRead / SCECdStatPause
 }
 
@@ -525,7 +525,7 @@ std::uint32_t cd_error() { return g_cd.error & 0xFFu; }
 // sceCdBreak of either side: one drive, so it ends what the IOP's own library runs and a read the EE waits for.
 void cd_break() {
     const auto method = sif::held_method(0x80000595u);
-    const bool ee_read = method == 0x01 || method == 0x0D;
+    const bool ee_read = method == 0x01 || method == 0x0D || method == 0x0F;  // 0x0F: the running read of a chain, and with it the chain
     g_cd.error = kErrorAbort | (g_cd.busy ? kBreakMark : 0u) | (ee_read ? kEeBreakMark : 0u);
 }
 

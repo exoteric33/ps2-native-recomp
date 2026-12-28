@@ -609,6 +609,13 @@ std::uint32_t free_max() {
     return std::max(best, kRamSize - start);
 }
 
+bool call_library(Cpu &c, const char *library, std::uint32_t index) {
+    const auto it = g_hle_ids.find({library, index});
+    if (it == g_hle_ids.end()) return false;
+    g_hle[it->second].function(c);
+    return true;
+}
+
 std::uint32_t kernel_alloc(std::uint32_t size) {
     const std::uint32_t at = g_kernel_top;
     g_kernel_top += (size + 15u) & ~15u;

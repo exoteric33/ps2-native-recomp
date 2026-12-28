@@ -81,6 +81,89 @@ void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
     ps2::watch_span(at, static_cast<std::uint32_t>(std::min<std::size_t>(data.size(), ps2::kRamSize - at)), "cdvd:read");
 }
 
+void read_to_iop(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * disc::kSector);
+    disc::read(sector, count, data.data());
+    for (std::size_t i = 0; i < data.size(); ++i) write8(dst + static_cast<std::uint32_t>(i), data[i]);
+}
+
+// sceCdReadChain, N command 0x0F (ps2sdk ee/rpc/cdvd/src/ncmd.c sceCdReadChain, common/include/libcdvd-rpc.h cdvdfsv_rpc5_0F_inpacket_t and
+// iop/cdvd/cdvdfsv/src/cdvdfsv.c cdvdfsv_rpc5_0F_readchain, AFL-2.0). The packet is 788 bytes: 65 entries of three words (sector, number of
+// sectors, buffer), the read mode at +780, the EE address of the read position at +784. The list ends at the first entry with a word of
+// 0xFFFFFFFF, or after 64 entries. Bit 0 of a buffer says IOP memory (the rest is the address), else it is EE memory. The entries are read
+// one after the other, and after each one the bytes read so far go to the read position. The call ends with the last entry and gives no
+// result of its own: a game looks at sceCdGetError. sceCdBreak ends the running entry without data and the rest is not read.
+// The mode's sector size counts for the read position only: the data of a DVD, which every disc is here, always has 2048 bytes a sector.
+//
+// The whole list becomes jobs when the call comes, as the console has the list in the IOP's memory by then, so a chain may load over it, and
+// a saved state keeps the rest of the list with the jobs it saves anyway. Job::a says what a job is.
+enum : std::uint32_t {
+    kChainEntry,     // b sector, c count, d buffer with its bit 0
+    kChainPosition,  // b EE address, c bytes read so far
+    kChainEnd,
+};
+constexpr std::uint32_t kChainMost = 64, kChainMode = 780, kChainPositionAt = 784, kChainPacket = 788, kListEnd = 0xFFFFFFFFu;
+
+// False when the list is empty: nothing to wait for.
+bool start_chain(std::uint32_t args, std::uint32_t size) {
+    std::uint32_t position_at = 0, sector_size = disc::kSector;
+    if (size >= kChainPacket) {
+        position_at = ee32(args + kChainPositionAt);
+        const std::uint32_t pattern = ee32(args + kChainMode) >> 16 & 0xFFu;  // SCECdSecS2048 0, SCECdSecS2328 1, SCECdSecS2340 2
+        sector_size = pattern == 1 ? 2328u : pattern == 2 ? 2340u : disc::kSector;
+    }
+    std::uint64_t at = now();
+    std::uint32_t position = 0, entries = 0;
+    for (; entries < kChainMost && (entries + 1) * 12 <= size; ++entries) {
+        const std::uint32_t entry = args + entries * 12;
+        const std::uint32_t sector = ee32(entry), asked = ee32(entry + 4), buffer = ee32(entry + 8);
+        if (sector == kListEnd || asked == kListEnd || buffer == kListEnd) break;
+        const std::uint32_t count = buffer & 1u ? iop_sectors(buffer & ~1u, asked) : ee_sectors(buffer, asked);
+        if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] chain entry %u: sector %u count %u to 0x%08X (%s)\n", entries, sector, count, buffer & ~1u, buffer & 1u ? "IOP" : "EE");
+        disc::ready(sector, count);
+        at += delay(count) + cd_ee_seek_cycles(sector, count);
+        schedule(at, Job{kJobFsvChain, kChainEntry, sector, count, buffer});
+        position += count * sector_size;
+        if (position_at) schedule(at, Job{kJobFsvChain, kChainPosition, position_at, position});
+    }
+    if (entries) schedule(at, Job{kJobFsvChain, kChainEnd});
+    return entries != 0;
+}
+
+void run_chain(const Job &j) {
+    if (j.a == kChainEntry) {
+        if (cd_ee_read_broken()) {
+            for (const std::uint32_t rest : {kChainEntry, kChainPosition, kChainEnd}) cancel(kJobFsvChain, rest);
+            sif::complete_call(0x80000595u);
+            return;
+        }
+        // Only the web page's disc can be late (disc::ready): the read then waits for it, and the entries stay in their order.
+        if (j.d & 1u) read_to_iop(j.b, j.c, j.d & ~1u);
+        else read_to_ee(j.b, j.c, j.d);
+    } else if (j.a == kChainPosition) {
+        set_ee32(j.b, j.c);
+    } else {
+        cd_ee_read_broken();  // a break in the very moment of the end came too late, and must not end the next read
+        sif::complete_call(0x80000595u);
+    }
+}
+
+}
+
+bool cd_clock(std::uint8_t *to) {
+    // in Japan time (UTC+9) as the console's clock chip keeps it, the whole date shifted (cdvd.cpp write_clock)
+    const std::time_t t = static_cast<std::time_t>(rtc_seconds() + 9 * 3600);
+    const std::tm *tm = std::gmtime(&t);
+    if (!tm) return false;
+    to[0] = 0;
+    to[1] = bcd(tm->tm_sec);
+    to[2] = bcd(tm->tm_min);
+    to[3] = bcd(tm->tm_hour);
+    to[4] = 0;
+    to[5] = bcd(tm->tm_mday);
+    to[6] = bcd(tm->tm_mon + 1);
+    to[7] = bcd(tm->tm_year % 100);
+    return true;
 }
 
 void install_cdvdfsv() {
@@ -103,13 +186,10 @@ void install_cdvdfsv() {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
-        if (!cd_ee_read_broken()) {
-            std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
-            disc::read(j.a, j.b, data.data());
-            for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
-        }
+        if (!cd_ee_read_broken()) read_to_iop(j.a, j.b, j.c);
         sif::complete_call(0x80000595u);
     });
+    register_job(kJobFsvChain, run_chain);
     // cdvdfsv's RPC threads (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, AFL-2.0): one serves init (0x80000592), sceCdDiskReady (0x8000059A) and
     // the S commands (0x80000593); one the file search (0x80000597) and the N commands (0x80000595), so a search or a poll that comes
     // during a read waits until the read has ended; one 0x8000059C. Each thread takes one call after the other (sif.cpp, g_hle_waiting).
@@ -120,23 +200,7 @@ void install_cdvdfsv() {
     }, kInitThread);
     sif::register_hle_server(0x80000593u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         switch (method) {
-        case 0x01: {
-            // in Japan time (UTC+9) as the console's clock chip keeps it, the whole date shifted (cdvd.cpp write_clock)
-            const std::time_t t = static_cast<std::time_t>(rtc_seconds() + 9 * 3600);
-            const std::tm *tm = std::gmtime(&t);
-            if (!tm) { set_ee32(ret, 0); break; }
-            set_ee32(ret, 1);
-            std::uint8_t *clock = ps2::g_ram + ret + 4;
-            clock[0] = 0;
-            clock[1] = bcd(tm->tm_sec);
-            clock[2] = bcd(tm->tm_min);
-            clock[3] = bcd(tm->tm_hour);
-            clock[4] = 0;
-            clock[5] = bcd(tm->tm_mday);
-            clock[6] = bcd(tm->tm_mon + 1);
-            clock[7] = bcd(tm->tm_year % 100);
-            break;
-        }
+        case 0x01: set_ee32(ret, cd_clock(ps2::g_ram + ret + 4) ? 1u : 0u); break;
         case 0x03: set_ee32(ret, 0x14); break;
         case 0x04: set_ee32(ret, cd_error()); break;
         // sceCdTrayReq(mode, &traychk): EE sends `mode` at args+0 (SCECdTrayCheck = 2) and receives {result, traychk}.
@@ -162,7 +226,7 @@ void install_cdvdfsv() {
         }
         return true;
     }, kInitThread);
-    sif::register_hle_server(0x80000595u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
+    sif::register_hle_server(0x80000595u, [](std::uint32_t method, std::uint32_t args, std::uint32_t size, std::uint32_t ret, std::uint32_t ret_size) {
         const std::uint32_t sector = ee32(args), dst = ee32(args + 8);
         std::uint32_t count = ee32(args + 4);
         if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] N 0x%X sector %u count %u to 0x%08X\n", method, sector, count, dst);
@@ -213,6 +277,7 @@ void install_cdvdfsv() {
             schedule(now() + delay(count) + cd_ee_seek_cycles(sector, count), Job{kJobFsvIopRead, sector, count, dst});
             return false;
         case 0x0E: set_ee32(ret, 2); return true;
+        case 0x0F: return !start_chain(args, size);
         default:
             std::fprintf(stderr, "[cdvdfsv] N command 0x%X\n", method);
             set_ee32(ret, 1);

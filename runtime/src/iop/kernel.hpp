@@ -72,6 +72,7 @@ enum JobKind : std::uint32_t {
     kJobSifReply,
     kJobUsbFrame,
     kJobUsbPortReset,
+    kJobFsvChain,  // last: a saved state holds these numbers
     kJobCount
 };
 struct Job {
@@ -106,6 +107,7 @@ void free(std::uint32_t address);
 std::uint32_t free_total();
 std::uint32_t free_max();
 std::uint32_t kernel_alloc(std::uint32_t size);
+bool call_library(Cpu &c, const char *library, std::uint32_t index);  // a function of one of our own libraries; false when there is none
 std::uint32_t hle_stub(const HleFunction &function);
 void move_hle_stubs(const std::vector<std::pair<std::uint32_t, std::uint32_t>> &moves);  // state loading only: see sif.cpp
 void plan_io_stubs(std::vector<std::pair<std::uint32_t, std::uint32_t>> &moves, std::uint32_t first);  // ditto: see io.cpp
@@ -182,6 +184,7 @@ void install_cdvd();
 std::uint32_t cd_status();
 std::uint32_t cd_error();
 void cd_break();
+bool cd_clock(std::uint8_t *to);  // cdvdfsv.cpp: the drive's clock (sceCdCLOCK, 8 bytes); false when there is no time
 void cd_clear_error();
 bool cd_ee_read_broken();
 std::uint64_t cd_ee_seek_cycles(std::uint32_t lsn, std::uint32_t sectors);  // PS2_CD_SEEK_MS for a read of the EE (cdvdfsv.cpp), 0 without it

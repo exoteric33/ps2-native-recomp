@@ -1336,14 +1336,20 @@ bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::
         return true;
     }
     case 23: {
+        // The name at +12, the argument itself at +0x40C, the request, the argument's size, the buffer's EE address and its size at +0x80C to
+        // +0x818 (the fields and sizes of ps2sdk's fileXio devctl packet, common/include/fileXio.h, AFL-2.0). A request that waits for the drive on the
+        // console is answered at once here.
         const std::string device = text(12);
         const std::uint32_t cmd = word(12 + 0x800), out = word(12 + 0x808) & (kRamSize - 1);
-        const std::uint32_t result = device.starts_with("cdrom") ? 0u : static_cast<std::uint32_t>(-19);
-        if (cmd == 0x4322u) store<std::uint32_t>(g_ram + out, 0x0Au);
-        else if (cmd == 0x4325u) store<std::uint32_t>(g_ram + out, 2u);
-        else if (cmd == 0x4320u) store<std::uint32_t>(g_ram + out, 0u);
-        else if (cmd != 0x430Cu) std::fprintf(stderr, "[fileio] devctl %s 0x%X\n", device.c_str(), cmd);
-        fileio_reply(args, 23, {result, 0, 0, 0});
+        iop::io::Devctl d;
+        if (iop::io::is_disc_device(device)) d = iop::io::disc_devctl(cmd, {word(12 + 0x400), word(12 + 0x404), word(12 + 0x408)});
+        else d.result = -19;  // ENODEV
+        iop::io::log_devctl("the EE's", device, cmd, word(12 + 0x804), word(12 + 0x80C), d.result, 0);
+        if (out && d.out_size) {
+            for (std::uint32_t i = 0; i < d.out_size; ++i) g_ram[(out + i) & (kRamSize - 1)] = reinterpret_cast<const std::uint8_t *>(d.out)[i];
+            watch_span(out, d.out_size, "sif:devctl");
+        }
+        fileio_reply(args, 23, {static_cast<std::uint32_t>(d.result), 0, 0, 0});
         return true;
     }
     default:

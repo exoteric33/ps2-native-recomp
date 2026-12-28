@@ -247,30 +247,28 @@ bool GSRenderer::Merge(int field)
 	}
 
 	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
+	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
 #ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the half-pixel offset "Native" lets the first half pixel at the top and on the left uncovered
-	const int shown = (tex[1] && PCRTCDisplays.PCRTCDisplays[1].enabled) ? 1 : 0;
-	GSVector2i edge(0, 0);
-	if (GSConfig.UserHacks_HalfPixelOffset == GSHalfPixelOffset::Native && tex[shown] && tex_scale[shown] > 1.0f)
+	for (int i = 1; i >= 0 && GSConfig.UserHacks_HalfPixelOffset == GSHalfPixelOffset::Native; i--)
 	{
+		if (!tex[i] || !PCRTCDisplays.PCRTCDisplays[i].enabled || tex_scale[i] <= 1.0f || (i == 0 && tex[1] && (dst[0] == dst[1]).alltrue()))
+			continue;
+
 		// One line more than the uncovered ones: the first covered line is already blended with the empty edge wherever the game draws its
 		// last picture over the new one. In lines of the output, where a field's lines are shown twice.
-		const float lines = static_cast<float>(static_cast<int>(tex_scale[shown] * 0.5f) + 1);
-		const float read_width = (src_gs_read[shown].z - src_gs_read[shown].x) * static_cast<float>(tex[shown]->GetWidth());
-		const float read_height = (src_gs_read[shown].w - src_gs_read[shown].y) * static_cast<float>(tex[shown]->GetHeight());
-		if (read_width > 0.0f && read_height > 0.0f)
-			edge = GSVector2i(static_cast<int>(lines * (dst[shown].z - dst[shown].x) / read_width + 0.5f), static_cast<int>(lines * (dst[shown].w - dst[shown].y) / read_height + 0.5f));
-	}
-	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
-	if (edge.x > 0 && edge.y > 0)
-	{
+		const float lines = static_cast<float>(static_cast<int>(tex_scale[i] * 0.5f) + 1);
+		const float read_width = (src_gs_read[i].z - src_gs_read[i].x) * static_cast<float>(tex[i]->GetWidth());
+		const float read_height = (src_gs_read[i].w - src_gs_read[i].y) * static_cast<float>(tex[i]->GetHeight());
+		if (read_width <= 0.0f || read_height <= 0.0f)
+			continue;
+
 		// Every other field starts one line further down, and the lines above it are empty as well: filled along with the edge.
-		GSVector4i picture(dst[shown]);
-		picture.y -= field_offset[shown];
-		edge.y += field_offset[shown];
-		g_gs_device->FillPictureEdge(picture, edge);
+		GSVector4i picture(dst[i]);
+		const GSVector2i first(picture.x + static_cast<int>(lines * (dst[i].z - dst[i].x) / read_width + 0.5f),
+			picture.y + static_cast<int>(lines * (dst[i].w - dst[i].y) / read_height + 0.5f));
+		picture.y -= field_offset[i];
+		g_gs_device->FillPictureEdge(picture, first);
 	}
-#else
-	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c);
 #endif
 
 	if (isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)

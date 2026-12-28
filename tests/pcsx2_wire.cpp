@@ -2,12 +2,14 @@
 // No game data: PCSX2's renderer behind our own GIF and GS registers (runtime/src/gs/backend.hpp). Sends packets through
 // the three paths as the emulation does, reads the pixels back as a DMA would, and checks the shown picture and save states, and goes from one
 // renderer to the other with a shape, a transfer or a colour table under way.
-//     ninja ps2pcsx2wiretest; ps2pcsx2wiretest [auto|d3d11|d3d12|vulkan] [threads|pack|strips|wild]
+//     ninja ps2pcsx2wiretest; ps2pcsx2wiretest [auto|d3d11|d3d12|vulkan] [threads|pack|strips|wild|edge]
 // pack: a texture pack's file that is loaded while its texture is on the screen in every frame.
 // strips: random packets through our own way into the vertex queue and through PCSX2's (gs/pcsx2/strips.hpp). PS2_GS_FIXES=autoFlush=2 (or
 // drawBuffering=1, limit24BitDepth=1, 2) and PS2_SCALE=2 before it: the same with that setting.
 // wild: the same with textures that lie on the targets, every kind of tag, registers hardly any game sets, states and resolutions that change on
 // the way (both: a number behind it for other messages). The draws are left out once the queue is taken: some of them are more than PCSX2's texture cache stands.
+// edge: no empty line at the top and on the left with the half-pixel offset "Native", 1x to 8x. PS2_GS_FIXES=deinterlace=1 to 9 before it: that way
+// to put the fields together. "edge show" prints the pixels.
 #include "gs/backend.hpp"
 #include "gs/gif.hpp"
 #include "gs/gpu/pcsx2tex.hpp"
@@ -706,6 +708,199 @@ void strips(bool with_wild, unsigned more) {
     check("strips: most vertices went our own way", gs::pcsx2::own_vertices() > 200000, std::to_string(gs::pcsx2::own_vertices()));
 }
 
+// `edge`: the half-pixel offset "Native" (halfPixelOffset=4) draws an upscaled picture half a console pixel late, and the first half pixel at the
+// top and on the left stays empty. At every resolution the outermost pixels of the shown picture are the ones at 1x (one circuit, two, a display that
+// does not start at 0, the fields), a picture laid over the next one does not bring the empty edge back, a border the game draws stays, and pixels
+// that go back to the game are the ones it drew. "edge show" prints the outermost columns and lines instead of judging them.
+struct Shown {
+    std::vector<std::uint32_t> rgba;
+    std::uint32_t w = 0, h = 0;
+    std::uint32_t at(std::uint32_t x, std::uint32_t y) const { return rgba[y * w + x] & 0xFFFFFF; }
+};
+
+std::uint64_t edge_xyz(int x, int y) { return static_cast<std::uint64_t>(x * 16) | static_cast<std::uint64_t>(y * 16) << 16; }
+
+// Rectangles into the buffer at page `page`, 640 wide, with their depth.
+struct Box {
+    int x0, y0, x1, y1;
+    std::uint32_t colour, z;
+};
+void edge_boxes(std::uint32_t page, const std::vector<Box> &boxes, bool depth) {
+    Data p;
+    ad(p, 0x1A, 1);
+    ad(p, 0x4C, page | 10ull << 16);
+    ad(p, 0x4E, 280 | (depth ? 0 : 1ull << 32));  // ZBUF_1: 32 bits
+    ad(p, 0x40, 639ull << 16 | 447ull << 48);
+    ad(p, 0x18, 0);
+    ad(p, 0x47, 0x30000);
+    ad(p, 0x00, 6);
+    for (const Box &b : boxes) {
+        ad(p, 0x01, 0x80000000u | b.colour);
+        ad(p, 0x05, edge_xyz(b.x0, b.y0) | static_cast<std::uint64_t>(b.z) << 32);
+        ad(p, 0x05, edge_xyz(b.x1, b.y1) | static_cast<std::uint64_t>(b.z) << 32);
+    }
+    send(3, packet(p));
+}
+
+// The buffer at page 0 over the one at page 140, `zoom` times as big, smooth, with CLAMP.
+void edge_copy(int zoom) {
+    Data p;
+    ad(p, 0x4C, 140 | 10ull << 16);
+    ad(p, 0x4E, 280 | 1ull << 32);
+    ad(p, 0x06, 0ull | 10ull << 14 | 10ull << 26 | 9ull << 30 | 1ull << 34 | 1ull << 35);  // TEX0_1: 1024 x 512, decal
+    ad(p, 0x14, 1ull << 5 | 1ull << 6);                                                    // TEX1_1: smooth
+    ad(p, 0x08, 5);                                                                        // CLAMP_1
+    ad(p, 0x00, 6 | 0x10 | 0x100);
+    ad(p, 0x01, 0x80808080);
+    ad(p, 0x03, 0);
+    ad(p, 0x05, edge_xyz(0, 0));
+    ad(p, 0x03, static_cast<std::uint64_t>(640 * 16 / zoom) | static_cast<std::uint64_t>(448 * 16 / zoom) << 16);
+    ad(p, 0x05, edge_xyz(640, 448));
+    send(3, packet(p));
+}
+
+struct Circuit {
+    bool on = false;
+    std::uint32_t page = 0, dbx = 0, dby = 0, dx = 0, dy = 36, width = 640, height = 448;
+};
+Shown edge_show(const Circuit &one, const Circuit &two, std::uint32_t alpha, std::uint32_t smode2) {
+    gs::write_privileged(0x12000000, (one.on ? 1 : 0) | (two.on ? 2 : 0) | 1 << 2 | 1 << 5 | alpha << 8);  // PMODE, the blend is ALP
+    gs::write_privileged(0x12000020, smode2);
+    std::uint32_t at = 0x12000070;
+    for (const Circuit &c : {one, two}) {
+        gs::write_privileged(at, c.page | 10 << 9 | static_cast<std::uint64_t>(c.dbx) << 32 | static_cast<std::uint64_t>(c.dby) << 43);
+        gs::write_privileged(at + 0x10, (636 + c.dx * 4) | c.dy << 12 | 3 << 23 | static_cast<std::uint64_t>(c.width * 4 - 1) << 32 | static_cast<std::uint64_t>(c.height - 1) << 44);
+        at += 0x20;
+    }
+    Shown s;
+    for (int i = 0; i < 6; ++i) {  // until nothing from before is left in the fields
+        gs::vblank(i % 2 == 0);
+        gs::display(s.rgba, s.w, s.h);
+    }
+    return s;
+}
+
+std::string edge_row(const Shown &s, bool down, std::uint32_t from, std::uint32_t count) {
+    std::string out;
+    char text[16];
+    for (std::uint32_t i = from; i < from + count && i < (down ? s.h : s.w); ++i) {
+        std::snprintf(text, sizeof text, " %06x", down ? s.at(s.w / 2, i) : s.at(i, s.h / 2));
+        out += text;
+    }
+    return out;
+}
+
+// Black in memory, so nothing of an earlier picture hides an edge that stays empty.
+void edge_blank(std::uint32_t page) {
+    const Data black(quads(32, 640, 448));
+    start_transfer(page * 32, 10, gs::PSMCT32, 640, 448, false);
+    for (std::size_t at = 0; at < black.size();) {
+        const std::size_t n = std::min<std::size_t>(black.size() - at, 0x7000);
+        Data q{{{n | (1ull << 15) | (2ull << 58), 0}}};
+        q.insert(q.end(), n, Quad{});
+        send(3, q);
+        at += n;
+    }
+}
+
+void edge(bool print) {
+    // the first 12 columns and lines each have a colour of their own, a frame inside a frame
+    const auto frames = [](std::uint32_t tint) {
+        std::vector<Box> boxes;
+        for (int i = 0; i < 12; ++i) boxes.push_back({i, i, 640, 448, tint + static_cast<std::uint32_t>(i * 0x0B0B0B), static_cast<std::uint32_t>(i * 7 + 1)});
+        return boxes;
+    };
+    std::vector<Shown> at_1x;
+    for (const std::uint32_t scale : {1u, 2u, 3u, 4u, 5u, 6u, 8u}) {
+        gs::vblank(true);
+        gs::pcsx2::backend().set_scale(scale);
+        const std::string name = std::to_string(scale) + "x, ";
+        std::size_t next = 0;
+        // The outermost pixels have the colour they have at 1x, and so has every console pixel after them (looked at in its last column and
+        // line, which the shifted picture covers too). y: the line to begin with. off: how much a line may differ, 11 is the next line's colour, 32 the empty edge.
+        const auto judge = [&](const std::string &what, const Shown &s, std::uint32_t y = 0, int off = 1) {
+            if (print)
+                std::printf("%s%s, %u x %u\n  columns%s\n  lines  %s\n", name.c_str(), what.c_str(), s.w, s.h, edge_row(s, false, 0, 16).c_str(), edge_row(s, true, y * scale, 16).c_str());
+            if (scale == 1) at_1x.push_back(s);
+            const Shown &one = at_1x[next++];
+            std::string wrong;
+            if (!s.w || s.w != one.w * scale || s.h != one.h * scale) wrong = "another size";
+            for (const bool down : {false, true}) {
+                const std::uint32_t from = down ? y : 0;
+                bool same = wrong.empty();
+                for (std::uint32_t k = from; same && k < from + 8; ++k)
+                    for (const std::uint32_t i : {k == 0 ? 0 : k * scale + scale - 1, k * scale + scale - 1}) {
+                        const std::uint32_t got = down ? s.at(s.w / 2, i) : s.at(i, s.h / 2), want = down ? one.at(one.w / 2, k) : one.at(k, one.h / 2);
+                        for (int c = 0; c < 24; c += 8) same = same && std::abs(static_cast<int>(got >> c & 255) - static_cast<int>(want >> c & 255)) <= (down ? off : 1);
+                    }
+                if (!same) wrong += std::string(down ? " lines" : " columns") + edge_row(s, down, from * scale, 12) + ", at 1x" + edge_row(one, down, from, 4);
+            }
+            if (!print && scale > 1) check((name + what).c_str(), wrong.empty(), wrong);
+        };
+        Circuit a, off;
+        a.on = true;
+        edge_blank(0);
+        edge_boxes(0, frames(0x204060), false);
+        judge("circuit 1", edge_show(a, off, 255, 0));
+        judge("circuit 2", edge_show(off, a, 255, 0));
+        judge("both circuits, half and half", edge_show(a, a, 128, 0));
+        Circuit moved = a;
+        for (const auto &[dy, where] : {std::pair{72u, ""}, std::pair{75u, ", 3 lines down"}, std::pair{66u, ", 6 lines cut off at the top"}}) {  // 72: the PAL screen's start
+            moved.dy = dy;
+            const std::uint32_t from = dy > 72 ? 5 : 0;  // which lines two fields show together depends on the way they are put together
+            judge(std::string("fields of whole pictures") + where, edge_show(moved, off, 255, 1), from, 24);
+            judge(std::string("fields of half pictures") + where, edge_show(moved, off, 255, 3), from, 24);
+        }
+        Circuit inside = a;  // a display that starts further in: its edge is not the empty one
+        inside.dbx = 3, inside.dby = 5, inside.width = 600, inside.height = 400;
+        judge("a display from 3, 5 on", edge_show(inside, off, 255, 0));
+
+        // two circuits that differ: a smaller picture in a whole one
+        edge_blank(140);
+        edge_boxes(140, frames(0x604020), false);
+        Circuit small = a;
+        small.page = 140, small.dx = 100, small.dy = 86, small.width = 200, small.height = 100;
+        judge("a whole picture over a small one", edge_show(a, small, 128, 0));
+        judge("a small picture over a whole one", edge_show(small, a, 128, 0));
+
+        edge_blank(0);
+        edge_boxes(0, {{0, 0, 640, 448, 0xC08040, 0}, {0, 0, 640, 1, 0, 0}, {0, 0, 1, 448, 0, 0}}, false);
+        judge("a black border of one pixel stays", edge_show(a, off, 255, 0));
+
+        // the last picture over the new one
+        edge_blank(0);
+        edge_boxes(0, {{0, 0, 640, 448, 0xC08040, 0}}, false);
+        edge_blank(140);
+        edge_copy(8);
+        Circuit copied = a;
+        copied.page = 140;
+        judge("a picture laid over the next, eight times as big", edge_show(copied, off, 255, 0));
+
+        // back to the game: every column and every line another value, in areas of several sizes
+        for (const bool depth : {false, true}) {
+            edge_boxes(0, frames(0x204060), depth);
+            for (const std::uint32_t wide : {64u, 200u, 640u}) {
+                const std::uint32_t high = wide * 7 / 10;
+                // drawn again: an area that was read once comes from memory
+                edge_boxes(0, frames(0x204060), depth);
+                const Data d = download(depth ? 280 * 32 : 0, 10, depth ? gs::PSMZ32 : gs::PSMCT32, 32, wide, high, 4096);
+                const auto *v = reinterpret_cast<const std::uint32_t *>(d.data());
+                int bad = 0;
+                std::string row;
+                for (std::uint32_t y = 0; y < high; ++y)
+                    for (std::uint32_t x = 0; x < wide; ++x) {
+                        const Box box = frames(0x204060)[std::min({x, y, 11u})];
+                        bad += (v[y * wide + x] & 0xFFFFFF) != (depth ? box.z : box.colour);
+                    }
+                for (std::uint32_t x = 0; x < 6; ++x) row += " " + std::to_string(v[high / 2 * wide + x] & 0xFFFFFF);
+                const std::string what = name + (depth ? "depth" : "colour") + " read back, " + std::to_string(wide) + " wide";
+                if (print) std::printf("%s: %d wrong, the first%s\n", what.c_str(), bad, row.c_str());
+                else check(what.c_str(), !bad, std::to_string(bad) + " wrong, the first" + row);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -718,6 +913,11 @@ int main(int argc, char **argv) {
     if (wild) {
         const std::string fixes = os::env("PS2_GS_FIXES");
         os::set_env("PS2_GS_FIXES", fixes + (fixes.empty() ? "" : ",") + "skipDrawStart=1,skipDrawEnd=1000000000");
+    }
+    const bool with_edge = argc > 2 && std::string(argv[2]) == "edge";
+    if (with_edge) {
+        const std::string fixes = os::env("PS2_GS_FIXES");
+        os::set_env("PS2_GS_FIXES", (fixes.empty() ? "" : fixes + ",") + "halfPixelOffset=4");
     }
     const bool with_pack = argc > 2 && std::string(argv[2]) == "pack";
     std::filesystem::path folder;
@@ -738,6 +938,7 @@ int main(int argc, char **argv) {
     gs::reset();
     if (argc > 2 && std::string(argv[2]) == "shapes") shapes();
     else if (with_pack) pack();
+    else if (with_edge) edge(argc > 3);
     else if (argc > 2 && std::string(argv[2]) == "strips") strips(false, more);
     else if (wild) strips(true, more);
     else run(threads);

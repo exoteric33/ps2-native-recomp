@@ -20,6 +20,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ps2::gs::trace { extern int g_path; }  // gs.cpp: the path the draw trace (PS2_TRACE_DRAWS) prints
@@ -398,8 +399,15 @@ void release(bool only_one) {
 // at every delivery point from now on, not only at a vblank. Read inline by deliver_path1 and path1_live (gif.hpp).
 bool g_path1_live = false;
 
+// The queue of PATH3 uploads that wait for a TEXFLUSH (below, before transfer)
+namespace texq {
+void drop();
+void end_path1();
+}
+
 void drop_held() {
     const bool masked = g_held.masked;
+    texq::drop();
     g_held = Held{};
     g_held.masked = masked;
 }
@@ -498,6 +506,7 @@ void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
 // packets of many kicks after it and sprayed them over random GS registers.
 void end_runaway_kick(std::uint32_t address) {
     g_scan[1].active = false;
+    texq::end_path1();
     if (!gs::queue::active()) {
         render(1 | kEndPacket, nullptr, address);
         return;
@@ -521,6 +530,11 @@ namespace texq {
 // any other game.
 constexpr const char *kListed[] = {
     "SLUS-20712",  // Gradius V (USA): its movies, intro first, came out as a grid of one tile
+    // Europe and Japan: the same game, not tried. An entry does nothing unless a game sends two uploads to the same place with no
+    // TEXFLUSH between them.
+    "SLES-52095",
+    "SLPM-62462",
+    "SLPM-62621",
 };
 
 bool on() {
@@ -540,6 +554,7 @@ bool on() {
 struct Unit {
     std::vector<std::uint8_t> bytes;
 };
+constexpr std::size_t kMostHeld = 4u << 20;  // bytes: as much as the GS has memory. More than that was not meant to be drawn tile by tile
 
 // A GIF tag reader for one path: where it is in the current tag.
 struct Reader {
@@ -551,9 +566,9 @@ struct Reader {
 struct State {
     Reader path3, other[3];
     std::vector<std::uint8_t> tag_bytes;  // PATH3: the packed or reglist tag being read, kept whole until its end
-    bool holding_image = false;           // PATH3: the image data after a held setup goes into the unit at the back
     std::uint64_t key[3] = {}, last_key[3] = {};
     bool key_seen = false, have_last = false;
+    bool in_order = false;  // the PATH3 tag being read draws, copies or reads back: it needs what was sent before it
     int since_flush = 0;  // PATH3 uploads that went to the GS since the last TEXFLUSH of PATH1 or PATH2
     std::vector<Unit> held;
 };
@@ -576,6 +591,32 @@ void start_tag(Reader &r, const std::uint8_t *q) {
     r.regs = regs;
     r.j = 0;
     r.left = data_left(tag);
+}
+
+int packed_register(Reader &r, const std::uint8_t *q, std::uint64_t &value);
+
+// Data that does not come through the reader (a depth trip's ticket stands for image data): pass over it.
+void skip(Reader &r, std::uint32_t qwc) { r.left -= std::min<std::uint64_t>(r.left, qwc); }
+
+// PATH3 in its order: behind what is held, or straight on.
+void send_on(const std::uint8_t *data, std::uint32_t qwc) {
+    if (g.held.empty()) transfer_now(3, data, qwc);
+    else g.held.back().bytes.insert(g.held.back().bytes.end(), data, data + static_cast<std::size_t>(qwc) * 16);
+}
+
+// SIGNAL, FINISH and LABEL never wait with a held upload: the vector thread's emulation side has read them before (scan_here), and the
+// game may wait for them before it starts the VIF1 list that would let the upload out. They go on alone; the held tag gets a NOP there.
+void signals_first(std::vector<std::uint8_t> &tag_bytes) {
+    Reader r;
+    start_tag(r, tag_bytes.data());
+    for (std::size_t at = 16; r.flg == 0 && at < tag_bytes.size(); at += 16) {
+        std::uint64_t value;
+        const int reg = packed_register(r, tag_bytes.data() + at, value);
+        if (reg < 0x60 || reg > 0x62) continue;
+        const std::uint64_t alone[4] = {1ull | (1ull << 15) | (1ull << 60), 0xE, value, static_cast<std::uint64_t>(reg)};
+        transfer_now(3, reinterpret_cast<const std::uint8_t *>(alone), 2);
+        tag_bytes[at + 8] = 0x7F;
+    }
 }
 
 // One data qword of a PACKED tag: the register it writes when it is an A+D one (else -1), and its value.
@@ -618,26 +659,31 @@ void scan_other(int path, const std::uint8_t *data, std::uint32_t qwc) {
     g.since_flush = 0;
 }
 
-// A whole PACKED or REGLIST tag of PATH3: an upload's setup (it writes TRXDIR) is held or sent on, anything else is sent on.
+// A whole PACKED or REGLIST tag of PATH3: an upload's setup (it writes TRXDIR) is held or sent on, anything else keeps its place.
 void end_path3_tag() {
     std::vector<std::uint8_t> bytes;
     bytes.swap(g.tag_bytes);
+    const std::uint32_t qwc = static_cast<std::uint32_t>(bytes.size() / 16);
+    const bool in_order = std::exchange(g.in_order, false);
     if (!g.key_seen) {
-        if (!g.held.empty()) g.held.back().bytes.insert(g.held.back().bytes.end(), bytes.begin(), bytes.end());  // keeps PATH3's order
-        else transfer_now(3, bytes.data(), static_cast<std::uint32_t>(bytes.size() / 16));
+        if (in_order) send_held_all();
+        if (!g.held.empty()) signals_first(bytes);
+        send_on(bytes.data(), qwc);
         return;
     }
     g.key_seen = false;
     const bool same = g.have_last && std::equal(g.key, g.key + 3, g.last_key);
     std::copy(g.key, g.key + 3, g.last_key);
     g.have_last = true;
-    if (same && g.since_flush > 0) {
+    std::size_t waiting = 0;
+    for (const Unit &u : g.held) waiting += u.bytes.size();
+    if (same && !in_order && g.since_flush > 0 && !g_held.masked && waiting < kMostHeld) {  // under the mask the VIF1 list hands them out itself
+        signals_first(bytes);
         g.held.push_back(Unit{std::move(bytes)});
-        g.holding_image = true;
         return;
     }
     send_held_all();  // left over: nothing drew them, so they go before the new one, in their order
-    transfer_now(3, bytes.data(), static_cast<std::uint32_t>(bytes.size() / 16));
+    transfer_now(3, bytes.data(), qwc);
     ++g.since_flush;
 }
 
@@ -648,25 +694,24 @@ void feed_path3(const std::uint8_t *data, std::uint32_t qwc) {
         const std::uint8_t *q = data + static_cast<std::size_t>(i) * 16;
         if (!r.left) {
             start_tag(r, q);
-            if (r.flg >= 2) {  // IMAGE: its data go straight on, or into the held unit
-                if (g.holding_image) g.held.back().bytes.insert(g.held.back().bytes.end(), q, q + 16);
-                else transfer_now(3, q, 1);
-                ++i;
-                if (!r.left) g.holding_image = false;
+            ++i;
+            if (r.flg >= 2) {  // IMAGE: an upload may have several of them, each keeps its place
+                send_on(q, 1);
                 continue;
             }
             g.tag_bytes.assign(q, q + 16);
-            ++i;
+            for (std::uint32_t n = 0; n < r.nreg; ++n) {  // XYZF2 and XYZ2, the registers that draw
+                const std::uint32_t desc = static_cast<std::uint32_t>(r.regs >> (4 * n)) & 0xFu;
+                g.in_order |= r.left && (desc == 4 || desc == 5);
+            }
             if (!r.left) end_path3_tag();
             continue;
         }
         if (r.flg >= 2) {
             const std::uint32_t take = static_cast<std::uint32_t>(std::min<std::uint64_t>(r.left, qwc - i));
-            if (g.holding_image) g.held.back().bytes.insert(g.held.back().bytes.end(), q, q + static_cast<std::size_t>(take) * 16);
-            else transfer_now(3, q, take);
+            send_on(q, take);
             r.left -= take;
             i += take;
-            if (!r.left) g.holding_image = false;
             continue;
         }
         std::uint64_t value;
@@ -675,6 +720,7 @@ void feed_path3(const std::uint8_t *data, std::uint32_t qwc) {
         else if (reg == 0x51) g.key[1] = value;
         else if (reg == 0x52) g.key[2] = value;
         else if (reg == 0x53 && (value & 3u) == 0) g.key_seen = true;  // TRXDIR 0: EE to GS
+        else if (reg == 0x53 || reg == 0x04 || reg == 0x05) g.in_order = true;
         g.tag_bytes.insert(g.tag_bytes.end(), q, q + 16);
         --r.left;
         ++i;
@@ -682,16 +728,86 @@ void feed_path3(const std::uint8_t *data, std::uint32_t qwc) {
     }
 }
 
+// Nothing waits any more and every reader starts anew. What was held had been sent by the game, so a GIF reset does not lose it.
+void drop() {
+    send_held_all();
+    if (!g.tag_bytes.empty()) transfer_now(3, g.tag_bytes.data(), static_cast<std::uint32_t>(g.tag_bytes.size() / 16));
+    g = State{};
+}
+
+// An XGKICK packet without an end was cut (end_runaway_kick)
+void end_path1() { g.other[1] = Reader{}; }
+
+// PATH3's reader is ahead of the GS, which stands between two tags.
+bool ahead() { return !g.held.empty() || !g.tag_bytes.empty(); }
+
+// The part of a save state (since version 15) and of a checkpoint: a film's tiles wait here over a vertical blank, where states are made.
+// Without it (an older state, or one of a run without the queue) the readers begin where the GIF's own stand (`at`).
+void state(ps2::state::Stream &s, const Path (&at)[4]) {
+    bool there = s.saving() && on();
+    if (s.transient() || s.version() >= 15) s.pod(there);
+    if (s.loading()) g = State{};
+    if (there) {
+        for (Reader *r : {&g.path3, &g.other[0], &g.other[1], &g.other[2]}) {
+            s.pod(r->left);
+            s.pod(r->flg);
+            s.pod(r->nreg);
+            s.pod(r->j);
+            s.pod(r->regs);
+        }
+        s.vec(g.tag_bytes);
+        s.pod(g.key);
+        s.pod(g.last_key);
+        s.pod(g.key_seen);
+        s.pod(g.have_last);
+        s.pod(g.in_order);
+        s.pod(g.since_flush);
+        s.vec(g.held, [&s](Unit &u) { s.vec(u.bytes); });
+        if (s.saving() || on()) return;
+        g = State{};  // saved with the queue, loaded without: the tiles that waited are left out
+    }
+    if (s.saving()) return;
+    for (int p = 1; p < 4; ++p) {
+        if (!at[p].active) continue;
+        Reader &r = p == 3 ? g.path3 : g.other[p];
+        const std::uint64_t left = static_cast<std::uint64_t>(at[p].nloop - at[p].loop) * at[p].nreg - at[p].reg;
+        r.left = at[p].flg == 0 ? left : at[p].flg == 1 ? (left + 1) / 2 : at[p].nloop - at[p].loop;
+        r.flg = at[p].flg;
+        r.nreg = at[p].nreg;
+        r.j = at[p].reg;
+        r.regs = at[p].regs;
+    }
+}
+
 }  // namespace texq
 
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
-    // every plain packet goes through the readers (the mask is handled after them, in transfer_now), so they never lose their place
-    if (texq::on() && !(path & ~3) && qwc && hold_here()) [[unlikely]] {
-        if (path == 3) {
-            texq::feed_path3(data, qwc);
-            return;
+    if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu) {
+        const std::uint64_t t = now();
+        const std::uint64_t start = std::max(g_path3_busy_until, t);
+        g_path3_busy_until = std::max(start + std::uint64_t{2} * qwc, t + kPath3MinBusyCycles);
+    }
+    // every packet goes through the readers (the mask is handled after them, in transfer_now), so they never lose their place
+    if (texq::on() && !(path & kEndPacket) && qwc && hold_here()) [[unlikely]] {
+        if ((path & 3) == 3) {
+            if (!(path & kTripFlag)) {
+                texq::feed_path3(data, qwc);
+                return;
+            }
+            if (texq::ahead() || texq::g.path3.flg < 2 || texq::g.path3.left < qwc) {  // it would be held: as bytes, then
+                gs::TripTicket ticket;
+                std::memcpy(&ticket, data, sizeof ticket);
+                std::vector<std::uint8_t> bytes = gs::trip_fetch(ticket);
+                bytes.resize(static_cast<std::size_t>(qwc) * 16);
+                texq::feed_path3(bytes.data(), qwc);
+                return;
+            }
+            texq::skip(texq::g.path3, qwc);
+        } else if (path & kTripFlag) {
+            texq::skip(texq::g.other[path & 3], qwc);
+        } else {
+            texq::scan_other(path, data, qwc);
         }
-        texq::scan_other(path, data, qwc);
     }
     transfer_now(path, data, qwc);
 }
@@ -700,11 +816,6 @@ static void transfer_now(int path, const std::uint8_t *data, std::uint32_t qwc) 
     if (path & kEndPacket) [[unlikely]] {  // the message above, should it come through the vector thread's queue
         end_runaway_kick(qwc);
         return;
-    }
-    if ((path & 3) == 3 && qwc > 0 && gs::queue::role() != gs::queue::Role::Vu) {
-        const std::uint64_t t = now();
-        const std::uint64_t start = std::max(g_path3_busy_until, t);
-        g_path3_busy_until = std::max(start + std::uint64_t{2} * qwc, t + kPath3MinBusyCycles);
     }
     Held &h = g_held;
     if (path & kTripFlag) [[unlikely]] {  // a depth trip's ticket (out() above, or VIF1 DIRECT data: transfer_ticket), here on the vector thread
@@ -718,7 +829,7 @@ static void transfer_now(int path, const std::uint8_t *data, std::uint32_t qwc) 
                 std::memcpy(&ticket, data, sizeof ticket);
                 std::vector<std::uint8_t> bytes = gs::trip_fetch(ticket);
                 bytes.resize(static_cast<std::size_t>(qwc) * 16);
-                transfer(3, bytes.data(), qwc);
+                transfer_now(3, bytes.data(), qwc);
                 return;
             }
             h.left -= qwc;  // what packet_length does with data inside a tag
@@ -915,16 +1026,22 @@ static void paths_to_backend() {
     }
 }
 
+// The other way: our walk goes on from where the emulation side's stands. PATH3's may be ahead of what the renderer got (texq).
+static void paths_from_scan() {
+    for (int p = 1; p < 4; ++p) g_paths[p] = p == 3 && texq::ahead() ? Path{} : g_scan[p];
+}
+
 void state(ps2::state::Stream &s) {
     s.tag("gif");
     // with another renderer our walk over the packets stands still; the emulation side's one is at the same place (nothing is under way
     // between the threads at a state)
     if (s.saving() && gs::backend_on())
-        for (int p = 1; p < 4; ++p) g_paths[p] = g_scan[p];
+        paths_from_scan();
     s.pod(g_paths);
     s.pod(g_stat);
     s.pod(g_tags);
     s.pod(g_scan);
+    texq::state(s, g_paths);
     if (s.transient()) {
         // Run-ahead is single threaded. Leave undelivered PATH1 writes at their original fences and
         // preserve PATH3's partial packet, even when the mask is currently down and more data is flowing.
@@ -953,8 +1070,7 @@ void state(ps2::state::Stream &s) {
 
 void renderer_changed(bool other) {
     if (other) paths_to_backend();
-    else
-        for (int p = 1; p < 4; ++p) g_paths[p] = g_scan[p];
+    else paths_from_scan();
 }
 
 }

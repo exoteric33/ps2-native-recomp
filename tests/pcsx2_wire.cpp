@@ -148,14 +148,14 @@ void across(const char *what, Before before, After after) {
         before();
         if (by_state) {
             state::Writer saved;
-            saved.set_version(11);
+            saved.set_version(15);
             gs::state(saved);
             gif::state(saved);
             use(to);
             gif::reset();
             send(3, sprite(0, 0, 640, 448, 0x80FFFFFF));
             state::Reader reader(saved.out.data(), saved.out.size());
-            reader.set_version(11);
+            reader.set_version(15);
             gs::state(reader);
             gif::state(reader);
         } else {
@@ -313,14 +313,14 @@ void run(bool threads) {
     // a state: all is drawn and written over, then loaded back; then one that cuts a packet on path 3
     start_transfer(0x3000, 1, gs::PSMZ16, kSide, kSide, false);
     state::Writer saved;
-    saved.set_version(11);
+    saved.set_version(15);
     gs::state(saved);
     gif::state(saved);
     send(3, sprite(0, 0, 640, 448, 0x80FFFFFF));
     upload(Data(kept.size()), 0x3000, gs::PSMZ16, ~std::size_t{0});
     expect("drawn over", pixel(350, 150), 0xFFFFFF);
     state::Reader reader(saved.out.data(), saved.out.size());
-    reader.set_version(11);
+    reader.set_version(15);
     gs::state(reader);
     gif::state(reader);
     expect("state: the picture is back", pixel(350, 150), 0x00FF00);
@@ -328,12 +328,12 @@ void run(bool threads) {
     const Data tagged = sprite(300, 300, 400, 400, 0x80123456);
     send(3, tagged, 0, 5);
     state::Writer middle;
-    middle.set_version(11);
+    middle.set_version(15);
     gs::state(middle);
     gif::state(middle);
     gif::reset();
     state::Reader again(middle.out.data(), middle.out.size());
-    again.set_version(11);
+    again.set_version(15);
     gs::state(again);
     gif::state(again);
     send(3, tagged, 5);
@@ -666,11 +666,11 @@ void strips(bool with_wild, unsigned more) {
                     sums.push_back(scale);
                 } else if (i % 600 == 399) {
                     state::Writer saved;
-                    saved.set_version(11);
+                    saved.set_version(15);
                     gs::state(saved);
                     gif::state(saved);
                     state::Reader reader(saved.out.data(), saved.out.size());
-                    reader.set_version(11);
+                    reader.set_version(15);
                     gs::state(reader);
                     gif::state(reader);
                 }

@@ -745,7 +745,7 @@ bool tex_pack_on() { return g_tex_pack_on.load(std::memory_order_relaxed); }
 namespace {
 
 constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
-constexpr std::uint32_t kStateVersion = 14;
+constexpr std::uint32_t kStateVersion = 15;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
@@ -825,6 +825,7 @@ void machine_state(state::Stream &s) {
     // 12 adds the four host pads and the selected slot of the multitap (sio2.cpp); an older state has two pads and no slot.
     // 13 adds the HLE RPC calls that wait for their server's IOP thread (sif.cpp, g_hle_waiting); an older state has none.
     // 14 saves controller pressure values, which rollback restores with the rest of SIO2 state.
+    // 15 adds the PATH3 uploads that wait for a TEXFLUSH (gs/gif.cpp, texq); an older state has none waiting.
     if (version != kStateVersion && !(s.loading() && (version >= 4 && version < kStateVersion))) throw std::runtime_error("state file from another version");
     s.set_version(version);
     s.tag("ee");

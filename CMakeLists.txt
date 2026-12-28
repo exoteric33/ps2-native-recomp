@@ -1159,6 +1159,17 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2path1signaltest PRIVATE synchronization)
     endif()
+    # Picture tiles that all go to one place by PATH3 wait for the quad that draws them (Gradius V, pull request #341), no game needed:
+    # ninja ps2path3queuetest, then ps2path3queuetest [cpu|classic|d3d11|d3d12|vulkan] [threads] [off|listed|cost]
+    add_executable(ps2path3queuetest EXCLUDE_FROM_ALL tests/path3_queue.cpp)
+    target_include_directories(ps2path3queuetest PRIVATE runtime/src)
+    target_link_libraries(ps2path3queuetest PRIVATE ps2runtime)
+    if(PS2_GS_PCSX2)
+        target_compile_definitions(ps2path3queuetest PRIVATE WITH_PCSX2_GS)
+        ps2_link_pcsx2_gs(ps2path3queuetest)
+    elseif(WIN32)
+        target_link_libraries(ps2path3queuetest PRIVATE synchronization)
+    endif()
     # PS2_TIME's wait for the drawing (gs::flush_and_wait) waits for the drawing thread instead of doing its work: ninja ps2timewaittest
     add_executable(ps2timewaittest EXCLUDE_FROM_ALL tests/time_wait_drawing.cpp)
     target_include_directories(ps2timewaittest PRIVATE runtime/src)

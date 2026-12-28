@@ -8282,7 +8282,9 @@ bool present_again() {
     if (!g_surface) return false;
     post::drain();
     apply_pending_scale();
-    if (!g_have_previous) return false;
+    if (!g_have_previous) {  // no picture yet: the panel alone, over what the memory holds (black at power-on). Netplay waits for player 2 before the game starts.
+        return g_overlay.on && present(DisplaySource{0, 10, 0, 0, 0, 640, 448, false, {}});
+    }
     // the same picture as the last present (its fields are still in the scratch buffer: the game draws nothing while it waits), with the
     // window's size, the picture look and the Deinterlace choice of now
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);

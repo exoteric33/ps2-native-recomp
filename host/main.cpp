@@ -893,6 +893,7 @@ int main(int argc, char **argv) {
     std::uint32_t netplay_rollback = 8;
     // Hosts advertise automatically. This flag only extends the no-player waiting period to three hours.
     bool netplay_lobby_advertise = false;
+    [[maybe_unused]] bool netplay_asked = false;  // the menu asked before it restarted the game (Host, Join): not once more
     std::string netplay_game_id;
     ps2::g_options.disc_program = from_disc;
     for (int i = 0; i < argc; ++i) {
@@ -969,6 +970,7 @@ int main(int argc, char **argv) {
         else if (a == "--netplay-host") netplay_host = true;
         else if (a == "--netplay-connect" && i + 1 < argc) netplay_connect = argv[++i];
         else if (a == "--netplay-lobby-advertise") netplay_lobby_advertise = true;
+        else if (a == "--netplay-asked") netplay_asked = true;
         else if (a == "--netplay-game-id" && i + 1 < argc) netplay_game_id = argv[++i];
         else if (a == "--netplay-port" && i + 1 < argc) {
             const unsigned long value = std::strtoul(argv[++i], nullptr, 10);
@@ -991,6 +993,11 @@ int main(int argc, char **argv) {
         return usage();
     }
     const bool netplay_requested = netplay_host || !netplay_connect.empty();
+#ifdef PS2_WINDOW
+    // A double-click on a game packed into one file plays. This comes before netplay asks for a window: when the menu starts such a game
+    // again as host, its arguments still name none, and the game ended right there without a word (public issue #338).
+    if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;
+#endif
 #ifndef PS2_NETPLAY
     if (netplay_requested || netplay_lobby_advertise) {
         std::fprintf(stderr, "Rebuild with -DPS2_NETPLAY=ON to use netplay.\n");
@@ -1034,9 +1041,6 @@ int main(int argc, char **argv) {
     ps2::g_options.netplay_lobby_advertise = netplay_lobby_advertise;
     ps2::g_options.widescreen_built = ps2::g_options.widescreen && patches_given && ps2::g_options.wide_patches.empty();
     if (ps2::g_options.widescreen_built) std::fprintf(stderr, "[wide] the 16:9 picture comes with this game's patches: the widescreen switch is off\n");
-#ifdef PS2_WINDOW
-    if (use_self_bundle && !window && ps2::g_options.max_frames == 0) window = true;  // a double-click plays
-#endif
     std::sort(ps2::g_options.frame_capture_frames.begin(), ps2::g_options.frame_capture_frames.end());
     ps2::g_options.frame_capture_frames.erase(
         std::unique(ps2::g_options.frame_capture_frames.begin(), ps2::g_options.frame_capture_frames.end()),
@@ -1110,7 +1114,7 @@ int main(int argc, char **argv) {
             child_args.reserve(original_args.size() + 8);
             for (std::size_t i = 0; i < original_args.size(); ++i) {
                 const std::string &arg = original_args[i];
-                if (arg == "--netplay-host" || arg == "--netplay-lobby-advertise") continue;
+                if (arg == "--netplay-host" || arg == "--netplay-lobby-advertise" || arg == "--netplay-asked") continue;
                 if (arg == "--netplay-connect" || arg == "--netplay-port" || arg == "--netplay-rollback" || arg == "--netplay-game-id") {
                     if (i + 1 < original_args.size()) ++i;
                     continue;
@@ -1125,6 +1129,7 @@ int main(int argc, char **argv) {
                 child_args.push_back("--netplay-connect");
                 child_args.push_back(address);
             }
+            child_args.push_back("--netplay-asked");
             child_args.push_back("--netplay-port");
             child_args.push_back(std::to_string(port));
             child_args.push_back("--netplay-game-id");
@@ -1292,24 +1297,36 @@ int main(int argc, char **argv) {
         ps2::g_options.load_state_path = load_path;
 #ifdef PS2_NETPLAY
         ps2::host::NetplaySession netplay;
+        std::string netplay_over;  // why a session that was running ended
         if (netplay_requested) {
             std::string why;
             const std::string room_title = ps2::os::env("PS2_WINDOW_TITLE").empty() ? netplay_game_id : ps2::os::env("PS2_WINDOW_TITLE");
             const auto role = netplay_host ? ps2::host::NetplaySession::Role::Host : ps2::host::NetplaySession::Role::Client;
             std::function<bool(const std::string &)> approve;
 #ifdef PS2_WINDOW
-            if ((netplay_lobby_advertise || netplay_connect.size() == 64) &&
+            if (!netplay_asked && (netplay_lobby_advertise || netplay_connect.size() == 64) &&
                 !approve_netplay(netplay_host ?
-                    "Advertise your game, network address and peer ID on the public DHT and LAN?" :
-                    "Find this peer using public DHT and LAN discovery? This shares your address and peer ID.")) return 1;
+                    "Host this game?\nIt is shown in the public list. Others can see your IP address." :
+                    "Look for this player?\nThis puts your IP address on a public network (DHT)\nand on your local one.")) {
+                std::fprintf(stderr, "[netplay] declined: the game ends\n");
+                return 1;
+            }
             approve = [](const std::string &id) {
-                return approve_netplay("Allow this player to join your game?\n\nPeer ID: " + id);
+                return approve_netplay("Let this player join?\nPeer ID: " + id.substr(0, 16));
             };
+            netplay_waits(netplay_host ? "Waiting for player 2" : "Connecting to the host");
 #endif
+            // The reason in the window as well: without a console (Steam Deck) the game would only be gone.
+            const auto ended = [](const std::string &reason) {
+                std::fprintf(stderr, "[netplay] %s\n", reason.c_str());
+#ifdef PS2_WINDOW
+                netplay_ended(reason);
+#endif
+            };
             if (!netplay.open(role, netplay_connect, netplay_port, ps2::g_options.pal, netplay_rollback,
                               ps2::g_options.rtc_epoch, why, netplay_host && netplay_lobby_advertise, ps2::g_options.netplay_cancel_wait,
                               ps2::g_options.keep_alive, netplay_game_id, room_title, {}, approve)) {
-                std::fprintf(stderr, "[netplay] %s\n", why.c_str());
+                ended(why);
                 return 1;
             }
             ps2::g_options.rtc_epoch = netplay.rtc_epoch();
@@ -1317,33 +1334,35 @@ int main(int argc, char **argv) {
             ps2::g_options.netplay_rollback_frames = netplay.rollback_frames();
             std::vector<std::uint8_t> initial_state;
             if (!ps2::capture_state(initial_state)) {
-                std::fprintf(stderr, "[netplay] could not capture the initial machine state\n");
+                ended("could not capture the initial machine state");
                 return 1;
             }
             std::uint64_t hash = 14695981039346656037ull;
             for (const std::uint8_t byte : initial_state) { hash ^= byte; hash *= 1099511628211ull; }
             if (!netplay.verify_initial_state(hash, why)) {
-                std::fprintf(stderr, "[netplay] %s\n", why.c_str());
+                ended(why);
                 return 1;
             }
-            ps2::g_options.netplay_confirm = [&netplay](auto first, auto last, bool &changed) {
-                std::string error;
-                if (netplay.confirm(first, last, changed, error)) return true;
-                std::fprintf(stderr, "[netplay] %s\n", error.c_str());
+#ifdef PS2_WINDOW
+            netplay_waits("");
+#endif
+            const auto over = [&netplay_over](const std::string &reason) {
+                std::fprintf(stderr, "[netplay] %s\n", reason.c_str());
+                netplay_over = reason;
                 return false;
             };
-            ps2::g_options.netplay_check = [&netplay](auto frame, auto digest) {
+            ps2::g_options.netplay_confirm = [&netplay, over](auto first, auto last, bool &changed) {
                 std::string error;
-                if (netplay.check(frame, digest, error)) return true;
-                std::fprintf(stderr, "[netplay] %s\n", error.c_str());
-                return false;
+                return netplay.confirm(first, last, changed, error) || over(error);
             };
-            ps2::g_options.netplay_frame = [&netplay](std::uint64_t frame, bool replay, ps2::NetplayPad &local,
+            ps2::g_options.netplay_check = [&netplay, over](auto frame, auto digest) {
+                std::string error;
+                return netplay.check(frame, digest, error) || over(error);
+            };
+            ps2::g_options.netplay_frame = [&netplay, over](std::uint64_t frame, bool replay, ps2::NetplayPad &local,
                                                        ps2::NetplayPad &remote, std::uint64_t &rollback_from) {
                 std::string error;
-                if (netplay.frame(frame, replay, local, remote, rollback_from, error)) return true;
-                std::fprintf(stderr, "[netplay] %s\n", error.c_str());
-                return false;
+                return netplay.frame(frame, replay, local, remote, rollback_from, error) || over(error);
             };
             std::fprintf(stderr, "[netplay] you are player %d\n", ps2::g_options.netplay_player);
         }
@@ -1375,6 +1394,9 @@ int main(int argc, char **argv) {
         ps2::g_options.netplay_confirm = {};
         ps2::g_options.netplay_check = {};
         ps2::flush_memory_card();  // a save in the last 50 frames is not written by the usual timer yet
+#if defined(PS2_NETPLAY) && defined(PS2_WINDOW)
+        if (!netplay_over.empty()) netplay_ended(netplay_over);
+#endif
         if (ps2::replay_active()) return ps2::replay_status();  // 0 same to the end, 3 another way, 4 the game ended early, 5 wrong start
         return result;
 #endif

@@ -93,6 +93,10 @@ jobs:
           ninja -C build/netplay ps2netplaytest ps2lobbytest ps2lobbyuitest
           build/netplay/ps2netplaytest --direct
           build/netplay/ps2lobbyuitest
+          # The window and the start of a game with netplay on: only compiled, because linking them needs a game.
+          mkdir -p build/no-game && : > build/no-game/empty.cpp
+          cmake -S . -B build/netplay -DPS2_GENERATED="$PWD/build/no-game"
+          ninja -C build/netplay CMakeFiles/ps2run.dir/host/main.cpp.o CMakeFiles/ps2run.dir/host/window.cpp.o CMakeFiles/ps2run.dir/host/quickmenu.cpp.o
 
       - name: Tests without a disc
         run: |

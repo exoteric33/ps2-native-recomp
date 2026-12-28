@@ -187,4 +187,24 @@ private:
     int entry_x_ = 0, entry_y_ = 0, entry_w_ = 0, entry_h_ = 0;
 };
 
+// A question with two answers, or a message with one, drawn over the picture like the menu and answered with the same keys, buttons and mouse.
+// (A system message box is a window of its own that no controller can answer: on a Steam Deck the player could not say yes, public issue 338.)
+class Question {
+public:
+    bool is_open() const { return open_; }
+    // "no" is lit first, so a button pressed in passing says no. An empty `yes`: a message, with `no` as its only button.
+    void open(const std::string &text, const std::string &yes, const std::string &no);
+    void close() { open_ = false; }
+    void light(bool yes) { yes_lit_ = yes && !yes_.empty(); }  // left (yes) and right (no)
+    bool yes_lit() const { return yes_lit_; }
+    bool select_at(int x, int y);  // window pixels: lights the answer under the pointer, false when there is none
+    void draw(int window_width, int window_height, Picture &out);
+
+private:
+    struct Button { int x = 0, y = 0, w = 0, h = 0; };
+    bool open_ = false, yes_lit_ = false;
+    std::string text_, yes_, no_;
+    Button yes_at_, no_at_;  // where the last drawing put them
+};
+
 }  // namespace quickmenu

@@ -991,15 +991,92 @@ MainSize Menu::main_size(int window_width, int window_height, int rows) {
     return {p.letters, p.row, p.height};
 }
 
-void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out) {
-    const int pad = 5, row = 11;  // a '\n' in the text starts another row
+namespace {
+std::vector<std::string> rows_of(const std::string &text, std::size_t &longest) {  // a '\n' in the text starts another row
     std::vector<std::string> rows(1);
     for (const char ch : text) {
         if (ch == '\n') rows.emplace_back();
         else rows.back() += ch;
     }
-    std::size_t longest = 0;
+    longest = 0;
     for (const std::string &r : rows) longest = std::max(longest, r.size());
+    return rows;
+}
+
+void frame_around(Canvas &c, const Picture &out, int s, std::uint32_t color) {
+    const int frame = std::max(1, s / 2);
+    c.fill(0, 0, out.width, frame, color);
+    c.fill(0, out.height - frame, out.width, frame, color);
+    c.fill(0, 0, frame, out.height, color);
+    c.fill(out.width - frame, 0, frame, out.height, color);
+}
+}  // namespace
+
+void Question::open(const std::string &text, const std::string &yes, const std::string &no) {
+    open_ = true;
+    yes_lit_ = false;
+    // lines of at most 64 letters, broken at a blank: a reason from the network library can be long
+    text_.clear();
+    std::size_t line = 0;
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t end = std::min(text.find_first_of(" \n", at), text.size());
+        if (line && line + 1 + end - at > 64) text_ += '\n', line = 0;
+        else if (line) text_ += ' ', ++line;
+        text_.append(text, at, end - at);
+        line += end - at;
+        at = end + 1;
+        if (end < text.size() && text[end] == '\n') text_ += '\n', line = 0;
+    }
+    yes_ = yes;
+    no_ = no;
+    yes_at_ = no_at_ = Button{};
+}
+
+bool Question::select_at(int x, int y) {
+    const auto on = [&](const Button &b) { return b.w > 0 && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h; };
+    if (!open_ || (!on(yes_at_) && !on(no_at_))) return false;
+    yes_lit_ = on(yes_at_);
+    return true;
+}
+
+void Question::draw(int window_width, int window_height, Picture &out) {
+    static const std::string kHint = "Left / right: choose     Enter / Cross: OK     Esc / Circle: ";
+    std::size_t longest = 0;
+    const std::vector<std::string> rows = rows_of(text_, longest);
+    const std::string hint = yes_.empty() ? "Enter / Cross: OK" : kHint + no_;
+    const int pad = 10, row = 12, button_h = 16, gap = 12;
+    const int button_w = (static_cast<int>(std::max(yes_.size(), no_.size())) + 4) * 6;
+    const int buttons_w = yes_.empty() ? button_w : 2 * button_w + gap;
+    const int units_w = 2 * pad + std::max(static_cast<int>(std::max(longest, hint.size())) * 6, buttons_w);
+    const int units_h = 2 * pad + static_cast<int>(rows.size()) * row + 6 + button_h + 8 + 8;
+    const int s = std::clamp(std::min(window_height * 4 / 5 / units_h, window_width * 23 / 25 / units_w), 1, 6);
+    out.width = units_w * s;
+    out.height = units_h * s;
+    out.x = std::max(0, (window_width - out.width) / 2);
+    out.y = std::max(0, (window_height - out.height) / 2);
+    out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
+    Canvas c{out};
+    frame_around(c, out, s, kFrame);
+    int y = pad * s;
+    for (std::size_t i = 0; i < rows.size(); ++i, y += row * s)
+        c.text((out.width - static_cast<int>(rows[i].size()) * 6 * s) / 2, y, s, rows[i], i ? kText : kTitle);
+    y += 6 * s;
+    const auto button = [&](int x, const std::string &label, bool lit) {
+        c.fill(x, y, button_w * s, button_h * s, lit ? kBar : kRowHighlight);
+        c.text(x + (button_w - static_cast<int>(label.size()) * 6) * s / 2, y + 4 * s, s, label, lit ? kBarText : kText);
+        return Button{out.x + x, out.y + y, button_w * s, button_h * s};
+    };
+    const int left = (out.width - buttons_w * s) / 2;
+    yes_at_ = yes_.empty() ? Button{} : button(left, yes_, yes_lit_);
+    no_at_ = button(left + (buttons_w - button_w) * s, no_, !yes_lit_);
+    y += (button_h + 8) * s;
+    c.text((out.width - static_cast<int>(hint.size()) * 6 * s) / 2, y, s, hint, kDim);
+}
+
+void Menu::draw_note(int window_width, int window_height, const std::string &text, Picture &out) {
+    const int pad = 5, row = 11;
+    std::size_t longest = 0;
+    const std::vector<std::string> rows = rows_of(text, longest);
     const int units_w = 2 * pad + static_cast<int>(longest) * 6, units_h = 2 * pad + 8 + (static_cast<int>(rows.size()) - 1) * row;
     const int s = std::clamp(std::min(window_height / 240, window_width * 9 / 10 / units_w), 1, 6);
     out.width = units_w * s;
@@ -1008,11 +1085,7 @@ void Menu::draw_note(int window_width, int window_height, const std::string &tex
     out.y = std::max(0, window_height / 20);
     out.rgba.assign(static_cast<std::size_t>(out.width) * out.height, kPanel);
     Canvas c{out};
-    const int frame = std::max(1, s / 2);
-    c.fill(0, 0, out.width, frame, kFrame);
-    c.fill(0, out.height - frame, out.width, frame, kFrame);
-    c.fill(0, 0, frame, out.height, kFrame);
-    c.fill(out.width - frame, 0, frame, out.height, kFrame);
+    frame_around(c, out, s, kFrame);
     for (std::size_t i = 0; i < rows.size(); ++i)
         c.text((out.width - static_cast<int>(rows[i].size()) * 6 * s) / 2, (pad + static_cast<int>(i) * row) * s, s, rows[i], kTitle);
 }

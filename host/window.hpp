@@ -4,7 +4,10 @@
 #include <string>
 
 #ifdef PS2_NETPLAY
-bool approve_netplay(const std::string &message);
+// All three draw in the window, so a player with only a controller (Steam Deck) sees and answers them. Called on the window's thread.
+bool approve_netplay(const std::string &message);     // asks and waits for the answer; closing the window says no
+void netplay_waits(const std::string &text);          // what the start waits for; "" takes it away
+void netplay_ended(const std::string &why);           // why the program is about to end, until a button or for 30 s
 #endif
 
 bool open_window(bool fullscreen);

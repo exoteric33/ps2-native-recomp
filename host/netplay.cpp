@@ -549,6 +549,9 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     return true;
 }
 
+// Shown in the window, so it names what a player can do about it. The memory card is the usual one: each player has saves of their own.
+constexpr const char *kDifferentStart = "The two games do not start the same. Both players need the same build of the game, the same settings and a copy of the same memory card file.";
+
 bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string &error) {
     Impl &p = *impl_;
     if (!p.opened || !p.peer || !p.node) { error = "librats netplay session is not open"; return false; }
@@ -587,7 +590,7 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
                     const bool same = get_u64(packet.data() + 24) == state_hash;
                     if (!same) {
                         p.send_control(kStart, state_hash, 2);
-                        error = "the peers loaded different initial machine states";
+                        error = kDifferentStart;
                         p.reset();
                         return false;
                     }
@@ -599,7 +602,7 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
             } else {
                 if (packet[8] == kStart) {
                     if (get_u32(packet.data() + 32) != 0 || get_u64(packet.data() + 24) != state_hash) {
-                        error = "the peers loaded different initial machine states";
+                        error = kDifferentStart;
                         p.reset();
                         return false;
                     }

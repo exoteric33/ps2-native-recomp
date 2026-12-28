@@ -183,6 +183,8 @@ constexpr int kBeepVolumeKind = 5;  // the Sound page: how loud it is now
 // drawing the last picture with the panel over it. The game's controller ports get nothing while it is open, and after it a port gets
 // nothing until its buttons are all let go (the Enter or Cross that chose "Resume" must not reach the game).
 quickmenu::Menu g_menu;
+quickmenu::Question g_question;                 // laid over the picture like the menu, and in front of it
+std::function<void(bool)> g_question_answer;    // what its answer does
 #ifdef PS2_NETPLAY
 ps2::host::LobbyBrowser g_lobby_browser;
 std::string g_lobby_override_status;
@@ -650,7 +652,7 @@ void plug_virtual(int n, bool on) {
 void play_pad_script() {
     static Uint32 last_ticks = SDL_GetTicks(), menu_ms = 0;
     const Uint32 ticks = SDL_GetTicks();
-    if (g_menu.is_open()) {
+    if (g_menu.is_open() || g_question.is_open()) {
         menu_ms += ticks - last_ticks;
         g_script_extra += menu_ms / 17;  // about one frame of the script per 1/60 s while the game waits
         menu_ms %= 17;
@@ -1186,14 +1188,16 @@ void show_panel(const quickmenu::Picture *p) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || g_question.is_open() || !g_note_text.empty();
     if (!g_overlay_on) {
         if (g_gpu_present) show_panel(nullptr);
         return;
     }
     int w = 0, h = 0;
     window_pixels(w, h);
-    if (g_menu.is_open()) {
+    if (g_question.is_open()) {
+        g_question.draw(w, h, g_menu_picture);
+    } else if (g_menu.is_open()) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
@@ -1284,9 +1288,9 @@ void menu_show_again() {
         return;
     }
 #endif
-    if (!g_renderer || !g_texture) return;
+    if (!g_renderer) return;
     SDL_RenderClear(g_renderer);
-    SDL_RenderCopy(g_renderer, g_texture, nullptr, nullptr);
+    if (g_texture) SDL_RenderCopy(g_renderer, g_texture, nullptr, nullptr);  // (none yet: netplay waits for player 2 before the game's first picture)
     draw_menu_sdl();
     SDL_RenderPresent(g_renderer);
 }
@@ -1327,6 +1331,8 @@ void close_menu(const char *why) {
     g_lobby_browser.stop();
     g_lobby_override_status.clear();
 #endif
+    g_question.close();
+    g_question_answer = nullptr;
     g_menu.close();
     g_slow_watch.reset();
     for (bool &blocked : g_block_input) blocked = true;
@@ -1580,29 +1586,66 @@ void set_volume(int percent) {
     if (g_beep_on) g_beep_request = kBeepVolumeKind;  // the game waits and is silent: this is how loud it is now
 }
 
+#ifdef PS2_NETPLAY
+void ask(const std::string &text, const char *yes, const char *no, std::function<void(bool)> answer) {
+    g_question_answer = std::move(answer);
+    g_question.open(text, yes, no);
+    std::fprintf(stderr, "[netplay] asked in the window: %s\n", text.substr(0, text.find('\n')).c_str());
+    menu_paint();
+}
+
+void question_answered(bool yes) {
+    const auto answer = std::move(g_question_answer);
+    g_question_answer = nullptr;
+    g_question.close();
+    for (bool &blocked : g_block_input) blocked = true;  // the button of the answer is not the game's
+    std::fprintf(stderr, "[netplay] the answer: %s\n", yes ? "yes" : "no");
+    menu_paint();
+    if (answer) answer(yes);
+}
+
+// Host and Join: the game starts again as one side of a session. It comes back only when that did not work.
+void netplay_restart(bool as_host, const std::string &address, std::uint16_t port) {
+    std::string error;
+    ps2::flush_memory_card();
+    // Stop discovery before replacing this process with the netplay runner. The new image
+    // reopens the same persistent librats identity and DHT cache directory.
+    g_lobby_browser.stop();
+    std::fprintf(stderr, "[netplay] the game starts again as %s\n", as_host ? "the host" : "the joining player");
+    if (ps2::g_options.netplay_relaunch && ps2::g_options.netplay_relaunch(as_host, address, port, error)) {
+        close_menu(as_host ? "Starting netplay host" : "Joining netplay room");
+        ps2::halt(as_host ? "restarting as rollback netplay host" : "restarting as rollback netplay client");
+        return;
+    }
+    std::string restart_error;
+    g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, restart_error);
+    g_lobby_override_status = !error.empty() ? error : as_host ? "Could not restart this game as a netplay host." : "Could not restart this game as the joining player.";
+    if (!restart_error.empty()) g_lobby_override_status += " (Lobby restart failed: " + restart_error + ")";
+    std::fprintf(stderr, "[netplay] it did not: %s\n", g_lobby_override_status.c_str());
+    menu_paint();
+}
+#endif
+
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
     switch (c) {
     case Command::none: menu_paint(); return;  // (Quit asked once: the entry shows the question)
 #ifdef PS2_NETPLAY
-    case Command::lobby: {
-        if (!approve_netplay("Search for sessions? This shares your network address and peer ID "
-                             "on the public DHT and local network.")) {
-            g_menu.back();
-            menu_paint();
-            return;
-        }
-        g_lobby_override_status.clear();
-        std::string error;
-        if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, error))
-            g_lobby_override_status = error;
-        else
+    case Command::lobby:
+        ask("Search for sessions?\nThis puts your IP address on a public network (DHT)\nand on your local one, where other players can see it.", "Search", "Back", [](bool yes) {
+            if (!yes) {
+                g_menu.back();
+                menu_paint();
+                return;
+            }
             g_lobby_override_status.clear();
-        g_lobby_last_paint = SDL_GetTicks();
-        menu_paint();
+            std::string error;
+            if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, error)) g_lobby_override_status = error;
+            g_lobby_last_paint = SDL_GetTicks();
+            menu_paint();
+        });
         return;
-    }
     case Command::lobby_refresh:
         g_lobby_override_status.clear();
         g_lobby_browser.refresh();
@@ -1621,28 +1664,12 @@ void menu_command(quickmenu::Command c, int step) {
         g_lobby_override_status = "That session is already playing and has no open player slot.";
         menu_paint();
         return;
-    case Command::lobby_host: {
-        std::string error;
-        ps2::flush_memory_card();
-        // Stop discovery before replacing this process with the netplay runner. The new image
-        // reopens the same persistent librats identity and DHT cache directory.
-        g_lobby_browser.stop();
-        const bool launched = ps2::g_options.netplay_relaunch &&
-            ps2::g_options.netplay_relaunch(true, {}, ps2::g_options.netplay_port, error);
-        if (!launched) {
-            std::string restart_error;
-            g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, restart_error);
-            g_lobby_override_status = error.empty() ? "Could not restart this game as a netplay host." : error;
-            if (!restart_error.empty()) g_lobby_override_status += " (Lobby restart failed: " + restart_error + ")";
-            menu_paint();
-            return;
-        }
-        close_menu("Starting netplay host");
-        ps2::halt("restarting as rollback netplay host");
+    // Asked here, before the restart: the new process has no menu, and a player with only a controller could not answer a system message box.
+    case Command::lobby_host:
+        ask("Host this game?\nIt is shown in the public list. Others can see your IP address.\nThe game starts again from the beginning.", "Host", "Back",
+            [](bool yes) { if (yes) netplay_restart(true, {}, ps2::g_options.netplay_port); });
         return;
-    }
     case Command::lobby_join: {
-        ps2::flush_memory_card();
         const int room_index = g_menu.lobby_room_index();
         const auto &rooms = g_lobby_browser.rooms();
         if (room_index < 0 || static_cast<std::size_t>(room_index) >= rooms.size()) {
@@ -1651,22 +1678,8 @@ void menu_command(quickmenu::Command c, int step) {
             return;
         }
         const auto room = rooms[static_cast<std::size_t>(room_index)];
-        std::string error;
-        // Release the discovery node before the replacement runner reuses the stored
-        // identity and DHT cache.
-        g_lobby_browser.stop();
-        const bool launched = ps2::g_options.netplay_relaunch &&
-            ps2::g_options.netplay_relaunch(false, room.address, room.port, error);
-        if (!launched) {
-            std::string restart_error;
-            g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, restart_error);
-            g_lobby_override_status = error.empty() ? "Could not restart this game as the joining player." : error;
-            if (!restart_error.empty()) g_lobby_override_status += " (Lobby restart failed: " + restart_error + ")";
-            menu_paint();
-            return;
-        }
-        close_menu("Joining netplay room");
-        ps2::halt("restarting as rollback netplay client");
+        ask("Join this session?\nThe host can see your IP address.\nThe game starts again from the beginning.", "Join", "Back",
+            [room](bool yes) { if (yes) netplay_restart(false, room.address, room.port); });
         return;
     }
 #else
@@ -1897,9 +1910,65 @@ bool menu_pointer_volume(bool dragging) {
     return true;
 }
 
+#ifdef PS2_NETPLAY
+// The same for a question. Left is yes, right is no; Esc and Circle always say no.
+bool question_event(const SDL_Event &e) {
+    const auto light = [](bool yes) {
+        g_question.light(yes);
+        menu_paint();
+    };
+    const auto pointer = [] {
+        int x = 0, y = 0;
+        menu_pointer(x, y);
+        return g_question.select_at(x, y);
+    };
+    switch (e.type) {
+    case SDL_KEYDOWN:
+        switch (e.key.keysym.scancode) {
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: case SDL_SCANCODE_UP: case SDL_SCANCODE_W: light(true); break;
+        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S: light(false); break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+            if (!e.key.repeat) question_answered(g_question.yes_lit());
+            break;
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE:
+            if (!e.key.repeat) question_answered(false);
+            break;
+        case SDL_SCANCODE_F11: return false;  // full screen
+        default: break;
+        }
+        return true;
+    case SDL_CONTROLLERBUTTONDOWN:
+        switch (e.cbutton.button) {
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: case SDL_CONTROLLER_BUTTON_DPAD_UP: light(true); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: case SDL_CONTROLLER_BUTTON_DPAD_DOWN: light(false); break;
+        case SDL_CONTROLLER_BUTTON_A: question_answered(g_question.yes_lit()); break;  // Cross (the bottom button)
+        case SDL_CONTROLLER_BUTTON_B: question_answered(false); break;                 // Circle (the right one)
+        default: break;
+        }
+        return true;
+    case SDL_CONTROLLERAXISMOTION:
+        if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX && std::abs(e.caxis.value) > 20000 && g_question.yes_lit() != (e.caxis.value < 0)) light(e.caxis.value < 0);
+        return true;
+    case SDL_MOUSEMOTION:
+        if ((e.motion.xrel || e.motion.yrel) && pointer()) menu_paint();
+        return true;
+    case SDL_MOUSEBUTTONDOWN:  // a finger on a touch screen comes as this too
+        if (e.button.button == SDL_BUTTON_LEFT && pointer()) question_answered(g_question.yes_lit());
+        return true;
+    case SDL_KEYUP: case SDL_CONTROLLERBUTTONUP: case SDL_MOUSEBUTTONUP: case SDL_MOUSEWHEEL: return true;
+    default: return false;
+    }
+}
+#endif
+
+Uint32 g_menu_opened_at = 0;  // by a controller
+
 // Keys, buttons and the mouse for the menu. True when the event was the menu's (while it is open every key and button is).
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
+#ifdef PS2_NETPLAY
+    if (g_question.is_open()) return question_event(e);
+#endif
     if (ps2::g_options.netplay_enabled) return false;
     if (!g_menu.is_open()) {
         if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
@@ -1912,6 +1981,7 @@ bool menu_event(const SDL_Event &e) {
             const bool both = pad && pad_bind_pressed(pad, g_keys.pad_inputs[keymap::Select]) &&
                               pad_bind_pressed(pad, g_keys.pad_inputs[keymap::Start]);
             if (b == SDL_CONTROLLER_BUTTON_GUIDE || both) {
+                g_menu_opened_at = SDL_GetTicks();
                 open_menu(b == SDL_CONTROLLER_BUTTON_GUIDE ? "the controller's Guide button" : "Select + Start on the controller");
                 return true;
             }
@@ -1983,7 +2053,10 @@ bool menu_event(const SDL_Event &e) {
         case SDL_CONTROLLER_BUTTON_A: menu_command(g_menu.choose(), 1); break;  // Cross (the bottom button)
         case SDL_CONTROLLER_BUTTON_B: back("Circle"); break;              // Circle (the right one)
         case SDL_CONTROLLER_BUTTON_GUIDE: close_menu("the Guide button"); break;
-        case SDL_CONTROLLER_BUTTON_START: close_menu("Start"); break;
+        case SDL_CONTROLLER_BUTTON_START:
+            // Select and Start pressed in the same instant: the first of the two events opened the menu, and this Start is the other one.
+            if (static_cast<Sint32>(e.cbutton.timestamp - g_menu_opened_at) > 0) close_menu("Start");
+            break;
         default: break;
         }
         return true;
@@ -2961,19 +3034,36 @@ void watchdog() {
 #endif
 
 #ifdef PS2_NETPLAY
-bool approve_netplay(const std::string &message) {
-    const SDL_MessageBoxButtonData buttons[] = {
-        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Decline"},
-        {0, 1, "Allow"},
-    };
-    SDL_MessageBoxData box{};
-    box.window = g_window;
-    box.title = "Netplay";
-    box.message = message.c_str();
-    box.buttons = buttons;
-    box.numbuttons = 2;
-    int choice = 0;
-    return SDL_ShowMessageBox(&box, &choice) == 0 && choice == 1;
+namespace {
+// Before a netplay game starts nothing else takes the window's events: the game runs on the window's thread (run_window).
+bool wait_for_answer(const std::string &text, const char *yes, const char *no, Uint32 at_most_ms) {
+    int answer = -1;
+    ask(text, yes, no, [&answer](bool y) { answer = y; });
+    const Uint32 from = SDL_GetTicks();
+    while (answer < 0 && !g_window_closing.load(std::memory_order_acquire) && (!at_most_ms || SDL_GetTicks() - from < at_most_ms)) {
+        poll();
+        SDL_Delay(5);
+    }
+    if (answer < 0) {
+        g_question.close();
+        g_question_answer = nullptr;
+        menu_paint();
+    }
+    return answer == 1;
+}
+}  // namespace
+
+bool approve_netplay(const std::string &message) { return wait_for_answer(message, "Allow", "Decline", 0); }
+
+void netplay_waits(const std::string &text) {
+    g_note_text = text;
+    g_note_until = SDL_GetTicks() + 24u * 3600 * 1000;  // until it is taken away
+    menu_paint();
+}
+
+void netplay_ended(const std::string &why) {
+    g_note_text.clear();
+    if (!g_window_closing.load(std::memory_order_acquire)) wait_for_answer("Netplay has ended\n" + why, "", "Close the game", 30000);
 }
 #endif
 

@@ -7967,8 +7967,14 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 	                                            m_cached_ctx.CLAMP.MAXU, m_cached_ctx.TEX0.TW);
 	const bool redundant_wmt = IsRedundantClamp(m_cached_ctx.CLAMP.WMT, m_cached_ctx.CLAMP.MINV,
 	                                            m_cached_ctx.CLAMP.MAXV, m_cached_ctx.TEX0.TH);
-	const u8 wms = EffectiveClamp(m_cached_ctx.CLAMP.WMS, !tex->m_target && (source_region.HasX() || redundant_wms));
-	const u8 wmt = EffectiveClamp(m_cached_ctx.CLAMP.WMT, !tex->m_target && (source_region.HasY() || redundant_wmt));
+	// ps2-native-recomp: the half-pixel offset "Native" leaves the first half pixel of a target empty. REGION_CLAMP keeps off it (see
+	// region_clamp_offset below), plain CLAMP did not: a game that draws its last picture over the new one brought the empty edge in.
+	const bool empty_edge = GSConfig.UserHacks_HalfPixelOffset == GSHalfPixelOffset::Native && tex->m_target && tex->GetScale() > 1.0f && !target_region &&
+	                        !m_channel_shuffle && !m_texture_shuffle && !m_conf.ps.shuffle && !psm.depth && !tex->m_texture->IsDepthLike();
+	const bool empty_left = empty_edge && m_cached_ctx.CLAMP.WMS == CLAMP_CLAMP;
+	const bool empty_top = empty_edge && m_cached_ctx.CLAMP.WMT == CLAMP_CLAMP;
+	const u8 wms = empty_left ? static_cast<u8>(CLAMP_REGION_CLAMP) : EffectiveClamp(m_cached_ctx.CLAMP.WMS, !tex->m_target && (source_region.HasX() || redundant_wms));
+	const u8 wmt = empty_top ? static_cast<u8>(CLAMP_REGION_CLAMP) : EffectiveClamp(m_cached_ctx.CLAMP.WMT, !tex->m_target && (source_region.HasY() || redundant_wmt));
 	const bool complex_wms_wmt = !!((wms | wmt) & 2) || target_region;
 	GL_CACHE("HW: FST: %s WMS: %s [%s%s] WMT: %s [%s%s] Complex: %d TargetRegion: %d MINU: %d MAXU: %d MINV: %d MAXV: %d",
 		PRIM->FST ? "UV" : "STQ", clamp_modes[m_cached_ctx.CLAMP.WMS], redundant_wms ? "redundant," : "",
@@ -8266,6 +8272,18 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 		{
 			m_conf.cb_ps.MinMax.y = (wmt == CLAMP_REGION_CLAMP && !m_conf.ps.depth_fmt) ? region_clamp.y : region_repeat.y;
 			m_conf.cb_ps.MinMax.w = (wmt == CLAMP_REGION_CLAMP && !m_conf.ps.depth_fmt) ? region_clamp.w : region_repeat.w;
+		}
+		// ps2-native-recomp: from the middle of the first line that is drawn; the far side is the sampler's own clamp
+		const float first_drawn = 0.5f + 0.5f / tex->GetScale();
+		if (empty_left)
+		{
+			m_conf.cb_ps.MinMax.x = first_drawn / WH.x;
+			m_conf.cb_ps.MinMax.z = 1.0f;
+		}
+		if (empty_top)
+		{
+			m_conf.cb_ps.MinMax.y = first_drawn / WH.y;
+			m_conf.cb_ps.MinMax.w = 1.0f;
 		}
 	}
 

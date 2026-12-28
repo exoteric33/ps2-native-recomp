@@ -247,6 +247,18 @@ void destroy_metal_view() {
 }
 #endif
 
+// After the screen's scale changed, SDL 2.32 has the window's size in points wrong until the window is moved or resized (it converts the new size
+// with the old scale): the menu's pointer would miss its row, and F11 and back would restore a wrong size. Windows' message about the
+// window's place, sent once more, makes SDL work it out again; when the size was right, nothing happens.
+void refresh_size_in_points() {
+#ifdef _WIN32
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(g_window, &info) && info.subsystem == SDL_SYSWM_WINDOWS)
+        SetWindowPos(info.info.win.window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+#endif
+}
+
 bool attach_gpu() {
     if (std::getenv("PS2_SDL_RENDERER")) return false;
     SDL_SysWMinfo info;
@@ -2108,6 +2120,7 @@ void poll() {
             else if (e.key.keysym.scancode == SDL_SCANCODE_F8) ps2::quick_request(ps2::QuickKey::load);
             else if (e.key.keysym.scancode == SDL_SCANCODE_F9) ps2::quick_request(ps2::QuickKey::report);
         }
+        if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) refresh_size_in_points();
         if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && g_gpu_present) {
             int w = 0, h = 0;
             SDL_GetWindowSizeInPixels(g_window, &w, &h);

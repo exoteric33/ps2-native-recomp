@@ -33,7 +33,7 @@ def window(keys, commands, driver="dummy", **more):
         path.write_text(keys, encoding="utf-8", newline="\n")
         raw = pathlib.Path(folder, "sound.raw")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PS2_", "SDL_"))}
-        env.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER=driver, SDL_DISKAUDIOFILE=str(raw), PS2_KEYS=str(path), PS2_PAD_NO_HARDWARE="1", **more)
+        env.update({"SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": driver, "SDL_DISKAUDIOFILE": str(raw), "PS2_KEYS": str(path), "PS2_PAD_NO_HARDWARE": "1", **more})
         run = subprocess.run([exe, "window", *commands.split()], env=env, cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         check(run.returncode == 0 and "> end" in run.stderr, "the window part ends", f"exit code {run.returncode}: {run.stderr[-300:]}")
         check("SLOW" not in run.stderr, "nothing holds the window for half a second")
@@ -85,6 +85,17 @@ check("the quick menu closes (Circle)" in log, "Circle twice: back, then out")
 # mouse
 log, keys, _ = window(START, to_sound + "bar:40 up drag:90 bar:30 drag:65 up drag:5 row:1 row:2 row:5")
 check(keys == START + "volume = 65\nmute = on\nmute_in_background = on\n", "by mouse: the bar pressed, dragged, let go; rows clicked", keys)
+
+# Windows: the window has the screen's own pixels, and a click hits its row after the screen's scale changed under the window (hidden, never shown)
+if os.name == "nt":
+    for percent in (150, 200):
+        log, keys, _ = window(START, to_sound + f"scale:{percent}:1", SDL_VIDEODRIVER="windows", PS2_WINDOW_HIDDEN="1")
+        check(f"the window has {960 * percent // 100} x {720 * percent // 100} pixels" in log, f"a screen at {percent} %: the screen's own pixels", log[-400:])
+        check("SDL says 960 x 720 points" in log, f"a screen at {percent} %: the size in points stays (F11 and back restores it)", log[-400:])
+        check(keys == START + "mute = on\n", f"a screen at {percent} %: the click hits its row", keys)
+    for percent in (100, 150):
+        log, keys, _ = window(START, to_sound + f"finger:{percent}:1", SDL_VIDEODRIVER="windows", PS2_WINDOW_HIDDEN="1")
+        check(keys == START + "mute = on\n", f"a screen at {percent} %: a finger hits its row, wherever the mouse's pointer is", keys + log[-300:])
 
 # the device
 gone = START + "sound_device = Gone Headset\n"

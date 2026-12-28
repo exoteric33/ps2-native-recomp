@@ -8,6 +8,10 @@
 //   ps2audiomenutest window <command>...      open_window() (run it with SDL_VIDEODRIVER=dummy), then the commands
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <SDL_syswm.h>
+#endif
 
 #include "keymap.hpp"
 #include "quickmenu.hpp"
@@ -361,7 +365,8 @@ void pictures(const std::string &folder) {
 
 // ---- the window's own code. Commands: key:<SDL key name>, held:<the same, as a key that repeats>, pad:<SDL button name>, bar:<percent> (press on the volume's
 // bar), drag:<percent>, up, row:<n> (click it), removed, added (the device that plays, SDL's events), away (another window comes to the front), front (ours
-// again), wait:<ms>
+// again), wait:<ms>. Windows, with SDL's own screen and a hidden window: scale:<percent>:<n> (the screen gets this scale, then row n is clicked),
+// finger:<percent>:<n> (the same with a finger, while the mouse's pointer is somewhere else)
 
 void push(SDL_Event e) {
     SDL_PushEvent(&e);
@@ -403,6 +408,60 @@ void mouse(const std::string &where, bool press) {
     push(e);
 }
 
+#ifdef _WIN32
+// The screen's scale for this window alone: Windows tells a window about it with WM_DPICHANGED, and SDL believes the message. The player's own
+// pointer is only read: the hidden window is put where the pointer is on the middle of the row, for a finger where the pointer is beside the window.
+void screen_scale(const std::string &what, bool finger) {
+    const int percent = std::atoi(what.c_str()), row = std::atoi(what.c_str() + what.find(':') + 1);
+    const int w = 960 * percent / 100, h = 720 * percent / 100;
+    Menu m;
+    quickmenu::Picture p;
+    m.open();
+    to_sound(m);
+    m.draw(w, h, values(), p);
+    int from = -1, to = -1;
+    for (int y = 0; y < h; ++y)
+        if (m.select_at(w / 2, y) && m.side() == kRows[static_cast<std::size_t>(row)]) from = from < 0 ? y : from, to = y;
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(SDL_GetWindowFromID(1), &info) || info.subsystem != SDL_SYSWM_WINDOWS) return;
+    const HWND window = info.info.win.window;
+    RECT frame{0, 0, w, h}, client{};
+    AdjustWindowRectEx(&frame, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)), FALSE, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)));
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    OffsetRect(&frame, finger ? pointer.x + 100 : pointer.x - w / 2, pointer.y - (from + to) / 2);
+    SendMessageW(window, 0x02E0 /* WM_DPICHANGED */, MAKEWPARAM(percent * 96 / 100, percent * 96 / 100), reinterpret_cast<LPARAM>(&frame));
+    poll_input();
+    GetClientRect(window, &client);
+    int pw = 0, ph = 0;
+    SDL_GetWindowSize(SDL_GetWindowFromID(1), &pw, &ph);
+    std::fprintf(stderr, "scale %d: the window has %ld x %ld pixels, SDL says %d x %d points\n", percent, client.right, client.bottom, pw, ph);
+    SDL_Event e{};
+    if (finger) {
+        // SDL turns a finger into its own mouse position: the part of the window, times the size it has for the window (SDL_SendTouch). It
+        // is put there with a mouse message, which SDL divides by the scale; Windows' "the pointer is not here" would take it away again.
+        const int x = w / 2 * pw / w, y = (from + to) / 2 * ph / h;
+        const LPARAM at = MAKELPARAM(x * percent / 100, y * percent / 100);
+        SendMessageW(window, WM_MOUSEMOVE, 0, at);
+        MSG gone;
+        for (const Uint32 until = SDL_GetTicks() + 100; static_cast<Sint32>(SDL_GetTicks() - until) < 0; SDL_Delay(5)) PeekMessageW(&gone, window, WM_MOUSELEAVE, WM_MOUSELEAVE, PM_REMOVE);
+        SendMessageW(window, WM_MOUSEMOVE, 0, at);
+        SDL_FlushEvent(SDL_MOUSEMOTION);
+        int mx = 0, my = 0;
+        SDL_GetMouseState(&mx, &my);
+        std::fprintf(stderr, "finger: SDL has it at %d %d, wanted %d %d\n", mx, my, x, y);
+        e.button.which = SDL_TOUCH_MOUSEID;
+    } else {
+        ScreenToClient(window, &pointer);
+        SendMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(pointer.x, pointer.y));
+    }
+    e.type = SDL_MOUSEBUTTONDOWN;
+    e.button.button = SDL_BUTTON_LEFT;
+    push(e);
+}
+#endif
+
 int window(int count, char **commands) {
     if (!open_window(false)) return 1;
     poll_input();
@@ -428,6 +487,12 @@ int window(int count, char **commands) {
             mouse(c, true);
         } else if (c.starts_with("drag:")) {
             mouse(c, false);
+#ifdef _WIN32
+        } else if (c.starts_with("scale:")) {
+            screen_scale(what, false);
+        } else if (c.starts_with("finger:")) {
+            screen_scale(what, true);
+#endif
         } else if (c == "up") {
             e.type = SDL_MOUSEBUTTONUP;
             push(e);

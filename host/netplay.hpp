@@ -46,6 +46,16 @@ public:
 
     bool confirm(std::uint64_t first, std::uint64_t last, bool &changed, std::string &error);
     bool check(std::uint64_t frame, std::uint64_t digest, std::string &error);
+
+    // The other way to play, without going back: a button counts `frames` frames after it was pressed, for both players, so the other
+    // player's is there in time. Nothing is guessed or played twice, and any renderer can draw. 0: rollback. kAuto: from the connection's
+    // delay, measured at the start. Said before open(); both players must have chosen the same way, not the same number.
+    static constexpr std::uint32_t kMaxDelay = 8, kAuto = 255;
+    void set_delay(std::uint32_t frames);
+    std::uint32_t delay() const;
+    // Once at each vblank: takes this frame's sample of the own pad, gives back both pads that count in this frame, and waits for the
+    // other player's if it is not there yet. `digest` stands for the machine up to here; a difference is reported some frames later.
+    bool turn(std::uint64_t frame, std::uint64_t digest, NetplayPad &local, NetplayPad &remote, std::string &error);
     void close();
 
 private:

@@ -10,6 +10,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -23,12 +25,13 @@
 
 namespace ps2::host {
 namespace {
-constexpr char kProtocol[] = "ps2-native-recomp/netplay/1";
+constexpr char kProtocol[] = "ps2-native-recomp/netplay/2";  // 2: also delayed buttons. Older builds do not see each other's sessions
 constexpr char kNetplayChannel[] = "ps2-native-recomp/netplay-v1";
 constexpr char kLobbyChannel[] = "ps2-native-recomp/lobby-v1";
 constexpr std::array<std::uint8_t, 8> kMagic{'P', 'S', '2', 'R', 'N', 'P', '0', '2'};
-constexpr std::uint8_t kVersion = 3;
-constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7, kDigest = 8;
+constexpr std::uint8_t kVersion = 4;  // 4: control messages say in byte 10 whether buttons are delayed or frames taken back
+constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7, kDigest = 8,
+                       kPing = 9, kPong = 10, kLeave = 11;
 constexpr std::size_t kControlSize = 36, kInputHeaderSize = 16, kInputEntrySize = 17, kRedundancy = 8;
 constexpr std::size_t kMaxPacket = kInputHeaderSize + kRedundancy * kInputEntrySize;  // the longest message of this protocol
 constexpr auto kHandshakeRetry = std::chrono::milliseconds(300);
@@ -63,6 +66,9 @@ std::uint64_t game_id_hash(const std::string &game_id) {
     for (const unsigned char c : game_id) { hash ^= c; hash *= 1099511628211ull; }
     return hash;
 }
+std::uint64_t clock_us() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 bool same_pad(const NetplayPad &a, const NetplayPad &b) {
     return a.buttons == b.buttons && std::memcmp(a.axes, b.axes, sizeof a.axes) == 0 && a.l2 == b.l2 &&
            a.r2 == b.r2 && a.connected == b.connected;
@@ -86,11 +92,12 @@ NetplayPad decode_pad(const std::uint8_t *in) {
 }
 std::array<std::uint8_t, kControlSize> control_packet(std::uint8_t type, bool pal, std::uint32_t window,
                                                        std::uint64_t epoch, std::uint64_t hash,
-                                                       std::uint32_t status = 0) {
+                                                       std::uint32_t status = 0, bool delayed = false) {
     std::array<std::uint8_t, kControlSize> packet{};
     std::copy(kMagic.begin(), kMagic.end(), packet.begin());
     packet[8] = type;
     packet[9] = kVersion;
+    packet[10] = delayed ? 1 : 0;
     packet[11] = pal ? 1 : 0;
     put_u32(packet.data() + 12, window);
     put_u64(packet.data() + 16, epoch);
@@ -118,7 +125,7 @@ bool valid_lobby_query(const std::uint8_t *data, std::size_t size, const std::st
 }
 std::vector<std::uint8_t> make_lobby_advert(const std::string &game_id, const std::string &title,
                                              bool pal, std::uint16_t port, std::uint32_t window,
-                                             std::uint8_t version, bool in_progress) {
+                                             std::uint8_t version, bool in_progress, bool delayed) {
     auto safe = [](const std::string &text) {
         std::string result;
         for (unsigned char c : text) {
@@ -134,7 +141,7 @@ std::vector<std::uint8_t> make_lobby_advert(const std::string &game_id, const st
     std::copy(kLobbyMagic.begin(), kLobbyMagic.end(), packet.begin());
     packet[8] = version;
     packet[9] = kLobbyAdvert;
-    packet[10] = pal ? 1 : 0;
+    packet[10] = static_cast<std::uint8_t>((pal ? 1 : 0) | (delayed ? 2 : 0));
     packet[11] = static_cast<std::uint8_t>(std::clamp<std::uint32_t>(window, 2, 8));
     packet[12] = static_cast<std::uint8_t>(game.size());
     packet[13] = static_cast<std::uint8_t>(name.size());
@@ -158,6 +165,7 @@ struct NetplaySession::Impl {
     std::optional<librats::PeerId> peer;
     std::optional<librats::PeerId> requested_peer;
     mutable std::mutex inbox_mutex;
+    std::condition_variable arrived;
     std::deque<Inbound> inbox;
     std::optional<librats::PeerId> only;  // the other player, once there is one (guarded by inbox_mutex)
     std::atomic<bool> overflow{false};
@@ -173,6 +181,13 @@ struct NetplaySession::Impl {
     Role role = Role::Host;
     std::uint64_t epoch = 0, current_frame = 0, rollback_pending = UINT64_MAX;
     std::uint32_t window = 8, sequence = 0;
+    std::uint32_t delay = 0;               // 0: rollback
+    std::uint64_t first_turn = 0;
+    unsigned unsent = 0;                   // packets in a row that could not be sent; each carries the last kRedundancy samples
+    std::map<std::uint64_t, std::uint64_t> own_digests;
+    std::atomic<bool> left{false};         // the other player closed the game
+    std::mutex ping_mutex;
+    std::vector<double> round_trips;       // milliseconds
     bool pal = true, opened = false, verified = false, failed = false;
     std::string game_id;
     std::map<std::uint64_t, NetplayPad> local_inputs, remote_inputs, used_remote;
@@ -185,6 +200,28 @@ struct NetplaySession::Impl {
         if (only && source != *only) return;
         if (inbox.size() >= 2048) { if (only) overflow = true; return; }
         inbox.push_back({source, bytes.to_bytes()});
+        arrived.notify_one();
+    }
+    // What is answered at once, on the library's thread: the emulation looks at its messages only once a frame.
+    bool quick(const librats::Peer &source, librats::ByteView bytes) {
+        if (bytes.size() != kControlSize || !valid_packet(bytes.data(), bytes.size())) return false;
+        const std::uint8_t type = bytes.data()[8];
+        if (type != kPing && type != kPong && type != kLeave) return false;
+        {
+            std::lock_guard<std::mutex> lock(inbox_mutex);
+            if (!only || source.id() != *only) return true;
+        }
+        if (type == kPing) {
+            const auto answer = control_packet(kPong, pal, 0, 0, get_u64(bytes.data() + 24));
+            source.send(kNetplayChannel, librats::ByteView(answer.data(), answer.size()));
+        } else if (type == kPong) {
+            const double ms = (static_cast<double>(clock_us()) - static_cast<double>(get_u64(bytes.data() + 24))) / 1000.0;
+            std::lock_guard<std::mutex> lock(ping_mutex);
+            if (ms >= 0 && ms < 10000 && round_trips.size() < 64) round_trips.push_back(ms);
+        } else {
+            left = true;
+        }
+        return true;
     }
     void play_with(const librats::PeerId &other) {
         peer = other;
@@ -206,7 +243,7 @@ struct NetplaySession::Impl {
     }
     bool send_control_to(const librats::PeerId &to, std::uint8_t type, std::uint64_t hash = 0,
                          std::uint32_t status = 0) {
-        const auto packet = control_packet(type, pal, window, epoch, hash, status);
+        const auto packet = control_packet(type, pal, window, epoch, hash, status, delay != 0);
         return send_to(to, packet.data(), packet.size());
     }
     bool send_control(std::uint8_t type, std::uint64_t hash = 0, std::uint32_t status = 0) {
@@ -217,6 +254,7 @@ struct NetplaySession::Impl {
         lobby_advert_ready.store(false, std::memory_order_release);
         lobby_session_in_progress.store(false, std::memory_order_release);
         if (node) {
+            if (verified && send_control(kLeave)) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // or the other one waits 30 s
             node->stop();
             node.reset();
         }
@@ -235,6 +273,14 @@ struct NetplaySession::Impl {
         }
         opened = verified = failed = false;
         digests.clear();
+        own_digests.clear();
+        first_turn = 0;
+        unsent = 0;
+        left = false;
+        {
+            std::lock_guard<std::mutex> lock(ping_mutex);
+            round_trips.clear();
+        }
         local_inputs.clear();
         remote_inputs.clear();
         used_remote.clear();
@@ -267,6 +313,11 @@ struct NetplaySession::Impl {
             const std::size_t size = buffer.size();
             if (size == kControlSize && valid_packet(buffer.data(), size) && buffer[8] == kDigest) {
                 const auto at = get_u64(buffer.data() + 16);
+                if (delay) {  // compared when both are there; the other one is at most two delays ahead or behind
+                    if (at > current_frame + 4 * kMaxDelay || digests.size() > 16) failed = true;
+                    else digests.emplace(at, get_u64(buffer.data() + 24));
+                    continue;
+                }
                 if (at < current_frame || at - current_frame > window || !digests.emplace(at, get_u64(buffer.data() + 24)).second)
                     failed = true;
                 continue;
@@ -278,8 +329,13 @@ struct NetplaySession::Impl {
                 const std::uint8_t *entry = buffer.data() + kInputHeaderSize + i * kInputEntrySize;
                 const std::uint64_t frame = get_u64(entry);
                 const NetplayPad sample = decode_pad(entry + 8);
-                if (frame > current_frame && frame - current_frame > window) { failed = true; return; }
-                if (current_frame > frame && current_frame - frame > window + kRedundancy) { failed = true; return; }
+                // With delay the other side may stand one frame past our last sample, and its own sample is for up to kMaxDelay frames later.
+                if (frame > current_frame && frame - current_frame > (delay ? kMaxDelay + 1 : window)) { failed = true; return; }
+                if (current_frame > frame && current_frame - frame > window + kRedundancy) {
+                    if (delay) continue;  // played long ago
+                    failed = true;
+                    return;
+                }
                 const auto prior = remote_inputs.find(frame);
                 if (prior != remote_inputs.end()) {
                     if (!same_pad(prior->second, sample)) failed = true;
@@ -299,6 +355,8 @@ struct NetplaySession::Impl {
             }
         }
     }
+    // why nothing can be sent any more, or nothing comes
+    const char *gone() const { return left ? "The other player has left the game." : "The connection to the other player is lost."; }
     template<class Ready>
     bool wait_for(Ready ready, std::string &error) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -306,11 +364,13 @@ struct NetplaySession::Impl {
             receive_inputs();
             if (failed || overflow) error = "invalid input history or netplay queue overflow";
             else if (ready()) return true;
+            else if (left) error = gone();
             else if (running && !running()) error = "netplay wait cancelled";
-            else if (std::chrono::steady_clock::now() >= deadline) error = "peer confirmation timed out";
+            else if (std::chrono::steady_clock::now() >= deadline) error = "No answer from the other player for 30 seconds.";
             else {
                 if (pump) pump();
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::unique_lock<std::mutex> lock(inbox_mutex);
+                arrived.wait_for(lock, std::chrono::milliseconds(1), [this] { return !inbox.empty() || left; });
                 continue;
             }
             failed = true;
@@ -343,6 +403,8 @@ struct NetplaySession::Impl {
     }
 };
 
+constexpr const char *kOtherWay = "One of you plays with --netplay-delay and the other with --netplay-rollback. Both players need the same one.";
+
 NetplaySession::NetplaySession() : impl_(std::make_unique<Impl>()) {}
 NetplaySession::~NetplaySession() { close(); }
 
@@ -362,7 +424,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     p.pump = pump_events;
     p.running = cancel_wait;
     p.pal = pal;
-    p.window = std::clamp<std::uint32_t>(rollback_frames, 2, 8);
+    p.window = p.delay ? kMaxDelay : std::clamp<std::uint32_t>(rollback_frames, 2, 8);
     p.game_id = game_id;
 
     const auto requested_peer = role == Role::Client ? librats::PeerId::from_hex(address) : std::nullopt;
@@ -395,7 +457,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         p.node->add_subsystem(std::make_unique<librats::MdnsDiscovery>());
     }
     p.node->on(kNetplayChannel, [&p](const librats::Peer &source, librats::ByteView bytes) {
-        p.queue(source.id(), bytes);
+        if (!p.quick(source, bytes)) p.queue(source.id(), bytes);
     });
     p.node->on(kLobbyChannel, [&p](const librats::Peer &source, librats::ByteView bytes) {
         if (!p.advertise_lobby.load(std::memory_order_acquire) ||
@@ -425,9 +487,9 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
         const std::string display_title = room_title.empty() ? game_id : room_title;
         p.lobby_advert_legacy = make_lobby_advert(game_id, display_title, pal, p.node->listen_port(),
-                                                  p.window, kLegacyLobbyVersion, false);
+                                                  p.window, kLegacyLobbyVersion, false, p.delay != 0);
         p.lobby_advert_global = make_lobby_advert(game_id, display_title, pal, p.node->listen_port(),
-                                                   p.window, kGlobalLobbyVersion, false);
+                                                   p.window, kGlobalLobbyVersion, false, p.delay != 0);
     }
     p.lobby_advert_ready.store(true, std::memory_order_release);
 
@@ -467,6 +529,10 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                     p.send_control_to(message.peer, kReject, 0, 2);
                     continue;
                 }
+                if ((packet[10] != 0) != (p.delay != 0)) {
+                    p.send_control_to(message.peer, kReject, 0, 4);
+                    continue;
+                }
                 const auto id = message.peer.to_hex();
                 if (id == rejected || !approve_peer || !approve_peer(id)) {
                     rejected = id;  // suppress duplicate Hello retries
@@ -480,7 +546,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                     p.lobby_session_in_progress.store(true, std::memory_order_release);
                     p.lobby_advert_global = make_lobby_advert(game_id, room_title.empty() ? game_id : room_title,
                                                                pal, p.node->listen_port(), p.window,
-                                                               kGlobalLobbyVersion, true);
+                                                               kGlobalLobbyVersion, true, p.delay != 0);
                 }
                 if (!p.send_control(kWelcome)) {
                     error = "could not send the librats netplay welcome message";
@@ -509,7 +575,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 const auto &packet = message.bytes;
                 if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
                 if (packet[8] == kReject) {
-                    error = get_u32(packet.data() + 32) == 3 ? "the host declined the join request" :
+                    error = get_u32(packet.data() + 32) == 4 ? kOtherWay :
+                        get_u32(packet.data() + 32) == 3 ? "the host declined the join request" :
                         get_u32(packet.data() + 32) == 1 ?
                         "the host uses a different video region (PAL/NTSC)" :
                         "the host selected a different PS2 game serial";
@@ -628,7 +695,24 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
         return false;
     }
     p.verified = true;
-    std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
+    if (!p.delay) {
+        std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
+        return true;
+    }
+    // How long a button is on its way: half a round trip of the slower ones, in frames, and one frame for the turn of both games.
+    double way = 0;
+    for (int i = 0; i < 12; ++i) {
+        p.send_control(kPing, clock_us());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (p.pump) p.pump();
+    }
+    {
+        std::lock_guard<std::mutex> lock(p.ping_mutex);
+        std::sort(p.round_trips.begin(), p.round_trips.end());
+        if (!p.round_trips.empty()) way = p.round_trips[p.round_trips.size() * 3 / 4] / 2;
+    }
+    if (p.delay == kAuto) p.delay = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::ceil(way / (p.pal ? 20.0 : 1000.0 / 60.0))) + 1, 2, kMaxDelay);
+    std::fprintf(stderr, "[netplay] initial machine state verified; a button takes %.0f ms to the other player and counts %u frames later\n", way, p.delay);
     return true;
 }
 
@@ -651,7 +735,7 @@ bool NetplaySession::frame(std::uint64_t frame_number, bool replay, NetplayPad &
         if (p.failed || p.overflow) { error = "invalid input history or netplay queue overflow"; return false; }
         p.local_inputs[frame_number] = local;
         if (!p.send_inputs(frame_number)) {
-            error = "the librats peer send queue is not writable; netplay stopped to avoid unbounded input backlog";
+            error = p.gone();
             p.failed = true;
             return false;
         }
@@ -691,7 +775,7 @@ bool NetplaySession::check(std::uint64_t frame, std::uint64_t digest, std::strin
     auto &p = *impl_;
     const auto packet = control_packet(kDigest, p.pal, p.window, frame, digest);
     if (!p.verified || !p.peer || !p.send_to(*p.peer, packet.data(), packet.size())) {
-        error = "could not send netplay state hash";
+        error = p.gone();
         return false;
     }
     if (!p.wait_for([&] { return p.digests.count(frame); }, error)) return false;
@@ -700,6 +784,54 @@ bool NetplaySession::check(std::uint64_t frame, std::uint64_t digest, std::strin
         p.failed = true;
         return false;
     }
+    return true;
+}
+
+void NetplaySession::set_delay(std::uint32_t frames) { impl_->delay = frames == kAuto ? kAuto : std::min(frames, kMaxDelay); }
+std::uint32_t NetplaySession::delay() const { return impl_->delay; }
+
+bool NetplaySession::turn(std::uint64_t frame_number, std::uint64_t digest, NetplayPad &local, NetplayPad &remote, std::string &error) {
+    Impl &p = *impl_;
+    if (!p.verified || p.failed || !p.peer || !p.node || !p.delay) {
+        error = "the librats netplay connection is no longer usable";
+        return false;
+    }
+    if (!p.first_turn) {  // nobody has pressed anything for the first frames
+        p.first_turn = frame_number;
+        NetplayPad none;
+        none.connected = local.connected;
+        for (std::uint32_t i = 0; i < p.delay; ++i) p.local_inputs[frame_number + i] = none;
+        if (!p.send_inputs(frame_number + p.delay - 1)) { error = p.gone(); p.failed = true; return false; }
+    }
+    p.current_frame = frame_number + p.delay;  // the newest frame a button was sent for
+    p.local_inputs[p.current_frame] = local;
+    const auto rate = p.pal ? 50u : 60u;
+    p.unsent = p.send_inputs(p.current_frame) ? 0 : p.unsent + 1;
+    if (!p.unsent && frame_number % rate == 0) {
+        p.own_digests[frame_number] = digest;
+        const auto packet = control_packet(kDigest, p.pal, p.window, frame_number, digest);
+        p.send_to(*p.peer, packet.data(), packet.size());
+    }
+    // (a player who has left: this game still plays the frames it has the buttons for)
+    if (p.unsent >= kRedundancy && !p.left) { error = p.gone(); p.failed = true; return false; }
+    if (!p.wait_for([&] { return p.remote_inputs.count(frame_number) != 0; }, error)) return false;
+    for (auto it = p.own_digests.begin(); it != p.own_digests.end();) {
+        const auto other = p.digests.find(it->first);
+        if (other == p.digests.end()) { ++it; continue; }
+        if (other->second != it->second) {
+            error = "The two games are no longer the same (found at frame " + std::to_string(it->first) + "). Please start again together.";
+            p.failed = true;
+            return false;
+        }
+        p.digests.erase(other);
+        it = p.own_digests.erase(it);
+    }
+    const auto old = frame_number > 10 * rate ? frame_number - 10 * rate : 0;  // one whose counterpart never came
+    p.digests.erase(p.digests.begin(), p.digests.lower_bound(old));
+    p.own_digests.erase(p.own_digests.begin(), p.own_digests.lower_bound(old));
+    local = p.local_inputs.at(frame_number);
+    remote = p.remote_inputs.at(frame_number);
+    p.prune(frame_number);
     return true;
 }
 

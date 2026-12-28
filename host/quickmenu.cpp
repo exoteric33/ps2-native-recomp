@@ -863,7 +863,7 @@ void Menu::draw_lobby(int window_width, int window_height, const Values &values,
         const std::string peer = room.address.size() > 8 ? room.address.substr(0, 8) : room.address;
         const std::string short_title = room.title.size() > 30 ? room.title.substr(0, 27) + "..." : room.title;
         lines.push_back(state + "  " + room.game_id + " " + region + "  " + short_title +
-                        "  RB:" + std::to_string(room.rollback_frames) + "  " + peer);
+                        (room.rollback_frames ? "  RB:" + std::to_string(room.rollback_frames) : std::string()) + "  " + peer);
     }
     lines.emplace_back("Back");
 

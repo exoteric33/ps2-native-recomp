@@ -4,6 +4,7 @@
 
 #include <librats/node/node.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -67,7 +68,7 @@ int direct_test(const std::filesystem::path &root) {
     librats::NodeConfig config;
     config.listen_port = 0;
     config.bind_address = "127.0.0.1";
-    config.protocol = "ps2-native-recomp/netplay/1";
+    config.protocol = "ps2-native-recomp/netplay/2";
     config.data_dir = (root / "stranger").string();
     config.reactor_threads = 1;
     librats::Node stranger(config);
@@ -116,6 +117,117 @@ int direct_test(const std::filesystem::path &root) {
     return 0;
 }
 
+// Two sessions on this PC that delay the buttons (--netplay-delay). `frames` at 60 a second; both sides must get the same two pads in every
+// frame, each the sample its player gave `delay` frames before.
+struct Pair {
+    std::atomic<bool> waiting{true}, listening{false};  // the session asks them until it ends
+    ps2::host::NetplaySession host, client;
+    std::string he, ce;
+    bool open(const std::filesystem::path &root, std::uint16_t port, std::uint32_t host_delay, std::uint32_t client_delay) {
+        using ps2::host::NetplaySession;
+        bool ok = false;
+        host.set_delay(host_delay);
+        client.set_delay(client_delay);
+        std::thread accept([&] {
+            ok = host.open(NetplaySession::Role::Host, "", port, false, 8, 1700000000, he, false, [&] { return waiting.load(); },
+                           [&] { listening = true; }, "TEST", "", (root / "delay-host").string(), [](const auto &) { return true; });
+            listening = true;
+        });
+        while (!listening) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool joined = client.open(NetplaySession::Role::Client, "127.0.0.1", port, false, 8, 0, ce, false, {}, {}, "TEST", "",
+                                        (root / "delay-client").string());
+        if (!joined) waiting = false;
+        accept.join();
+        if (!ok || !joined) return false;
+        std::thread verify([&] { ok = host.verify_initial_state(1234, he); });
+        const bool verified = client.verify_initial_state(1234, ce);
+        verify.join();
+        return ok && verified;
+    }
+};
+std::uint16_t pressed(int player, std::uint64_t frame) { return static_cast<std::uint16_t>((frame * 2654435761u >> 7) + player * 7919); }
+
+struct Pace { double fps = 0, longest = 0; int late = 0; };
+bool play_delayed(ps2::host::NetplaySession &s, int player, unsigned other_delay, unsigned frames, unsigned differs_at, Pace &pace, std::string &error, unsigned stops_at = 0) {
+    using Clock = std::chrono::steady_clock;
+    const auto period = std::chrono::microseconds(16683);
+    const auto start = Clock::now();
+    auto next = start, shown = start;
+    const unsigned own_delay = s.delay();
+    for (std::uint64_t n = 1; n <= frames; ++n) {
+        ps2::NetplayPad local, remote;
+        local.connected = true;
+        local.buttons = pressed(player, n);
+        if (!s.turn(n, differs_at && n >= differs_at ? n + player : n, local, remote, error)) return false;
+        const std::uint16_t mine = n > own_delay ? pressed(player, n - own_delay) : 0, theirs = n > other_delay ? pressed(3 - player, n - other_delay) : 0;
+        if (local.buttons != mine || remote.buttons != theirs || !local.connected || !remote.connected) {
+            error = "wrong buttons in frame " + std::to_string(n);
+            return false;
+        }
+        const auto now = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - shown).count();
+        shown = now;
+        if (n > 60) {
+            pace.longest = std::max(pace.longest, ms);
+            pace.late += ms > 25;
+        }
+        if (stops_at && n == stops_at) std::this_thread::sleep_for(std::chrono::seconds(1));
+        next = std::max(next + period, now - period);
+        std::this_thread::sleep_until(next);
+    }
+    pace.fps = frames / std::chrono::duration<double>(Clock::now() - start).count();
+    return true;
+}
+
+int delay_test(const std::filesystem::path &root, unsigned frames, std::uint32_t delay, int port) {
+    using ps2::host::NetplaySession;
+    {
+        Pair p;  // one takes frames back, the other delays: refused, and told why
+        if (p.open(root, static_cast<std::uint16_t>(port), 0, 3)) return fail("a session with rollback let in a player with delay");
+        if (p.ce.find("Both players need the same") == std::string::npos) return fail("the refused player is not told why", p.he, p.ce);
+    }
+    Pair p;
+    if (!p.open(root, static_cast<std::uint16_t>(port + 1), delay, delay == NetplaySession::kAuto ? delay : delay + 1)) return fail("delay: no session", p.he, p.ce);
+    const unsigned hd = p.host.delay(), cd = p.client.delay();
+    Pace a, b;
+    bool ok = false;
+    std::thread other([&] { ok = play_delayed(p.host, 1, cd, frames, 0, a, p.he); });
+    const bool mine = play_delayed(p.client, 2, hd, frames, 0, b, p.ce);
+    other.join();
+    if (!ok || !mine) return fail("delay: play", p.he, p.ce);
+    std::printf("delay %u and %u frames: %.1f and %.1f frames a second, longest %.0f and %.0f ms, %d and %d of %u over 25 ms\n", hd, cd, a.fps, b.fps,
+                a.longest, b.longest, a.late, b.late, frames - 60);
+    {
+        // the host closes the game: the other one hears it at once
+        const auto from = std::chrono::steady_clock::now();
+        p.host.close();
+        ps2::NetplayPad local, remote;
+        std::string why;
+        std::uint64_t n = frames + 1;
+        while (p.client.turn(n, 0, local, remote, why)) ++n;
+        if (why.find("has left") == std::string::npos || std::chrono::steady_clock::now() - from > std::chrono::seconds(3))
+            return fail("the other player is not told that this one left", {}, why);
+    }
+    {
+        Pair s;  // the largest delay, and each side stands still for a second once: the other one waits, nothing else
+        if (!s.open(root, static_cast<std::uint16_t>(port + 3), 8, 8)) return fail("delay: no third session", s.he, s.ce);
+        Pace a8, b8;
+        std::thread one([&] { ok = play_delayed(s.host, 1, 8, 240, 0, a8, s.he, 70); });
+        const bool two = play_delayed(s.client, 2, 8, 240, 0, b8, s.ce, 150);
+        one.join();
+        if (!ok || !two) return fail("delay: a side that stands still for a second", s.he, s.ce);
+    }
+    Pair d;  // from frame 90 on the two machines differ
+    if (!d.open(root, static_cast<std::uint16_t>(port + 2), 2, 2)) return fail("delay: no second session", d.he, d.ce);
+    Pace unused;
+    std::thread third([&] { ok = play_delayed(d.host, 1, 2, 400, 90, unused, d.he); });
+    const bool found = !play_delayed(d.client, 2, 2, 400, 90, unused, d.ce);
+    third.join();
+    if (ok || !found || (d.he + d.ce).find("found at frame 120") == std::string::npos) return fail("delay: a difference is not found", d.he, d.ce);
+    std::puts("PASS: delayed buttons, the same pads on both sides, a player who leaves, a difference between the machines");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     using ps2::NetplayPad;
     using ps2::host::LobbyBrowser;
@@ -127,8 +239,14 @@ int main(int argc, char **argv) {
     const std::string host_dir = (root / "host").string();
     const std::string client_dir = (root / "client").string();
     std::filesystem::create_directories(root);
+    if (argc >= 2 && std::string(argv[1]) == "--delay") {  // --delay [frames [delay (255: auto) [first port]]]
+        const int result = delay_test(root, argc > 2 ? std::atoi(argv[2]) : 300, argc > 3 ? std::atoi(argv[3]) : NetplaySession::kAuto, argc > 4 ? std::atoi(argv[4]) : 38963);
+        std::filesystem::remove_all(root);
+        return result;
+    }
     if (argc == 2 && std::string(argv[1]) == "--direct") {
-        const int result = direct_test(root);
+        int result = direct_test(root);
+        if (!result) result = delay_test(root, 300, 3, 38963);
         std::filesystem::remove_all(root);
         return result;
     }

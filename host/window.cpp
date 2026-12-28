@@ -2920,7 +2920,7 @@ bool open_window(bool fullscreen) {
     match_port1_controller();
     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
     if (ps2::g_options.netplay_enabled) {
-        g_notice_text = "Rollback netplay: local pause and quick saves are disabled";
+        g_notice_text = "Netplay: no menu, no pause, no quick saves";
         std::fprintf(stderr, "[netplay] quick menu and local save/load hotkeys are disabled during the session\n");
     } else {
         g_notice_text = kStartNotice;
@@ -3056,6 +3056,7 @@ bool wait_for_answer(const std::string &text, const char *yes, const char *no, U
 bool approve_netplay(const std::string &message) { return wait_for_answer(message, "Allow", "Decline", 0); }
 
 void netplay_waits(const std::string &text) {
+    if (!text.empty()) std::fprintf(stderr, "[netplay] %s\n", text.c_str());  // the log says how far the start came
     g_note_text = text;
     g_note_until = SDL_GetTicks() + 24u * 3600 * 1000;  // until it is taken away
     menu_paint();
@@ -3067,7 +3068,7 @@ void netplay_ended(const std::string &why) {
 }
 #endif
 
-int run_window(const std::function<int()> &emulate) {
+int run_window(const std::function<int()> &emulate, const std::function<int()> &first, const std::function<void()> &last) {
     g_window_closing.store(false, std::memory_order_release);
     ps2::g_options.netplay_cancel_wait = [] { return !g_window_closing.load(std::memory_order_acquire); };
 #ifdef _WIN32
@@ -3091,14 +3092,16 @@ int run_window(const std::function<int()> &emulate) {
         refresh_title();
     }
     if (!g_gpu_present && !create_renderer()) return 1;
-    const bool threads = !ps2::g_options.netplay_enabled && !ps2::g_options.run_ahead && !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
+    const bool threads = !ps2::g_options.goes_back() && !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;
         if (ps2::g_options.run_ahead) ps2::g_options.before_latch = poll;
         // The game runs on this thread, so while it waits for a live translation (15 to 35 s) it must still take the window's messages, or
         // Windows marks the window "not responding" and ends the program when it is clicked (ee_live.cpp, while_pumping).
         ps2::g_options.keep_alive = [] { poll(); };
-        const int result = emulate();
+        int result = first ? first() : 0;
+        if (!result) result = emulate();
+        if (last) last();
         ps2::gs::close_backend();  // before its window and the libraries under it go, as in the branch with threads below
         finish_audio();
 #ifdef __APPLE__
@@ -3131,6 +3134,20 @@ int run_window(const std::function<int()> &emulate) {
             waits().emulation_frame();
         }
     };
+    if (first) {
+        // (the session keeps this and calls it while it waits, later on the emulation thread too: the window's messages are taken here only)
+        ps2::g_options.keep_alive = [here = std::this_thread::get_id()] { if (std::this_thread::get_id() == here) poll(); };
+        const int result = first();
+        ps2::g_options.keep_alive = {};
+        if (result) {
+            ps2::gs::close_backend();
+            finish_audio();
+#ifdef __APPLE__
+            destroy_metal_view();
+#endif
+            return result;
+        }
+    }
     ps2::start_render_thread();
     if (!std::getenv("PS2_NO_VU_THREAD")) {
         ps2::start_vu_thread();
@@ -3175,6 +3192,7 @@ int run_window(const std::function<int()> &emulate) {
         if (idle) waits().idle.store(waits().idle.load() + WaitLog::ms(t1));
     }
     emulation.join();
+    if (last) last();
     ps2::gs::close_backend();
     ps2::flush_memory_card();
     finish_audio();

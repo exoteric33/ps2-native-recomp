@@ -96,6 +96,8 @@ namespace quick {
 void pads_hook(PadSample (&pads)[kPads], unsigned &apply);
 // every frame: the checkpoints of a recording or a replay
 void frame_check();
+std::uint64_t mix(std::uint64_t h, std::uint64_t v);
+std::uint64_t frame_digest();
 bool vblank_tick();
 void service();
 void finish();
@@ -435,6 +437,22 @@ void start_vblank_interrupts() {
     kernel::on_vblank_start();
 }
 
+// Netplay with delayed buttons: both games take the same two pads in the same frame, so they stay the same. The digest is the one a
+// recording keeps, which holds across renderers and threads.
+bool netplay_turn() {
+    static std::uint64_t chain = 0;
+    NetplayPad local = host_pad_sample(), remote;
+    if (!g_options.netplay_turn(g_frames, chain, local, remote)) {
+        halt("netplay has ended");
+        return false;
+    }
+    apply_netplay_pads(local, remote);
+#ifndef __EMSCRIPTEN__  // no netplay there
+    chain = quick::mix(chain, quick::frame_digest());
+#endif
+    return true;
+}
+
 void vblank() {
     ++g_frames;
     if (g_options.netplay_frame) g_rollback_yield = true;
@@ -563,7 +581,9 @@ void vblank() {
     }
     report_load();
     time_frames();
-    if (!g_options.netplay_frame) {
+    if (g_options.netplay_turn) {
+        if (!netplay_turn()) return;
+    } else if (!g_options.netplay_frame) {
         if (g_options.before_latch) g_options.before_latch();
         apply_presses();
         latch_pads();
@@ -582,7 +602,7 @@ void vblank() {
     g_preview.ready = false;
     start_vblank_interrupts();
     if (!g_options.netplay_frame && g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
-    if (!g_options.netplay_frame) {
+    if (!g_options.netplaying()) {
         if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
         if (quick::vblank_tick()) g_state_request = true;  // F5, F8 or F9 was pressed: served at the same safe point
     }
@@ -1556,7 +1576,7 @@ int run() {
                 g_file_state_request = false;
                 save_state(g_options.save_state_path);
             }
-            if (!g_options.netplay_frame) quick::service();
+            if (!g_options.netplaying()) quick::service();
         }
         if (g_options.netplay_frame) {
             if (!run_window_checked() && !g_halted) halt("Netplay synchronization failed.");
@@ -1887,7 +1907,7 @@ void set_pad_connected(int pad, bool connected) {
 // For tests without a running emulation (host/pad_test.cpp): take over the host's pad state now, as the next frame boundary would.
 void latch_pads_now() { latch_pads(); }
 std::uint16_t pad_rumble(int pad) {
-    if (g_options.netplay_frame && g_options.netplay_player == 2 && pad == 0) return iop::sio2::rumble(1);
+    if (g_options.netplaying() && g_options.netplay_player == 2 && pad == 0) return iop::sio2::rumble(1);
     return iop::sio2::rumble(pad);
 }
 void set_audio_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { iop::spu2::set_sink(std::move(sink)); }

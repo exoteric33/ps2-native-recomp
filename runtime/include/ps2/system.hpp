@@ -86,6 +86,11 @@ struct Options {
     // Wait for every sample in [first,last]. Set rewind if any prediction differed.
     std::function<bool(std::uint64_t first, std::uint64_t last, bool &rewind)> netplay_confirm;
     std::function<bool(std::uint64_t frame, std::uint64_t digest)> netplay_check;
+    // Netplay with delayed buttons, instead of the three above: once a frame it gives the two pads that count in this frame (docs/netplay.md).
+    std::function<bool(std::uint64_t frame, std::uint64_t digest, NetplayPad &local, NetplayPad &remote)> netplay_turn;
+    bool netplay_delayed = false;           // with netplay_enabled: this way, so any renderer may draw and the game keeps its threads
+    bool netplaying() const { return netplay_frame || netplay_turn; }
+    bool goes_back() const { return run_ahead || (netplay_enabled && !netplay_delayed); }  // frames are taken back: one thread, software renderer
     bool netplay_enabled = false;           // set before opening the window, so local pause/menu actions cannot desynchronize peers
     int netplay_player = 1;                 // host is player 1, connecting peer is player 2
     std::uint32_t netplay_rollback_frames = 8;

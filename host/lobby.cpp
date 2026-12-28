@@ -16,7 +16,7 @@
 
 namespace ps2::host {
 namespace {
-constexpr char kProtocol[] = "ps2-native-recomp/netplay/1";
+constexpr char kProtocol[] = "ps2-native-recomp/netplay/2";
 constexpr char kLobbyChannel[] = "ps2-native-recomp/lobby-v1";
 constexpr std::array<std::uint8_t, 8> kLobbyMagic{'P', 'S', '2', 'L', 'B', 'R', '0', '2'};
 constexpr std::uint8_t kLegacyLobbyVersion = 1;
@@ -75,7 +75,7 @@ std::vector<std::uint8_t> make_global_query() {
 }
 bool parse_lobby_advert(const std::uint8_t *data, std::size_t size,
                         std::string &game_id, std::string &title, bool &pal,
-                        std::uint16_t &port, std::uint32_t &rollback_frames, bool &in_progress) {
+                        std::uint16_t &port, std::uint32_t &rollback_frames, bool &in_progress, bool &delayed) {
     if (!data || size < kHeaderSize || !std::equal(kLobbyMagic.begin(), kLobbyMagic.end(), data) ||
         data[9] != kAdvert) return false;
     const std::uint8_t version = data[8];
@@ -88,7 +88,8 @@ bool parse_lobby_advert(const std::uint8_t *data, std::size_t size,
     if (version == kGlobalLobbyVersion && data[kHeaderSize] > kInProgress) return false;
     game_id.assign(reinterpret_cast<const char *>(data + text_offset), game_size);
     title.assign(reinterpret_cast<const char *>(data + text_offset + game_size), title_size);
-    pal = data[10] != 0;
+    pal = (data[10] & 1) != 0;
+    delayed = (data[10] & 2) != 0;
     rollback_frames = std::clamp<std::uint32_t>(data[11], 2, 8);
     port = get_u16(data + 14);
     in_progress = version == kGlobalLobbyVersion && data[kHeaderSize] == kInProgress;
@@ -209,15 +210,15 @@ void LobbyBrowser::poll() {
         bool pal = true;
         std::uint16_t port = 0;
         std::uint32_t rollback = 8;
-        bool in_progress = false;
-        if (!parse_lobby_advert(message.bytes.data(), message.bytes.size(), game, title, pal, port, rollback, in_progress))
+        bool in_progress = false, delayed = false;
+        if (!parse_lobby_advert(message.bytes.data(), message.bytes.size(), game, title, pal, port, rollback, in_progress, delayed))
             continue;
         LobbyRoom room;
         room.game_id = std::move(game);
         room.title = title.empty() ? room.game_id : std::move(title);
         room.address = message.peer.to_hex();
         room.port = port;
-        room.rollback_frames = rollback;
+        room.rollback_frames = delayed ? 0 : rollback;
         room.pal = pal;
         room.compatible = room.game_id == p.game_id && room.pal == p.pal;
         room.in_progress = in_progress;

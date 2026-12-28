@@ -1,28 +1,44 @@
-# Rollback netplay
+# Netplay
 
-Rollback netplay connects two native `ps2run` instances through librats peer-to-peer channels. The host is player 1 and the joining peer is player 2. librats selects its UDP or TCP transport and supplies encrypted, authenticated peer connections.
+Netplay connects two native `ps2run` instances through librats peer-to-peer channels. The host is player 1 and the joining peer is player 2. librats selects its UDP or TCP transport and supplies encrypted, authenticated peer connections.
 Each peer uses its first locally attached controller; the client’s local controller is mapped to the game’s second controller
-port. Inputs are exchanged every video frame with short redundant history packets. When a remote input arrives after it was
-predicted, the runtime restores a saved machine snapshot and replays the affected frames with the corrected input.
+port. Both computers run the whole game and send each other only the controllers' state, once every video frame.
+
+There are two ways to deal with the time this takes. Both players need the same one.
+
+- **Delayed buttons (the default, `--netplay-delay auto`).** A button counts a few frames after it was pressed, for both players, so the
+  other player's is there in time. Nothing is guessed and nothing is played twice: the graphics card draws, in any resolution, and the game
+  keeps its threads, as in a game alone. `auto` measures the connection at the start and takes 2 to 8 frames (33 to 133 ms); a number from
+  1 to 8 sets it by hand. The two players may have different numbers.
+- **Rollback (`--netplay-rollback 2..8`).** Your own button counts at once. The other player's is guessed, and when it turns out different the
+  game goes back and plays the frames again. This needs the slow drawing by the processor, see below.
 
 Configure the native runner with `-DPS2_NETPLAY=ON`. The default build does not fetch librats.
 To use an existing checkout, also set `-DFETCHCONTENT_SOURCE_DIR_LIBRATS=/path/to/librats` at
 commit `a1c29143a8cd82bb43a3b3067410121cfea207b1` (3.0.8). Use matching builds on both ends.
 
-This experimental mode uses single-threaded software graphics. The runtime takes one in-memory checkpoint
-between scheduler turns per window. Each peer waits for all inputs before committing that window. If a
+## Rollback
+
+**It is far too slow for real play so far.** Rollback uses single-threaded software graphics. On a Ryzen 7 5800X eight games
+ran at 1.3 to 8.3 frames a second with exactly that (Silent Hill 2 8.3, Ichinen 6.0, GTA III 4.3, Resident Evil 4 2.8, Tekken 5 1.9, God of War II
+and Shadow of the Colossus 1.4, God of War 1.3; 40 frames from a save state, without a second player, other programs were running).
+
+The runtime takes one in-memory checkpoint between scheduler turns per window. Each peer waits for all inputs before committing that window. If a
 prediction was wrong, it restores the checkpoint and replays through the normal scheduler. If a checkpoint
 is unavailable, it waits for the actual input at the frame boundary. Waiting times out after 30 seconds.
 Every 50 PAL or 60 NTSC frames the peers compare confirmed CPU, cycle, scratchpad, EE, IOP, GS and sound
-memory hashes. A mismatch stops play and logs the affected frame.
+memory hashes. A mismatch stops play and logs the affected frame. With delayed buttons they compare registers, cycles, scratchpad and
+main memory (a part of it every frame) once a second.
 
 ## In-game peer-to-peer session browser
 
 When a game is running in its native window, press **F1** (or open the quick menu with the controller Guide button) and select
 **Active netplay sessions**. Discovery shares your network address and PeerId on the public DHT and LAN.
 It also asks a public STUN server (stun.l.google.com) which address the Internet sees.
-Declining the prompt returns to the menu without starting discovery. Hosting a public room requires
-approval to advertise after relaunch. The host also sees the connecting PeerId and can accept or decline.
+Declining the prompt returns to the menu without starting discovery. Host and Join ask once more in the menu, before the
+game starts again. The host also sees the connecting PeerId and can accept or decline. All questions are drawn in the game's
+window and can be answered with a controller alone (Steam Deck). While the host waits, the window says so, and when a session
+cannot start or ends, it shows the reason until a button is pressed (at most 30 seconds).
 The browser lists responding sessions across
 all game serials and PAL/NTSC regions. The list displays each session's game serial, region, advertised title, short PeerId,
 rollback window, and availability:
@@ -90,8 +106,8 @@ ps2run game.elf --window --netplay-host --netplay-port 30000
 ps2run game.elf --window --netplay-connect 203.0.113.10 --netplay-port 30000
 ```
 
-The host and client negotiate the smaller requested rollback window. The default is eight frames; set a smaller window on either
-side to limit the number of frames replayed after a correction.
+With rollback the host and client negotiate the smaller requested window; set a smaller window on either side to limit the number of
+frames replayed after a correction.
 
 ```sh
 ps2run game.elf --window --netplay-host --netplay-rollback 4
@@ -112,11 +128,18 @@ The initial-state check includes the memory-card image. Rollback checkpoints pre
 - mDNS room discovery is local-network only; Mainline DHT discovery is used for Internet peers and does not require a project-owned lobby server or API key. DHT discovery is best-effort and does not provide a central, exhaustive catalog; only sessions advertised by currently discovered/connected peers appear. DHT discovery needs Internet access to bootstrap, and NAT traversal is not guaranteed on every router. When peer-to-peer traversal fails, use a VPN or a directly reachable address with the configured listening port forwarded.
 - Choosing Host or Join from the quick menu restarts the runner from its original command-line boot configuration. On Linux and macOS `exec` keeps the PID that Steam/Steam Deck tracks; on Windows the PID changes. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart. Both peers still need identical initial state.
 - librats uses its Noise-based encrypted and mutually authenticated peer connection by default. This protects the transport from passive interception and unauthenticated peer impersonation; it is not an anti-cheat system, and a peer you willingly connect to can still send malformed or hostile application data.
-- A larger window allows more prediction, but replaying a full window can cause a visible hitch.
-- Both peers wait for each other's inputs at the end of every window, so a slow connection costs frame rate. Two sessions on one PC with added delay
-  reached 57 frames a second at a ping of 60 ms, 43 at 120 ms and 33 at 200 ms (8-frame window, without a game's own work).
+- Rollback: a larger window allows more prediction, but replaying a full window can cause a visible hitch.
+- Rollback: both peers wait for each other's inputs at the end of every window, so a slow connection costs frame rate. Two sessions on one PC with added delay
+  reached 57 frames a second at a ping of 60 ms, 43 at 120 ms and 33 at 200 ms (8-frame window, without a game: with one the drawing is what limits it, see above).
+- Delayed buttons: the same two sessions held 59.5 frames a second at a ping of 200 ms. A connection slower than 8 frames (about 230 ms ping)
+  makes both games wait.
+- Both players need the same renderer (`PS2_GS`): the check at the start refuses two different ones.
+- Delayed buttons with a graphics card: a game that reads its own picture back can get other bytes on another graphics card. The two games then
+  part, and netplay ends with a message.
+- Two copies of God of War II on one PC, 1,200 frames of a fight with both controllers in use: full speed with 0, 30 and 80 ms put in one way
+  (buttons 2, 3 and 6 frames later), and the same memory on both sides at the end.
 - Quick-menu pause/save/load actions, input recording/replay, scripted inputs and scheduled state saves are disabled or rejected
-  during netplay. Memory-card writes are held until the session exits so speculative rollback frames do not commit a card image.
+  during netplay. With rollback, memory-card writes are held until the session exits so speculative frames do not commit a card image.
 - Replay suppresses duplicate audio and clears queued speculative sound. Already presented frames and audio
   cannot be recalled. Remote controller rumble is local to the peer.
 - This is emulator-level controller netplay. It does not emulate the PS2 network adapter or enable a game's own online mode.
@@ -140,6 +163,13 @@ deliberate mismatch.
 cmake --build BUILD_DIR --target ps2netplaytest ps2lobbytest ps2lobbyuitest
 BUILD_DIR/ps2netplaytest --direct
 BUILD_DIR/ps2lobbyuitest
+```
+
+On Linux `tests/netplay_host.py` plays the way to *Host this game* with a virtual controller: the menu, the questions, the restart, a second
+copy that joins. It wants a network without a way out, shows no window, and takes a normal runner or a packed game:
+
+```sh
+unshare -rn python3 tests/netplay_host.py /tmp/run --frames 1200 -- BUILD_DIR/ps2run game.elf --disc game.iso --window
 ```
 
 Running `ps2netplaytest` without `--direct` or running `ps2lobbytest` starts public DHT and LAN discovery.

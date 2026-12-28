@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 102 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 105 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -48,7 +48,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 
 ## How far it is
 
-Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 101
+Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 104
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. All 55 programs of a free PS2 test suite print exactly what a
@@ -198,6 +198,9 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Rule of Rose (USA) | runs, not played through yet: first a black screen; since the update of 2026-12-24 it works, with the opening film (Windows 10, an RTX 4070 Ti Super; [#320](https://github.com/exoteric33/ps2-native-recomp/issues/320)) | 2r1zt-byte, ripsnortntear |
 | Capcom Fighting Jam (Europe) | runs, not played through yet: fights at full speed with the new renderer at 3x; the characters' voices were missing until the update of 2026-12-26 ([#333](https://github.com/exoteric33/ps2-native-recomp/issues/333)) | Hellzio, ripsnortntear |
 | Ratchet: Deadlocked (USA) | plays well, not played through yet: Dreadzone Station, the Battle Dome arena and Catacrom IV at 60 fps with the new renderer; after landing on a new planet it runs at about 22 to 30 fps until the planet's code is translated (an RTX 3070 Ti; [#289](https://github.com/exoteric33/ps2-native-recomp/issues/289)) | ripsnortntear |
+| SingStar Summer Party (Europe, the Polish edition) | runs, not played through yet: songs sung alone and in a battle with the original SingStar converter and both microphones, and the points go to the right player; only tried with `--ntsc` (Linux, an Intel UHD 630, the switch `PS2_MIC1`; [#276](https://github.com/exoteric33/ps2-native-recomp/issues/276)) | Noneawe |
+| Ape Escape 2 (USA) | runs, not played through yet: first it hung in level 1; since a fix the level plays, now at a steady 60 fps (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#259](https://github.com/exoteric33/ps2-native-recomp/issues/259)) | BleedWeed, ripsnortntear |
+| Rayman 2: Revolution (USA) | runs, not played through yet: the menus, a cutscene and the start of the game at 60 fps; it was silent at first and has its full sound since a fix (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#256](https://github.com/exoteric33/ps2-native-recomp/issues/256)) | BleedWeed, ripsnortntear |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

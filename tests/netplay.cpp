@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <atomic>
@@ -31,6 +33,28 @@ int fail(const char *message, const std::string &host_error = {}, const std::str
     return 1;
 }
 }  // namespace
+
+// 60 frames with rollback, the slow side with two pauses; the difference at the end must be found.
+bool play_rollback(ps2::host::NetplaySession &s, bool slow, std::string &error) {
+    ps2::NetplayPad local, remote;
+    std::uint64_t from;
+    for (unsigned first = 1; first <= 60; first += 4) {
+        if (slow && (first == 5 || first == 29))
+            std::this_thread::sleep_for(std::chrono::milliseconds(first == 5 ? 500 : 1500));
+        for (unsigned n = first; n < first + 4; ++n) {
+            local.buttons = n + (slow ? 100 : 0);
+            if (!s.frame(n, false, local, remote, from, error)) return false;
+        }
+        bool changed = false;
+        if (!s.confirm(first, first + 3, changed, error)) return false;
+        for (unsigned n = first; n < first + 4; ++n) {
+            if (!s.frame(n, true, local, remote, from, error) ||
+                remote.buttons != n + (slow ? 0 : 100)) return false;
+        }
+        if (first == 17 && !s.check(20, 1234, error)) return false;
+    }
+    return !s.check(60, slow ? 42 : 43, error) && error.find("desync") != std::string::npos;
+}
 
 int direct_test(const std::filesystem::path &root) {
     using namespace ps2::host;
@@ -97,28 +121,8 @@ int direct_test(const std::filesystem::path &root) {
     if (late()) return fail("the third party could not send");
     std::this_thread::sleep_for(std::chrono::milliseconds(500));  // until it has arrived
 
-    auto play = [](NetplaySession &s, bool slow, std::string &error) {
-        ps2::NetplayPad local, remote;
-        std::uint64_t from;
-        for (unsigned first = 1; first <= 60; first += 4) {
-            if (slow && (first == 5 || first == 29))
-                std::this_thread::sleep_for(std::chrono::milliseconds(first == 5 ? 500 : 1500));
-            for (unsigned n = first; n < first + 4; ++n) {
-                local.buttons = n + (slow ? 100 : 0);
-                if (!s.frame(n, false, local, remote, from, error)) return false;
-            }
-            bool changed = false;
-            if (!s.confirm(first, first + 3, changed, error)) return false;
-            for (unsigned n = first; n < first + 4; ++n) {
-                if (!s.frame(n, true, local, remote, from, error) ||
-                    remote.buttons != n + (slow ? 0 : 100)) return false;
-            }
-            if (first == 17 && !s.check(20, 1234, error)) return false;
-        }
-        return !s.check(60, slow ? 42 : 43, error) && error.find("desync") != std::string::npos;
-    };
-    std::thread fast([&] { ok = play(host, false, he); });
-    const bool slow = play(client, true, ce);
+    std::thread fast([&] { ok = play_rollback(host, false, he); });
+    const bool slow = play_rollback(client, true, ce);
     fast.join();
     if (!ok || !slow) return fail("confirmed input or hash mismatch handling", he, ce);
     std::puts("PASS: direct handshake without a question, a second player kept out, stalled peers, confirmed inputs, a third party's junk and desync detection");
@@ -236,6 +240,156 @@ int delay_test(const std::filesystem::path &root, unsigned frames, std::uint32_t
     return 0;
 }
 
+// A machine that differs, the same one again, one that leaves, one that vanishes, one that says hello and then nothing, a crowd of messages, and then a right one: all in one session
+// of the host. With delay the right one is somebody new; with rollback it is the first one again, once the host does not refuse them any more.
+int next_player_test(const std::filesystem::path &root, std::uint16_t port, bool delayed) {
+    using ps2::host::NetplaySession;
+    using Clock = std::chrono::steady_clock;
+    const char *way = delayed ? "next player, delay" : "next player, rollback";
+    const auto bad = [&](const char *what, const std::string &h = {}, const std::string &c = {}) { return fail((std::string(way) + ": " + what).c_str(), h, c); };
+    const auto dir = [&](const char *who) { return (root / (std::string(delayed ? "next-d-" : "next-r-") + who)).string(); };
+    std::atomic<bool> go_on{true}, listening{false}, over{false}, ok{false};
+    std::atomic<std::int64_t> longest{0};  // between two looks of the host's window at its events, in ms
+    NetplaySession host;
+    std::string he;
+    host.set_delay(delayed ? NetplaySession::kAuto : 0);
+    auto last = Clock::now();  // (the session asks its callbacks until it is closed, so they outlive the thread)
+    const auto pump = [&] {
+        const auto now = Clock::now();
+        if (listening) longest = std::max<std::int64_t>(longest, std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count());
+        last = now;
+        listening = true;
+    };
+    std::thread hosting([&] {
+        ok = host.open(NetplaySession::Role::Host, "", port, false, 6, 1700000000, he, false, [&] { return go_on.load(); }, pump, "TEST", "", dir("host")) &&
+             host.verify_initial_state(1234, he);
+        listening = over = true;
+    });
+    struct Join { std::thread &t; std::atomic<bool> &go_on; ~Join() { go_on = false; if (t.joinable()) t.join(); } } join{hosting, go_on};
+    while (!listening) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto from = Clock::now();
+    const auto seconds = [&] { return std::chrono::duration<double>(Clock::now() - from).count(); };
+    // a player as the program has it; the reason why it ended is in `why`
+    const auto comes = [&](NetplaySession &s, const char *who, std::uint64_t machine, std::uint32_t window, std::string &why) {
+        s.set_delay(delayed ? 3 : 0);
+        return s.open(NetplaySession::Role::Client, "127.0.0.1", port, false, window, 0, why, false, {}, {}, "TEST", "", dir(who)) &&
+               s.rtc_epoch() == 1700000000 && s.verify_initial_state(machine, why);
+    };
+    const std::string differs = "do not start the same";
+    for (int i = 0; i < 2; ++i) {  // compared, then refused without comparing: with the right machine it would be let in
+        NetplaySession wrong;
+        std::string why;
+        if (comes(wrong, "wrong", i ? 1234 : 99, 2, why)) return bad(i ? "the player who was sent away came straight back in" : "a different machine was let in");
+        if (why.find(differs) == std::string::npos) return bad("the one sent away is not told why", he, why);
+        if (over) return bad("the host's session ended with the wrong player", he);
+    }
+    const double refused_at = seconds();
+
+    {
+        NetplaySession leaver;  // closes the game before both are compared
+        std::string why;
+        leaver.set_delay(delayed ? 3 : 0);
+        if (!leaver.open(NetplaySession::Role::Client, "127.0.0.1", port, false, 2, 0, why, false, {}, {}, "TEST", "", dir("leaver")))
+            return bad("the player who leaves did not get to the host", he, why);
+    }
+    librats::NodeConfig config;  // a bare connection that says hello, presses a button and is silent
+    config.listen_port = 0;
+    config.bind_address = "127.0.0.1";
+    config.protocol = "ps2-native-recomp/netplay/2";
+    config.data_dir = dir("silent");
+    config.reactor_threads = 1;
+    std::atomic<int> refusals{0}, welcomes{0};
+    librats::Node silent(config);
+    const char *channel = "ps2-native-recomp/netplay-v1";
+    silent.on(channel, [&](const librats::Peer &, librats::ByteView bytes) {
+        if (bytes.size() != 36) return;
+        if (bytes.data()[8] == 5 && bytes.data()[35] == 6) ++refusals;
+        if (bytes.data()[8] == 2) ++welcomes;
+    });
+    if (!silent.start()) return bad("the silent player could not start");
+    config.data_dir = dir("vanishing");
+    librats::Node vanishing(config);  // says hello and is gone without a word
+    std::atomic<bool> welcomed{false};
+    vanishing.on(channel, [&](const librats::Peer &, librats::ByteView bytes) { if (bytes.size() == 36 && bytes.data()[8] == 2) welcomed = true; });
+    if (!vanishing.start()) return bad("the vanishing player could not start");
+    vanishing.connect("127.0.0.1", port);
+    silent.connect("127.0.0.1", port);
+    const auto until = [&](double end, const auto &there) {
+        while (!there() && seconds() < end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return there();
+    };
+    if (!until(refused_at + 10, [&] { return !silent.peers().empty(); })) return bad("the silent player could not connect");
+    const auto target = silent.peers().front().id;
+    std::vector<std::uint8_t> hello(36), press(16 + 17);
+    for (auto *packet : {&hello, &press}) {
+        std::memcpy(packet->data(), "PS2RNP02", 8);
+        (*packet)[9] = 4;
+    }
+    hello[8] = 1;
+    hello[10] = delayed;
+    hello[15] = 2;  // a small window, which must not stay for the next player
+    std::uint64_t game = 14695981039346656037ull;
+    for (const char c : {'T', 'E', 'S', 'T'}) { game ^= static_cast<std::uint8_t>(c); game *= 1099511628211ull; }
+    for (int i = 0; i < 8; ++i) hello[24 + i] = static_cast<std::uint8_t>(game >> (56 - 8 * i));
+    press[8] = 6;
+    press[10] = 1;
+    press[16 + 7] = 1;             // frame 1
+    press[16 + 8] = press[16 + 9] = 0xEE;
+    if (!until(seconds() + 5, [&] { return !vanishing.peers().empty(); }) || !vanishing.send(target, channel, librats::ByteView(hello)) ||
+        !until(seconds() + 5, [&] { return welcomed.load(); })) return bad("the host still waits for the player who left", he);
+    vanishing.stop();
+    const double hello_at = seconds();
+    if (!until(hello_at + 5, [&] {  // asks again and again until it is its turn, as a real one does
+            if (!welcomes) silent.send(target, channel, librats::ByteView(hello));
+            return welcomes > 0;
+        })) return bad("the host still waits for the player who vanished", he);
+    silent.send(target, channel, librats::ByteView(press));
+    if (!until(hello_at + 20, [&] { return refusals > 0; })) return bad("the host waits for the silent player for more than 20 s", he);
+    const double waited = seconds() - hello_at;
+    const int before = refusals;
+    for (int i = 0; i < 5000; ++i) silent.send(target, channel, librats::ByteView(i % 5 ? press : hello));  // 1,000 hellos
+    if (!until(seconds() + 5, [&] { return refusals > before; })) return bad("the silent player is not refused", he);
+    if (over) return bad("the host's session ended with the silent player", he);
+
+    if (!delayed) until(refused_at + 30.5, [] { return false; });
+    NetplaySession right;
+    std::string ce;
+    const bool in = comes(right, delayed ? "right" : "wrong", 1234, 5, ce);
+    if (!in) go_on = false;
+    hosting.join();
+    if (!in || !ok) return bad("the right player did not get in", he, ce);
+    const double all = seconds();
+    if (delayed ? host.delay() < 2 || host.delay() > 8 : host.rollback_frames() != 5 || right.rollback_frames() != 5)
+        return bad("the session kept something of an earlier player");
+    if (host.rtc_epoch() != 1700000000) return bad("the clock is another one");
+    const long long pause = longest;  // until the game runs
+    if (pause > 1000) return bad(("the host's window stood still for " + std::to_string(pause) + " ms").c_str());
+    bool same = false, mine = false;
+    if (delayed) {
+        Pace a, b;
+        const unsigned hd = host.delay(), cd = right.delay();
+        std::thread other([&] { same = play_delayed(host, 1, cd, 120, 0, a, he); });
+        mine = play_delayed(right, 2, hd, 120, 0, b, ce);
+        other.join();
+    } else {
+        std::thread other([&] { same = play_rollback(host, false, he); });
+        mine = play_rollback(right, true, ce);
+        other.join();
+    }
+    if (!same || !mine) return bad("play with the right player", he, ce);
+    std::printf("PASS: %s: two wrong tries, one who left, one who vanished, a silent player (%.1f s), %d answers to 1,000 hellos, the right one after %.1f s, longest pause of the window %lld ms\n",
+                way, waited, refusals - before, all, pause);
+    return 0;
+}
+
+int next_players_test(const std::filesystem::path &root, std::uint16_t port) {  // both ways to play at once: each waits half a minute
+    int delayed = 0;
+    std::thread one([&] { delayed = next_player_test(root, port, true); });
+    const int rollback = next_player_test(root, static_cast<std::uint16_t>(port + 1), false);
+    one.join();
+    return delayed | rollback;
+}
+
 int main(int argc, char **argv) {
     using ps2::NetplayPad;
     using ps2::host::LobbyBrowser;
@@ -252,9 +406,15 @@ int main(int argc, char **argv) {
         std::filesystem::remove_all(root);
         return result;
     }
+    if (argc == 2 && std::string(argv[1]) == "--next") {  // the last part of --direct alone
+        const int result = next_players_test(root, 38967);
+        std::filesystem::remove_all(root);
+        return result;
+    }
     if (argc == 2 && std::string(argv[1]) == "--direct") {
         int result = direct_test(root);
         if (!result) result = delay_test(root, 300, 3, 38963);
+        if (!result) result = next_players_test(root, 38967);
         std::filesystem::remove_all(root);
         return result;
     }
@@ -297,8 +457,40 @@ int main(int argc, char **argv) {
         return fail("host room was not discovered via librats mDNS/DHT", host_error, lobby_error);
     }
 
+    // A player with another machine first: the room is full while the host compares, then open again.
+    {
+        const auto listed = [&](bool full) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+            while (std::chrono::steady_clock::now() < end) {
+                browser.poll();
+                for (const auto &session : browser.rooms())
+                    if (session.address == room.address && session.in_progress == full) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            return false;
+        };
+        NetplaySession wrong;
+        std::string why;
+        const bool came = wrong.open(NetplaySession::Role::Client, room.address, room.port, true, 2, 0, why, false, {}, {}, "SLUS-20312", {}, (root / "wrong").string());
+        if (!came) cancel_host.store(true);
+        const bool full = came && listed(true);
+        host_open_thread.join();
+        host_open_thread = std::thread([&] { host_verified = host_open && host.verify_initial_state(0x12345678, host_error); });
+        const bool sent_away = came && !wrong.verify_initial_state(0x99, why) && why.find("do not start the same") != std::string::npos;
+        const bool open_again = sent_away && listed(false);
+        if (!open_again) {
+            cancel_host.store(true);
+            host_open_thread.join();
+            browser.stop();
+            std::filesystem::remove_all(root);
+            return fail(!came ? "the first player did not get to the host" : !full ? "the room is not full while the host compares" :
+                        !sent_away ? "a different machine was not sent away" : "the room is not open again", host_error, why);
+        }
+    }
     const bool client_open = client.open(NetplaySession::Role::Client, room.address, room.port, true, 4, 0,
                                          client_error, false, {}, {}, "SLUS-20312", {}, client_dir);
+    const bool client_verified = client_open && client.verify_initial_state(0x12345678, client_error);
+    if (!client_verified) cancel_host.store(true);
     host_open_thread.join();
     browser.stop();
     if (!host_open || !client_open) {
@@ -340,9 +532,6 @@ int main(int argc, char **argv) {
         return fail("peers did not negotiate the smaller rollback window");
     }
 
-    std::thread host_verify_thread([&] { host_verified = host.verify_initial_state(0x12345678, host_error); });
-    const bool client_verified = client.verify_initial_state(0x12345678, client_error);
-    host_verify_thread.join();
     if (!host_verified || !client_verified) {
         host.close(); client.close();
         std::filesystem::remove_all(root);

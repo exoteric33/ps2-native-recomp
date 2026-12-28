@@ -36,21 +36,21 @@ When a game is running in its native window, press **F1** (or open the quick men
 **Active netplay sessions**. Discovery shares your network address and PeerId on the public DHT and LAN.
 It also asks a public STUN server (stun.l.google.com) which address the Internet sees.
 Declining the prompt returns to the menu without starting discovery. Host and Join ask once more in the menu, before the
-game starts again. **The host is not asked about each player: whoever finds the room may join, and the first one is player 2.** Nobody else
-is let in after that. All questions are drawn in the game's window and can be answered with a controller alone (Steam Deck). While the host waits, the window says so, and when a session
+game starts again. **The host is not asked about each player: whoever finds the room may join, and the first one whose game starts the same is player 2.** Nobody else
+is let in after that. A player whose game does not start the same is sent away and the host goes on waiting (*Who gets in*). All questions are drawn in the game's window and can be answered with a controller alone (Steam Deck). While the host waits, the window says so, and when a session
 cannot start or ends, it shows the reason until a button is pressed (at most 30 seconds).
 The browser lists responding sessions across
 all game serials and PAL/NTSC regions. The list displays each session's game serial, region, advertised title, short PeerId,
 rollback window, and availability:
 
 - **JOIN** — the room is waiting for its second player and matches the current game's serial and PAL/NTSC region.
-- **FULL** — the host already has a second player. It remains visible as an active session, but the current two-player
+- **FULL** — the host already has a second player, or is comparing its game with one at this moment. It remains visible as an active session, but the current two-player
   rollback protocol has no additional slot.
 - **OTHER** — the room belongs to another game serial or video region. It is visible in the global list but cannot be joined
   from the currently loaded game.
 
 Choose **Host this game** to advertise a waiting session. Once a second player connects, the host updates its advertisement to
-**FULL** rather than disappearing from the browser. When the host exits, its advertisements stop and the room expires from
+**FULL** rather than disappearing from the browser. When that player is sent away or disappears before the game starts, it is **JOIN** again. When the host exits, its advertisements stop and the room expires from
 browsers after its short heartbeat timeout. Use **Refresh all discovered sessions** to restart discovery queries. The list
 scrolls when more sessions are discovered than fit in the quick menu.
 
@@ -74,12 +74,31 @@ Progress that exists only in RAM is lost;
 the memory card is flushed before restarting. Start from matching game/content, runtime switches, boot arguments, video region
 and initial memory-card contents. A machine-state hash is checked before play starts.
 
+## Who gets in
+
+The same rule for a public room and for `--netplay-host` joined by address: **the host waits until a player with the same game has come, for its whole
+time (three hours with `--netplay-lobby-advertise`, else 45 seconds), counted from the start and not from the last player.** Only a comparison that has begun may end after it.
+
+- One player at a time is compared. Others who come meanwhile ask again by themselves for 45 seconds and get their turn if the first one is sent away.
+- **The machine differs** (usually another memory card file): the player is told why and their program ends. The same player is refused for the next 30
+  seconds with the same reason and without comparing: nobody ends a game, copies a card and joins again faster than that, so who comes sooner brings the same game.
+- **The player says hello and then nothing**, or not everything within 15 seconds: sent away, refused for 30 seconds.
+- **The player closes the game or the connection is lost** before the game starts: the host knows at once. This player may come back after 5 seconds.
+- The next player finds the session as the first one did: the host's machine has not run, the clock value stays, and the window of frames, the measured delay, the
+  buttons and the numbering start afresh.
+- The host's window says "Waiting for player 2" the whole time and goes on answering. The log has one line for each player who did not get in (at most
+  200 in one session). While it waits the host keeps one hello of each connected player and nothing else, at most 64 connections, and remembers at most 64 refused players.
+- When the time is over, the message also says why the last player did not get in.
+- A player is known by the PeerId, which belongs to the player's netplay folder. Somebody who makes a new one every time is compared every time.
+
+Once the game runs none of this counts: when the other player leaves then, the session ends and says so.
+
 ## Starting a session manually
 
 CMake fetches the pinned librats `3.0.8` source release during the first configure (no API token is used); an Internet connection is needed unless the source is already cached. Build the same game runner on both computers. Use the same game build, disc image, boot arguments, video region, patches and
 initial memory-card contents. The peers must start from the same point; a loaded save state is supported as long as both copies
-are identical. Before play begins, the connection compares a hash of the complete initial machine state and refuses to start
-when the hashes differ. The host also provides the shared RTC epoch.
+are identical. Before play begins, the connection compares a hash of the complete initial machine state and sends the joining player away
+when the hashes differ (*Who gets in*). The host also provides the shared RTC epoch.
 
 On the host:
 
@@ -156,9 +175,10 @@ python3 tests/run_ahead.py BUILD_DIR/ps2snapshottest
 BUILD_DIR/ps2rollbackstatetest
 ```
 
-For a netplay-enabled build, the direct test uses localhost port 38961. It pauses a peer for 0.5 and
+For a netplay-enabled build, the direct test uses the localhost ports 38961 to 38968. It pauses a peer for 0.5 and
 1.5 seconds, checks corrected inputs, lets a third party flood the host and verifies that both peers detect a
-deliberate mismatch.
+deliberate mismatch. Its last part (alone: `--next`, about 35 seconds) sends one host a wrong player twice, one who leaves, one who vanishes, one who says hello and then nothing, a crowd of messages and then
+a right player, with delay and with rollback.
 
 ```sh
 cmake --build BUILD_DIR --target ps2netplaytest ps2lobbytest ps2lobbyuitest
@@ -174,7 +194,7 @@ unshare -rn python3 tests/netplay_host.py /tmp/run --frames 1200 -- BUILD_DIR/ps
 ```
 
 Running `ps2netplaytest` without `--direct` or running `ps2lobbytest` starts public DHT and LAN discovery.
-`ps2netplaytest` checks global room discovery, the transition from waiting to FULL after a peer joins, peer handshake, state verification, input-history exchange and corrected-input replay.
+`ps2netplaytest` checks global room discovery, the transition from waiting to FULL after a peer joins and back when that peer is sent away, peer handshake, state verification, input-history exchange and corrected-input replay.
 `ps2lobbytest` checks global session listing, PeerId metadata, compatible/incompatible game-ID and PAL/NTSC classification, and host cancellation.
 `ps2lobbyuitest` checks JOIN/FULL/OTHER selection behavior and scrolling through longer session lists.
 `ps2rollbackstatetest` checks that restoring a rollback checkpoint restores the memory-card image/dirty status and controller pressure values.

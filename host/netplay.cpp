@@ -36,6 +36,16 @@ constexpr std::size_t kControlSize = 36, kInputHeaderSize = 16, kInputEntrySize 
 constexpr std::size_t kMaxPacket = kInputHeaderSize + kRedundancy * kInputEntrySize;  // the longest message of this protocol
 constexpr auto kHandshakeRetry = std::chrono::milliseconds(300);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(45);
+// The host compares its game with one player at a time and goes on to the next one when that fails. A game answers within a second or two; one
+// that says hello and then nothing holds the room for this long at most.
+constexpr auto kCompareTimeout = std::chrono::seconds(15);
+// So long the same player is refused after that. Nobody has ended the game, copied a memory card and joined again in half a minute, so whoever
+// comes sooner brings the same game. A lost connection may be back at once: only a program that joins and leaves in a loop meets the 5 s.
+constexpr auto kRefuseSameGame = std::chrono::seconds(30), kRefuseLost = std::chrono::seconds(5);
+constexpr std::size_t kMaxRefused = 64;
+constexpr unsigned kMaxPlayerLines = 200;  // in the log, for one session
+// Why a player is not let in (the status of kReject)
+constexpr std::uint32_t kOtherRegion = 1, kOtherGame = 2, kOtherWayToPlay = 4, kOtherStart = 5, kNoAnswer = 6;
 constexpr std::array<std::uint8_t, 8> kLobbyMagic{'P', 'S', '2', 'L', 'B', 'R', '0', '2'};
 constexpr std::uint8_t kLegacyLobbyVersion = 1;
 constexpr std::uint8_t kGlobalLobbyVersion = 2;
@@ -153,6 +163,20 @@ std::vector<std::uint8_t> make_lobby_advert(const std::string &game_id, const st
     return packet;
 }
 
+constexpr const char *kOtherWay = "One of you plays with --netplay-delay and the other with --netplay-rollback. Both players need the same one.";
+// Shown in the window, so it names what a player can do about it. The memory card is the usual one: each player has saves of their own.
+constexpr const char *kDifferentStart = "The two games do not start the same. Both players need the same build of the game, the same settings and a copy of the same memory card file.";
+
+const char *refusal(std::uint32_t status) {
+    switch (status) {
+        case kOtherRegion: return "the host uses a different video region (PAL/NTSC)";
+        case kOtherWayToPlay: return kOtherWay;
+        case kOtherStart: return kDifferentStart;
+        case kNoAnswer: return "The host got no answer from your game. Please try again in half a minute.";
+        default: return "the host selected a different PS2 game serial";
+    }
+}
+
 }  // namespace
 
 struct NetplaySession::Impl {
@@ -186,6 +210,14 @@ struct NetplaySession::Impl {
     unsigned unsent = 0;                   // packets in a row that could not be sent; each carries the last kRedundancy samples
     std::map<std::uint64_t, std::uint64_t> own_digests;
     std::atomic<bool> left{false};         // the other player closed the game
+    std::atomic<bool> dropped{false};      // the connection to the other player is gone; only the start asks this
+    struct Refused { std::uint32_t status; std::chrono::steady_clock::time_point until; };
+    std::map<librats::PeerId, Refused> refused;           // host: who was sent away a moment ago
+    std::chrono::steady_clock::time_point wait_until{};   // host: counts from the start, not from the last player
+    std::string last_refusal;                             // host: for the message when nobody else came
+    std::uint32_t own_window = 8, own_delay = 0;          // as asked for, before a player changed them
+    unsigned player_lines = 0;
+    std::string room_title;
     std::mutex ping_mutex;
     std::vector<double> round_trips;       // milliseconds
     bool pal = true, opened = false, verified = false, failed = false;
@@ -198,6 +230,10 @@ struct NetplaySession::Impl {
         if (bytes.size() > kMaxPacket) return;
         std::lock_guard<std::mutex> lock(inbox_mutex);
         if (only && source != *only) return;
+        if (!only && role == Role::Host) {  // waiting: one hello of each player is all there is to know
+            if (bytes.size() != kControlSize || !valid_packet(bytes.data(), bytes.size()) || bytes.data()[8] != kHello) return;
+            if (std::any_of(inbox.begin(), inbox.end(), [&](const Inbound &message) { return message.peer == source; })) return;
+        }
         if (inbox.size() >= 2048) { if (only) overflow = true; return; }
         inbox.push_back({source, bytes.to_bytes()});
         arrived.notify_one();
@@ -227,6 +263,7 @@ struct NetplaySession::Impl {
         peer = other;
         std::lock_guard<std::mutex> lock(inbox_mutex);
         only = other;
+        left = dropped = false;
         std::erase_if(inbox, [&](const Inbound &message) { return message.peer != other; });
     }
     std::vector<Inbound> take_inbox() {
@@ -249,44 +286,176 @@ struct NetplaySession::Impl {
     bool send_control(std::uint8_t type, std::uint64_t hash = 0, std::uint32_t status = 0) {
         return peer && send_control_to(*peer, type, hash, status);
     }
+    void advertise(bool in_progress) {
+        if (!advertise_lobby.load(std::memory_order_acquire)) return;
+        const std::string &name = room_title.empty() ? game_id : room_title;
+        std::lock_guard<std::mutex> lock(lobby_advert_mutex);
+        lobby_session_in_progress.store(in_progress, std::memory_order_release);
+        lobby_advert_legacy = make_lobby_advert(game_id, name, pal, node->listen_port(), window, kLegacyLobbyVersion, false, delay != 0);
+        lobby_advert_global = make_lobby_advert(game_id, name, pal, node->listen_port(), window, kGlobalLobbyVersion, in_progress, delay != 0);
+    }
+    // Everything one player leaves behind: the next one must find the session as the first one did. The clock (epoch) belongs to the host's
+    // machine and stays.
+    void forget_player() {
+        {
+            std::lock_guard<std::mutex> lock(inbox_mutex);
+            inbox.clear();
+            only.reset();
+            left = dropped = overflow = false;
+        }
+        peer.reset();
+        {
+            std::lock_guard<std::mutex> lock(ping_mutex);
+            round_trips.clear();
+        }
+        verified = failed = false;
+        window = own_window;
+        delay = own_delay;
+        digests.clear();
+        own_digests.clear();
+        local_inputs.clear();
+        remote_inputs.clear();
+        used_remote.clear();
+        rollback_pending = UINT64_MAX;
+        first_turn = current_frame = 0;
+        sequence = unsent = 0;
+    }
+    // The host's player 2 does not become one. The other side has been told already, or cannot be told.
+    void send_away(std::uint32_t status, const std::string &why, std::chrono::seconds refuse) {
+        const auto now = std::chrono::steady_clock::now();
+        if (++player_lines <= kMaxPlayerLines)
+            std::fprintf(stderr, "[netplay] player 2 (%s) did not get in: %s Waiting for the next one%s\n", peer->short_hex().c_str(),
+                         why.c_str(), player_lines == kMaxPlayerLines ? " (no more lines about players from here on)" : "");
+        last_refusal = why;
+        std::erase_if(refused, [&](const auto &entry) { return entry.second.until <= now; });
+        if (refused.size() >= kMaxRefused)
+            refused.erase(std::min_element(refused.begin(), refused.end(), [](const auto &a, const auto &b) { return a.second.until < b.second.until; }));
+        refused[*peer] = {status, now + refuse};
+        forget_player();
+        advertise(false);
+    }
+    void lost_player() {
+        const std::string why = gone();
+        send_away(kNoAnswer, why, kRefuseLost);
+    }
+    // Host: until somebody with the same game says hello. False: nobody came in time, or the wait was cancelled.
+    bool wait_for_player(std::string &error) {
+        while (std::chrono::steady_clock::now() < wait_until) {
+            if (pump) pump();
+            if (running && !running()) { error = "netplay host wait was cancelled"; return false; }
+            for (const auto &message : take_inbox()) {  // only hellos, one of each player (queue)
+                const std::uint8_t *packet = message.bytes.data();
+                std::uint32_t status = 0;
+                if ((packet[11] != 0) != pal) status = kOtherRegion;
+                else if (get_u64(packet + 24) != game_id_hash(game_id)) status = kOtherGame;
+                else if ((packet[10] != 0) != (delay != 0)) status = kOtherWayToPlay;
+                else if (const auto it = refused.find(message.peer); it != refused.end() && std::chrono::steady_clock::now() < it->second.until) status = it->second.status;
+                if (status) {
+                    send_control_to(message.peer, kReject, 0, status);
+                    continue;
+                }
+                play_with(message.peer);
+                window = std::min(window, std::clamp<std::uint32_t>(get_u32(packet + 12), 2, 8));
+                advertise(true);
+                if (!send_control(kWelcome)) {
+                    lost_player();
+                    break;
+                }
+                if (player_lines < kMaxPlayerLines) say_connected();
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        error = "timed out waiting for player 2";
+        if (!last_refusal.empty()) error += ". The last one who came did not get in: " + last_refusal;
+        return false;
+    }
+    void say_connected() const {
+        std::fprintf(stderr, "[netplay] %s connected through librats; peer %s; rollback window %u frames; shared RTC epoch %llu\n",
+                     role == Role::Host ? "player 1" : "player 2", peer ? peer->short_hex().c_str() : "unknown",
+                     window, static_cast<unsigned long long>(epoch));
+    }
+    // Host: is the player's machine the same as this one? False: that player is forgotten, or `error` says why the session is over.
+    bool compare_with_player(std::uint64_t state_hash, std::string &error) {
+        const auto deadline = std::chrono::steady_clock::now() + kCompareTimeout;
+        auto next_send = std::chrono::steady_clock::time_point{};
+        bool started = false;
+        for (;;) {
+            if (pump) pump();
+            if (running && !running()) { error = "netplay host wait was cancelled"; return false; }
+            const bool lost = left || dropped;  // asked before the messages are taken: what came before the end still counts
+            if (std::chrono::steady_clock::now() >= next_send) {
+                send_control(started ? kStart : kWelcome, started ? state_hash : 0);
+                next_send = std::chrono::steady_clock::now() + kHandshakeRetry;
+            }
+            for (const auto &message : take_inbox()) {
+                const auto &packet = message.bytes;
+                // The first sample can share the same receive batch as the start ACK.
+                if (packet.size() >= kInputHeaderSize && valid_packet(packet.data(), packet.size()) && packet[8] == kInput) {
+                    queue(message.peer, librats::ByteView(packet));
+                    continue;
+                }
+                if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
+                if (packet[8] == kHello) {
+                    send_control(kWelcome);
+                } else if (packet[8] == kReady) {
+                    if (get_u64(packet.data() + 24) != state_hash) {
+                        send_control(kStart, state_hash, 2);
+                        send_away(kOtherStart, kDifferentStart, kRefuseSameGame);
+                        return false;
+                    }
+                    started = true;
+                    send_control(kStart, state_hash);
+                } else if (packet[8] == kAck && started) {
+                    return true;
+                }
+            }
+            if (lost) { lost_player(); return false; }
+            if (overflow || std::chrono::steady_clock::now() >= deadline) {
+                send_control(kReject, 0, kNoAnswer);
+                send_control(kLeave);  // for one who has begun already, because only the last answer did not come
+                send_away(kNoAnswer, overflow ? "It sent too much." : "It did not answer in time.", kRefuseSameGame);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    // How long a button is on its way: half a round trip of the slower ones, in frames, and one frame for the turn of both games.
+    double measure_delay() {
+        double way = 0;
+        for (int i = 0; i < 12; ++i) {
+            send_control(kPing, clock_us());
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (pump) pump();
+        }
+        {
+            std::lock_guard<std::mutex> lock(ping_mutex);
+            std::sort(round_trips.begin(), round_trips.end());
+            if (!round_trips.empty()) way = round_trips[round_trips.size() * 3 / 4] / 2;
+        }
+        if (delay == kAuto) delay = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::ceil(way / (pal ? 20.0 : 1000.0 / 60.0))) + 1, 2, kMaxDelay);
+        return way;
+    }
     void reset() {
         advertise_lobby.store(false, std::memory_order_release);
         lobby_advert_ready.store(false, std::memory_order_release);
         lobby_session_in_progress.store(false, std::memory_order_release);
         if (node) {
-            if (verified && send_control(kLeave)) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // or the other one waits 30 s
+            if (opened && send_control(kLeave)) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // or the other one waits 30 s
             node->stop();
             node.reset();
         }
-        {
-            std::lock_guard<std::mutex> lock(inbox_mutex);
-            inbox.clear();
-            only.reset();
-            overflow = false;
-        }
-        peer.reset();
+        forget_player();
         requested_peer.reset();
         {
             std::lock_guard<std::mutex> lock(lobby_advert_mutex);
             lobby_advert_legacy.clear();
             lobby_advert_global.clear();
         }
-        opened = verified = failed = false;
-        digests.clear();
-        own_digests.clear();
-        first_turn = 0;
-        unsent = 0;
-        left = false;
-        {
-            std::lock_guard<std::mutex> lock(ping_mutex);
-            round_trips.clear();
-        }
-        local_inputs.clear();
-        remote_inputs.clear();
-        used_remote.clear();
-        rollback_pending = UINT64_MAX;
-        current_frame = 0;
-        sequence = 0;
+        opened = false;
+        refused.clear();
+        last_refusal.clear();
+        player_lines = 0;
         epoch = 0;
         game_id.clear();
     }
@@ -403,8 +572,6 @@ struct NetplaySession::Impl {
     }
 };
 
-constexpr const char *kOtherWay = "One of you plays with --netplay-delay and the other with --netplay-rollback. Both players need the same one.";
-
 NetplaySession::NetplaySession() : impl_(std::make_unique<Impl>()) {}
 NetplaySession::~NetplaySession() { close(); }
 
@@ -423,8 +590,9 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     p.pump = pump_events;
     p.running = cancel_wait;
     p.pal = pal;
-    p.window = p.delay ? kMaxDelay : std::clamp<std::uint32_t>(rollback_frames, 2, 8);
+    p.window = p.own_window = p.delay ? kMaxDelay : std::clamp<std::uint32_t>(rollback_frames, 2, 8);
     p.game_id = game_id;
+    p.room_title = room_title;
 
     const auto requested_peer = role == Role::Client ? librats::PeerId::from_hex(address) : std::nullopt;
     const bool advertise = role == Role::Host && wait_for_lobby_peer && !game_id.empty();
@@ -477,19 +645,16 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         }
         if (!response.empty()) source.send(kLobbyChannel, librats::ByteView(response));
     });
+    p.node->on_peer_disconnected([&p](const librats::PeerId &id, auto) {
+        std::lock_guard<std::mutex> lock(p.inbox_mutex);
+        if (p.only && id == *p.only) p.dropped = true;
+    });
     if (!p.node->start()) {
         error = "librats could not start its P2P listener on port " + std::to_string(config.listen_port);
         p.reset();
         return false;
     }
-    if (advertise) {
-        std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
-        const std::string display_title = room_title.empty() ? game_id : room_title;
-        p.lobby_advert_legacy = make_lobby_advert(game_id, display_title, pal, p.node->listen_port(),
-                                                  p.window, kLegacyLobbyVersion, false, p.delay != 0);
-        p.lobby_advert_global = make_lobby_advert(game_id, display_title, pal, p.node->listen_port(),
-                                                   p.window, kGlobalLobbyVersion, false, p.delay != 0);
-    }
+    p.advertise(false);
     p.lobby_advert_ready.store(true, std::memory_order_release);
 
     if (role == Role::Client) {
@@ -503,207 +668,140 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         }
     }
 
-    const auto deadline = std::chrono::steady_clock::now() +
-        (wait_for_lobby_peer && role == Role::Host ? std::chrono::hours(3) : kHandshakeTimeout);
+    if (role == Role::Host) {
+        p.wait_until = std::chrono::steady_clock::now() + (wait_for_lobby_peer ? std::chrono::hours(3) : kHandshakeTimeout);
+        if (!p.wait_for_player(error)) {
+            p.reset();
+            return false;
+        }
+        p.opened = true;
+        return true;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + kHandshakeTimeout;
     auto next_retry = std::chrono::steady_clock::time_point{};
     bool connected = false;
     while (std::chrono::steady_clock::now() < deadline && !connected) {
         if (pump_events) pump_events();
         if (cancel_wait && !cancel_wait()) {
-            error = role == Role::Host ? "netplay host wait was cancelled" : "netplay connection was cancelled";
+            error = "netplay connection was cancelled";
             p.reset();
             return false;
         }
 
-        if (role == Role::Host) {
-            for (const auto &message : p.take_inbox()) {
-                const auto &packet = message.bytes;
-                if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size()) || packet[8] != kHello) continue;
-                if ((packet[11] != 0) != pal) {
-                    p.send_control_to(message.peer, kReject, 0, 1);
-                    continue;
-                }
-                if (get_u64(packet.data() + 24) != game_id_hash(game_id)) {
-                    p.send_control_to(message.peer, kReject, 0, 2);
-                    continue;
-                }
-                if ((packet[10] != 0) != (p.delay != 0)) {
-                    p.send_control_to(message.peer, kReject, 0, 4);
-                    continue;
-                }
-                p.play_with(message.peer);
-                p.window = std::min(p.window, std::clamp<std::uint32_t>(get_u32(packet.data() + 12), 2, 8));
-                if (p.advertise_lobby.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
-                    p.lobby_session_in_progress.store(true, std::memory_order_release);
-                    p.lobby_advert_global = make_lobby_advert(game_id, room_title.empty() ? game_id : room_title,
-                                                               pal, p.node->listen_port(), p.window,
-                                                               kGlobalLobbyVersion, true, p.delay != 0);
-                }
-                if (!p.send_control(kWelcome)) {
-                    error = "could not send the librats netplay welcome message";
-                    p.reset();
-                    return false;
-                }
-                connected = true;
-                break;
+        if (!p.peer && p.requested_peer && p.node->peer(*p.requested_peer).has_value()) {
+            p.play_with(*p.requested_peer);
+        }
+        if (!p.peer && !p.requested_peer) {
+            const auto peers = p.node->peers();
+            if (!peers.empty()) p.play_with(peers.front().id);
+        }
+        if (p.peer && std::chrono::steady_clock::now() >= next_retry) {
+            if (!p.send_control(kHello, game_id_hash(game_id))) {
+                // A not-yet-established connection or transient queue state is retried below.
             }
-        } else {
-            if (!p.peer && p.requested_peer && p.node->peer(*p.requested_peer).has_value()) {
-                p.play_with(*p.requested_peer);
+            next_retry = std::chrono::steady_clock::now() + kHandshakeRetry;
+        }
+        for (const auto &message : p.take_inbox()) {
+            if (!p.peer || message.peer != *p.peer) continue;
+            const auto &packet = message.bytes;
+            if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
+            if (packet[8] == kReject) {
+                error = refusal(get_u32(packet.data() + 32));
+                p.reset();
+                return false;
             }
-            if (!p.peer && !p.requested_peer) {
-                const auto peers = p.node->peers();
-                if (!peers.empty()) p.play_with(peers.front().id);
+            if (packet[8] != kWelcome) continue;
+            if ((packet[11] != 0) != pal) {
+                error = "the host selected a different video region (PAL/NTSC)";
+                p.reset();
+                return false;
             }
-            if (p.peer && std::chrono::steady_clock::now() >= next_retry) {
-                if (!p.send_control(kHello, game_id_hash(game_id))) {
-                    // A not-yet-established connection or transient queue state is retried below.
-                }
-                next_retry = std::chrono::steady_clock::now() + kHandshakeRetry;
+            p.window = std::min(p.window, std::clamp<std::uint32_t>(get_u32(packet.data() + 12), 2, 8));
+            const auto epoch = get_u64(packet.data() + 16);
+            if (!valid_epoch(epoch)) {
+                error = "host supplied an invalid RTC epoch";
+                p.reset();
+                return false;
             }
-            for (const auto &message : p.take_inbox()) {
-                if (!p.peer || message.peer != *p.peer) continue;
-                const auto &packet = message.bytes;
-                if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
-                if (packet[8] == kReject) {
-                    error = get_u32(packet.data() + 32) == 4 ? kOtherWay :
-                        get_u32(packet.data() + 32) == 1 ?
-                        "the host uses a different video region (PAL/NTSC)" :
-                        "the host selected a different PS2 game serial";
-                    p.reset();
-                    return false;
-                }
-                if (packet[8] != kWelcome) continue;
-                if ((packet[11] != 0) != pal) {
-                    error = "the host selected a different video region (PAL/NTSC)";
-                    p.reset();
-                    return false;
-                }
-                p.window = std::min(p.window, std::clamp<std::uint32_t>(get_u32(packet.data() + 12), 2, 8));
-                const auto epoch = get_u64(packet.data() + 16);
-                if (!valid_epoch(epoch)) {
-                    error = "host supplied an invalid RTC epoch";
-                    p.reset();
-                    return false;
-                }
-                p.epoch = epoch;
-                connected = true;
-                break;
-            }
+            p.epoch = epoch;
+            connected = true;
+            break;
         }
         if (!connected) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (!connected) {
-        error = role == Role::Host ? "timed out waiting for player 2" : "could not discover/connect to the selected peer";
+        error = "could not discover/connect to the selected peer";
         p.reset();
         return false;
     }
 
     p.opened = true;
-    std::fprintf(stderr, "[netplay] %s connected through librats; peer %s; rollback window %u frames; shared RTC epoch %llu\n",
-                 role == Role::Host ? "player 1" : "player 2", p.peer ? p.peer->short_hex().c_str() : "unknown",
-                 p.window, static_cast<unsigned long long>(p.epoch));
+    p.say_connected();
     return true;
 }
-
-// Shown in the window, so it names what a player can do about it. The memory card is the usual one: each player has saves of their own.
-constexpr const char *kDifferentStart = "The two games do not start the same. Both players need the same build of the game, the same settings and a copy of the same memory card file.";
 
 bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string &error) {
     Impl &p = *impl_;
     if (!p.opened || !p.peer || !p.node) { error = "librats netplay session is not open"; return false; }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
-    auto next_send = std::chrono::steady_clock::time_point{};
-    bool started = false;
-    bool acknowledged = false;
-    while (std::chrono::steady_clock::now() < deadline && !(p.role == Role::Host ? acknowledged : started)) {
-        if (p.role == Role::Client && std::chrono::steady_clock::now() >= next_send) {
-            if (!p.send_control(kReady, state_hash)) {
-                error = "could not send the initial-state check through librats";
+    double way = 0;
+    if (p.role == Role::Host) {
+        // The machine does not run while it waits, so the hash holds for every player who comes.
+        error.clear();
+        for (;;) {
+            if (p.compare_with_player(state_hash, error)) {
+                if (p.delay) way = p.measure_delay();
+                if (!p.left && !p.dropped) break;
+                p.lost_player();
+            }
+            if (!error.empty() || !p.wait_for_player(error)) {
                 p.reset();
                 return false;
             }
-            next_send = std::chrono::steady_clock::now() + kHandshakeRetry;
-        } else if (p.role == Role::Host && std::chrono::steady_clock::now() >= next_send) {
-            p.send_control(started ? kStart : kWelcome, started ? state_hash : 0,
-                           started ? 0 : 0);
-            next_send = std::chrono::steady_clock::now() + kHandshakeRetry;
         }
-
-        for (const auto &message : p.take_inbox()) {
-            if (message.peer != *p.peer) continue;
-            const auto &packet = message.bytes;
-            // The first sample can share the same receive batch as the start ACK.
-            if (packet.size() >= kInputHeaderSize && valid_packet(packet.data(), packet.size()) && packet[8] == kInput) {
-                p.queue(message.peer, librats::ByteView(packet));
-                continue;
+    } else {
+        const auto deadline = std::chrono::steady_clock::now() + kHandshakeTimeout;
+        auto next_send = std::chrono::steady_clock::time_point{};
+        bool started = false;
+        while (!started) {
+            if (p.pump) p.pump();
+            const bool lost = p.left || p.dropped;  // asked before the messages are taken: the host's reason comes before its end
+            if (p.running && !p.running()) error = "netplay connection was cancelled";
+            else if (std::chrono::steady_clock::now() >= deadline) error = "timed out waiting for the host to start netplay";
+            else error.clear();
+            if (error.empty() && !lost && std::chrono::steady_clock::now() >= next_send) {
+                p.send_control(kReady, state_hash);  // (one that cannot be sent: the next one, or the connection is lost)
+                next_send = std::chrono::steady_clock::now() + kHandshakeRetry;
             }
-            if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
-            if (p.role == Role::Host) {
-                if (packet[8] == kHello) {
-                    p.send_control(kWelcome);
-                } else if (packet[8] == kReady) {
-                    const bool same = get_u64(packet.data() + 24) == state_hash;
-                    if (!same) {
-                        p.send_control(kStart, state_hash, 2);
-                        error = kDifferentStart;
-                        p.reset();
-                        return false;
-                    }
-                    started = true;
-                    p.send_control(kStart, state_hash, 0);
-                } else if (packet[8] == kAck && started) {
-                    acknowledged = true;
+            for (const auto &message : p.take_inbox()) {
+                const auto &packet = message.bytes;
+                // The first sample can share the same receive batch as the start.
+                if (packet.size() >= kInputHeaderSize && valid_packet(packet.data(), packet.size()) && packet[8] == kInput) {
+                    p.queue(message.peer, librats::ByteView(packet));
+                    continue;
                 }
-            } else {
-                if (packet[8] == kStart) {
-                    if (get_u32(packet.data() + 32) != 0 || get_u64(packet.data() + 24) != state_hash) {
-                        error = kDifferentStart;
-                        p.reset();
-                        return false;
-                    }
-                    started = true;
-                    if (!p.send_control(kAck)) {
-                        error = "could not acknowledge the host's initial-state message";
-                        p.reset();
-                        return false;
-                    }
+                if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
+                if (packet[8] == kReject) {
+                    error = refusal(get_u32(packet.data() + 32));
+                } else if (packet[8] == kStart) {
+                    if (get_u32(packet.data() + 32) != 0 || get_u64(packet.data() + 24) != state_hash) error = kDifferentStart;
+                    else if (!p.send_control(kAck)) error = "could not acknowledge the host's initial-state message";
+                    else started = true;
                 }
             }
+            if (error.empty() && !started && lost) error = p.gone();
+            if (!error.empty()) {
+                p.reset();
+                return false;
+            }
+            if (!started) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        if (!acknowledged && !(p.role == Role::Client && started)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    if (p.role == Role::Host && !acknowledged) {
-        error = "timed out waiting for the peer's initial-state acknowledgement";
-        p.reset();
-        return false;
-    }
-    if (p.role == Role::Client && !started) {
-        error = "timed out waiting for the host to start netplay";
-        p.reset();
-        return false;
+        if (p.delay) way = p.measure_delay();
     }
     p.verified = true;
-    if (!p.delay) {
-        std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
-        return true;
-    }
-    // How long a button is on its way: half a round trip of the slower ones, in frames, and one frame for the turn of both games.
-    double way = 0;
-    for (int i = 0; i < 12; ++i) {
-        p.send_control(kPing, clock_us());
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (p.pump) p.pump();
-    }
-    {
-        std::lock_guard<std::mutex> lock(p.ping_mutex);
-        std::sort(p.round_trips.begin(), p.round_trips.end());
-        if (!p.round_trips.empty()) way = p.round_trips[p.round_trips.size() * 3 / 4] / 2;
-    }
-    if (p.delay == kAuto) p.delay = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::ceil(way / (p.pal ? 20.0 : 1000.0 / 60.0))) + 1, 2, kMaxDelay);
-    std::fprintf(stderr, "[netplay] initial machine state verified; a button takes %.0f ms to the other player and counts %u frames later\n", way, p.delay);
+    if (!p.delay) std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
+    else std::fprintf(stderr, "[netplay] initial machine state verified; a button takes %.0f ms to the other player and counts %u frames later\n", way, p.delay);
     return true;
 }
 
@@ -778,7 +876,7 @@ bool NetplaySession::check(std::uint64_t frame, std::uint64_t digest, std::strin
     return true;
 }
 
-void NetplaySession::set_delay(std::uint32_t frames) { impl_->delay = frames == kAuto ? kAuto : std::min(frames, kMaxDelay); }
+void NetplaySession::set_delay(std::uint32_t frames) { impl_->delay = impl_->own_delay = frames == kAuto ? kAuto : std::min(frames, kMaxDelay); }
 std::uint32_t NetplaySession::delay() const { return impl_->delay; }
 
 bool NetplaySession::turn(std::uint64_t frame_number, std::uint64_t digest, NetplayPad &local, NetplayPad &remote, std::string &error) {

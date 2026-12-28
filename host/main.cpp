@@ -1348,7 +1348,6 @@ int main(int argc, char **argv) {
             }
             ps2::g_options.rtc_epoch = netplay.rtc_epoch();
             ps2::g_options.netplay_player = netplay.local_player();
-            ps2::g_options.netplay_rollback_frames = netplay.rollback_frames();
             std::vector<std::uint8_t> initial_state;
             if (!ps2::capture_state(initial_state)) {
                 ended("could not capture the initial machine state");
@@ -1356,10 +1355,11 @@ int main(int argc, char **argv) {
             }
             std::uint64_t hash = 14695981039346656037ull;
             for (const std::uint8_t byte : initial_state) { hash ^= byte; hash *= 1099511628211ull; }
-            if (!netplay.verify_initial_state(hash, why)) {
+            if (!netplay.verify_initial_state(hash, why)) {  // the host stays in here until a player with the same start has come
                 ended(why);
                 return 1;
             }
+            ps2::g_options.netplay_rollback_frames = netplay.rollback_frames();
 #ifdef PS2_WINDOW
             netplay_waits("");
 #endif

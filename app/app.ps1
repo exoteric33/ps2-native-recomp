@@ -132,9 +132,10 @@ function Read-Game([string]$name) {
 
 # What the app keeps per game in games\<name>\app.json. pnach, sections, patches and widescreen are about the PCSX2 patches the
 # game was built with: the patch file and the ticked sections (the choice is offered again at the next build), the list of
-# data patches that ps2run writes into memory while the game runs, and whether the game is played in 16:9.
+# data patches that ps2run writes into memory while the game runs, and whether the game is played in 16:9. version is the app's version
+# the game was built with (the report compares it with the app's); it is empty in a file from before 2026-12-28.
 function New-GameRecord([string]$name) {
-    @{ name = $name; source = ''; built = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = '' }
+    @{ name = $name; source = ''; built = ''; version = ''; took = ''; elf = ''; iso = ''; pnach = ''; sections = @(); patches = ''; widescreen = ''; tex_pack = '' }
 }
 
 function Write-Game($game) {
@@ -3693,7 +3694,7 @@ function Complete-Build($b) {
     $source = $b.Image
     $took = [string][int]$b.Clock.Elapsed.TotalSeconds
     if ($b.Faster) { $old = Read-Game $name; if ($old -and $old.source) { $source = $old.source }; if ($old) { $took = $old.took } }
-    Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
+    Write-Game @{ name = $name; source = $source; built = (Get-Date).ToString('s'); version = (Get-ReportVersion $Root); took = $took; elf = (Get-RootRelative $elf); iso = (Get-RootRelative $iso)
                   pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = (Get-SavedTexPack $name) }
     if (-not (Save-BuildTexPack $b)) { Write-AppLog "The texture pack of $name was not saved: $(Get-TexturePackErrorText)" }
     if ($b.ContainsKey('TexPack')) { Clear-TexPackChoice }

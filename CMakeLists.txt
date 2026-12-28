@@ -1290,6 +1290,13 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime Threads::Threads)
+    # The version in the log: port.sh writes build_stamp.h, and only this file sees its folder. An empty one is made when there is none, so
+    # that ninja knows the file and compiles this source again once port.sh writes it.
+    if(NOT EXISTS "${PS2_GENERATED}/build_stamp.h")
+        file(WRITE "${PS2_GENERATED}/build_stamp.h" "")
+    endif()
+    target_sources(ps2run PRIVATE host/build_version.cpp)
+    set_source_files_properties(host/build_version.cpp PROPERTIES INCLUDE_DIRECTORIES "${PS2_GENERATED}")
     if(PS2_NETPLAY)
         target_sources(ps2run PRIVATE host/lobby.cpp host/netplay.cpp)
         ps2_link_librats(ps2run)

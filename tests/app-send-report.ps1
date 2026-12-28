@@ -8,7 +8,7 @@ param([string[]]$Log = @(), [string]$Info = '', [string]$Out = '')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 $app = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\app\app.ps1') -Raw
-foreach ($name in 'New-HomePattern', 'Hide-Home') {
+foreach ($name in 'New-HomePattern', 'Hide-Home', 'Get-GameFile', 'New-GameRecord', 'Read-Game', 'Write-Game') {
     $fn = [regex]::Match($app, '(?ms)^function ' + $name + '\b.*?^}\r?$')
     if (-not $fn.Success) { throw "$name not found in app.ps1" }
     . ([scriptblock]::Create($fn.Value))
@@ -268,6 +268,28 @@ try {
     (Get-Item -LiteralPath (Join-Path $done 'build.log')).LastWriteTime = (Get-Item -LiteralPath (Join-Path $done 'app.json')).LastWriteTime.AddSeconds(5)
     $r5 = New-ProblemReport $done $scratch $fakeSystem
     Check 'a finished build: no build log in the report' (-not $r5.Text.Contains('The last build did not finish'))
+
+    # ---- the version the game was built with, beside the app's: an update changes the app, not the games ----
+    function Built-With([string]$text) { [regex]::Match($text, '(?m)^Built with: +(.*?)\r?$').Groups[1].Value }
+    $GamesDir = $games
+    $hint = "NOT the app's version (8e7b63b14a). 'Build my games again' gives the game the app's fixes."
+    New-Item -ItemType Directory -Force -Path (Join-Path $scratch 'tools\update') | Out-Null
+    Set-Content -LiteralPath (Join-Path $scratch 'tools\update\installed.txt') -Value '8e7b63b14a0123456789012345678901234567ab' -Encoding ASCII
+    Write-Game @{ name = 'Stamped'; built = '2026-12-26T10:00:00'; version = (Get-ReportVersion $scratch); took = '900' }
+    $r7 = (New-ProblemReport (Join-Path $games 'Stamped') $scratch $fakeSystem).Text
+    Same 'version: the same' (Built-With $r7) '8e7b63b14a (the same as the app)'
+    Check 'version: the app line' ($r7 -match '(?m)^App version:  8e7b63b14a\r?$')
+    Write-Game (Read-Game 'Stamped')   # what choosing a texture pack does
+    Same 'version: kept when app.json is written again' (Read-Game 'Stamped').version '8e7b63b14a'
+    Write-Game @{ name = 'Stamped'; built = '2026-12-26T10:00:00'; version = '1234567890'; took = '900' }
+    Same 'version: another one' (Built-With (New-ProblemReport (Join-Path $games 'Stamped') $scratch $fakeSystem).Text) "1234567890, $hint"
+    $unknown = 'unknown (a copy from the zip that was never updated)'
+    Write-Game @{ name = 'Stamped'; built = '2026-12-26T10:00:00'; version = $unknown; took = '900' }
+    Same 'version: built from a zip nobody updated' (Built-With (New-ProblemReport (Join-Path $games 'Stamped') $scratch $fakeSystem).Text) "$unknown, $hint"
+    Same 'version: an old app.json' (Built-With (New-ProblemReport $done $scratch $fakeSystem).Text) "an older version (not noted), $hint"
+    Same 'version: an old app.json is still read' (Read-Game 'DoneGame').built '2026-12-01T10:00:00'
+    Same 'version: nothing about a game that was never built' (Built-With (New-ProblemReport $quick $scratch $fakeSystem).Text) ''
+    Same 'version: nothing without app.json' (Built-With (New-ProblemReport $empty $scratch $fakeSystem).Text) ''
 } finally {
     foreach ($v in $saved.Keys) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }
     if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }

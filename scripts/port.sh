@@ -281,7 +281,54 @@ translate() {
   "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
 }
 
+# The version this game is built from, in the words of the app's report (Get-ReportVersion in app/report.ps1; tests/build_stamp.py holds
+# the two together): the commit an update installed, the commit of a git clone, or that nobody knows. Only shell builtins, and a file
+# that is missing or odd never stops a build.
+project_version() {
+  local line='' git="$ROOT/.git" common ref='' sha name
+  if [ -f "$ROOT/tools/update/installed.txt" ]; then
+    read -r line < "$ROOT/tools/update/installed.txt" || true
+    line=${line%$'\r'}
+    if [[ "$line" =~ ^[0-9a-f]{40}$ ]]; then echo "${line:0:10}"; return 0; fi
+  fi
+  if [ ! -e "$git" ]; then echo "unknown (a copy from the zip that was never updated)"; return 0; fi
+  if [ -f "$git" ]; then  # a git worktree: the file names the folder
+    line=; read -r line < "$git" || true
+    line=${line%$'\r'}; git=${line#gitdir: }
+    case "$git" in /*|[A-Za-z]:*) ;; *) git="$ROOT/$git" ;; esac
+  fi
+  common=$git
+  if [ -f "$git/commondir" ]; then
+    line=; read -r line < "$git/commondir" || true
+    line=${line%$'\r'}
+    case "$line" in /*|[A-Za-z]:*) common=$line ;; *) common="$git/$line" ;; esac
+  fi
+  line=; [ ! -f "$git/HEAD" ] || read -r line < "$git/HEAD" || true
+  line=${line%$'\r'}
+  if [[ "$line" == "ref: refs/"* ]]; then
+    ref=${line#ref: }; line=
+    if [ -f "$common/$ref" ]; then
+      read -r line < "$common/$ref" || true
+    elif [ -f "$common/packed-refs" ]; then
+      while read -r sha name; do
+        if [ "${name%$'\r'}" = "$ref" ]; then line=$sha; break; fi
+      done < "$common/packed-refs"
+    fi
+    line=${line%$'\r'}
+  fi
+  if [[ "$line" =~ ^[0-9a-f]{40}$ ]]; then echo "git ${line:0:10}"; else echo "git (commit unknown)"; fi
+}
+
+# build_stamp.h for host/build_version.cpp, the one file that is compiled again when it changes; the same text is not written again.
+write_stamp() {
+  local stamp day
+  printf -v day '%(%Y-%m-%d)T' -1
+  stamp=$(printf '#define PS2_BUILD_VERSION "%s"\n#define PS2_BUILD_DATE "%s"' "$(project_version)" "$day")
+  [ -f "$generated/build_stamp.h" ] && [ "$(< "$generated/build_stamp.h")" = "$stamp" ] || printf '%s\n' "$stamp" > "$generated/build_stamp.h" || true
+}
+
 echo "== [3/6] machine code to C++"
+write_stamp
 touch "$game/entries.txt"
 translate
 

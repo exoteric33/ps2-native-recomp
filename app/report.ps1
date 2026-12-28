@@ -143,23 +143,48 @@ function Get-ReportSystem {
     $s
 }
 
-# The app's version: the commit an update installed (tools\update\installed.txt), or the commit of a git clone.
+# The app's version: the commit an update installed (tools\update\installed.txt), or the commit of a git clone. scripts/port.sh finds the
+# same text for the game's program (project_version there): change both together, tests/build_stamp.py compares them.
 function Get-ReportVersion([string]$root) {
     try {
         $file = Join-Path $root 'tools\update\installed.txt'
-        if (Test-Path -LiteralPath $file) { $t = (Get-Content -LiteralPath $file -Raw).Trim(); if ($t -match '^[0-9a-f]{40}$') { return $t.Substring(0, 10) } }
-        $head = Join-Path $root '.git\HEAD'
-        if (Test-Path -LiteralPath $head) {
-            $t = (Get-Content -LiteralPath $head -Raw).Trim()
-            if ($t -match '^[0-9a-f]{40}$') { return "git $($t.Substring(0, 10))" }
-            if ($t -match '^ref: (refs/heads/[\w./-]+)$') {
-                $ref = Join-Path $root ('.git\' + $Matches[1])
-                if (Test-Path -LiteralPath $ref) { return "git $(((Get-Content -LiteralPath $ref -Raw).Trim()).Substring(0, 10))" }
-                return "git ($($Matches[1] -replace '^refs/heads/', ''))"
+        if (Test-Path -LiteralPath $file) { $t = ([string](Get-Content -LiteralPath $file -Raw)).Trim(); if ($t -match '^[0-9a-f]{40}$') { return $t.Substring(0, 10) } }
+    } catch { }
+    $git = Join-Path $root '.git'
+    if (-not (Test-Path -LiteralPath $git)) { return 'unknown (a copy from the zip that was never updated)' }
+    try {
+        if (Test-Path -LiteralPath $git -PathType Leaf) {   # a git worktree: the file names the folder
+            $git = (Get-Content -LiteralPath $git -Raw).Trim() -replace '^gitdir: ', ''
+            if (-not [IO.Path]::IsPathRooted($git)) { $git = Join-Path $root $git }
+        }
+        $common = $git
+        $file = Join-Path $git 'commondir'
+        if (Test-Path -LiteralPath $file) {
+            $common = (Get-Content -LiteralPath $file -Raw).Trim()
+            if (-not [IO.Path]::IsPathRooted($common)) { $common = Join-Path $git $common }
+        }
+        $t = (Get-Content -LiteralPath (Join-Path $git 'HEAD') -Raw -ErrorAction Stop).Trim()
+        if ($t -match '^ref: (refs/.+)$') {
+            $ref = $Matches[1]
+            $t = ''
+            $file = Join-Path $common $ref
+            $packed = Join-Path $common 'packed-refs'
+            if (Test-Path -LiteralPath $file) { $t = (Get-Content -LiteralPath $file -Raw).Trim() }
+            elseif (Test-Path -LiteralPath $packed) {
+                foreach ($line in Get-Content -LiteralPath $packed) { if ($line -ceq ($line.Split(' ')[0] + " $ref")) { $t = $line.Split(' ')[0]; break } }
             }
         }
+        if ($t -match '^[0-9a-f]{40}$') { return "git $($t.Substring(0, 10))" }
     } catch { }
-    'unknown (a copy from the zip that was never updated)'
+    'git (commit unknown)'
+}
+
+# The version a built game's program comes from (app.json, written when its build ended), and a hint when that is not the app's: an update
+# changes the app, a game keeps its program until it is built again. An app.json without it was written before the app kept the version.
+function Get-ReportBuiltWith([string]$built, [string]$app) {
+    if ($built -and $built -ceq $app) { return "$built (the same as the app)" }
+    $hint = "NOT the app's version ($app). 'Build my games again' gives the game the app's fixes."
+    if ($built) { "$built, $hint" } else { "an older version (not noted), $hint" }
 }
 
 # The lines of a file that a running game may still be writing to (its log): ReadAllLines lets no other program write and so fails on such
@@ -215,7 +240,8 @@ function New-ProblemReport([string]$gameDir, [string]$root, $system = $null) {
     [void]$t.AppendLine('Problem report from the PS2 Native Recomp app (the player read this text before sending it)')
     [void]$t.AppendLine('')
     & $add 'Game:' ("$name" + $(if ($r.Code) { ", $($r.Code)" }) + $(if ($r.Region) { " ($($r.Region))" }))
-    & $add 'App version:' (Get-ReportVersion $root)
+    $appVersion = Get-ReportVersion $root
+    & $add 'App version:' $appVersion
     & $add 'Windows:' $system.Os
     & $add 'Processor:' $system.Cpu
     & $add 'Graphics:' $system.Gpu
@@ -225,6 +251,10 @@ function New-ProblemReport([string]$gameDir, [string]$root, $system = $null) {
         if ([string]$game.widescreen) { $extras += 'widescreen' }
         if ($game.sections) { $extras += "$(@($game.sections).Count) PCSX2 patch section(s)" }
         & $add 'Built:' ($(if ($game.built) { [string]$game.built } else { 'not finished' }) + $(if ($game.took) { ", took $($game.took) s" }))
+        if ($game.built) {
+            $noted = $game.PSObject.Properties['version']
+            & $add 'Built with:' (Get-ReportBuiltWith $(if ($noted) { [string]$noted.Value } else { '' }) $appVersion)
+        }
         & $add 'Extras:' $(if ($extras.Count) { $extras -join ', ' } else { 'none' })
     } else {
         & $add 'Built:' 'never finished (no app.json)'

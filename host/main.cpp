@@ -697,10 +697,12 @@ static std::vector<std::string> g_switch_lines;
 // --patches <file>) and the disc, and the PS2_* switches that change what it does. Both are read once, here, before anything changes
 // the environment (the runner sets PS2_VU_RECORD and PS2_WINDOW_TITLE itself later; those are not the user's). Paths are shortened
 // (short_path) so the lines can be posted as they are. Nothing here runs per frame.
+const char *ps2_build_line();  // host/build_version.cpp: which version of this project the program was built from
 static void log_start_lines(int argc, char **argv) {
     std::string line;
     for (int i = 0; i < argc; ++i) line += (i ? " " : "") + for_log(short_path(argv[i]));
     std::fprintf(stderr, "[run] started with: %s\n", line.c_str());
+    std::fprintf(stderr, "%s\n", ps2_build_line());
     for (const std::string &switches : g_switch_lines) std::fprintf(stderr, "%s\n", switches.c_str());
     line.clear();
     for (const auto &[name, value] : ps2_environment()) line += (line.empty() ? "" : " ") + name + "=" + for_log(short_path(value));

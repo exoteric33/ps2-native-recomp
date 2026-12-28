@@ -6,6 +6,8 @@
 #include "../vif.hpp"
 #include "../vu_micro.hpp"
 
+#include "ps2/os.hpp"
+#include "ps2/pace.hpp"
 #include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
@@ -15,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace ps2::gs::trace { extern int g_path; }  // gs.cpp: the path the draw trace (PS2_TRACE_DRAWS) prints
@@ -513,8 +517,23 @@ static void transfer_now(int path, const std::uint8_t *data, std::uint32_t qwc);
 // next held upload out just before it. A new upload that finds the others still held (nobody drew them) sends them on first.
 namespace texq {
 
+// The games that get it without the switch, by the serial of their disc; PS2_PATH3_TEXFLUSH_QUEUE=0 turns it off for them, =1 on for
+// any other game.
+constexpr const char *kListed[] = {
+    "SLUS-20712",  // Gradius V (USA): its movies, intro first, came out as a grid of one tile
+};
+
 bool on() {
-    static const bool value = [] { const char *e = std::getenv("PS2_PATH3_TEXFLUSH_QUEUE"); return e && *e && *e != '0'; }();
+    static const bool value = [] {
+        const std::string serial = pace::serial_of(g_options.program_path);
+        const std::string set = os::env("PS2_PATH3_TEXFLUSH_QUEUE");
+        const bool listed = std::any_of(std::begin(kListed), std::end(kListed), [&](const char *s) { return serial == s; });
+        const bool chosen = set.empty() ? listed : set != "0";
+        if (chosen)
+            std::fprintf(stderr, "[gif] PATH3 uploads to the place of the one before wait for the next TEXFLUSH (%s)\n",
+                         set.empty() ? ("built-in list for " + serial).c_str() : "PS2_PATH3_TEXFLUSH_QUEUE");
+        return chosen;
+    }();
     return value;
 }
 

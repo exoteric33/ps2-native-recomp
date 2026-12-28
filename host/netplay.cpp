@@ -412,8 +412,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                           std::uint32_t rollback_frames, std::uint64_t preferred_epoch, std::string &error,
                           bool wait_for_lobby_peer, const std::function<bool()> &cancel_wait,
                           const std::function<void()> &pump_events, const std::string &game_id,
-                          const std::string &room_title, const std::string &data_dir_override,
-                          const std::function<bool(const std::string &)> &approve_peer) {
+                          const std::string &room_title, const std::string &data_dir_override) {
     close();
     Impl &p = *impl_;
     if (role == Role::Host) {
@@ -507,7 +506,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     const auto deadline = std::chrono::steady_clock::now() +
         (wait_for_lobby_peer && role == Role::Host ? std::chrono::hours(3) : kHandshakeTimeout);
     auto next_retry = std::chrono::steady_clock::time_point{};
-    std::string rejected;
     bool connected = false;
     while (std::chrono::steady_clock::now() < deadline && !connected) {
         if (pump_events) pump_events();
@@ -531,12 +529,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 }
                 if ((packet[10] != 0) != (p.delay != 0)) {
                     p.send_control_to(message.peer, kReject, 0, 4);
-                    continue;
-                }
-                const auto id = message.peer.to_hex();
-                if (id == rejected || !approve_peer || !approve_peer(id)) {
-                    rejected = id;  // suppress duplicate Hello retries
-                    p.send_control_to(message.peer, kReject, 0, 3);
                     continue;
                 }
                 p.play_with(message.peer);
@@ -576,7 +568,6 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
                 if (packet[8] == kReject) {
                     error = get_u32(packet.data() + 32) == 4 ? kOtherWay :
-                        get_u32(packet.data() + 32) == 3 ? "the host declined the join request" :
                         get_u32(packet.data() + 32) == 1 ?
                         "the host uses a different video region (PAL/NTSC)" :
                         "the host selected a different PS2 game serial";

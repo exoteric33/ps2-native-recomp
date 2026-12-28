@@ -36,8 +36,8 @@ When a game is running in its native window, press **F1** (or open the quick men
 **Active netplay sessions**. Discovery shares your network address and PeerId on the public DHT and LAN.
 It also asks a public STUN server (stun.l.google.com) which address the Internet sees.
 Declining the prompt returns to the menu without starting discovery. Host and Join ask once more in the menu, before the
-game starts again. The host also sees the connecting PeerId and can accept or decline. All questions are drawn in the game's
-window and can be answered with a controller alone (Steam Deck). While the host waits, the window says so, and when a session
+game starts again. **The host is not asked about each player: whoever finds the room may join, and the first one is player 2.** Nobody else
+is let in after that. All questions are drawn in the game's window and can be answered with a controller alone (Steam Deck). While the host waits, the window says so, and when a session
 cannot start or ends, it shows the reason until a button is pressed (at most 30 seconds).
 The browser lists responding sessions across
 all game serials and PAL/NTSC regions. The list displays each session's game serial, region, advertised title, short PeerId,
@@ -97,7 +97,8 @@ ps2run game.elf --disc game.iso --window --netplay-connect 203.0.113.10 --memcar
 ```
 
 A plain `--netplay-host` waits up to 45 seconds for a direct connection without DHT or mDNS.
-Add `--netplay-lobby-advertise` to request discovery and wait up to three hours. The host clock
+Add `--netplay-lobby-advertise` to request discovery and wait up to three hours. Then too the first player who comes is let in without a question.
+A runner built without a window can host and join as well (leave out `--window`); it has nobody to ask, so it writes the notice about your IP address into the log. The host clock
 must represent 2000–2099 in Japan time. The default host listening port is `28960`. To choose a different port, pass `--netplay-port` on the host and the corresponding
 port on a direct-address client:
 

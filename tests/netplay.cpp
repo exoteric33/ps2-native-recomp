@@ -43,13 +43,12 @@ int direct_test(const std::filesystem::path &root) {
     NetplaySession host, client;
     std::string he, ce;
     std::atomic<bool> waiting{true}, listening{false};
-    int approvals = 0;
     constexpr std::uint16_t port = 38961;
     bool ok = false;
     std::thread accept([&] {
         ok = host.open(NetplaySession::Role::Host, "", port, false, 4, 1700000000, he, false,
                        [&] { return waiting.load(); }, [&] { listening = true; }, "TEST", "",
-                       (root / "host").string(), [&](const auto &id) { ++approvals; return id.size() == 64; });
+                       (root / "host").string());
         listening = true;
     });
     while (!listening) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -57,12 +56,21 @@ int direct_test(const std::filesystem::path &root) {
                                     false, {}, {}, "TEST", "", (root / "client").string());
     if (!joined) waiting = false;
     accept.join();
-    if (!ok || !joined || approvals != 1 || client.rtc_epoch() != 1700000000)
+    if (!ok || !joined || client.rtc_epoch() != 1700000000)
         return fail("direct handshake", he, ce);
     std::thread verify([&] { ok = host.verify_initial_state(1234, he); });
     const bool verified = client.verify_initial_state(1234, ce);
     verify.join();
     if (!ok || !verified) return fail("verification", he, ce);
+
+    // Nobody is asked: the first one was let in and is player 2. A second one who comes now is not let in, and the game goes on (below).
+    NetplaySession second;
+    std::string se;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    if (host.local_player() != 1 || client.local_player() != 2) return fail("the first one to join is not player 2");
+    if (second.open(NetplaySession::Role::Client, "127.0.0.1", port, false, 4, 0, se, false, [&] { return std::chrono::steady_clock::now() < until; },
+                    {}, "TEST", "", (root / "second").string()))
+        return fail("a second player was let into a full session");
 
     // Somebody else who is connected too, as anybody from the session list can be: junk must neither end the game nor be stored.
     librats::NodeConfig config;
@@ -113,7 +121,7 @@ int direct_test(const std::filesystem::path &root) {
     const bool slow = play(client, true, ce);
     fast.join();
     if (!ok || !slow) return fail("confirmed input or hash mismatch handling", he, ce);
-    std::puts("PASS: direct handshake, stalled peers, confirmed inputs, a third party's junk and desync detection");
+    std::puts("PASS: direct handshake without a question, a second player kept out, stalled peers, confirmed inputs, a third party's junk and desync detection");
     return 0;
 }
 
@@ -130,7 +138,7 @@ struct Pair {
         client.set_delay(client_delay);
         std::thread accept([&] {
             ok = host.open(NetplaySession::Role::Host, "", port, false, 8, 1700000000, he, false, [&] { return waiting.load(); },
-                           [&] { listening = true; }, "TEST", "", (root / "delay-host").string(), [](const auto &) { return true; });
+                           [&] { listening = true; }, "TEST", "", (root / "delay-host").string());
             listening = true;
         });
         while (!listening) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -260,7 +268,7 @@ int main(int argc, char **argv) {
     std::thread host_open_thread([&] {
         host_open = host.open(NetplaySession::Role::Host, "", 0, true, 6, 1700000000,
                              host_error, true, [&] { return !cancel_host.load(); }, {},
-                             "SLUS-20312", "Rollback Test Room", host_dir, [](const auto &id) { return id.size() == 64; });
+                             "SLUS-20312", "Rollback Test Room", host_dir);
     });
 
     if (!browser.start("SLUS-20312", true, lobby_error)) {

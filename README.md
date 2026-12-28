@@ -451,9 +451,8 @@ It is off by default, and the app has no switch for it yet: you have to build th
 which also downloads [librats](https://github.com/librats/librats), the network library. Both players need the same build,
 disc, settings and memory card. Both need the same renderer too.
 
-You can connect to a friend by address; nothing is made public then. Or you put your game into a public list
-(**F1 → Active netplay sessions**). It asks you first, because everybody can see your IP address there. The host is also asked
-about every player who wants to join.
+You can connect to a friend by address; nothing is made public then. Or you put your game into a public list (**F1 → Active
+netplay sessions**). It asks you first, because everybody can see your IP address there. Whoever finds it there can join.
 
 The slower the connection, the later your buttons count, from 33 up to 133 ms. In my test two copies of God of War II kept
 full speed, also with a ping of 160 ms. The [netplay guide](docs/netplay.md) says how to set it up. Thanks to

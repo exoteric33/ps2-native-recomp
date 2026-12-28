@@ -1020,10 +1020,15 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[netplay] --run-ahead cannot be combined with netplay\n");
             return usage();
         }
+#ifdef PS2_WINDOW
         if (!window) {
             std::fprintf(stderr, "[netplay] netplay needs --window\n");
             return usage();
         }
+#else  // a build without a window cannot ask, so it says it
+        if (netplay_lobby_advertise || netplay_connect.size() == 64)
+            std::fprintf(stderr, "[netplay] others can see your IP address: this uses a public network (DHT) and your local one\n");
+#endif
         if (!ps2::g_options.replay_path.empty() || !ps2::g_options.record_path.empty() || !ps2::g_options.presses.empty() ||
             !ps2::g_options.axis_presses.empty() || ps2::g_options.save_state_frame) {
             std::fprintf(stderr, "[netplay] --record, --replay, scripted input, and --save-state cannot be combined with netplay\n");
@@ -1318,7 +1323,6 @@ int main(int argc, char **argv) {
             std::string why;
             const std::string room_title = ps2::os::env("PS2_WINDOW_TITLE").empty() ? netplay_game_id : ps2::os::env("PS2_WINDOW_TITLE");
             const auto role = netplay_host ? ps2::host::NetplaySession::Role::Host : ps2::host::NetplaySession::Role::Client;
-            std::function<bool(const std::string &)> approve;
 #ifdef PS2_WINDOW
             if (!netplay_asked && (netplay_lobby_advertise || netplay_connect.size() == 64) &&
                 !approve_netplay(netplay_host ?
@@ -1327,9 +1331,6 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "[netplay] declined: the game ends\n");
                 return 1;
             }
-            approve = [](const std::string &id) {
-                return approve_netplay("Let this player join?\nPeer ID: " + id.substr(0, 16));
-            };
             netplay_waits(netplay_host ? "Waiting for player 2" : "Connecting to the host");
 #endif
             // The reason in the window as well: without a console (Steam Deck) the game would only be gone.
@@ -1341,7 +1342,7 @@ int main(int argc, char **argv) {
             };
             if (!netplay.open(role, netplay_connect, netplay_port, ps2::g_options.pal, netplay_rollback,
                               ps2::g_options.rtc_epoch, why, netplay_host && netplay_lobby_advertise, ps2::g_options.netplay_cancel_wait,
-                              ps2::g_options.keep_alive, netplay_game_id, room_title, {}, approve)) {
+                              ps2::g_options.keep_alive, netplay_game_id, room_title)) {
                 ended(why);
                 return 1;
             }

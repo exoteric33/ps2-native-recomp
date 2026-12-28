@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 101 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 102 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -48,7 +48,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 
 ## How far it is
 
-Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 100
+Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 101
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. All 55 programs of a free PS2 test suite print exactly what a
@@ -152,7 +152,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Red Faction (USA) | plays well, not played through yet: about 3 hours (a third of the game) at full speed (about 30 fps) with a game controller; no problems found ([#107](https://github.com/exoteric33/ps2-native-recomp/issues/107)) | m3tabolic |
 | Half-Life (USA) | runs, not played through yet: menus and maps at full speed; the missing sound in the maps is fixed since the update of 2026-11-14 ([#105](https://github.com/exoteric33/ps2-native-recomp/issues/105)) | ChuckBurry200 |
 | Wacky Races: Starring Dastardly & Muttley (Europe) | plays well: played from start to end at full speed with a game controller, and at 60 Hz the picture fits the window without being cropped; at 50 Hz the picture shakes, so 60 Hz is the way to play it (Linux, a Radeon RX 6900 XT; [#129](https://github.com/exoteric33/ps2-native-recomp/issues/129)) | Roblox90864 |
-| Resident Evil Code: Veronica X (USA) | plays well: **played from start to end** at 60 fps with a game controller, rated 4.8 of 5 by the tester; in two blur effects (the military trap room with the golden lugers, the underwater passage after the submarine) the bottom half of the screen stays frozen, which PCSX2 shows right; thin lines around text and in the inventory at 2x and above, which PCSX2 shows too ([#135](https://github.com/exoteric33/ps2-native-recomp/issues/135)) | ultra-magic-peta |
+| Resident Evil Code: Veronica X (USA) | plays well: **played from start to end twice** at 60 fps with a game controller, the second time with the new renderer, rated 4.8 of 5 by the tester; the two blur effects whose bottom half stayed frozen are fixed, and nothing else was found ([#135](https://github.com/exoteric33/ps2-native-recomp/issues/135)) | ultra-magic-peta |
 | Mortal Kombat: Deception (USA) | plays well, not played through yet: the Konquest story mode with Shujinko at 60 fps, no problems found (Windows 10, an RTX 5050, keyboard and mouse; [#138](https://github.com/exoteric33/ps2-native-recomp/issues/138)) | udiorusfm-tech |
 | Mortal Kombat: Armageddon (USA) | plays well, not played through yet: fights, Konquest and Motor Kombat, "runs perfectly fine" ([#26](https://github.com/exoteric33/ps2-native-recomp/issues/26)) | nahshongraham97 |
 | Syphon Filter: Logan's Shadow (USA) | plays well, not played through yet: into gameplay, pretty smooth; the first start stays black for a few minutes while the game's code is translated (Windows 10, an RTX 4070 Ti Super, a game controller; [#147](https://github.com/exoteric33/ps2-native-recomp/issues/147)) | 2r1zt-byte |
@@ -197,6 +197,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Dirge of Cerberus: Final Fantasy VII (Europe) | runs, not played through yet: first a black screen after the Square Enix logo; since the update of 2026-12-24 it "plays without any issues" (Windows 10, an RTX 4070 Ti Super; [#322](https://github.com/exoteric33/ps2-native-recomp/issues/322)); the USA version was tried up to its title screen | 2r1zt-byte, ripsnortntear |
 | Rule of Rose (USA) | runs, not played through yet: first a black screen; since the update of 2026-12-24 it works, with the opening film (Windows 10, an RTX 4070 Ti Super; [#320](https://github.com/exoteric33/ps2-native-recomp/issues/320)) | 2r1zt-byte, ripsnortntear |
 | Capcom Fighting Jam (Europe) | runs, not played through yet: fights at full speed with the new renderer at 3x; the characters' voices were missing until the update of 2026-12-26 ([#333](https://github.com/exoteric33/ps2-native-recomp/issues/333)) | Hellzio, ripsnortntear |
+| Ratchet: Deadlocked (USA) | plays well, not played through yet: Dreadzone Station, the Battle Dome arena and Catacrom IV at 60 fps with the new renderer; after landing on a new planet it runs at about 22 to 30 fps until the planet's code is translated (an RTX 3070 Ti; [#289](https://github.com/exoteric33/ps2-native-recomp/issues/289)) | ripsnortntear |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

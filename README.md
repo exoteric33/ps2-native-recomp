@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 105 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 106 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -201,6 +201,7 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | SingStar Summer Party (Europe, the Polish edition) | runs, not played through yet: songs sung alone and in a battle with the original SingStar converter and both microphones, and the points go to the right player; only tried with `--ntsc` (Linux, an Intel UHD 630, the switch `PS2_MIC1`; [#276](https://github.com/exoteric33/ps2-native-recomp/issues/276)) | Noneawe |
 | Ape Escape 2 (USA) | runs, not played through yet: first it hung in level 1; since a fix the level plays, now at a steady 60 fps (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#259](https://github.com/exoteric33/ps2-native-recomp/issues/259)) | BleedWeed, ripsnortntear |
 | Rayman 2: Revolution (USA) | runs, not played through yet: the menus, a cutscene and the start of the game at 60 fps; it was silent at first and has its full sound since a fix (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#256](https://github.com/exoteric33/ps2-native-recomp/issues/256)) | BleedWeed, ripsnortntear |
+| Gitaroo Man (USA) | plays well, not played through yet: a few levels at 60 fps with full sound; the 3D scenes behind them fell apart at first and are whole since the update of 2026-12-29 (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#342](https://github.com/exoteric33/ps2-native-recomp/issues/342)) | BleedWeed |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

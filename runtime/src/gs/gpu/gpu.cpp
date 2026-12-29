@@ -5111,7 +5111,7 @@ void bench_shot(const char *tag) {
     if (const std::string spec = os::env("PS2_GPU_BENCH_SHOT_FB"); !spec.empty()) std::sscanf(spec.c_str(), "%u,%u,%u,%u", &fbp, &fbw, &w, &h);
     std::vector<std::uint32_t> rgba;
     std::uint32_t pw = 0, ph = 0;
-    display(DisplaySource{fbp, fbw, PSMCT32, 0, 0, w, h, false}, rgba, pw, ph);
+    display(DisplaySource{fbp, fbw, PSMCT32, 0, 0, w, h, false, {}}, rgba, pw, ph);
     if (std::FILE *f = os::open((prefix + "-" + tag + ".ppm").c_str(), "wb")) {
         std::fprintf(f, "P6\n%u %u\n255\n", pw, ph);
         for (std::uint32_t c : rgba) {

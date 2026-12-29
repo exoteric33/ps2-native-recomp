@@ -37,7 +37,9 @@
 #endif
 
 #include <algorithm>
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#ifdef _WIN32
+#include <io.h>
+#elif !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
 #include <pthread.h>
 #endif
@@ -1924,7 +1926,6 @@ extern "C" {
 void *__stdcall GetModuleHandleW(const wchar_t *);
 void *__stdcall GetProcAddress(void *, const char *);
 void *__stdcall GetCurrentThread();
-int __cdecl _close(int);
 }
 #endif
 namespace crash {
@@ -1967,6 +1968,7 @@ std::mutex g_live_mutex;  // only between two loaders; the report reads without 
 [[gnu::noinline]] int recurse(int depth) {
     // A frame this big is probed from the top down, so the overflow is found while most of a page is still left (under Wine the
     // handler has no room at all when the last bytes are used up one small frame after the other).
+    if (depth < 0) return 0;
     volatile char pad[1000000];  // not a power of two: the last level then ends well above the limit
     pad[0] = static_cast<char>(depth);
     return recurse(depth + 1) + pad[0];
@@ -2002,7 +2004,7 @@ std::mutex g_live_mutex;  // only between two loaders; the report reads without 
     }
     case Kind::param:
 #ifdef _WIN32
-        _close(12345);  // the C runtime calls its invalid-parameter handler for a file number that is not open
+        ::_close(12345);  // the C runtime calls its invalid-parameter handler for a file number that is not open
 #endif
         break;
     }

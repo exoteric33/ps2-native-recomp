@@ -151,7 +151,6 @@ std::map<std::string, u64> g_why;
 u64 g_batches_total = 0, g_batch_prims = 0;
 u64 g_uploads = 0, g_upload_bytes = 0, g_copies = 0, g_cluts = 0;
 Cnt g_all;
-u64 g_shapes_ztie = 0;
 
 const char *const kAtst[8] = {"NEVER", "ALWAYS", "LESS", "LEQUAL", "EQUAL", "GEQUAL", "GREATER", "NOTEQUAL"};
 const char *const kAfail[4] = {"KEEP", "FB_ONLY", "ZB_ONLY", "RGB_ONLY"};
@@ -301,7 +300,6 @@ void shape(const State &st, std::uint64_t attr, const Vertex *v, int count, std:
     g_date[date ? (datm ? 2 : 1) : 0].add(pixels);
     g_fbfmt[static_cast<int>(fpsm)].add(pixels);
     if (zte) g_zfmt[static_cast<int>(zpsm)].add(pixels);
-    if (zte) ++g_shapes_ztie;
     g_ptype[static_cast<int>(prim)].add(pixels);
     if (tme) {
         g_texfmt[static_cast<int>(tpsm)].add(pixels);

@@ -263,6 +263,8 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 - A game controller works too (any controller SDL knows). In the quick menu under **Change keys** you can choose which
   controller is player 1 and remap its buttons.
 - **F5** quick save, **F8** quick load, **F11** full screen, **F2** switches between picture styles.
+- Hold **T** to fast-forward: the game runs up to 4 times faster, as far as your PC can keep up (key and limit can be changed
+  in `keys.ini`).
 - Twice the resolution: set `PS2_SCALE=2` before starting the game (for a strong graphics card).
 - A game that also slows down on a real console (a heavy scene, or a 60 fps patch from *Choose extras*): `PS2_EE_SPEED=200`
   gives its main processor twice the console's time per frame (100 to 400; 100 is the console). It needs a faster PC and can
@@ -452,7 +454,8 @@ which also downloads [librats](https://github.com/librats/librats), the network 
 disc, settings and memory card. Both need the same renderer too.
 
 You can connect to a friend by address; nothing is made public then. Or you put your game into a public list (**F1 → Active
-netplay sessions**). It asks you first, because everybody can see your IP address there. Whoever finds it there can join.
+netplay sessions**). The list shows no IP addresses: only you and the player who joins see each other's, and the game asks you
+both first. Whoever finds your game there can join. With some routers this does not work; then you can still connect by address.
 
 The slower the connection, the later your buttons count, from 33 up to 133 ms. In my test two copies of God of War II kept
 full speed, also with a ping of 160 ms. The [netplay guide](docs/netplay.md) says how to set it up. Thanks to

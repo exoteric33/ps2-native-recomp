@@ -220,7 +220,7 @@ void install_cdvdfsv() {
             if (ret_size >= 12) set_ee32(ret + 8, disc::layer1_start());
             break;
         default:
-            std::fprintf(stderr, "[cdvdfsv] S command 0x%X\n", method);
+            std::fprintf(stderr, "[cdvdfsv] unknown S command 0x%X\n", method);
             set_ee32(ret, 1);
             break;
         }
@@ -279,7 +279,7 @@ void install_cdvdfsv() {
         case 0x0E: set_ee32(ret, 2); return true;
         case 0x0F: return !start_chain(args, size);
         default:
-            std::fprintf(stderr, "[cdvdfsv] N command 0x%X\n", method);
+            std::fprintf(stderr, "[cdvdfsv] unknown N command 0x%X\n", method);
             set_ee32(ret, 1);
             return true;
         }

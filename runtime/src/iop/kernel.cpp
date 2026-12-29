@@ -328,8 +328,50 @@ std::string module_name_of(const std::string &path) {
 
 }
 
+// The code of a thread that ran into rubbish names no cause by itself: say which thread it was (entry, stack), its registers and the
+// return addresses its stack holds, each with its module. Only when a fault happens, four times at most. Every line starts with
+// "[iop] crash", which the app's report keeps.
+static void describe_crash() {
+    static int said = 0;
+    if (snapshot::speculating() || said >= 4) return;
+    ++said;
+    const auto where = [](std::uint32_t address) -> std::string {
+        for (const auto &[id, m] : g_modules)
+            if (address >= m.base && address - m.base < m.size) {
+                char b[64];
+                std::snprintf(b, sizeof b, "%s+0x%X", m.name.c_str(), address - m.base);
+                return b;
+            }
+        return {};
+    };
+    const Cpu &c = g_cpu;
+    const Thread *t = current();
+    std::string entry = t ? where(t->entry) : std::string();
+    std::fprintf(stderr, "[iop] crash in %s %d: entry 0x%08X %s, stack 0x%08X size 0x%X, sp 0x%08X\n",
+                 g_nesting ? "an interrupt handler that interrupted thread" : "thread", g_current, t ? t->entry : 0u, entry.c_str(),
+                 t ? t->stack : 0u, t ? t->stack_size : 0u, c.r[29]);
+    std::fprintf(stderr, "[iop] crash at..t7:");
+    for (int i = 1; i < 16; ++i) std::fprintf(stderr, " %08X", c.r[i]);
+    std::fprintf(stderr, "\n[iop] crash s0..ra:");
+    for (int i = 16; i < 32; ++i) std::fprintf(stderr, " %08X", c.r[i]);
+    std::string found;
+    int count = 0;
+    const std::uint32_t sp = phys(c.r[29]) & ~3u;
+    for (std::uint32_t a = sp; a >= 0x40u && a < sp + 0x200u && a + 4 <= kRamSize && count < 16; a += 4) {
+        const std::uint32_t word = ram32(a);
+        const std::string at = word & 3u ? std::string() : where(word);
+        if (at.empty()) continue;
+        char b[32];
+        std::snprintf(b, sizeof b, " [sp+0x%X] ", a - sp);
+        found += b + at;
+        ++count;
+    }
+    std::fprintf(stderr, "\n[iop] crash stack:%s\n", found.empty() ? " no address of a module" : found.c_str());
+}
+
 void fault(const char *reason) {
     std::fprintf(stderr, "[iop] fault: %s (pc 0x%08X thread %d)\n", reason, g_cpu.pc, g_current);
+    describe_crash();
     if (Thread *t = current()) {
         t->status = kDormant;
         set_current(0);

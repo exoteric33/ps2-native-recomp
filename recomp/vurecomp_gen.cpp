@@ -1,7 +1,7 @@
 #include "vurecomp_gen.hpp"
 
 #include "ps2/os.hpp"
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1843,7 +1843,8 @@ bool better_copy(const T &a, const T &b) {
     return oa != ob ? oa < ob : a.entry < b.entry;
 }
 
-Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets) {
+Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets,
+                      const std::vector<Input> *vu0_known) {
     std::vector<Program> programs;
     std::map<std::pair<int, std::uint64_t>, std::size_t> recorded_keys;  // the program of each key, as an index into programs
     for (Input &in : inputs) {
@@ -1911,6 +1912,9 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
     std::vector<Program> vu0_peers;
     for (const Program &q : programs)
         if (q.unit == 0) vu0_peers.push_back(q);
+    if (vu0_known)
+        for (const Input &q : *vu0_known)
+            if (q.unit == 0 && q.code.size() == 4096u && !keys.count({0, q.key})) vu0_peers.push_back(Program{q.key, q.entry, q.code, 0});
     for (std::size_t i = 0; i < programs.size(); ++i) {
         std::string name, body = generate(programs[i], name, &vu0_peers);
         if (name.empty()) {
@@ -1939,11 +1943,14 @@ Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::u
     };
     std::map<std::size_t, std::string> files;
     for (std::size_t i = 0; i < programs.size(); ++i) files[programs[i].group] += bodies[i];
+    const bool one_file = live_stamp != 0 && files.size() == 1;  // the table joins it below
+    std::string only;
     for (const auto &[group, bodies_text] : files) {
         std::string text = "#include \"ps2/vu_ops.hpp\"\n#include <cstdio>\n\nnamespace gen {\n\nusing namespace ps2;\nusing namespace ps2::vuops;\n\n";
         text += bodies_text;
         text += "}\n";
-        put(std::format("vu1_{:03}.cpp", group), text);
+        if (one_file) only = std::move(text);
+        else put(std::format("vu1_{:03}.cpp", group), text);
     }
     std::string table = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n";
     for (const auto &n : names) table += std::format("void {}(ps2::Vu0Regs &r, std::uint8_t *mem);\n", n);
@@ -1993,7 +2000,8 @@ PS2_LIVE_EXPORT const ps2::vu::Program *ps2_vu_live_init(const ps2::vu::LiveHost
 }}
 )", live_stamp, programs.size());
     }
-    put("vu1_table.cpp", table);
+    if (one_file) put("vu1_000.cpp", only + "\n" + table);
+    else put("vu1_table.cpp", table);
     for (const auto &e : fs::directory_iterator(out_dir)) {
         const std::string name = ps2::os::utf8(e.path().filename());
         if (name.rfind("vu1_", 0) == 0 && !written.count(name)) fs::remove(e.path());

@@ -663,7 +663,7 @@ bool build_batch(const std::vector<BlockInput> &batch, const fs::path &cache_dir
         return load_library(final_lib, stamp, loaded_out);
     }
 
-    const fs::path work = cache_dir / ("work-" + id);
+    const fs::path work = cache_dir / lb::work_name(id);
     fs::create_directories(work, error);
     const fs::path src = work / "cluster.cpp";
     auto t0 = Clock::now();
@@ -821,11 +821,12 @@ void start(const std::string &cache) {
             if (e.is_regular_file() && is_cache_library(e.path(), prefix)) {
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
-            } else if (e.is_directory() && ps2::os::utf8(e.path().filename()).rfind("work-", 0) == 0) {
+            } else if (e.is_directory() && lb::left_over(e.path())) {
                 fs::remove_all(e.path(), error);
             }
         }
         std::sort(libraries.begin(), libraries.end());
+        lb::open_ahead(libraries);
         for (const fs::path &p : libraries) {
             std::vector<CompiledBlock> entries;
             if (load_library(p, g->stamp, entries)) {

@@ -49,7 +49,7 @@ NOP_UPPER, NOP_LOWER = 0x000002FF, 0x8000033C
 E_BIT = 0x40000000
 
 
-# --- the key of a program, as runtime/include/ps2/vu_ops.hpp reachable() and program_key() make it (these programs have no branches)
+# --- the key of a program, as runtime/include/ps2/vu_code.hpp reachable() and program_key() make it (these programs have no branches)
 def reachable(code, entry):
     out, pc, stop_after = [], entry & MASK, -1
     while True:

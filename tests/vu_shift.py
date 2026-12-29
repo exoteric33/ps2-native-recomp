@@ -586,7 +586,7 @@ RUN = r'''
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
 #include "ps2/system.hpp"
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 #include "vu_micro.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -807,7 +807,7 @@ STUBS = ('#include <atomic>\n#include <vector>\n#include "ps2/vu_live.hpp"\n'
          'namespace vif { std::uint32_t itop(int) { return 0; } void describe_vu1() {} bool lost_stream(int) { return false; } } '
          'namespace vu { const std::atomic<bool> *g_stop = &g_stop_flag; '
          'namespace live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } '
-         'void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } '
+         'void note_call(std::uint64_t, int) {} void note_time(std::uint64_t, std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } '
          'void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} '
          'void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } } }\n')
 

@@ -45,7 +45,7 @@ FAULTS = {
 
 CASE_H = r'''
 #pragma once
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -362,7 +362,7 @@ int main(int, char **argv) {
 
 TABLE_H = r'''
 #pragma once
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 namespace gen {
 struct Row { ps2::vu::Program program; bool first; };
 extern const Row kRows[];
@@ -418,7 +418,7 @@ const std::atomic<bool> *g_stop = &g_stop_flag;
 namespace vu::live {
 std::atomic<bool> g_ready{false}, g_ready_vu0{false};
 bool active() { return false; }
-void note_call(std::uint64_t, int) {}
+void note_call(std::uint64_t, int) {} void note_time(std::uint64_t, std::uint64_t, int) {}
 std::vector<Program> take() { g_ready = false; return g_new; }
 std::vector<Program> take_vu0() { return {}; }
 void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {}

@@ -30,7 +30,7 @@ M64 = (1 << 64) - 1
 SCRIPT = root / 'scripts' / 'vu_variants.ps1'
 
 
-# ---------------------------------------------------------------- the vector unit's code, as runtime/include/ps2/vu_ops.hpp reads it
+# ---------------------------------------------------------------- the vector unit's code, as runtime/include/ps2/vu_code.hpp reads it
 def word(code, a):
     return struct.unpack_from('<I', code, a)[0]
 

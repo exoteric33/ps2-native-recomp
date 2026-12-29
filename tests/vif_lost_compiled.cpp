@@ -4,7 +4,7 @@
 // Build and run: ninja ps2viflostcompiledtest && build/<dir>/ps2viflostcompiledtest
 #include "hw.hpp"
 #include "vif.hpp"
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 
 #include <chrono>
 #include <cstdint>

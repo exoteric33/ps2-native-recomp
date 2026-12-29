@@ -35,6 +35,12 @@ std::string hex(std::uint64_t v, int digits);
 fs::path exe_directory();
 bool is_file(const fs::path &p);
 
+// The folder of one build in a cache, "work-<process>-<id>". A run clears away at its start what earlier runs left unfinished, but only
+// that: a second copy of the same game may be building in the same cache right now. Until 2026-12-26 it lost its folder that way, the
+// compiler could not start ("cannot start <compiler>"), and the place the build was for was not translated again in that copy.
+std::string work_name(const std::string &id);
+bool left_over(const fs::path &folder);   // a work folder whose process is gone, was this one before (exec), or that nobody touched for a day
+
 // The compiler: PS2_VU_CXX, then a compiler\ folder next to the runner or one folder up (a player's folder with several games keeps
 // one compiler\ in program\, next to program\<game>\), then the compiler this runner was built with, then $CXX, then clang++ / g++
 // from the PATH. Empty when there is none.
@@ -43,6 +49,10 @@ fs::path find_compiler();
 // The shared library kind of this system: ".dll", ".dylib" or ".so".
 extern const char *const kLibraryExtension;
 void *open_library(const fs::path &path);
+// For the libraries earlier runs left, before they are opened one after the other. Windows' virus scanner reads a program file when it is
+// opened for the first time in a while: 20 to 55 ms each on a fast PC, so seconds for a game played for long. Here
+// several threads open them, the scanner reads them side by side, and it is done when open_library() comes. Does nothing on other systems.
+void open_ahead(const std::vector<fs::path> &libraries);
 void *find_symbol(void *library, const char *name);
 
 struct Process {

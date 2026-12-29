@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <system_error>
 #include <thread>
 
 #ifndef _WIN32
@@ -94,7 +95,7 @@ HANDLE compiler_job() {
 
 // Starts a program with its output (both streams) appended to log. Runs below normal priority, the game comes first, unless the
 // machine is so busy that this left the compiler no time at all (normal_priority) or the caller asks for normal priority.
-bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &out, bool below_normal) {
+bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &out, bool below_normal, std::string &why) {
     const bool low = below_normal && !toolchain().normal_priority.load();
 #ifdef _WIN32
     std::wstring line;
@@ -102,10 +103,16 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
         if (!line.empty()) line += L' ';
         line += quote_argument(ps2::os::path(a).wstring());
     }
+    // One at a time: a process started by another thread between the open and the close below would inherit this log too, and as long as
+    // it runs the folder of this build could not be deleted.
+    static std::mutex one;
+    std::lock_guard lock(one);
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE out_file = CreateFileW(log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD log_error = GetLastError();
     HANDLE in_file = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (out_file == INVALID_HANDLE_VALUE || in_file == INVALID_HANDLE_VALUE) {
+        why = out_file == INVALID_HANDLE_VALUE ? "cannot write " + ps2::os::utf8(log) + ", error " + std::to_string(log_error) : "no NUL device";
         if (out_file != INVALID_HANDLE_VALUE) CloseHandle(out_file);
         if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
         return false;
@@ -118,6 +125,7 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
     si.hStdError = out_file;
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | (low ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS), nullptr, nullptr, &si, &pi);
+    if (!ok) why = "error " + std::to_string(GetLastError());
     CloseHandle(out_file);
     CloseHandle(in_file);
     if (!ok) return false;
@@ -139,7 +147,10 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
     pid_t pid = -1;
     const int status = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
     posix_spawn_file_actions_destroy(&actions);
-    if (status != 0) return false;
+    if (status != 0) {
+        why = std::strerror(status);
+        return false;
+    }
     if (low) setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 10);
     out.pid = pid;
     return true;
@@ -404,14 +415,36 @@ fs::path find_compiler() {
 
 #ifdef _WIN32
 const char *const kLibraryExtension = ".dll";
+void open_ahead(const std::vector<fs::path> &libraries) {
+    if (libraries.size() < 2) return;
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        for (std::size_t i; (i = next.fetch_add(1)) < libraries.size();) {
+            const HANDLE file = CreateFileW(libraries[i].c_str(), GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) continue;   // open_library() finds out as well
+            if (const HANDLE image = CreateFileMappingW(file, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr)) CloseHandle(image);
+            CloseHandle(file);
+        }
+    };
+    std::vector<std::thread> helpers;
+    const std::size_t threads = std::min(libraries.size(), std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 2, 8));
+    try {
+        while (helpers.size() + 1 < threads) helpers.emplace_back(work);
+    } catch (const std::system_error &) {   // no more threads to be had: fewer do it as well
+    }
+    work();
+    for (std::thread &t : helpers) t.join();
+}
 void *open_library(const fs::path &path) { return reinterpret_cast<void *>(LoadLibraryW(path.c_str())); }
 void *find_symbol(void *library, const char *name) { return reinterpret_cast<void *>(GetProcAddress(reinterpret_cast<HMODULE>(library), name)); }
 #elif defined(__APPLE__)
 const char *const kLibraryExtension = ".dylib";
+void open_ahead(const std::vector<fs::path> &) {}
 void *open_library(const fs::path &path) { return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }
 void *find_symbol(void *library, const char *name) { return dlsym(library, name); }
 #else
 const char *const kLibraryExtension = ".so";
+void open_ahead(const std::vector<fs::path> &) {}
 void *open_library(const fs::path &path) { return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }
 void *find_symbol(void *library, const char *name) { return dlsym(library, name); }
 #endif
@@ -429,6 +462,46 @@ std::vector<std::string> compile_flags(const std::string &optimisation) {
     f.push_back("-fvisibility=hidden");
 #endif
     return f;
+}
+
+namespace {
+
+std::uint64_t own_process() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(getpid());
+#endif
+}
+
+bool process_runs(std::uint64_t id) {
+    if (id > 0x7FFFFFFFu) return false;
+#ifdef _WIN32
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(id));
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;   // there is one, but not for us to ask
+    const bool runs = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    CloseHandle(process);
+    return runs;
+#else
+    return kill(static_cast<pid_t>(id), 0) == 0 || errno == EPERM;
+#endif
+}
+
+}  // namespace
+
+std::string work_name(const std::string &id) { return "work-" + std::to_string(own_process()) + "-" + id; }
+
+bool left_over(const fs::path &folder) {
+    const std::string name = ps2::os::utf8(folder.filename());
+    if (name.rfind("work-", 0) != 0) return false;
+    char *end = nullptr;
+    const std::uint64_t process = std::strtoull(name.c_str() + 5, &end, 10);
+    if (process == 0 || *end != '-') return true;   // the name an older version gave it
+    if (process == own_process() || !process_runs(process)) return true;
+    // Some program has that number now, which need not be the one that made the folder: numbers are used again.
+    std::error_code error;
+    const auto written = fs::last_write_time(folder, error);
+    return !error && fs::file_time_type::clock::now() - written > std::chrono::hours(24);
 }
 
 bool write_headers(const fs::path &include_dir, const std::vector<HeaderFile> &files) {
@@ -509,8 +582,9 @@ bool compile_and_link(const Job &job, Timing &timing) {
             args.push_back("-o");
             args.push_back(ps2::os::utf8(object));
             Process process;
-            if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()))) {
-                say("cannot start " + compiler);
+            std::string why;
+            if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()), why)) {
+                say("cannot start " + compiler + " (" + why + ")");
                 ok = false;
                 break;
             }
@@ -565,8 +639,9 @@ bool compile_and_link(const Job &job, Timing &timing) {
         args.push_back("-o");
         args.push_back(ps2::os::utf8(job.library));
         Process process;
-        if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()))) {
-            say("cannot start " + compiler);
+        std::string why;
+        if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()), why)) {
+            say("cannot start " + compiler + " (" + why + ")");
             return false;
         }
         {

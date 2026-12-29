@@ -225,6 +225,7 @@ int main(int argc, char **argv) {
 INTERP = fixtures['INTERP'].split('int main(int argc, char **argv) {')[0]
 STUBS = r'''
 #include <atomic>
+#include "ps2/vu_code.hpp"
 #include "ps2/vu_live.hpp"
 namespace ps2 {
 std::uint64_t frame_count() { return 0; } std::atomic<bool> test_halted{false}; bool halted() { return test_halted; }
@@ -235,7 +236,7 @@ std::uint32_t itop(int unit) { return test_itop[unit]; } void describe_vu1() {} 
 }
 namespace vu::live {
 std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; }
-void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; }
+void note_call(std::uint64_t, int) {} void note_time(std::uint64_t, std::uint64_t, int) {} std::vector<Program> take() { return {}; }
 std::vector<Program> take_vu0() { return {}; }
 void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {}
 void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {}

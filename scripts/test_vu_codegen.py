@@ -25,7 +25,7 @@ CLASSIC = 150  # kClassic below
 
 CASES_H = r'''
 #pragma once
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -619,7 +619,7 @@ int main(int argc, char **argv) {
            << "namespace gif { void transfer(int, const std::uint8_t *, std::uint32_t) {} void end_runaway_kick(std::uint32_t) {} }\n"
            << "namespace gs::queue { Ring &vu() { static Ring ring; return ring; } Role &role() { static Role r = Role::Emulation; return r; } bool vu_active() { return false; } void Ring::post(Type, std::uint32_t, std::uint32_t, const void *, std::uint32_t) {} }\n"
            << "namespace vif { std::uint32_t itop(int) { return 0; } void describe_vu1() {} bool lost_stream(int) { return false; } }\n"
-           << "namespace vu::live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n"
+           << "namespace vu::live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } void note_call(std::uint64_t, int) {} void note_time(std::uint64_t, std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n"
            << "using namespace ps2; using namespace ps2::vuops;\n";
         const auto subf = [](unsigned fd, unsigned fs, unsigned ft) { return (15u << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2Cu; };
         const auto fmand = [](unsigned it, unsigned is) { return (0x1Au << 25) | (it << 16) | (is << 11); };
@@ -1150,7 +1150,7 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
     tmp.mkdir(parents=True, exist_ok=True)
     (tmp / 'generator.cpp').write_text('#define RANDOM_PROGRAMS %d\n' % RANDOM_PROGRAMS + GENERATOR)
     (tmp / 'cases.h').write_text(CASES_H)
-    (tmp / 'interp.cpp').write_text('#define RANDOM_PROGRAMS %d\n#include <atomic>\n#include <vector>\n#include "ps2/vu_live.hpp"\nnamespace ps2 { std::uint64_t frame_count() { return 0; } bool halted() { return false; } namespace vif { std::uint32_t itop(int) { return 0; } void describe_vu1() {} bool lost_stream(int) { return false; } } namespace vu::live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } void note_call(std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n' % RANDOM_PROGRAMS + INTERP)
+    (tmp / 'interp.cpp').write_text('#define RANDOM_PROGRAMS %d\n#include <atomic>\n#include <vector>\n#include "ps2/vu_live.hpp"\nnamespace ps2 { std::uint64_t frame_count() { return 0; } bool halted() { return false; } namespace vif { std::uint32_t itop(int) { return 0; } void describe_vu1() {} bool lost_stream(int) { return false; } } namespace vu::live { std::atomic<bool> g_ready{false}, g_ready_vu0{false}; bool active() { return false; } void note_call(std::uint64_t, int) {} void note_time(std::uint64_t, std::uint64_t, int) {} std::vector<Program> take() { return {}; } std::vector<Program> take_vu0() { return {}; } void unknown(std::uint64_t, std::uint32_t, const std::uint8_t *) {} void unknown_vu0(std::uint64_t, std::uint32_t, const std::uint8_t *) {} } }\n' % RANDOM_PROGRAMS + INTERP)
     base = [CXX, '-std=c++20', '-I.', '-Iruntime/include', f'-I{tmp}']
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         interp = pool.submit(compile_, *base, '-O2' if os.environ.get('VU_BENCH') else '-O1', '-Iruntime/src', str(tmp / 'interp.cpp'), 'runtime/src/vu_micro.cpp', 'runtime/src/vu_jit_web.cpp', '-o', str(tmp / 'interp'))
@@ -1174,7 +1174,8 @@ with (contextlib.nullcontext(os.environ['VU_KEEP']) if os.environ.get('VU_KEEP')
     if os.environ.get('VU_BENCH'):
         for name in [n for n in variants if n != 'native']:
             variants[name + '-eager'] = variants[name] + ['-DPS2_VU_NO_DAZ']
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    # Two at a time: the generated programs are one huge file, and every compiler working on it takes up to 2 GB of memory.
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
         jobs = [pool.submit(compile_, CXX, '-std=c++20', '-O2' if os.environ.get('VU_BENCH') else '-O1', '-w', *flags, '-Iruntime/include', f'-I{tmp}', str(tmp / 'native.cpp'), '-o', str(tmp / name))
                 for name, flags in variants.items()]
         pipe_hop_job = pool.submit(compile_, *base, '-O1', '-w', '-Iruntime/src', str(tmp / 'pipe_hop_test.cpp'), 'runtime/src/vu_micro.cpp', 'runtime/src/vu_jit_web.cpp', '-o', str(tmp / 'pipe_hop_test'))

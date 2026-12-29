@@ -700,7 +700,7 @@ int main() {
 # Compiled code says here how many cycles it had run when it gave up.
 HOOK_H = r'''
 #pragma once
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 namespace ps2::vu {
 extern std::uint32_t test_cycles;
 inline void test_gave_up(int unit, std::uint32_t address, std::uint32_t cycles) { test_cycles = cycles; give_up(unit, address, cycles); }

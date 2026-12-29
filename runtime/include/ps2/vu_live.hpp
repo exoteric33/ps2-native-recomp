@@ -30,8 +30,8 @@ void unknown(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code);
 // Same for VU0 (4 KiB micro memory, called on the emulation thread).
 void unknown_vu0(std::uint64_t key, std::uint32_t entry, const std::uint8_t *code);
 
-// An interpreted call of a program the build does not know, by key: the busiest programs are built first.
-void note_call(std::uint64_t key, int unit = 1);
+// The interpreter ran a program the build does not know, by key, and took this long (any unit): what costs the most is built first.
+void note_time(std::uint64_t key, std::uint64_t spent, int unit = 1);
 
 extern std::atomic<bool> g_ready;
 extern std::atomic<bool> g_ready_vu0;

@@ -38,7 +38,10 @@ struct Result {
 // found in the runner.
 // with_targets adds the programs the inputs jump to (JALR-style calls), which a game build wants so they need no recording of their own;
 // live compiling leaves them out and builds a target when the game really gets there.
-Result generate_files(std::vector<Input> inputs, const std::filesystem::path &out_dir, std::uint64_t live_stamp, std::size_t per_file = 16, bool with_targets = true);
+// A loadable library whose programs fit in one file gets its table in that file too: every file more costs the compiler's start and the headers.
+// vu0_known: more VU0 programs that a VU0 program may call (vu0_calls), beside the ones among the inputs.
+Result generate_files(std::vector<Input> inputs, const std::filesystem::path &out_dir, std::uint64_t live_stamp, std::size_t per_file = 16, bool with_targets = true,
+                      const std::vector<Input> *vu0_known = nullptr);
 
 // For a tool that reads a folder of recordings: the key generate_files gives an input (0 for one it would reject as invalid), and which of
 // two inputs with the same key it builds from. A VU1 key does not hold the address of the code (ps2::vu::program_key_moved), so many recordings

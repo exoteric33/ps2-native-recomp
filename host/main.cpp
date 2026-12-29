@@ -803,6 +803,12 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.
     timeBeginPeriod(1);
+    // Windows 11 takes that back while nobody sees the window and it makes no sound (covered or minimized, muted): a wait of 1 ms then lasts
+    // up to 15, and a 60 Hz game runs at about 41. This asks to keep it; an older Windows does not know the flag and refuses, which is fine.
+    PROCESS_POWER_THROTTLING_STATE timers{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0};
+    using SetInformation = BOOL(WINAPI *)(HANDLE, int, void *, DWORD);  // by name: a system without it still starts the program
+    if (const auto set = reinterpret_cast<SetInformation>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"))))
+        set(GetCurrentProcess(), ProcessPowerThrottling, &timers, sizeof(timers));
     connect_output();
     // argv is in the ANSI code page and loses every character outside it: take the UTF-16 command line and use it as UTF-8
     std::vector<std::string> utf8_args;

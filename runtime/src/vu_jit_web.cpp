@@ -1,5 +1,6 @@
 #include "vu_jit_web.hpp"
 
+#include "ps2/vu_code.hpp"
 #include "vu_jit.hpp"
 
 #include <cstdlib>

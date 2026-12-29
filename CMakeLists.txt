@@ -381,6 +381,14 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eeliveflattest PRIVATE synchronization)
     endif()
+    # The libraries earlier runs left are opened by several threads first (live_build.hpp, open_ahead): no file stays open, broken and missing
+    # ones do no harm, no game needed: ninja ps2liveopenaheadtest
+    add_executable(ps2liveopenaheadtest EXCLUDE_FROM_ALL tests/live_open_ahead.cpp)
+    target_include_directories(ps2liveopenaheadtest PRIVATE runtime/src)
+    target_link_libraries(ps2liveopenaheadtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2liveopenaheadtest PRIVATE synchronization)
+    endif()
     # Speculative discoveries stay in soft checks with local checks at function boundaries: ninja ps2eeliveweaktest
     add_executable(ps2eeliveweaktest EXCLUDE_FROM_ALL tests/ee_live_weak.cpp)
     target_include_directories(ps2eeliveweaktest PRIVATE runtime/src)

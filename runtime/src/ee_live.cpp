@@ -661,7 +661,7 @@ Built build_library(recomp::LiveRequest request, const std::string &what, bool b
     const std::string id = lb::hex(build_id(), 11) + (background ? "b" : "") + (request.focused ? "" : "w") + (quick ? "q" : "");
     request.prefix = "m_" + request.name + "_" + id + "_";
     request.stamp = g->stamp;
-    b.work = g->cache / ("work-" + id);
+    b.work = g->cache / lb::work_name(id);
     const fs::path src = b.work / "src";
     std::error_code error;
     fs::create_directories(src, error);
@@ -2228,11 +2228,12 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
             } else if (e.is_regular_file() && is_cache_library(e.path(), prefix)) {
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
-            } else if (e.is_directory() && ps2::os::utf8(e.path().filename()).rfind("work-", 0) == 0) {
+            } else if (e.is_directory() && lb::left_over(e.path())) {
                 fs::remove_all(e.path(), error);  // a build the last run did not finish
             }
         }
         std::sort(libraries.begin(), libraries.end());
+        lb::open_ahead(libraries);
         std::vector<const ps2::ModuleInfo *> quick_modules, normal_modules;
         for (const fs::path &p : libraries) {
             // Suffix flags after the stamp dash: 'q' marks a quick build (rank 0), 'w' marks a whole (non-focused) build.

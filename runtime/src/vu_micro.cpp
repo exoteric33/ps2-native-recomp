@@ -12,7 +12,7 @@
 #include "ps2/vu.hpp"
 #include "ps2/vu_cut.hpp"
 #include "ps2/vu_live.hpp"
-#include "ps2/vu_ops.hpp"
+#include "ps2/vu_code.hpp"
 
 #include "ps2/state.hpp"
 
@@ -1099,10 +1099,7 @@ bool run_compiled_vu0(std::uint32_t address) {
     static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
     if (!interpret_only && live::ready_vu0() && !snapshot::speculating()) install_live_vu0();
     const ProgramFn fn = lookup_vu0(address);
-    if (!fn || interpret_only) {
-        if (!fn && !interpret_only && live::active() && !snapshot::speculating()) live::note_call(g_vu0_entries[(address & 4095u) >> 3].key, 0);
-        return false;
-    }
+    if (!fn || interpret_only) return false;
     static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
     if (!verify) {
         g_cpu.vu0.tpc = address & 4095u;
@@ -1212,13 +1209,13 @@ void register_programs(const Program *programs, std::uint32_t count) {
                      interpret_vu0 ? "PS2_VU0_INTERPRET is set: VU0 programs run in the interpreter" : "");
 }
 
-// Programs the background thread compiled and loaded (vu_live.cpp) join the table of built-in ones. A program the build knew keeps
-// its built-in code. What lookup() remembered is thrown away so that programs that were unknown are looked at again.
+// Programs the background threads compiled and loaded (vu_live.cpp) join the table of built-in ones. A program the build knew keeps
+// its built-in code. What lookup() remembered of programs that had no code is thrown away, so that they are looked at again.
 void install_live() {
     for (const Program &p : live::take()) g_programs.emplace(p.key, p.function);
     for (EntryCache &e : g_entries) {
         e.generation = 0;
-        e.candidates.clear();
+        std::erase_if(e.candidates, [](const Candidate &c) { return !c.function; });
         e.next = 0;
     }
 }
@@ -2108,7 +2105,9 @@ void run_entry(int unit, std::uint32_t pc) {
         }
     }
     if (unit == 1) g_interpreted_calls.fetch_add(1, std::memory_order_relaxed);
-    if (unit == 1 && !interpret_only && live::active() && !snapshot::speculating()) live::note_call(g_entries[(pc & 16383u) >> 3].key);
+    // How long the interpreter takes for a program tells the live compiler which one to make first.
+    const bool noted = unit == 1 && !interpret_only && live::active() && !snapshot::speculating();
+    const std::uint64_t noted_key = noted ? g_entries[(pc & 16383u) >> 3].key : 0, began = noted ? time_stamp() : 0;
     if (count && unit == 1) {
         ++misses[pc];
         if (++interpreted % 5000 == 0) {
@@ -2119,6 +2118,7 @@ void run_entry(int unit, std::uint32_t pc) {
         }
     }
     run_fast(unit, pc);
+    if (noted) live::note_time(noted_key, time_stamp() - began);
 }
 
 ProgramFn lookup(std::uint32_t address) {
@@ -2433,7 +2433,11 @@ void run(int n, std::uint32_t address) {
     }
     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
     if (n == 1 && !exact) { interpret(n, address); return; }
+    static const bool interpret_vu0 = std::getenv("PS2_VU0_INTERPRET") != nullptr;
+    const bool noted = n == 0 && !interpret_vu0 && live::active() && !snapshot::speculating();
+    const std::uint64_t noted_key = noted ? g_vu0_entries[(address & 4095u) >> 3].key : 0, began = noted ? time_stamp() : 0;
     run_reference(n, address);
+    if (noted) live::note_time(noted_key, time_stamp() - began, 0);
 }
 
 void run_reference(int n, std::uint32_t address) {

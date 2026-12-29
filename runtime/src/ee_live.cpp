@@ -132,7 +132,7 @@ struct Watch {
     std::vector<std::uint64_t> units;     // unit_hashes() of this content, once start_background has asked for them
 };
 
-// How a look at the windows finds out whether one has changed (PS2_WINDOW_LOOK=hash, pages or verify). Hash: every window is read from its
+// How a look at the windows finds out whether one has changed (PS2_WINDOW_LOOK=hash, pages or verify; pages without the switch). Hash: every window is read from its
 // start to its end and hashed. Pages: each page of memory is read once a look, or not at all when code_watch.cpp knows that nobody has written to it,
 // and compared with what it was; what comes out is the same. Both: the two ways side by side, and the run stops at the first difference.
 enum class LookBy { Hash, Pages, Both };
@@ -2364,7 +2364,7 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     g->background = bg != "0" && bg != "off";
     g->verbose = !ps2::os::env("PS2_EE_LIVE_VERBOSE").empty();
     const std::string by = ps2::os::env("PS2_WINDOW_LOOK");
-    g->look_by = by == "hash" ? LookBy::Hash : by == "pages" ? LookBy::Pages : by == "verify" || code_watch::verifying() ? LookBy::Both : code_watch::on() ? LookBy::Pages : LookBy::Hash;
+    g->look_by = by == "hash" ? LookBy::Hash : by == "pages" ? LookBy::Pages : by == "verify" || code_watch::verifying() ? LookBy::Both : LookBy::Pages;
     g->watch.assign(g->windows.size(), Watch{});
     ps2::os::at_exit(quit_worker);   // even with the window watch off, a miss can start a worker
     ps2::os::at_run_end(stop_at_run_end);

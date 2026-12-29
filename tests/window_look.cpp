@@ -1,6 +1,6 @@
 // The looks at a program's code windows (runtime/src/ee_live.cpp, watch_windows) find the same whether every window is hashed from its start to its
-// end or only the pages are read that somebody may have written (PS2_WINDOW_LOOK=pages, on with PS2_CODE_WATCH=1). No game needed:
-// ninja ps2windowlooktest.
+// end or only the pages are read that somebody may have written (the default; PS2_WINDOW_LOOK=hash is the other way). No game needed:
+// ninja ps2windowlooktest. "ps2windowlooktest random" runs a shorter part 1 only (the build check), "numbers" part 2 only.
 //
 // 1. Windows inside each other are written in every way the runner writes: single bytes, whole images, the same bytes again, a change that is
 //    put back before the next look, emptied and filled units (the window gets shorter and longer), another thread, loaded states, and writes while
@@ -121,12 +121,12 @@ std::vector<std::uint8_t> image(std::uint32_t number, std::uint32_t size) {   //
 
 void random_run(int steps, const fs::path &folder, const std::string &name) {
     Random r;
-    const std::string state = ps2::os::utf8(folder / ("state-" + name + ".p2s"));
+    std::string state;   // a new file each time: on Windows another program may still hold the last one, and it cannot be replaced then
+    int states = 0;
     struct Place { std::uint32_t at, size; };
     const Place places[] = {{kArea, kAreaSize}, {kSingle, kSingleSize}, {kEnd, kEndSize}};
     std::uint32_t number = 1;
     for (const Place &p : places) host_write(0, p.at, image(number, p.size).data(), p.size);
-    bool saved = false;
     for (int step = 0; step < steps; ++step) {
         const Place &p = places[r(8) < 5 ? 0 : 1 + r(2)];
         const std::uint32_t way = r(4), what = r(100);
@@ -156,8 +156,13 @@ void random_run(int steps, const fs::path &folder, const std::string &name) {
             const std::vector<std::uint8_t> next = image(++number, p.size);
             host_write(r(3), p.at, next.data(), r(2) ? p.size : kUnit * (1 + r(p.size / kUnit)));
         } else if (what < 67) {
-            if (saved && r(2)) check(ps2::load_state(state), "load a state");
-            else check(saved = ps2::save_state(state), "save a state");
+            if (!state.empty() && r(2)) check(ps2::load_state(state), "load a state");
+            else {
+                std::error_code ignored;
+                if (!state.empty()) fs::remove(ps2::os::path(state), ignored);
+                state = ps2::os::utf8(folder / ("state-" + name + "-" + std::to_string(++states) + ".p2s"));
+                check(ps2::save_state(state), "save a state");
+            }
         }
         // Long enough now and then that a window settles, a build of it begins, and every page is closed.
         for (std::uint32_t n = r(10) ? 1 + r(12) : 40; n; --n) ps2::ee::live::frame_tick();
@@ -256,7 +261,7 @@ int child(char **a) {
     ps2::ee::live::start(program(windows), ps2::os::utf8(folder / "cache"), "");
     if (!ps2::ee::live::active()) return 78;
     if (what == "numbers") numbers(16000);
-    else random_run(6000, folder, look + watch + std::to_string(fault));
+    else random_run(what == "short" ? 2500 : 6000, folder, look + watch + std::to_string(fault));
     const auto c = ps2::code_watch::counts();
     std::printf("trace %016llX failed %llu asked %llu read %llu caught %llu builds %llu\n", static_cast<unsigned long long>(ps2::ee::live::watch_trace()), static_cast<unsigned long long>(c.failed),
                 static_cast<unsigned long long>(c.looked), static_cast<unsigned long long>(c.looked_read), static_cast<unsigned long long>(c.faults), static_cast<unsigned long long>(ps2::ee::live::watch_builds()));
@@ -306,11 +311,13 @@ int main(int argc, char **argv) {
     std::error_code ec;
     int bad = 0;
     if (argc < 2 || std::string(argv[1]) != "numbers") {
+        // The build check's run is shorter, with the same ways and the same faults.
+        const char *const steps = argc > 1 && std::string(argv[1]) == "random" ? "short" : "random";
         struct Way { const char *look, *watch; };
         Answer first;
-        for (const Way &w : {Way{"hash", "-"}, Way{"pages", "-"}, Way{"verify", "-"}, Way{"-", "1"}, Way{"-", "verify"}}) {
+        for (const Way &w : {Way{"hash", "-"}, Way{"-", "-"}, Way{"pages", "-"}, Way{"verify", "-"}, Way{"-", "1"}, Way{"-", "verify"}}) {
             std::printf("PS2_WINDOW_LOOK=%s PS2_CODE_WATCH=%s\n", w.look, w.watch);
-            const Answer a = start(argv[0], "random", w.look, w.watch, 0, folder);
+            const Answer a = start(argv[0], steps, w.look, w.watch, 0, folder);
             if (a.code == 78) {
                 std::printf("window look: SKIP, no C++ compiler found\n");
                 fs::remove_all(folder, ec);
@@ -323,11 +330,12 @@ int main(int argc, char **argv) {
             std::printf("  found %016llX, %llu differences, %llu of %llu pages read, %llu writes caught, asked %llu times about a build\n", a.trace, a.failed, a.read, a.asked, a.caught, a.builds);
             if (!first.trace) first = a;
             const bool watched = w.watch[0] != '-';
-            if (a.code || a.failed || a.trace != first.trace || !a.builds || (watched && (a.read * 2 > a.asked || a.caught < 1000))) std::printf("  FAILED\n"), ++bad;
+            // Without any switch the looks go by pages: hashing asks for none.
+            if (a.code || a.failed || a.trace != first.trace || !a.builds || (!watched && w.look[0] == '-' && !a.asked) || (watched && (a.read * 2 > a.asked || a.caught < 1000))) std::printf("  FAILED\n"), ++bad;
             if (std::fflush(stdout); !watched && w.look[0] != 'p') continue;
             for (const int fault : {3, 5, 6, 7}) {
                 if (!watched && fault < 6) continue;
-                const Answer f = start(argv[0], "random", w.look, w.watch, fault, folder);
+                const Answer f = start(argv[0], steps, w.look, w.watch, fault, folder);
                 const bool noticed = w.watch[0] == 'v' ? f.failed != 0 : f.code != 0 || f.trace != first.trace;
                 std::printf("  fault %d: %s\n", fault, noticed ? "noticed" : "NOT NOTICED");
                 bad += !noticed;
@@ -335,7 +343,7 @@ int main(int argc, char **argv) {
         }
     }
     struct Case { const char *look, *watch; int fault; const char *what; };
-    for (const Case &c : {Case{"hash", "-", 0, "as before: every window hashed, every check word read"}, Case{"pages", "-", 0, "each page read once a look, no watch"},
+    if (argc < 2 || std::string(argv[1]) != "random") for (const Case &c : {Case{"hash", "-", 0, "as before: every window hashed, every check word read"}, Case{"pages", "-", 0, "each page read once a look, no watch"},
                           Case{"hash", "1", 100, "the watch as it was first: windows hashed, a module's checks in one piece"}, Case{"-", "1", 0, "the watch, looks by page, checks by page"}}) {
         std::printf("%s\n", c.what);
         const Answer a = start(argv[0], "numbers", c.look, c.watch, c.fault, folder);

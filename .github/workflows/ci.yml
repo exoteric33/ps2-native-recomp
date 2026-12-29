@@ -141,13 +141,15 @@ jobs:
       - name: Live translation tests (made-up programs, no disc)
         timeout-minutes: 20
         run: |
-          live="ps2eeliveupgradetest ps2eelivelisttest ps2eelivereusetest ps2eelivereuse2test ps2eeliveimagetest ps2eeliverelinktest ps2eeliveflattest"
+          live="ps2eeliveupgradetest ps2eelivelisttest ps2eelivereusetest ps2eelivereuse2test ps2eeliveimagetest ps2eeliverelinktest ps2eeliveflattest ps2windowlooktest"
           ninja -C build/ci $live
           failed=0
           for t in $live; do
             echo "== $t"
             rc=0
-            build/ci/$t || rc=$?
+            args=
+            if [ "$t" = ps2windowlooktest ]; then args=random; fi   # its other part only measures times
+            build/ci/$t $args || rc=$?
             echo "== $t exit code $rc"
             [ "$rc" -eq 0 ] || failed=1
           done

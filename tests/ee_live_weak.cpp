@@ -1003,12 +1003,33 @@ int main() {
     check(!ps2::has_code(kCallee), "stale kCallee rejected by soft check");
     check(run(kLoopCall, 10u) == 20u, "kLoopCall catches mutated kCallee+4 and returns 20");
 
-    // Mutating kLoopHdr itself rejects stale preemption-resume entry in SoftIndex.
-    poke(kLoopHdr + 8, addu(16, 16, 2));  // intact
+    // A loop that was preempted at kLoopHdr goes on there through dispatch(), as if one turn were done (s0 = 2, a0 = 10, ra on the stack). When the
+    // word behind its call has changed meanwhile, the new one has to run. Whether kLoopHdr itself is still served is the library's own affair: a
+    // sparse one holds the words behind the call against the header too, a loose one (every later translation of this window on
+    // a system where the game waits for them) checks them where they run and rightly keeps the header, whose own words are the same.
+    const auto resume = [&] {
+        ps2::Cpu c{};
+        c.pc = kLoopHdr;
+        ps2::set32(c.r[4], 10u);
+        ps2::set32(c.r[16], 2u);
+        ps2::set32(c.r[29], kSp);
+        poke(kSp, ps2::kHandlerReturn);
+        c.budget = 1000000;
+        ps2::dispatch(c, 0, 1);
+        check(c.pc == ps2::kHandlerReturn, "the resumed loop returned");
+        return c.r[2].w[0];
+    };
     check(ps2::has_code(kLoopHdr), "intact kLoopHdr is served for preemption resume");
-    poke(kLoopHdr + 12, addiu(4, 4, -2)); // mutate kLoopHdr's soft group
+    check(resume() == 22u, "the resumed loop adds 2 in each of its 10 turns");
+    poke(kLoopHdr + 12, addiu(4, 4, -2));
+    ps2::invalidate_window_instances();
+    check(resume() == 12u, "the loop resumed at kLoopHdr runs the changed word behind its call");
+    check(run(kLoopCall, 10u) == 10u, "the loop entered at its function runs the changed word behind its call");
+    // A changed word of the header's own block puts the header out in every library.
+    poke(kLoopHdr + 4, addiu(16, 16, 1));
     ps2::invalidate_window_instances();
     check(!ps2::has_code(kLoopHdr), "mutated kLoopHdr rejected on external dispatch resume");
+    check(resume() == 17u, "the loop resumed at kLoopHdr runs the changed delay slot of its call");
 
     // 10. Direct jal from proven P to a `served` weak target T reached via speculative fallthrough B (20 insns -> T),
     // exercising the production `limit_to_new_code()` / `served_calls()` path inside the program's own segment.

@@ -431,7 +431,11 @@ bool enabled() {
         const auto interp = os::env("PS2_EE_INTERP");
         return os::env("PS2_EE_TIER1") != "0" && (interp.empty() || interp == "0");
     }();
-    return available && (override_enabled == -1 ? on : override_enabled != 0);
+    return available && present() && (override_enabled == -1 ? on : override_enabled != 0);
+}
+bool present() {
+    static const bool there = os::env("PS2_EE_TIER1") != "none";
+    return there;
 }
 
 Result run(Cpu &c, Word pc, const Wide *labels, Wide generation) {
@@ -457,6 +461,7 @@ namespace ps2::ee::tier1 {
 Stats stats() { return {}; }
 void set_enabled(bool) {}
 bool enabled() { return false; }
+bool present() { return false; }
 Result run(Cpu &, std::uint32_t, const std::uint64_t *, std::uint64_t) { return {}; }
 }
 #endif

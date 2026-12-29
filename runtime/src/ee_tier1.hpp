@@ -19,6 +19,10 @@ Stats stats();
 void set_enabled(bool on);
 bool enabled();
 
+// Is there a first tier at all? Without one (a Mac) the game waits for every piece of code that is translated while it runs. PS2_EE_TIER1=none
+// gives that way of running on a system that has a first tier, for tests; with PS2_CODE_WATCH=0 as well it is what a Mac does.
+bool present();
+
 // The dispatcher and the translator share the interpreter's charge points and branch
 // machinery. A native block returns before anything that might re-enter the guest.
 struct Result {

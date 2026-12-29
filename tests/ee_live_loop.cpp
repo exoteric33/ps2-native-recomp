@@ -12,13 +12,16 @@
 //   Q       a function whose first block the game patches
 //   T       calls a function that never returns there (it goes back to T's caller); the data behind the call changes
 //   D0..D9  functions between data that nothing points at, so the translator finds none of them by itself; they all call S, a long one
+//   W0..W10 functions that enter blocks in every way there is (load_ways)
 //
 // The game "plays" in frames: every frame it calls M through dispatch(), as a game does (tier 1 runs what is not translated yet), and compares
 // the answer and the cycles with what the interpreter gives for the same call. Counted are the libraries made.
 //
 //   ninja -C build/tests ps2eelivelooptest && build/tests/ps2eelivelooptest [part...]
 //
-// Parts: slow, fast, patch, never, batch, settle (all of them without a name), then `again <folder>` (a later start with the libraries of a run that
+// With PS2_EE_TIER1=none PS2_CODE_WATCH=0 it runs as on a system without a first tier (a Mac), where the game waits for every library.
+//
+// Parts: slow, fast, patch, never, batch, settle, ways (all of them without a name), then `again <folder>` (a later start with the libraries of a run that
 // was given `keep <folder>` first) and `faults`: the parts once more, each with a fault put into the copies of the runner's code this program is
 // built with (PS2_LIVE_FAULTS, PS2_DISPATCH_FAULTS), which has to be noticed.
 // Needs a C++ compiler the live translator can find (clang++ on the PATH).
@@ -31,6 +34,8 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +68,8 @@ constexpr std::uint32_t kK = kWindow + 0x4000;                                  
 constexpr std::uint32_t kM = kWindow + 0x8100, kCase = kWindow + 0x8200, kTab = kWindow + 0x8300, kG = kWindow + 0x9000;
 constexpr std::uint32_t kP = kWindow + 0xC100, kQ = kWindow + 0xC200, kT = kWindow + 0xC300, kNever = kWindow + 0xC400;
 constexpr std::uint32_t kD = kWindow + 0x10000, kS = kWindow + 0x14000, kDs = 10, kNew = kWindow + 0x1C000;
+constexpr std::uint32_t kWays = kWindow + 0x18000, kEdge = kWindow + 0xFFF4;     // W0..W8 (W8 begins four words before its unit), W9 across another edge
+constexpr std::uint32_t kScratch = 0x00310000;                                  // a word nobody runs
 constexpr std::uint32_t kPointers = 0x00300000;                                 // words of memory that point at M, at G0..G7, at P, Q and T
 constexpr std::uint32_t kFunctions = 60, kGuesses = 8;
 constexpr std::uint32_t kJrRa = 0x03E00008u, kNop = 0;
@@ -94,6 +101,103 @@ struct Writer {
         at += 4;
     }
 };
+
+// The functions of `ways`. Every block of them adds constants to v0, so what they return says which version of each word has run.
+struct Ways {
+    std::vector<std::uint32_t> starts;      // the functions
+    std::vector<std::uint32_t> heads;       // every place a run can go on at after it was left: loop heads and returns of calls
+    std::vector<std::vector<std::uint32_t>> adds;   // the addiu v0, v0, k of each function
+    std::vector<std::uint32_t> late;        // of them, those that W6 and W7 run after they have patched and flushed
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> turns;   // branches, calls and jumps, and what the game puts there instead
+    std::uint32_t inlined = 0;              // X: its first word runs inside W5
+    std::uint32_t patcher = 0, inline_patcher = 0;   // W6, W7: write a3 to a2, FlushCache(2) and go on
+};
+Ways g_ways;
+
+void load_ways() {
+    g_ways = {};
+    constexpr std::uint32_t kSaveRa = 0x03E0402Du, kBackRa = 0x0100F82Du;   // daddu t0, ra, zero; daddu ra, t0, zero
+    constexpr std::uint32_t kBeq = 0x10800000u, kBnel = 0x54800000u, kLoop = 0x14A00000u, kCount = 0x24A5FFFFu;   // on a0; bne a1, zero; addiu a1, a1, -1
+    const auto j = [](std::uint32_t to) { return 0x08000000u | ((to >> 2) & 0x03FFFFFFu); };
+    int k = 0;
+    Writer w{kWays + 0x40};
+    const auto begin = [&](std::uint32_t at) { w.at = at, g_ways.starts.push_back(at), g_ways.adds.emplace_back(); };
+    const auto add = [&](bool late = false) {
+        g_ways.adds.back().push_back(w.at);
+        if (late) g_ways.late.push_back(w.at);
+        w(addiu(2, 2, ++k));
+    };
+    const auto turn = [&](std::uint32_t now, std::uint32_t then) { g_ways.turns.push_back({w.at, then}), w(now); };
+    const auto head = [&] { g_ways.heads.push_back(w.at); };
+    const auto leave = [&] { w(kBackRa), w(kJrRa), add(); };
+    // C0, C1: called by the others
+    constexpr std::uint32_t kC0 = kWays + 0x40, kC1 = kWays + 0x60, kZ = kWays + 0x80, kX = kWays + 0xC0, kY = kWays + 0xE0, k0 = kWays + 0x100;
+    begin(kC0), add(true), w(kJrRa), add(true);
+    begin(kC1), w(branch(kBeq, w.at, w.at + 12)), add(), add(), add(), w(kJrRa), w(kNop);
+    // Z: writes a3 to a2 and says so, as a game does; a0 and v0 stay
+    const auto flush = [&] {
+        w(0x0040602Du), w(0x0080582Du);                                          // daddu t4, v0, zero; daddu t3, a0, zero
+        w(addiu(3, 0, 0x64)), w(addiu(4, 0, 2)), w(0xACC70000u), w(0x0000000Cu); // v1 = 0x64, a0 = 2, sw a3, 0(a2), syscall
+        w(0x0160202Du), w(0x0180102Du);                                          // a0 = t3, v0 = t4
+    };
+    begin(kZ), flush(), w(kJrRa), add(true);
+    begin(kX), g_ways.inlined = kX, add(), add(), w(kJrRa), add();
+    begin(kY), add(), w(kJrRa), add();
+    // W0: a branch over a block, a likely branch, joins that are fallen into
+    begin(k0), add(), add(), turn(branch(kBeq, w.at, w.at + 16), branch(kBeq, w.at, w.at + 12)), add();
+    add(), add();
+    add(), add(), w(branch(kBnel, w.at, w.at + 16)), add();
+    add(), add();
+    add(), w(kJrRa), add();
+    // W1: three calls, one through a register
+    begin(w.at + 16), w(kSaveRa), add(), turn(jal(kC0), jal(kC1)), add();
+    head(), add(), w(jal(kC1)), w(kNop);
+    head(), add(), w(0x3C190000u | (kC0 >> 16)), w(0x37390000u | (kC0 & 0xFFFFu)), w(0x0320F809u), add();   // lui, ori t9; jalr t9
+    head(), add(), leave();
+    // W2: a loop that calls; W3: a loop of one block
+    begin(w.at + 16), w(kSaveRa), add();
+    const std::uint32_t l2 = w.at;
+    head(), add(), w(jal(kC0)), add();
+    head(), add(), w(kCount), w(branch(kLoop, w.at, l2)), add();
+    leave();
+    begin(w.at + 16), add();
+    const std::uint32_t l3 = w.at;
+    head(), add(), w(kCount), w(branch(kLoop, w.at, l3)), add();
+    add(), w(kJrRa), add();
+    // W4: into the middle of W0: the second word of a block, and a delay slot
+    begin(w.at + 16), w(branch(kBeq, w.at, w.at + 16)), add(), turn(j(k0 + 4 * 5), j(k0 + 4 * 7)), add();
+    w(j(k0 + 4 * 3)), add();
+    // W5: a branch in the delay slot of a branch: the first word of X runs as the slot of the second one, inside W5's code. It is only called (by W10)
+    begin(w.at + 16);
+    const std::uint32_t w5 = w.at;
+    add(), w(branch(kBeq, w.at, kX)), turn(branch(kBeq, w.at, kY), branch(kBeq, w.at, kC0)), add(), w(kJrRa), add();
+    // W6: a loop that has Z patch something and flush
+    begin(w.at + 16), g_ways.patcher = w.at, w(kSaveRa), add();
+    const std::uint32_t l6 = w.at;
+    head(), add(true), w(jal(kZ)), add(true);
+    head(), add(true), w(jal(kC0)), add(true);
+    head(), add(true), w(kCount), w(branch(kLoop, w.at, l6)), add(true);
+    add(true), w(kBackRa), w(kJrRa), add(true);
+    // W7: the same with the system call in the loop itself, a branch and a join behind it
+    begin(w.at + 16), g_ways.inline_patcher = w.at, add();
+    const std::uint32_t l7 = w.at;
+    head(), add(true), flush(), add(true), add(true), w(branch(kBeq, w.at, w.at + 12)), add(true);
+    add(true);
+    add(true), w(kCount), w(branch(kLoop, w.at, l7)), add(true);
+    add(true), w(kJrRa), add(true);
+    // W10 calls W5
+    begin(w.at + 16), w(kSaveRa), add(), w(jal(w5)), add();
+    head(), add(), leave();
+    // W8 falls into the next 16 KiB unit; W9's branch is the last word of a unit and its delay slot the first of the next
+    begin(kWays - 16), add(), add(), add(), add();
+    add(), w(kJrRa), add();
+    begin(kEdge), add(), add(), w(branch(kBeq, w.at, w.at + 20)), add();
+    add(), w(kJrRa), add();
+    w(kNop);
+    w.at = kEdge + 28, add(), w(kJrRa), add();
+    for (std::size_t n = 0; n < g_ways.starts.size(); ++n)
+        if (g_ways.starts[n] != w5) poke(kPointers + 64 + 4 * static_cast<std::uint32_t>(n), g_ways.starts[n]);
+}
 
 // What the game writes into its data: G0..G7 (each still looks like a small function) and the words behind T's call.
 void write_data(std::uint32_t round) {
@@ -180,6 +284,7 @@ void load_window() {
     write_data(0);
     patch_p(1);
     patch_q(1);
+    load_ways();
 }
 
 std::vector<std::uint8_t> program() {
@@ -234,6 +339,7 @@ Answer call(std::uint32_t pc, std::uint32_t a0) {
     c.pc = pc;
     ps2::set32(c.r[31], ps2::kHandlerReturn);
     ps2::set32(c.r[4], a0);
+    ps2::set32(c.r[5], 3), ps2::set32(c.r[6], kScratch);   // for W0..W10: rounds of a loop, the word that is patched
     c.budget = 1000000;
     ps2::dispatch(c, 0, 1);
     if (c.pc != ps2::kHandlerReturn) {
@@ -429,6 +535,145 @@ void settle() {
     check(there, "a window with a loose library is still translated when other code has settled in it");
 }
 
+// 7. A block whose neighbour has changed. Each block of a loose library checks only itself, so one with changed words may stand between two that are
+// served: whatever the way into it is (fallen into, a branch, a jump into the middle, the return of a call, a delay slot, a word of it that runs
+// inside another block, going on after a run was left, a change by the very code that runs), the new words have to run. The interpreter says what is right.
+struct State {
+    std::array<std::uint64_t, 32> r{};
+    std::uint32_t pc = 0;
+    std::int64_t cycles = 0;
+    bool operator==(const State &) const = default;
+};
+
+State enter(std::uint32_t pc, std::uint32_t a0, std::uint32_t patch = kScratch, std::uint32_t word = 0) {
+    ps2::Cpu c{};
+    c.pc = pc;
+    ps2::set32(c.r[4], a0), ps2::set32(c.r[5], 3), ps2::set32(c.r[6], patch), ps2::set32(c.r[7], word);
+    ps2::set32(c.r[8], ps2::kHandlerReturn), ps2::set32(c.r[31], ps2::kHandlerReturn);
+    c.budget = 1000000;
+    ps2::dispatch(c, 0, 1);
+    State s;
+    for (std::size_t n = 1; n < s.r.size(); ++n) s.r[n] = c.r[n].d[0];
+    s.pc = c.pc;
+    s.cycles = 1000000 - static_cast<std::int64_t>(c.budget);
+    return s;
+}
+
+void interpret_all(bool on) {
+    setenv_("PS2_INTERP_RANGE", on ? "all" : "");
+    ps2::read_dispatch_switches();
+}
+
+void ways(bool one_by_one) {
+    ready();
+    const Ways &w = g_ways;
+    const auto all = [&w] {
+        bool every = true;
+        for (const std::uint32_t pc : w.starts) every = every && native(pc);
+        return every;
+    };
+    const auto call_all = [&w](std::uint64_t) {
+        for (const std::uint32_t pc : w.starts) frame(pc, 1);
+    };
+    // A loose library with all of it: the data changes until a change puts nothing out any more.
+    check(play(kF, 60, [] { return ps2::has_code(kF); }), "F is translated");
+    bool loose = false;
+    for (std::uint32_t round = 1; round < 8 && !loose; ++round) {
+        write_data(7000 + round);
+        play(kF, 60, all, call_all);
+        write_data(7100 + round);
+        ps2::invalidate_window_instances();
+        loose = all();
+    }
+    check(loose, "a loose library has W0..W10, whatever the data does");
+    std::vector<std::uint32_t> from = w.starts;
+    from.insert(from.end(), w.heads.begin(), w.heads.end());
+    for (std::uint32_t at = kWays - 16; at < w.adds[w.adds.size() - 3].back() + 4; at += 4)   // and wherever that library can be entered
+        if (ps2::has_code(at)) from.push_back(at);
+    std::sort(from.begin(), from.end());
+    from.erase(std::unique(from.begin(), from.end()), from.end());
+
+    // Changes that are there before the call. All functions at once, the n-th constant of each, or one word at a time. X's come later than W5's: the
+    // word of X that runs inside W5 has to change while all of W5's own words are the same.
+    using Change = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+    std::vector<Change> changes;
+    if (one_by_one) {
+        for (const auto &adds : w.adds)
+            for (const std::uint32_t at : adds) changes.push_back({{at, 0}});
+        for (const auto &t : w.turns) changes.push_back({t});
+    } else {
+        for (const auto &adds : w.adds)
+            for (std::size_t k = 0; k < adds.size(); ++k) {
+                const std::size_t n = k + (adds.front() == w.inlined ? 4 : 0);
+                if (changes.size() <= n) changes.resize(n + 1);
+                changes[n].push_back({adds[k], 0});
+            }
+        changes.push_back(w.turns);
+    }
+    const std::size_t before = libraries();
+    std::size_t runs = 0, stale = 0, served = 0, beside = 0;
+    const auto compare = [&](const State &now, const State &right, std::uint32_t pc, std::uint32_t a0, const std::string &what) {
+        ++runs;
+        if (now == right) return;
+        ++stale;
+        char text[240];
+        std::snprintf(text, sizeof text, "%s: 0x%08X(%u) gives 0x%llX, ends at 0x%08X after %lld cycles, interpreted 0x%llX, 0x%08X, %lld", what.c_str(), pc, a0, static_cast<unsigned long long>(now.r[2]), now.pc,
+                      static_cast<long long>(now.cycles), static_cast<unsigned long long>(right.r[2]), right.pc, static_cast<long long>(right.cycles));
+        if (stale <= 20) check(false, text);
+        else ++g_failed;
+    };
+    for (std::size_t n = 0; n < changes.size(); ++n) {
+        std::vector<std::uint32_t> old;
+        for (auto &[at, word] : changes[n]) {
+            old.push_back(ps2::ld32(at));
+            if (!word) word = old.back() + 0x100u * static_cast<std::uint32_t>(n % 64 + 1);
+            poke(at, word);
+        }
+        ++g_code;
+        // The game says that code changed, or it is only a new frame
+        if (n & 1) ps2::ee::live::frame_tick();
+        else ps2::invalidate_window_instances();
+        std::vector<State> now, right;
+        for (const std::uint32_t pc : from) {
+            const bool there = ps2::has_code(pc);
+            ++beside, served += there;
+            for (std::uint32_t a0 = 0; a0 < 2; ++a0) now.push_back(enter(pc, a0));
+        }
+        interpret_all(true);
+        for (const std::uint32_t pc : from)
+            for (std::uint32_t a0 = 0; a0 < 2; ++a0) right.push_back(enter(pc, a0));
+        interpret_all(false);
+        char what[80];
+        std::snprintf(what, sizeof what, "change %zu (0x%08X%s)", n, changes[n].front().first, changes[n].size() > 1 ? ", ..." : "");
+        for (std::size_t k = 0; k < now.size(); ++k) compare(now[k], right[k], from[k / 2], k & 1, what);
+        for (std::size_t k = 0; k < old.size(); ++k) poke(changes[n][k].first, old[k]);
+        ++g_code;
+        ps2::invalidate_window_instances();
+    }
+    check(all(), "the first loose library serves all of it again when the words are back");
+    check(served * 2 > beside, "most blocks beside a changed one stay served");
+
+    // Changes made by the code that is running: W6 and W7 patch one word, flush and go on, through the loop and to the end.
+    const std::size_t standing = runs;
+    for (const std::uint32_t pc : {w.patcher, w.inline_patcher})
+        for (const std::uint32_t at : w.late) {
+            const std::uint32_t old = ps2::ld32(at);
+            State got[2];
+            for (const bool interpreted : {false, true}) {
+                interpret_all(interpreted);
+                got[interpreted] = enter(pc, at >> 2 & 1u, at, old + 0x4000u);
+                poke(at, old);
+                ps2::invalidate_window_instances();
+            }
+            interpret_all(false);
+            char what[80];
+            std::snprintf(what, sizeof what, "0x%08X patched by the code that runs", at);
+            compare(got[0], got[1], pc, at >> 2 & 1u, what);
+        }
+    std::printf("ways: %zu changes entered at %zu places and %zu made by the running code, %zu runs, %zu of them wrong; %zu of %zu blocks asked for stayed served, %zu libraries made\n", changes.size(), from.size(),
+                runs - standing, runs, stale, served, beside, libraries() - before);
+}
+
 // A later start: the libraries are there, and the data is another again.
 void again() {
     ready();
@@ -454,6 +699,8 @@ constexpr Fault kFaults[] = {
     {0, 1, 0, "patch", "the last word of a block is not checked"},
     {0, 2, 0, "patch", "a block inside a function is not checked"},
     {0, 0, 18, "settle", "a loose library stands for the whole window"},
+    {0, 1, 0, "ways", "the last word of a block is not checked"},
+    {0, 2, 0, "ways", "a block inside a function is not checked"},
 };
 
 int faults(const char *self) {
@@ -478,7 +725,7 @@ int main(int argc, char **argv) {
     // One library per translation: no second build of the same code with other flags in the background.
     setenv_("PS2_EE_LIVE_QUICK", "off");
     std::vector<std::string> parts(argv + 1, argv + argc);
-    if (parts.empty()) parts = {"batch", "settle", "fast", "patch", "never"};
+    if (parts.empty()) parts = {"batch", "settle", "fast", "patch", "never", "ways"};
     for (std::size_t k = 0; k < parts.size(); ++k) {
         const std::string part = parts[k];
         if (part == "slow") slow();
@@ -487,6 +734,7 @@ int main(int argc, char **argv) {
         else if (part == "never") never();
         else if (part == "batch") batch();
         else if (part == "settle") settle();
+        else if (part == "ways" || part == "ways1") ways(part == "ways1");   // ways1: one changed word at a time, which takes some minutes
         else if ((part == "keep" || part == "again") && k + 1 < parts.size()) {
             g_cache = parts[++k];
             g_keep = true;

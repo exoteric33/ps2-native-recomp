@@ -1203,7 +1203,7 @@ bool async_for_misses() {
     }();
     // A headless port.sh exploration still needs its missing-code stop. Once live
     // translation has started, even absence of a compiler must not prevent tier 1.
-    return on || (ee::tier1::supported && ee::live::started());
+    return on || (ee::tier1::present() && ee::live::started());
 #endif
 }
 
@@ -1302,7 +1302,7 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
             }
 #endif
             // Only platforms without a first tier retain synchronous compilation.
-            if constexpr (ee::tier1::supported) break;
+            if (ee::tier1::present()) break;
             if (translated || !ee::live::translate_missing(pc)) break;
         }
         missing_code(c, pc);

@@ -334,16 +334,16 @@ Thread *yield_watch(Cpu &c, Thread *t) {
     const std::int64_t at = slice_used();
     // this call itself moved g_slow_seq by one
     const bool quiet = w.thread && hw::g_slow_seq == w.seq + 1 && hw::g_span_seq == w.span && g_routine_runs == w.routines && slice_number() == w.slice;
-    const auto start_with = [&w](int id) {
+    const auto start_with = [](int id) {
         if (hw::g_store_probe.on) hw::store_probe(false);
-        w.thread = id;
-        w.streak = 0;
-        w.place = 0;
-        w.seq = hw::g_slow_seq;
-        w.span = hw::g_span_seq;
-        w.routines = g_routine_runs;
-        w.slice = slice_number();
-        w.at = slice_used();
+        g_yield.thread = id;
+        g_yield.streak = 0;
+        g_yield.place = 0;
+        g_yield.seq = hw::g_slow_seq;
+        g_yield.span = hw::g_span_seq;
+        g_yield.routines = g_routine_runs;
+        g_yield.slice = slice_number();
+        g_yield.at = slice_used();
     };
     if (!quiet) {
         start_with(t->id);

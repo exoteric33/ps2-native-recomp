@@ -1428,7 +1428,7 @@ template <bool Xyzf>
         g_writes[Xyzf ? 0x0C : 0x0D] += w_adc;
         g_primitives += prims_drawn;
         // only the fields: the padding behind `f` is whatever was on the stack here, and a save state holds the queue byte for byte
-        const auto keep = [&s](int slot, const Vertex &from) { std::memcpy(&s.queue[slot], &from, offsetof(Vertex, f) + sizeof from.f); };
+        const auto keep = [](int slot, const Vertex &from) { std::memcpy(&g_state.queue[slot], &from, offsetof(Vertex, f) + sizeof from.f); };
         if (n >= 2u) {
             keep(0, strip[n - 2u]);
             keep(1, strip[n - 1u]);

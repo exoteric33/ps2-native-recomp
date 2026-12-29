@@ -43,15 +43,6 @@ u64 g_epoch = 1;                // bumped by a loaded state: palettes before it 
 
 u64 mix(u64 h, u64 v) { return (h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2))) * 0x100000001B3ull; }
 
-void page_dims(u32 psm, u32 &pw, u32 &ph) {
-    switch (psm) {
-    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: pw = 64; ph = 64; break;
-    case PSMT8: pw = 128; ph = 64; break;
-    case PSMT4: pw = 128; ph = 128; break;
-    default: pw = 64; ph = 32; break;  // 32 and 24 bit, the upper-byte index formats too
-    }
-}
-
 bool indexed(u32 psm) { return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH; }
 bool eight_bit(u32 psm) { return psm == PSMT8 || psm == PSMT8H; }
 bool alpha_expanding(u32 psm, u32 cpsm) { return psm == PSMCT24 || psm == PSMCT16 || psm == PSMCT16S || (indexed(psm) && (cpsm == 2 || cpsm == 0xA)); }

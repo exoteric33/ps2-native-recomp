@@ -121,7 +121,7 @@ std::uint32_t call(std::uint32_t offset, std::uint32_t a0, std::uint32_t a1 = 0,
     return c.r[2];
 }
 
-void text(std::uint32_t at, const char *s) { std::memcpy(iop::ram_ptr(at), s, std::strlen(s) + 1); }
+void text(std::uint32_t at, const char *s) { std::memcpy(iop::ram_write(at, std::strlen(s) + 1), s, std::strlen(s) + 1); }
 
 std::uint32_t search(const char *path) { text(kName, path); return call(0x14, kFile, kName) ? iop::ram32(kFile) : 0xFFFFFFFFu; }
 std::uint32_t layer_search(const char *path, int layer) {
@@ -166,7 +166,7 @@ int main() {
     check(layer_search("\\BG\\DATA;1", 1) == kLayer1 + 22, "sceCdLayerSearchFile layer 1 gives layer 1's");
 
     // 2. sceCdRM: a model name in 16 bytes, status 0, returns 1
-    std::memset(iop::ram_ptr(kName), 0xEE, 16);
+    std::memset(iop::ram_write(kName, 16), 0xEE, 16);
     iop::set_ram32(kStatus, 0x7777);
     check(call(0x1C, kName, kStatus) == 1, "sceCdRM returns 1");
     check(std::memcmp(iop::ram_ptr(kName), "SCPH-", 5) == 0, "the name starts with SCPH-");

@@ -18,7 +18,11 @@ inline constexpr std::uint32_t kRamSize = 2u << 20;
 inline constexpr std::uint32_t kClockDivider = 8;
 inline constexpr std::uint32_t kHleOpcode = 0x3Fu;
 
+// The IOP's memory. Anybody may read it. Whoever writes into it says so with ram_written() before the IOP runs on, best by writing through
+// ram_write(), write8 to write32 or set_ram32: the code the interpreter has decoded and the native code (cpu.cpp, iop_live.cpp) are compared
+// with the memory again only after a write into a place that held some of it.
 extern std::uint8_t g_ram[];
+void ram_written(std::uint32_t a, std::size_t bytes);
 
 struct Cpu {
     std::uint32_t r[32];
@@ -31,7 +35,13 @@ extern Cpu g_cpu;
 
 inline std::uint32_t phys(std::uint32_t a) { return a & 0x1FFFFFFFu; }
 
-inline std::uint8_t *ram_ptr(std::uint32_t a) { return g_ram + (phys(a) & (kRamSize - 1)); }
+inline const std::uint8_t *ram_ptr(std::uint32_t a) { return g_ram + (phys(a) & (kRamSize - 1)); }
+
+// where to write `bytes` bytes (which must fit in front of the memory's end)
+inline std::uint8_t *ram_write(std::uint32_t a, std::size_t bytes) {
+    ram_written(a, bytes);
+    return g_ram + (phys(a) & (kRamSize - 1));
+}
 
 inline std::uint32_t ram32(std::uint32_t a) {
     std::uint32_t v;
@@ -39,7 +49,7 @@ inline std::uint32_t ram32(std::uint32_t a) {
     return v;
 }
 
-inline void set_ram32(std::uint32_t a, std::uint32_t v) { std::memcpy(ram_ptr(a), &v, 4); }
+inline void set_ram32(std::uint32_t a, std::uint32_t v) { std::memcpy(ram_write(a, 4), &v, 4); }
 
 inline std::string ram_string(std::uint32_t a, std::size_t limit = 256) {
     std::string s;

@@ -40,10 +40,10 @@ std::vector<std::uint8_t> module() {
 }
 
 void write_export_table(std::uint32_t addr, const char *name, std::uint16_t version) {
-    std::memset(iop::ram_ptr(addr), 0, 32);
+    std::memset(iop::ram_write(addr, 32), 0, 32);
     iop::set_ram32(addr + 4, 0x41C00000u);
-    std::memcpy(iop::ram_ptr(addr + 8), &version, 2);
-    std::memcpy(iop::ram_ptr(addr + 12), name, std::min<std::size_t>(std::strlen(name), 8));
+    std::memcpy(iop::ram_write(addr + 8, 2), &version, 2);
+    std::memcpy(iop::ram_write(addr + 12, std::min<std::size_t>(std::strlen(name), 8)), name, std::min<std::size_t>(std::strlen(name), 8));
 }
 
 std::uint32_t g_base = 0;

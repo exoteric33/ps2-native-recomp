@@ -3,6 +3,7 @@
 #include "ps2/iop_live.hpp"
 #include "ps2/snapshot.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -144,17 +145,17 @@ Decoded decode(std::uint32_t w) {
 // Blocks: a run of instructions that ends with a branch or jump and its delay slot (or before an instruction
 // that calls out of the interpreter: system call, HLE function, COP0, break) is decoded once into a list of operations with
 // everything they need taken out of the word already (the immediate sign-extended, the branch target as an offset from the block's
-// start, the shift amount), and is run as a whole: one check of its words against RAM instead of one per instruction, one look at
-// the budget, no program counter kept per instruction and no "switch wanted" question after each one (only a call out of the
+// start, the shift amount), and is run as a whole: one look whether its memory was written since (g_epoch below) instead of a compare per
+// instruction, one look at the budget, no program counter kept per instruction and no "switch wanted" question after each one (only a call out of the
 // interpreter can raise it, and none happens inside a block). A block is keyed by its physical start, so a mirror or a kseg
 // address runs the same block; the addresses it needs come from the virtual pc it was entered at.
 //
-// Exactness: a block runs only when the budget covers all its instructions (otherwise the instructions run one by one as before),
-// so the budget is decremented exactly as before. Whatever a block cannot do by itself (a load or store that is not plain RAM, any
+// Exactness: a block runs only when the budget covers all its instructions; otherwise it runs up to where the budget ends (`tail`
+// below) and the last instruction one by one, so the budget is decremented exactly as before. Whatever a block cannot do by itself (a load or store that is not plain RAM, any
 // store while PS2_WATCH_IOP is on, a store into the block's own words) makes that instruction give the block up before it does
 // anything: pc, npc and the budget are set to what the one-by-one loop has at that instruction, and the one-by-one loop runs it,
-// asks the switch after it as always and goes on. A block is entered only where the one-by-one loop has just asked the switch (or
-// another block ended, which cannot change it), never in a delay slot.
+// asks the switch after it as always and goes on. A block is entered only where the switch has just been asked (at the start of a slice,
+// after an instruction of the one-by-one loop) or another block ended, which cannot change it, never in a delay slot.
 namespace {
 
 // 8 bytes, so a block touches no more memory than the one-by-one loop's table: the word itself (also what is checked against RAM;
@@ -189,14 +190,21 @@ static_assert(sizeof(BlockHead) == kHeadOps * sizeof(BlockOp));
 std::unordered_map<std::uint64_t, live::NativeFn> g_native_by_hash;
 
 constexpr unsigned kMaxBlock = 64;
+// A longer run of instructions without a branch (a mixer's unrolled loop) is cut every kCut instructions, counted back from its end. So
+// the cuts are at the same places wherever the run is entered: a slice that ends inside it and goes on there meets the same blocks again
+// after at most kCut * 3 / 2 instructions. (Cut every 64 from the entry, each place a slice can end at had its own chain of blocks: Metal
+// Gear Solid 3's jungle ran 1,800 different ones, none of them often enough for native code.)
+constexpr unsigned kCut = 32;
+constexpr unsigned kMaxRun = 1024;  // how far the end is looked for; without one in reach the cuts are at multiples of kCut in memory
+static_assert(kCut + kCut / 2 <= kMaxBlock);
 constexpr std::size_t kMaxArena = 1u << 22;  // 32 MB; then every block is dropped and built again when next run
 
 std::uint32_t g_block_at[kRamSize / 4];  // arena index of the block that starts at that word, 0 = none yet
 std::vector<BlockOp> g_arena(1);         // index 0 is never a block
 std::uint32_t g_generation = 0;          // goes up when the arena is dropped
-// A block's words are compared with RAM only when RAM may have changed since the last time: g_epoch goes up when the interpreter is
-// entered, after every call out of it (whatever that call wrote), and when one of its own stores writes into a 64-byte line that
-// holds a block (g_code_lines, set when a block is built). While g_epoch stays the same, nothing has written a block's words.
+// A block's words are compared with RAM only when a block's memory was written since the last time: g_epoch goes up when a store of the
+// IOP writes into a 64-byte line that holds a block (g_code_lines, set when a block is built), and when anything else does (ram_written:
+// modules loaded, library functions, transfers, a state loaded). While g_epoch stays the same, nothing has written a block's words.
 std::uint64_t g_epoch = 1;
 std::uint64_t g_code_lines[kRamSize / 64 / 64];
 inline bool code_line(std::uint32_t q) { return (g_code_lines[q >> 12] >> ((q >> 6) & 63u)) & 1u; }
@@ -244,18 +252,26 @@ void drop_blocks() {
 std::uint32_t build_block(std::uint32_t p, const std::int16_t *code) {
     if (g_arena.size() > kMaxArena) drop_blocks();
     const std::uint32_t first = p >> 2, last = kRamSize / 4;
-    unsigned n = 0;
-    while (n < kMaxBlock && first + n < last) {
-        const Decoded d = decode(ram32(p + n * 4));
-        if (!in_block(d.op)) break;
+    unsigned run = 0;  // instructions up to the end of the run
+    bool end = false;
+    while (run < kMaxRun && first + run < last) {
+        const Decoded d = decode(ram32(p + run * 4));
+        if (!in_block(d.op)) { end = true; break; }
         if (ends_block(d.op)) {
             // the branch and its delay slot, if that is an ordinary instruction (no branch, nothing that calls out)
-            if (n + 1 >= kMaxBlock || first + n + 1 >= last) break;
-            const Decoded slot = decode(ram32(p + (n + 1) * 4));
-            if (in_block(slot.op) && !ends_block(slot.op)) n += 2;
+            if (first + run + 1 < last) {
+                const Decoded slot = decode(ram32(p + (run + 1) * 4));
+                if (in_block(slot.op) && !ends_block(slot.op)) run += 2;
+            }
+            end = true;
             break;
         }
-        ++n;
+        ++run;
+    }
+    unsigned n = run;
+    if (n > kCut) {
+        n = end ? (run - 1) % kCut + 1 : kCut - first % kCut;
+        if (n < kCut / 2 && n + kCut <= run) n += kCut;  // no block of a few instructions in front of the first cut
     }
     const auto at = static_cast<std::uint32_t>(g_arena.size());
     g_arena.resize(at + kHeadOps + n + 1);
@@ -294,6 +310,18 @@ inline bool block_valid(std::uint32_t at) {
 
 }
 
+void ram_written(std::uint32_t a, std::size_t bytes) {
+    const std::uint32_t q = phys(a) & (kRamSize - 1);
+    if (bytes > kRamSize - q) { ++g_epoch; return; }  // over the end: whoever writes that goes round to the start
+    if (!bytes) return;
+    const std::uint32_t last = static_cast<std::uint32_t>(q + bytes - 1) >> 6;
+    for (std::uint32_t line = q >> 6; line <= last; line = (line | 63u) + 1) {
+        std::uint64_t lines = g_code_lines[line >> 6] >> (line & 63u);
+        if ((line | 63u) > last) lines &= ~std::uint64_t{0} >> (63u - (last - line));
+        if (lines) { ++g_epoch; return; }
+    }
+}
+
 // The one-by-one loop is threaded: every operation ends in its own copy of "next instruction" (DISPATCH) and jumps straight to the
 // next operation's code, which the processor's branch prediction follows far better than one shared switch. The program counter,
 // the next one and the budget live in locals; they are written back to the Cpu before every call that could look at them or change
@@ -319,11 +347,12 @@ void execute(Cpu &c, std::int64_t &budget_out) {
         &&b_regimm, &&b_j, &&b_jal, &&b_beq, &&b_bne, &&b_blez, &&b_bgtz, &&b_addiu, &&b_slti, &&b_sltiu, &&b_andi,
         &&b_ori, &&b_xori, &&b_lui, nullptr,
         &&b_lb, &&b_lh, &&b_lwl, &&b_lw, &&b_lbu, &&b_lhu, &&b_lwr, &&b_sb, &&b_sh, &&b_swl, &&b_sw, &&b_swr, nullptr,
-        &&b_end};
-    static_assert(std::size(kBlockCode) == kBad + 1);
-    static const std::array<std::int16_t, kBad + 1> kBlockOff = [] {
-        std::array<std::int16_t, kBad + 1> off{};
-        for (unsigned i = 0; i <= kBad; ++i) {
+        &&b_end, &&b_cut};
+    constexpr unsigned kCutShort = kBad + 1;
+    static_assert(std::size(kBlockCode) == kCutShort + 1);
+    static const std::array<std::int16_t, kCutShort + 1> kBlockOff = [] {
+        std::array<std::int16_t, kCutShort + 1> off{};
+        for (unsigned i = 0; i <= kCutShort; ++i) {
             const std::ptrdiff_t d = kBlockCode[i] ? static_cast<const char *>(kBlockCode[i]) - static_cast<const char *>(kBlockCode[0]) : 0;
             if (d < INT16_MIN || d > INT16_MAX) std::abort();  // the block code is a few kilobytes
             off[i] = static_cast<std::int16_t>(d);
@@ -335,7 +364,6 @@ void execute(Cpu &c, std::int64_t &budget_out) {
     const bool live_on = live::active() && !snapshot::speculating();
     const std::uint32_t hot_limit = live_on ? live::hot_threshold() : 0u;
     const std::uint32_t hot_window = live_on ? static_cast<std::uint32_t>(kernel::now() / live::kHotWindow) : 0u;
-    ++g_epoch;  // anything may have written RAM since the last call
     std::int64_t budget = budget_out;
     std::uint32_t next = c.pc, after = c.npc;  // c.pc and c.npc
     std::uint32_t *const r = c.r;
@@ -344,11 +372,14 @@ void execute(Cpu &c, std::int64_t &budget_out) {
     // the running block: its virtual start, the pc after it (set by its branch), its physical bytes, its size and its operation
     std::uint32_t base = 0, bnext = 0, bp = 0, bbytes = 0, bn = 0;
     const BlockOp *e = nullptr;
+    // the operation the running block stops in front of because the budget ends there, and its code (see `tail`)
+    BlockOp *cut = nullptr;
+    std::int16_t cut_code = 0;
     // the block that just ended and which of its two successors it went to, so that one is found without the table next time
     std::uint32_t cur_at = 0, from_at = 0, from_slot = 0, from_generation = 0, at = 0;
 
 #define SAVE() (c.pc = next, c.npc = after)
-#define LOAD() (next = c.pc, after = c.npc, ++g_epoch)  // after every call out of the interpreter
+#define LOAD() (next = c.pc, after = c.npc)  // after every call out of the interpreter
 #define LEAVE()                                                                                                                  \
     do {                                                                                                                         \
         SAVE();                                                                                                                  \
@@ -428,10 +459,12 @@ void execute(Cpu &c, std::int64_t &budget_out) {
         NEXT();                                                                                                                  \
     } while (0)
 
-    // the first instruction runs one by one: the switch may be wanted already, and the loop leaves after one instruction then
+    // with a switch wanted already the first instruction runs one by one, and the loop leaves after it
+    if (!kernel::switch_pending()) DISPATCH();
     goto step;
 
 block: {
+    if (budget <= 0) goto step;  // which leaves
     const std::uint32_t p = phys(next);
     if (p >= 0x00800000u) [[unlikely]] goto step;
     const std::uint32_t q = p & (kRamSize - 1);
@@ -454,7 +487,8 @@ block: {
 }
 enter: {
     BlockHead &h = head(at);
-    if (h.n == 0 || budget < h.n) goto step;
+    if (budget < h.n) goto tail;
+    if (h.n == 0) goto step;
     if (h.native) {
         // Run this block (and any chained hot successors in the same compiled cluster) as native code.
         live::NativeCtx ctx{r, &c.hi, &c.lo, g_ram, g_code_lines, &g_epoch, &g_watch_hi, budget, next, next + 4u};
@@ -484,6 +518,26 @@ enter: {
     e = g_arena.data() + at + kHeadOps;
     goto *(block_code + e->code);
 }
+// The slice ends inside the block: what still fits runs from the block too, up to an operation that is replaced by "stop here" for that
+// long. Never between a branch and its delay slot; what is left then (one instruction) runs one by one.
+tail: {
+    const BlockHead &h = head(at);
+    const int k = std::min(static_cast<int>(budget), h.n - 2);
+    if (k <= 0) goto step;
+    budget -= k;
+    bn = static_cast<std::uint32_t>(k);
+    base = next;
+    bnext = next + bn * 4;
+    bp = h.p;
+    bbytes = h.n * 4u;
+    cur_at = at;
+    BlockOp *const ops = g_arena.data() + at + kHeadOps;
+    cut = ops + k;
+    cut_code = cut->code;
+    cut->code = kBlockOff[kCutShort];
+    e = ops;
+    goto *(block_code + e->code);
+}
 step:
     STEP();
 
@@ -507,6 +561,7 @@ step:
         next = e->idx + 1u == bn ? bnext : pc + 4;                                                                               \
         after = next + 4;                                                                                                        \
         budget += bn - (e->idx + 1u);                                                                                            \
+        if (cut) cut->code = cut_code, cut = nullptr;                                                                            \
         w = e->w, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u, rd = (w >> 11) & 31u;                                             \
         goto op;                                                                                                                 \
     } while (0)
@@ -627,16 +682,20 @@ b_swl: {
     const std::uint32_t a = r[RS] + SIMM_E, shift = (3u - (a & 3u)) * 8u, p_ = phys(a & ~3u);
     if (!BSTORE_OK(p_, 4u)) [[unlikely]] GIVE_UP(op_swl);
     set_ram32(p_, (r[RT] >> shift) | (shift ? (ram32(p_) & ~(0xFFFFFFFFu >> shift)) : 0u));
-    if (code_line(p_ & (kRamSize - 1))) ++g_epoch;
     BNEXT();
 }
 b_swr: {
     const std::uint32_t a = r[RS] + SIMM_E, shift = (a & 3u) * 8u, p_ = phys(a & ~3u);
     if (!BSTORE_OK(p_, 4u)) [[unlikely]] GIVE_UP(op_swr);
     set_ram32(p_, (r[RT] << shift) | (shift ? (ram32(p_) & ((1u << shift) - 1u)) : 0u));
-    if (code_line(p_ & (kRamSize - 1))) ++g_epoch;
     BNEXT();
 }
+b_cut:
+    cut->code = cut_code;
+    cut = nullptr;
+    next = bnext;
+    after = bnext + 4;
+    goto step;
 b_end: {
     next = bnext;
     after = bnext + 4;

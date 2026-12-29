@@ -39,18 +39,18 @@ bool ram_fits(std::uint32_t a, std::uint64_t n) { return (phys(a) & (kRamSize - 
 // Writes n bytes into IOP memory at the masked address: one memcpy as before when they fit, else byte by byte round the 2 MiB
 // (the RAM is mirrored), so a string or a block near the end never lands past g_ram.
 void put_ram(const char *what, std::uint32_t dst, const void *data, std::size_t n) {
-    if (ram_fits(dst, n)) { std::memcpy(ram_ptr(dst), data, n); return; }
+    if (ram_fits(dst, n)) { std::memcpy(ram_write(dst, n), data, n); return; }
     bad_span(what, dst, n, "written round to the start");
     const auto *bytes = static_cast<const std::uint8_t *>(data);
-    for (std::size_t i = 0; i < n; ++i) *ram_ptr(dst + static_cast<std::uint32_t>(i)) = bytes[i];
+    for (std::size_t i = 0; i < n; ++i) *ram_write(dst + static_cast<std::uint32_t>(i), 1) = bytes[i];
 }
 
 // The same for a fill. More than the whole memory is cut to 2 MiB (after one round every byte has the value anyway).
 void fill_ram(const char *what, std::uint32_t dst, std::uint8_t value, std::uint64_t n) {
-    if (ram_fits(dst, n)) { std::memset(ram_ptr(dst), value, static_cast<std::size_t>(n)); return; }
+    if (ram_fits(dst, n)) { std::memset(ram_write(dst, static_cast<std::size_t>(n)), value, static_cast<std::size_t>(n)); return; }
     bad_span(what, dst, n, "written round to the start");
     n = std::min<std::uint64_t>(n, kRamSize);
-    for (std::uint32_t i = 0; i < n; ++i) *ram_ptr(dst + i) = value;
+    for (std::uint32_t i = 0; i < n; ++i) *ram_write(dst + i, 1) = value;
 }
 
 }
@@ -1249,7 +1249,7 @@ void install_sysclib() {
     // The fast path's bounds are worked out in 64 bits (a size near 4 GiB wrapped the 32-bit sum and passed). The byte loop goes
     // through write8, which stays inside the memory; more than the whole memory is cut to 2 MiB so it cannot run for minutes.
     auto copy = [](std::uint32_t dst, std::uint32_t src, std::uint32_t n) {
-        if (std::uint64_t{phys(dst)} + n <= kRamSize && std::uint64_t{phys(src)} + n <= kRamSize) { std::memmove(ram_ptr(dst), ram_ptr(src), n); return; }
+        if (std::uint64_t{phys(dst)} + n <= kRamSize && std::uint64_t{phys(src)} + n <= kRamSize) { std::memmove(ram_write(dst, n), ram_ptr(src), n); return; }
         if (n > kRamSize) { bad_span("sysclib memcpy", dst, n, "cut to 2 MiB"); n = kRamSize; }
         if (dst < src) for (std::uint32_t i = 0; i < n; ++i) write8(dst + i, read8(src + i));
         else for (std::uint32_t i = n; i-- > 0;) write8(dst + i, read8(src + i));
@@ -1258,7 +1258,7 @@ void install_sysclib() {
     def("sysclib", 13, "memmove", [copy](Cpu &c) { watch_copy("memmove", arg(c, 0), arg(c, 1), arg(c, 2), c.r[31]); copy(arg(c, 0), arg(c, 1), arg(c, 2)); c.r[2] = arg(c, 0); });
     def("sysclib", 14, "memset", [](Cpu &c) {
         watch_copy("memset", arg(c, 0), arg(c, 1), arg(c, 2), c.r[31]);
-        if (std::uint64_t{phys(arg(c, 0))} + arg(c, 2) <= kRamSize) std::memset(ram_ptr(arg(c, 0)), static_cast<int>(arg(c, 1) & 0xFF), arg(c, 2));
+        if (std::uint64_t{phys(arg(c, 0))} + arg(c, 2) <= kRamSize) std::memset(ram_write(arg(c, 0), arg(c, 2)), static_cast<int>(arg(c, 1) & 0xFF), arg(c, 2));
         else {
             std::uint32_t n = arg(c, 2);
             if (n > kRamSize) { bad_span("sysclib memset", arg(c, 0), n, "cut to 2 MiB"); n = kRamSize; }
@@ -1467,7 +1467,7 @@ void install_modload() {
     const auto load_buffer = [](Cpu &c, std::uint32_t buffer, const Placement *place) {
         const std::uint32_t at = phys(buffer);
         std::int32_t id = kErrorIllegalObject;
-        if (at < kRamSize) id = link_module(std::vector<std::uint8_t>(ram_ptr(at), g_ram + kRamSize), "buffer", place);
+        if (at < kRamSize) id = link_module(std::vector<std::uint8_t>(ram_ptr(at), ram_ptr(0) + kRamSize), "buffer", place);
         // Such a call was linked into other memory until 2026-12-24 and went on, so a refusal has to be seen in a player's log.
         if (id < 0 && place) std::fprintf(stderr, "[iop] modload LoadModuleBufferAddress(buffer 0x%08X, address 0x%08X, offset 0x%X) refused: error %d\n", buffer, place->addr, place->offset, id);
         c.r[2] = static_cast<std::uint32_t>(id < 0 && !place ? static_cast<std::int32_t>(kErrorIllegalObject) : id);

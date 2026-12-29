@@ -1410,9 +1410,8 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
     }
     for (std::uint32_t i = 0; i < halfwords; ++i) {
         std::uint16_t *spu = &g_ram[(k.tsa + i) & kRamMask];
-        std::uint8_t *iop = ram_ptr(madr + i * 2);
-        if (to_spu) std::memcpy(spu, iop, 2);
-        else std::memcpy(iop, spu, 2);
+        if (to_spu) std::memcpy(spu, ram_ptr(madr + i * 2), 2);
+        else std::memcpy(ram_write(madr + i * 2, 2), spu, 2);
     }
     k.tsa = (k.tsa + halfwords) & kRamMask;
     if (to_spu && !snapshot::speculating()) {

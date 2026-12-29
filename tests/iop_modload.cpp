@@ -280,10 +280,10 @@ int main() {
         return n;
     });
     constexpr std::uint32_t kName = 0x7300, kMissing = 0x7340, kOption = 0x7380;
-    std::strcpy(reinterpret_cast<char *>(iop::ram_ptr(kName)), "cdrom0:\\TEST.IRX;1");
-    std::strcpy(reinterpret_cast<char *>(iop::ram_ptr(kMissing)), "cdrom0:\\NOT.IRX;1");
+    std::strcpy(reinterpret_cast<char *>(iop::ram_write(kName, 32)), "cdrom0:\\TEST.IRX;1");
+    std::strcpy(reinterpret_cast<char *>(iop::ram_write(kMissing, 32)), "cdrom0:\\NOT.IRX;1");
     const auto option = [&](std::uint32_t position, std::uint32_t access, std::uint32_t addr, std::uint32_t offset) {
-        std::memset(iop::ram_ptr(kOption), 0, 32);
+        std::memset(iop::ram_write(kOption, 32), 0, 32);
         iop::set_ram32(kOption, position | access << 8); iop::set_ram32(kOption + 4, addr); iop::set_ram32(kOption + 8, offset);
         return kOption;
     };

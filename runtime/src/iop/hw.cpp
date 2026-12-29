@@ -73,7 +73,7 @@ std::uint32_t read32(std::uint32_t a) {
 void write8(std::uint32_t a, std::uint8_t v) {
     const std::uint32_t p = phys(a);
     if (g_watch_hi) watch_store(p, 1, v);
-    if (is_ram(p)) { g_ram[p & (kRamSize - 1)] = v; return; }
+    if (is_ram(p)) { *ram_write(p, 1) = v; return; }
     if (is_scratchpad(p)) { g_scratchpad[p & 0x3FFu] = v; return; }
     hw::write(p, v, 1);
 }
@@ -81,7 +81,7 @@ void write8(std::uint32_t a, std::uint8_t v) {
 void write16(std::uint32_t a, std::uint16_t v) {
     const std::uint32_t p = phys(a);
     if (g_watch_hi) watch_store(p, 2, v);
-    if (is_ram(p)) { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 2); return; }
+    if (is_ram(p)) { std::memcpy(ram_write(p, 2), &v, 2); return; }
     if (is_scratchpad(p)) { std::memcpy(g_scratchpad + (p & 0x3FEu), &v, 2); return; }
     hw::write(p, v, 2);
 }
@@ -89,7 +89,7 @@ void write16(std::uint32_t a, std::uint16_t v) {
 void write32(std::uint32_t a, std::uint32_t v) {
     const std::uint32_t p = phys(a);
     if (g_watch_hi) watch_store(p, 4, v);
-    if (is_ram(p)) { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 4); return; }
+    if (is_ram(p)) { std::memcpy(ram_write(p, 4), &v, 4); return; }
     if (is_scratchpad(p)) { std::memcpy(g_scratchpad + (p & 0x3FCu), &v, 4); return; }
     hw::write(p, v, 4);
 }

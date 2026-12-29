@@ -70,7 +70,7 @@ int main() {
 
     // 1. Unaligned EE src (+4) into 4-byte-aligned IOP dst (0x798BC): EE src must round down to 16 bytes,
     //    while IOP dst must keep its 4-byte alignment (0x798BC, not 0x798B0).
-    std::memset(iop::ram_ptr(kIopDst - 16), 0x55, kSize + 32);
+    std::memset(iop::ram_write(kIopDst - 16, kSize + 32), 0x55, kSize + 32);
     invoke(kEeBase + 4u, kIopDst, kSize);
     check(std::memcmp(iop::ram_ptr(kIopDst), ps2::g_ram + kEeBase, kSize) == 0,
           "sceSifGetOtherData aligns EE src down to 16 bytes and preserves 4-byte IOP dst");
@@ -78,7 +78,7 @@ int main() {
 
     // 2. Unaligned EE src (+12) and sub-word IOP dst (+2): src aligns to 16 bytes, dst aligns to 4 bytes.
     constexpr std::uint32_t kIopWordDst = 0x00079900u;
-    std::memset(iop::ram_ptr(kIopWordDst), 0x33, kSize + 16);
+    std::memset(iop::ram_write(kIopWordDst, kSize + 16), 0x33, kSize + 16);
     invoke(kEeBase + 12u, kIopWordDst + 2u, kSize);
     check(std::memcmp(iop::ram_ptr(kIopWordDst), ps2::g_ram + kEeBase, kSize) == 0,
           "sceSifGetOtherData aligns sub-word IOP dst down to 4 bytes");

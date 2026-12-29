@@ -46,8 +46,8 @@ void td(std::uint32_t at, std::uint32_t dp, std::uint32_t buf, std::uint32_t len
 
 // one control transfer: SETUP, then (if length) a data stage, then the status stage; returns the condition code of the last TD
 unsigned control(unsigned fa, const std::uint8_t setup[8], bool in, unsigned length) {
-    std::memcpy(iop::ram_ptr(kSetup), setup, 8);
-    std::memset(iop::ram_ptr(kBuf), 0xAA, 256);
+    std::memcpy(iop::ram_write(kSetup, 8), setup, 8);
+    std::memset(iop::ram_write(kBuf, 256), 0xAA, 256);
     w32(kEd, fa | (0u << 7) | (8u << 16));
     w32(kEd + 4, kTdTail);
     w32(kEd + 8, kTdSetup);
@@ -148,7 +148,7 @@ void frame() {
 // a transfer of the 177 bytes of the configuration into [from, end], whose second page is the page of `end`
 void config_into(std::uint32_t from, std::uint32_t end) {
     const std::uint8_t get_cfg[8] = {0x80, 6, 0, 2, 0, 0, 177, 0};
-    std::memcpy(iop::ram_ptr(kSetup), get_cfg, 8);
+    std::memcpy(iop::ram_write(kSetup, 8), get_cfg, 8);
     w32(kEd, 5 | (8u << 16)); w32(kEd + 4, kTdTail); w32(kEd + 8, kTdSetup); w32(kEd + 12, 0);
     td(kTdSetup, 0, kSetup, 8, kTdData);
     td(kTdData, 2, from, 1, kTdTail);
@@ -173,7 +173,7 @@ void test_bounds() {
     check_eq(iop::ram_ptr(top - 40)[1], 2, "and its first part arrives");
     config_into(0x7F00, 0x7F00 + 7);
     check_eq(iop::ram_ptr(0x7F00 + 8)[0], 0, "no more than the buffer holds");
-    std::memset(iop::ram_ptr(0x7F00), 0, 0x100);
+    std::memset(iop::ram_write(0x7F00, 0x100), 0, 0x100);
     config_into(0x7F00, 0x7000);
     check_eq(iop::ram_ptr(0x7F00)[0], 0, "a buffer that ends before it starts gets nothing");
     // 16 bytes in the page of the start, the rest in the page of the end
@@ -186,7 +186,7 @@ void test_bounds() {
     frame();
     check_eq(r32(kTdSetup) >> 28, 0, "a SETUP packet over the end of the memory is read");
 
-    std::memset(iop::ram_ptr(0x5000), 0, 0x1000);
+    std::memset(iop::ram_write(0x5000, 0x1000), 0, 0x1000);
     iso(0x7FC0, 0x5000 + 199, 0xFC0, kTdTail);
     check_eq(r32(kIsoTd + 16) & 0xFFFF, 192, "isochronous packet over two pages");
     check_eq(r32(0x5000 + 16) != 0 && r32(0x8010) == 0, true, "and its second part is in the page of the buffer's end");
@@ -265,7 +265,7 @@ void test_states() {
     check_eq(load(bad), true, "a state full of ones loads");
     guard();
     set_reg(6, kHcca); set_reg(8, kEd); set_reg(1, 0x90);
-    std::memset(iop::ram_ptr(kBuf), 0, 0x1000);
+    std::memset(iop::ram_write(kBuf, 0x1000), 0, 0x1000);
     td(kTdData, 2, kBuf, 0x1000, kTdTail);
     w32(kEd, 0x7F); w32(kEd + 4, kTdTail); w32(kEd + 8, kTdData); w32(kEd + 12, 0);
     frame();
@@ -343,7 +343,7 @@ int main(int argc, char **argv) {
 
     check_eq(usb::read(kReg + 4 * 0x15) & 0x10101, 0x10101, "port 1: connected, powered, connect change pending");
     check_eq(usb::read(kReg + 4 * 0x16) & 1, 0, "port 2 empty");
-    std::memset(iop::ram_ptr(kHcca), 0, 256);
+    std::memset(iop::ram_write(kHcca, 256), 0, 256);
     usb::write(kReg + 4 * 6, kHcca);
     usb::write(kReg + 4 * 8, kEd);
     usb::write(kReg + 4 * 4, 0x80000073u);  // MIE and the same bits the driver enables
@@ -378,8 +378,8 @@ int main(int argc, char **argv) {
 
     // sampling frequency: SET_CUR to endpoint 0x81, 3 bytes
     const std::uint8_t set_rate[8] = {0x22, 1, 0, 1, 0x81, 0, 3, 0};
-    iop::ram_ptr(kBuf)[0] = 0x80; iop::ram_ptr(kBuf)[1] = 0xBB; iop::ram_ptr(kBuf)[2] = 0;  // 48000
-    std::memcpy(iop::ram_ptr(kSetup), set_rate, 8);
+    iop::ram_write(kBuf, 1)[0] = 0x80; iop::ram_write(kBuf + 1, 1)[0] = 0xBB; iop::ram_write(kBuf + 2, 1)[0] = 0;  // 48000
+    std::memcpy(iop::ram_write(kSetup, 8), set_rate, 8);
     // (control() clears the buffer; send the data stage by hand)
     w32(kEd + 4, kTdTail); w32(kEd + 8, kTdSetup);
     td(kTdSetup, 0, kSetup, 8, kTdData);
@@ -400,10 +400,10 @@ int main(int argc, char **argv) {
     w32(kIsoTd + 4, kIsoBuf);
     w32(kIsoTd + 8, kTdTail);
     w32(kIsoTd + 12, kIsoBuf + 399);
-    std::memset(iop::ram_ptr(kIsoBuf), 0, 400);
+    std::memset(iop::ram_write(kIsoBuf, 400), 0, 400);
     for (unsigned i = 0; i < 2; ++i) {
         const std::uint16_t off = static_cast<std::uint16_t>((kIsoBuf & 0xFFF) + i * 200), psw = static_cast<std::uint16_t>(off | (0xFu << 12));
-        std::memcpy(iop::ram_ptr(kIsoTd + 16 + 2 * i), &psw, 2);
+        std::memcpy(iop::ram_write(kIsoTd + 16 + 2 * i, 2), &psw, 2);
     }
     w32(kEd + 4, kTdTail); w32(kEd + 8, kTdTail);  // control ED idle
     usb::write(kReg + 4 * 3, 2);

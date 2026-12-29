@@ -94,7 +94,7 @@ int main() {
     check(iop::ram32(g_base + 0x14) >> 26 == iop::kHleOpcode && iop::ram32(g_base + 0x2C) >> 26 == iop::kHleOpcode, "the imports link to HLE");
 
     // 1. sceCdRC: the clock, eight bytes, status 0, BCD in range, 1 returned (mcman asks up to 64 times until it is not 0)
-    std::memset(ps2::iop::ram_ptr(kClock), 0xEE, 8);
+    std::memset(ps2::iop::ram_write(kClock, 8), 0xEE, 8);
     check(cd_rc(kClock) == 1, "sceCdRC returns 1");
     check(byte(kClock + 0) == 0, "the clock's status is 0 (read fine)");
     check(bcd_in(byte(kClock + 1), 0, 59) && bcd_in(byte(kClock + 2), 0, 59), "second and minute are BCD, 0 to 59");

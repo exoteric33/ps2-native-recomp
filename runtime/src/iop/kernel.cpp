@@ -265,7 +265,7 @@ void relocate(const Elf &elf, std::uint32_t base, std::uint32_t size, bool v2) {
     auto word = [&](std::int64_t offset) -> std::uint8_t * {
         static std::uint32_t dummy;
         if (offset < 0 || offset + 4 > size) return reinterpret_cast<std::uint8_t *>(&dummy);
-        return ram_ptr(base + static_cast<std::uint32_t>(offset));
+        return ram_write(base + static_cast<std::uint32_t>(offset), 4);
     };
     auto get = [&](std::int64_t o) { std::uint32_t v; std::memcpy(&v, word(o), 4); return v; };
     auto put = [&](std::int64_t o, std::uint32_t v) { std::memcpy(word(o), &v, 4); };
@@ -663,7 +663,7 @@ std::uint32_t kernel_alloc(std::uint32_t size) {
     const std::uint32_t at = g_kernel_top;
     g_kernel_top += (size + 15u) & ~15u;
     if (g_kernel_top > kInterruptStack - 0x4000u) std::fprintf(stderr, "[iop] kernel area exhausted\n");
-    std::memset(ram_ptr(at), 0, size);
+    std::memset(ram_write(at, size), 0, size);
     return at;
 }
 
@@ -1218,8 +1218,8 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
         base = alloc(total + 0x40u, place ? static_cast<int>(place->position) : 0);
     }
     if (!base) return place ? static_cast<std::int32_t>(kErrorNoMemory) : -1;
-    std::memset(ram_ptr(base), 0, total);
-    std::memcpy(ram_ptr(base), data.data() + load_off, load_size);
+    std::memset(ram_write(base, total), 0, total);
+    std::memcpy(ram_write(base, load_size), data.data() + load_off, load_size);
     relocate(elf, base, total, type == 0xFF81u);
     if (elf.bad) {
         if (!placed) kernel::free(base & ~0xFFu);
@@ -1264,7 +1264,7 @@ void run_entry(int id, const std::string &name, const std::string &args, bool st
     std::uint32_t text = argv_at + 4u * static_cast<std::uint32_t>(argv.size() + 1);
     for (std::size_t i = 0; i < argv.size(); ++i) {
         set_ram32(argv_at + 4u * static_cast<std::uint32_t>(i), text);
-        std::memcpy(ram_ptr(text), argv[i].c_str(), argv[i].size() + 1);
+        std::memcpy(ram_write(text, argv[i].size() + 1), argv[i].c_str(), argv[i].size() + 1);
         text += static_cast<std::uint32_t>(argv[i].size() + 1);
     }
     set_ram32(argv_at + 4u * static_cast<std::uint32_t>(argv.size()), 0);
@@ -1503,7 +1503,7 @@ namespace ps2::iop {
 void state(ps2::state::Stream &s) {
     s.tag("iop");
     s.pod(g_cpu);
-    s.pages(g_ram, kRamSize);
+    s.pages(ram_write(0, kRamSize), kRamSize);
     if (s.transient()) s.bytes(g_ram + kRamSize, 16);  // unaligned accesses can reach the guard
     kernel::state(s);
     kernel::libs_state(s);

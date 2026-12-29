@@ -780,6 +780,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2iopdecodetest PRIVATE synchronization)
     endif()
+    # code of the IOP that is written over after it ran, by every way into its memory, and long runs cut by slices (no game needed): ninja ps2iopwritestest
+    add_executable(ps2iopwritestest EXCLUDE_FROM_ALL tests/iop_writes.cpp)
+    target_include_directories(ps2iopwritestest PRIVATE runtime/src)
+    target_link_libraries(ps2iopwritestest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iopwritestest PRIVATE synchronization)
+    endif()
     # modload #9 and cdvdman #44 (Tales of Destiny 2 / Director's Cut, no game needed): ninja ps2talestest
     add_executable(ps2talestest EXCLUDE_FROM_ALL tests/iop_tales.cpp)
     target_include_directories(ps2talestest PRIVATE runtime/src)

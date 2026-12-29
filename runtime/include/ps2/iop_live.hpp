@@ -16,7 +16,7 @@ struct NativeCtx {
     std::uint32_t *lo;              // &Cpu::lo
     std::uint8_t *ram;              // g_ram (kRamSize + 16)
     std::uint64_t *code_lines;      // g_code_lines (64-byte line bitmask)
-    std::uint64_t *epoch;           // &g_epoch (bumped on code-line writes and execute() entry)
+    std::uint64_t *epoch;           // &g_epoch (goes up when a line that holds a block is written)
     const std::uint32_t *watch_hi;  // &g_watch_hi (non-zero forces stores to bail out to interpreter)
     std::int64_t budget;            // in/out remaining cycle budget
     std::uint32_t next;             // in: virtual PC (base); out: next PC (or faulting PC on bailout)

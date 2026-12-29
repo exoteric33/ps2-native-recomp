@@ -102,14 +102,14 @@ std::uint16_t rd16(std::uint32_t a) {
     std::memcpy(&v, ram_ptr(a), 2);
     return v;
 }
-void wr16(std::uint32_t a, std::uint16_t v) { std::memcpy(ram_ptr(a), &v, 2); }
+void wr16(std::uint32_t a, std::uint16_t v) { std::memcpy(ram_write(a, 2), &v, 2); }
 
 // A transfer buffer lies in one page or in two that need not be neighbours: its bytes from offset 0x1000 on are in the page of the buffer's
 // end (OpenHCI 4.3.1.3.1 and 4.3.2.3). `off` counts from the start of the first page. Every byte's address is wrapped into IOP RAM, so a buffer
 // at the end of the memory, or one the game made up, never reaches past it.
 std::uint32_t page_addr(std::uint32_t start, std::uint32_t end, std::uint32_t off) { return ((off & 0x1000u) ? (end & ~0xFFFu) : (start & ~0xFFFu)) | (off & 0xFFFu); }
 void dma_write(std::uint32_t start, std::uint32_t end, std::uint32_t off, const std::uint8_t *src, std::uint32_t n) {
-    for (std::uint32_t i = 0; i < n; ++i) *ram_ptr(page_addr(start, end, off + i)) = src[i];
+    for (std::uint32_t i = 0; i < n; ++i) *ram_write(page_addr(start, end, off + i), 1) = src[i];
 }
 void dma_read(std::uint32_t start, std::uint32_t end, std::uint32_t off, std::uint8_t *dst, std::uint32_t n) {
     for (std::uint32_t i = 0; i < n; ++i) dst[i] = *ram_ptr(page_addr(start, end, off + i));

@@ -35,6 +35,24 @@ inline std::string next_mic(const std::vector<std::string> &devices, const std::
     return row[static_cast<std::size_t>(((at == row.end() ? 0 : static_cast<int>(at - row.begin())) + step % n + n) % n)];
 }
 
+// SingStar's own converter, by the name the system gives it ("Sony SingStar USBMIC Analog Stereo", "Microphone (USBMIC)"): two microphones on
+// one plug. "USBMicrophone" is somebody else's.
+inline bool singstar_converter(const std::string &device) {
+    std::string low = device;
+    for (char &c : low)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    if (low.find("singstar") != std::string::npos) return true;
+    for (std::size_t at = low.find("usbmic"); at != std::string::npos; at = low.find("usbmic", at + 1))
+        if (at + 6 == low.size() || low[at + 6] < 'a' || low[at + 6] > 'z') return true;
+    return false;
+}
+
+// What counts for player 2. As long as the player has chosen nothing there (not even "off"), the second microphone of SingStar's own converter
+// comes with the first one and goes with it. An ordinary stereo microphone does not do that: both players would have the same voice.
+inline std::string mic2_choice(const std::string &one, const std::string &two, bool two_chosen) {
+    return !two_chosen && two.empty() && singstar_converter(one) ? kMicChannel2 : two;
+}
+
 // The loudest sample as the blocks of the menu's bar: 0 to 10, one for every 5 dB from -50 dB up.
 inline int mic_blocks(int peak) {
     return peak <= 0 ? 0 : std::clamp(static_cast<int>(std::ceil((20.0 * std::log10(peak / 32768.0) + 50.0) / 5.0)), 0, 10);
@@ -47,6 +65,23 @@ struct MicStatus {
     bool failed = false;   // chosen and there, but it does not open
     bool mono = false;     // channel 2 of a device that has only one
 };
+
+// The line under the Sound page's rows about player 1's or 2's microphone (0 or 1), "" when there is nothing special. The page has room for 58
+// letters. Not for the choices of the switches.
+inline std::string mic_note(int player, const MicStatus &one, const MicStatus &two) {
+    const MicStatus &s = player ? two : one;
+    if (s.choice.empty()) return "";
+    if (player && s.choice == kMicChannel2) {
+        if (s.mono) return "Microphone 1 has one channel only: player 2 is silent.";
+        if (!s.open) return "Microphone 1 is not open: player 2 is silent.";
+        return singstar_converter(one.choice) ? "SingStar's own plug: blue is player 1, red is player 2." : "Two on one plug. SingStar's: blue player 1, red player 2.";
+    }
+    if (s.missing) return "It is not plugged in. It is used again when it comes back.";
+    if (one.choice == two.choice)  // (some systems open a device only once: then only player 1 hears it)
+        return std::string(one.open && two.open ? "Both players hear this one. " : "Chosen for both players. ") + (player ? "Two on one plug: channel 2." : "Set Microphone 2 to channel 2.");
+    if (s.failed) return "It does not open: in use, or not allowed by the system.";
+    return "";
+}
 
 // All on the window's thread, but for mic_game_frame. mic_start before the game's thread starts, mic_stop after it has ended.
 void mic_start(const std::string &one, const std::string &two);   // the choices of keys.ini

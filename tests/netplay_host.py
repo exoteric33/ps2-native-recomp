@@ -89,6 +89,14 @@ try:
     if host.poll() is not None: sys.exit(text(hd)[-2000:])
     check("--netplay-host" in open("/proc/%d/cmdline" % host.pid).read().split("\0"), "with the arguments of a host")
     if a.driver == "x11": check(len(windows(host.pid)) == 1, "and has one window")
+    # The list of games cannot be reached from here, so the public network is offered. The question gives no reason that may be wrong (a disc without
+    # a number never asked the list); the line in the window after it says the real one. The script's buttons answer
+    # it, with yes or no: this network has no way out.
+    check(wait(host, hd, "asked in the window: This game cannot be put into the list of games", 120), "the question before the public network is true for every reason")
+    check("asked in the window: The list of games does not answer" not in text(hd), "and does not blame the list")
+    end = time.time() + 240
+    while time.time() < end and text(hd).count("[netplay] the answer: ") < 2 and host.poll() is None: time.sleep(.2)
+    check(text(hd).count("[netplay] the answer: ") == 2, "and the game goes on after the answer")
     guest, gd = start("guest", "0 plug 0\n" + play(["y", "dpup", "b", "dpdown"]), ["--netplay-connect", "127.0.0.1"])
     check(wait(guest, gd, "you are player 2", 240) and wait(host, hd, "you are player 1", 60), "a second copy joins by address")
     if not a.frames:

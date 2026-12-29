@@ -577,6 +577,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else if (v != "channel2") mic = text;
             else if (name == "microphone2") mic = "channel2";
             else bad("microphone1 is off, default or a device's name (channel2 is for microphone2), ignored");
+            if (name == "microphone2") config.microphone2_chosen = true;
             continue;
         }
         if (name == "sounddevice") {
@@ -769,7 +770,8 @@ std::string default_file_text() {
         "# sound_when_slow = stretched\n"
         "\n# The microphones of players 1 and 2 for SingStar; the quick menu (F1, Sound) writes these lines. off (no microphone is ever\n"
         "# opened), default (the system's), or a device's name as the menu wrote it. microphone2 can also be channel2: the second channel\n"
-        "# of player 1's device, for two microphones on one plug. PS2_MIC1 and PS2_MIC2, when one is set, win over both lines.\n"
+        "# of player 1's device, for two microphones on one plug. Without a microphone2 line it is channel2 while microphone1 is SingStar's own\n"
+        "# converter, and off otherwise. PS2_MIC1 and PS2_MIC2, when one is set, win over both lines.\n"
         "# microphone1 = off\n"
         "# microphone2 = off\n"
         "\n# The controller; the quick menu (F1, Change keys) writes these lines. input_mode: keyboard_mouse (the keyboard, the mouse and a\n"

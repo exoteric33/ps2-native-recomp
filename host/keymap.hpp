@@ -72,6 +72,7 @@ struct Config {
     // SingStar's microphones, player 1 and 2 (host/mic.hpp): "" off, "default" the system's, or a device's name; player 2 also "channel2", the
     // second channel of player 1's device
     std::string microphone[2];
+    bool microphone2_chosen = false;  // the file has a line for player 2's, "off" too: then nothing but the player changes it (mic2_choice, host/mic.hpp)
     std::string sound_device;       // the output device's name, "" for the system's default
     bool sound_as_it_comes = false; // a game that runs slow: false its sound is stretched, true it plays as it comes, with gaps
     int fast_speed = 4;             // fast forward: at most so many times full speed (2 to 10), 0 as fast as the PC can

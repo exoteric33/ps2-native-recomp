@@ -1213,14 +1213,12 @@ quickmenu::Values::Mic mic_row(int player) {
     row.failed = s.failed;
     row.level = s.open ? g_mic_level[player] : 0;
     if (s.choice.empty() || ps2host::mic_by_switch()) return row;
+    row.note = ps2host::mic_note(player, ps2host::mic_status(0), ps2host::mic_status(1));
     if (player == 1 && s.choice == ps2host::kMicChannel2) {
         row.name = "Microphone 1, channel 2";
-        row.note = s.mono ? "Microphone 1 has one channel only: player 2 is silent." : s.open ? "For two microphones on one plug, like SingStar's own." : "Microphone 1 is not open: player 2 is silent.";
         return row;
     }
     row.name = s.choice == "default" ? "System default" : ps2sound::shown_device(s.choice, ps2sound::find_device(ps2host::mic_devices(), s.choice) + 1);
-    if (s.missing) row.note = "It is not plugged in. It is used again when it comes back.";
-    if (s.failed) row.note = "It does not open: in use, or not allowed by the system.";
     return row;
 }
 
@@ -1608,7 +1606,10 @@ void switch_sound_device(bool wanted_is_gone = false) {
 }
 
 // The microphones of keys.ini. A netplay session has none of them: only this PC's game would hear them, and the two games must stay the same.
-std::string mic_choice(int player) { return ps2::g_options.netplay_enabled ? std::string() : g_keys.microphone[player]; }
+std::string mic_choice(int player) {
+    if (ps2::g_options.netplay_enabled) return {};
+    return player ? ps2host::mic2_choice(g_keys.microphone[0], g_keys.microphone[1], g_keys.microphone2_chosen) : g_keys.microphone[0];
+}
 
 // keys.ini was read (again)
 void sound_settings_changed() {
@@ -1916,11 +1917,17 @@ void menu_command(quickmenu::Command c, int step) {
             break;
         }
         const int player = c == Command::microphone2;
+        const std::string second = mic_choice(1);
         std::string &mic = g_keys.microphone[player];
-        mic = ps2host::next_mic(ps2host::mic_devices(), mic, step, player == 1);
+        mic = ps2host::next_mic(ps2host::mic_devices(), mic_choice(player), step, player == 1);
+        if (player == 1) g_keys.microphone2_chosen = true;
         rewrite_keys_file([player](const std::string &t) { return keymap::with_microphone(t, player, g_keys.microphone[player]); }, "microphone");
         std::fprintf(stderr, "[menu] microphone %d: %s\n", player + 1, mic.empty() ? "off" : mic == "default" ? "the system's default" : mic.c_str());
         g_mic_level[player] = 0;
+        if (player == 0 && mic_choice(1) != second) {  // not written to keys.ini: it is not the player's choice
+            std::fprintf(stderr, "[menu] microphone 2 by itself: %s\n", mic_choice(1).empty() ? "off" : "channel 2 of microphone 1, SingStar's own converter");
+            g_mic_level[1] = 0;
+        }
         ps2host::mic_choose(mic_choice(0), mic_choice(1));
         break;
     }

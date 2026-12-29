@@ -1380,12 +1380,12 @@ int main(int argc, char **argv) {
                 return 1;
             }
             ways.ask_dht = [] {
-                return approve_netplay("The list of games does not answer.\nSearch the old way? This puts your IP address on a public network (DHT),\nwhere other players can see it.");
+                return approve_netplay("This game cannot be put into the list of games at the moment.\nUse the old way? This puts your IP address on a public network (DHT),\nwhere other players can see it.");
             };
             ways.say = [](const std::string &text) { netplay_waits(text); };
 #else
             ways.ask_dht = [] {
-                std::fprintf(stderr, "[netplay] others can see your IP address: the list does not answer, so this uses a public network (DHT)\n");
+                std::fprintf(stderr, "[netplay] others can see your IP address: this game cannot be put into the list of games at the moment, so this uses a public network (DHT)\n");
                 return true;
             };
             ways.say = [](const std::string &text) { std::fprintf(stderr, "[netplay] %s\n", text.c_str()); };

@@ -92,6 +92,12 @@ struct Values {
     bool mics_locked = false;      // PS2_MIC1 or PS2_MIC2 is set
 };
 
+constexpr int kSoundPageChars = 58;  // letters in a line of the Sound page
+
+// A microphone's name in `room` letters. Too long: first the part goes that says least, "Analog Stereo" at the end (Linux) or "Microphone (...)"
+// around the device's own name (Windows; not "Line In (...)", which tells two inputs of one sound card apart), then its end.
+std::string short_mic_name(const std::string &name, int room);
+
 // The panel: straight (not premultiplied) RGBA, one std::uint32_t per pixel with red in the low byte, placed at x, y in window pixels.
 struct Picture {
     std::vector<std::uint32_t> rgba;

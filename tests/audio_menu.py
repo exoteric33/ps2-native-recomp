@@ -157,6 +157,28 @@ log, keys, _ = window(gone, to_mic + "key:Right key:Down key:Right frame", PS2_M
 check(heard_of(log) == ["one", "in"] and keys == gone, "PS2_MIC1 wins over keys.ini, and both rows change nothing", keys + log)
 log, keys, _ = window(mine, to_mic + "key:Right frame", PS2_MIC1="0")
 check(heard_of(log) == ["out"] and keys == mine, "PS2_MIC1=0: off, whatever keys.ini says", keys + log)
+# SingStar's own converter (saved, and not plugged in: SDL's dummy driver has no such name) brings channel 2 along, without a line in keys.ini
+SONY = "Sony SingStar USBMIC Analog Stereo"
+sony = START + f"microphone1 = {SONY}\n"
+
+
+def chosen_of(log):
+    return [line[6:].strip() for line in log.splitlines() if line.startswith("mics: ")]
+
+
+log, keys, _ = window(sony, "mics " + to_mic + "key:Right mics key:Left key:Left mics")
+check(chosen_of(log) == [f"{SONY} | channel2", "default |", f"{MIC} |"] and keys == START + f"microphone1 = {MIC}\n", "another microphone 1 takes it back, and it was never written", keys + log)
+check(log.count("microphone 2 by itself: off") == 1, "the log says so once", log)
+log, keys, _ = window(sony, to_sound + "row:6 mics")
+check(chosen_of(log) == [f"{SONY} | default"] and keys == sony + "microphone2 = default\n", "the row goes on from channel 2", keys + log)
+log, keys, _ = window(sony, to_mic + "key:Down key:Left key:Left key:Right mics key:Up key:Right mics")
+check(chosen_of(log) == [f"{SONY} |", "default |"] and keys == START + "microphone1 = default\nmicrophone2 = off\n", "the player's off stays off", keys + log)
+for two in ("off", "channel2", "default"):
+    log, keys, _ = window(sony + f"microphone2 = {two}\n", "mics " + to_mic + "key:Right mics")
+    now = "" if two == "off" else two
+    check(chosen_of(log) == [f"{SONY} | {now}".strip(), f"default | {now}".strip()] and f"microphone2 = {two}\n" in keys, f"the player's {two} stays", keys + log)
+log, keys, _ = window(sony, "netplay mics")
+check(chosen_of(log) == ["|"], "nothing by itself in a netplay session", log)
 log, keys, _ = window(mine, "netplay wait:50 key:F1 frame")
 check(heard_of(log) == ["out"] and "stay off in this session" in log and "quick menu opens" not in log and keys == mine, "netplay: no microphone of keys.ini, no menu", log)
 

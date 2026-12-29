@@ -119,7 +119,6 @@ constexpr int kMainPageChars = 48, kKeysPageChars = 64;
 constexpr int kRoomForRows = 19;  // the main page's letters are chosen as if it had this many rows, so they stay the same with 14 or 19
 constexpr Command kSoundRows[] = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow,
                                   Command::microphone1, Command::microphone2};
-constexpr int kSoundPageChars = 58;
 constexpr int kSoundRowCount = 7;  // and "Back" below them
 
 constexpr std::uint32_t rgba(int r, int g, int b, int a) {
@@ -761,6 +760,20 @@ int Menu::volume_at(int x, int y, bool dragging) const {
     return static_cast<int>(static_cast<double>(std::clamp(x - bar_x_, 0, bar_w_)) * 20.0 / bar_w_ + 0.5) * 5;
 }
 
+std::string short_mic_name(const std::string &name, int room) {
+    const std::size_t most = static_cast<std::size_t>(std::max(room, 4));
+    if (name.size() <= most) return name;
+    std::string rest = name;
+    for (const char *kind : {"Microphone (", "Headset Microphone (", "Mikrofon (", "Headset-Mikrofon ("})
+        if (name.starts_with(kind) && name.back() == ')') rest = name.substr(std::string(kind).size(), name.size() - std::string(kind).size() - 1);
+    if (rest.size() <= most) return rest;
+    for (const char *end : {" Analog Stereo", " Analog Mono", " Digital Stereo", " Digital Stereo (IEC958)", " Stereo", " Mono"})
+        if (rest.ends_with(end) && rest.size() - std::string(end).size() + 3 <= most) return rest.substr(0, rest.size() - std::string(end).size()) + "...";
+    rest.resize(most - 3);
+    while (!rest.empty() && rest.back() == ' ') rest.pop_back();
+    return rest + "...";
+}
+
 void Menu::draw_sound(int window_width, int window_height, const Values &values, Picture &out) {
     static const std::string kTitleText = "Sound - the game waits", kHint = "Left / right: change     Esc / Circle: back";
     static const char *const kLabels[kSoundRowCount] = {"Volume", "Mute", "Mute in the background", "Output device", "When the game is slow", "Microphone 1", "Microphone 2"};
@@ -793,7 +806,7 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
     const auto microphone = [&](const Values::Mic &m) {
         if (values.mics_locked) return std::string("set outside the menu");
         const std::string state = m.missing ? " (missing)" : m.failed ? " (not open)" : "";
-        return "< " + fit_text(m.name, value_chars - 4 - static_cast<int>(state.size())) + state + " >";
+        return "< " + short_mic_name(m.name, value_chars - 4 - static_cast<int>(state.size())) + state + " >";
     };
     const std::string shown[kSoundRowCount] = {
         "", choice(values.mute ? "on" : "off"), choice(values.mute_background ? "on" : "off"),

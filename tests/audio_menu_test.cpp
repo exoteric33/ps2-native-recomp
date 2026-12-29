@@ -240,6 +240,55 @@ void test_microphone_settings() {
     check(c.microphone[0] == "default" && c.microphone[1] == "channel2", "other spellings of the microphones count");
     c = read("microphone1 = channel2\nmicrophone2 =\n", 1, "channel 2 of itself");
     check(c.microphone[0].empty() && c.microphone[1].empty(), "player 1 cannot have its own second channel; an empty line is off");
+    check(c.microphone2_chosen && read("microphone2 = off\n", 0, "microphone 2 off").microphone2_chosen, "off is a choice too");
+    check(!read(old + "microphone1 = default\n", 0, "microphone 1 only").microphone2_chosen, "no line for microphone 2: nothing chosen");
+}
+
+void test_microphone_words() {
+    using ps2host::kMicChannel2;
+    using ps2host::mic2_choice;
+    using ps2host::mic_note;
+    using ps2host::singstar_converter;
+    using quickmenu::short_mic_name;
+    const std::string sony = "Sony SingStar USBMIC Analog Stereo", stereo = "Microphone (USB Audio)";
+    // microphone 2 by itself: for the original converter only, and never over a choice
+    check(singstar_converter(sony) && singstar_converter("Microphone (USBMIC)") && singstar_converter("usbmic") && singstar_converter("SINGSTAR mic"), "the original converter by its name");
+    check(!singstar_converter(stereo) && !singstar_converter("") && !singstar_converter("default") && !singstar_converter("Microphone (USBMicrophone)") && !singstar_converter("USB Mic"), "others are not");
+    check(mic2_choice(sony, "", false) == kMicChannel2, "the converter brings channel 2 along");
+    check(mic2_choice(sony, "", true).empty(), "not when the player chose off");
+    check(mic2_choice(sony, "USB Mic", true) == "USB Mic" && mic2_choice(sony, "default", true) == "default", "nor another one");
+    check(mic2_choice(stereo, "", false).empty() && mic2_choice("default", "", false).empty() && mic2_choice("", "", false).empty(), "an ordinary one does not, nor off");
+    check(mic2_choice("", kMicChannel2, true) == kMicChannel2 && mic2_choice(stereo, kMicChannel2, true) == kMicChannel2, "the player's own channel 2 stays");
+    // names
+    const auto cut = [](const std::string &name, int room, const std::string &wanted) {
+        const std::string now = short_mic_name(name, room);
+        check(now == wanted && static_cast<int>(now.size()) <= room, name + " in " + std::to_string(room) + ": " + now);
+    };
+    cut("Microphone (USB Audio)", 26, "Microphone (USB Audio)");
+    cut(sony, 34, sony);
+    cut(sony, 26, "Sony SingStar USBMIC...");
+    cut(sony, 16, "Sony SingStar...");
+    cut("Headset Microphone (CORSAIR HS80 RGB Wireless Receiver)", 26, "CORSAIR HS80 RGB Wirele...");
+    cut("Microphone (SingStar USBMIC Device)", 26, "SingStar USBMIC Device");
+    cut("Line In (Realtek High Definition Audio)", 26, "Line In (Realtek High D...");
+    // notes
+    const ps2host::MicStatus off{}, a{sony, true}, b{stereo, true}, second{kMicChannel2, true}, shut{kMicChannel2};
+    ps2host::MicStatus gone{sony}, refused{sony}, mono{kMicChannel2};
+    gone.missing = refused.failed = mono.mono = true;
+    const auto says = [](const std::string &text, const std::string &part, const std::string &what) {
+        check(text.find(part) != std::string::npos && text.size() <= static_cast<std::size_t>(quickmenu::kSoundPageChars), what + ": " + text + " (" + std::to_string(text.size()) + ")");
+    };
+    says(mic_note(1, a, second), "blue is player 1, red is player 2", "channel 2 of the converter");
+    says(mic_note(1, b, second), "blue player 1, red player 2", "channel 2 of another one");
+    says(mic_note(1, a, shut), "not open", "channel 2 of one that is not open");
+    says(mic_note(1, a, mono), "one channel only", "channel 2 of one with one channel");
+    says(mic_note(0, a, a), "Both players hear this one. Set Microphone 2 to channel 2.", "the same twice, row 1");
+    says(mic_note(1, a, a), "Both players hear this one. Two on one plug: channel 2.", "the same twice, row 2");
+    says(mic_note(0, a, refused), "Chosen for both players. Set Microphone 2", "twice, and the second does not open, row 1");
+    says(mic_note(1, a, refused), "Chosen for both players. Two on one plug", "twice, and the second does not open, row 2");
+    says(mic_note(0, gone, gone), "not plugged in", "twice, and not there");
+    says(mic_note(0, refused, off), "does not open", "one that does not open");
+    check(mic_note(0, a, b).empty() && mic_note(1, a, b).empty() && mic_note(0, off, off).empty() && mic_note(1, off, off).empty() && mic_note(0, a, second).empty(), "nothing special: no note");
 }
 
 void test_microphones() {
@@ -393,6 +442,25 @@ void test_page() {
         m.back();
         check(m.volume_at(w / 2, h / 2, true) == -1, "no bar on the main page");
     }
+    // a note as long as a line, and the longest name: every letter is drawn, at the smallest window too
+    for (const auto &[w, h] : std::vector<std::pair<int, int>>{{1280, 720}, {748, 228}, {374, 192}}) {
+        Menu at;
+        at.open();
+        to_sound(at);
+        at.move(5);
+        const auto ends = [&](const std::string &note, const std::string &name) {
+            quickmenu::Values v = values();
+            v.mics[0].name = name;
+            v.mics[0].note = note;
+            quickmenu::Picture p;
+            at.draw(w, h, v, p);
+            check(p.width <= w && p.height <= h, "the page is inside a window of " + std::to_string(w) + " x " + std::to_string(h));
+            return p.rgba;
+        };
+        const std::string most(quickmenu::kSoundPageChars - 1, 'n');
+        check(ends(most + "a", "USB Mic") != ends(most + "b", "USB Mic"), "the last letter of a full line shows");
+        check(ends("x", std::string(25, 'n') + "a") != ends("x", std::string(25, 'n') + "b"), "the last letter of a name of 26 shows");
+    }
     // the microphones' rows: each state looks different, and the bar grows with the sound
     Menu m;
     m.open();
@@ -428,6 +496,9 @@ void test_page() {
         before = differ;
     }
 }
+
+// what the page says about a microphone when both are open
+std::string note(int player, const std::string &one, const std::string &two) { return ps2host::mic_note(player, {one, true}, {two, true}); }
 
 void write_ppm(const std::string &path, const quickmenu::Picture &p, int w, int h) {
     std::vector<unsigned char> rgb(static_cast<std::size_t>(w) * h * 3, 40);
@@ -480,10 +551,25 @@ void pictures(const std::string &folder) {
         write_ppm(folder + "/sound-locked" + size, p, w, h);
         v.sound_note.clear();
         v.mics[0] = {"Microphone (USB Audio)", true, false, false, 6, ""};
-        v.mics[1] = {"Microphone 1, channel 2", true, false, false, 2, "For two microphones on one plug, like SingStar's own."};
+        v.mics[1] = {"Microphone 1, channel 2", true, false, false, 2, note(1, "default", ps2host::kMicChannel2)};
         m.move(2);
         m.draw(w, h, v, p);
         write_ppm(folder + "/sound-mics" + size, p, w, h);
+        const std::string sony = "Sony SingStar USBMIC Analog Stereo";
+        v.mics[0] = {sony, true, false, false, 6, note(0, sony, ps2host::kMicChannel2)};
+        v.mics[1].note = note(1, sony, ps2host::kMicChannel2);
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/mics-singstar-2" + size, p, w, h);
+        m.move(-1);
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/mics-singstar-1" + size, p, w, h);
+        v.mics[0].note = note(0, sony, sony);
+        v.mics[1] = {sony, true, false, false, 6, note(1, sony, sony)};
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/mics-same-1" + size, p, w, h);
+        m.move(1);
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/mics-same-2" + size, p, w, h);
         v.mics[0] = {ps2sound::shown_device("Headset Microphone (CORSAIR HS80 RGB Wireless Receiver)", 1), false, true, false, 0, "It is not plugged in. It is used again when it comes back."};
         m.move(-1);
         m.draw(w, h, v, p);
@@ -504,7 +590,7 @@ void pictures(const std::string &folder) {
 
 // ---- the window's own code. Commands: key:<SDL key name>, held:<the same, as a key that repeats>, pad:<SDL button name>, bar:<percent> (press on the volume's
 // bar), drag:<percent>, up, row:<n> (click it), removed, added (the device that plays, SDL's events), micgone, micback (the same for the microphone),
-// frame (what the game's thread does after a picture; says whether the converter is plugged in), hear, netplay (the first one: this run is a session), away (another window comes to the front), front (ours
+// frame (what the game's thread does after a picture; says whether the converter is plugged in), mics (what counts for both players), hear, netplay (the first one: this run is a session), away (another window comes to the front), front (ours
 // again), wait:<ms>. Windows, with SDL's own screen and a hidden window: scale:<percent>:<n> (the screen gets this scale, then row n is clicked),
 // finger:<percent>:<n> (the same with a finger, while the mouse's pointer is somewhere else)
 
@@ -650,6 +736,8 @@ int window(int count, char **commands) {
         } else if (c == "frame") {
             ps2host::mic_game_frame();
             std::fprintf(stderr, "converter: %s\n", ps2::iop::usb::read(0x1F801654u) & 1u ? "in" : "out");
+        } else if (c == "mics") {
+            std::fprintf(stderr, "mics: %s | %s\n", ps2host::mic_status(0).choice.c_str(), ps2host::mic_status(1).choice.c_str());
         } else if (c == "hear") {  // what the game gets from the microphones now, and the menu's bars
             std::vector<std::int16_t> lr(2 * 1440);
             ps2host::mic_capture(lr.data(), 1440);
@@ -696,6 +784,7 @@ int main(int argc, char **argv) {
     test_settings();
     test_microphone_settings();
     test_devices();
+    test_microphone_words();
     test_microphones();
     test_converter();
     test_page();

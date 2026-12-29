@@ -8,6 +8,7 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "dispatch_cache.hpp"
+#include "code_watch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,6 +27,7 @@ namespace ps2 {
 // The soft checks of one module, by entry offset (ee_live.hpp, SoftChecks).
 struct SoftIndex {
     std::unordered_map<std::uint32_t, const std::uint32_t *> groups;   // entry offset -> group in the library
+    std::uint8_t quiet = 0;   // code_watch.cpp: the module's check words are as translated, and nobody can write them unnoticed
 };
 
 bool CoveringModule::soft_entry(std::uint32_t offset) const { return soft && soft->groups.count(offset) != 0; }
@@ -42,6 +44,7 @@ std::set<std::string> g_module_misses;
 constexpr std::uint32_t kModuleMagic = 0x32524E53u;
 // The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
 constexpr std::uint32_t kXffMagic = 0x32666678u;
+constexpr std::uint8_t kNotQuiet = 0;
 
 struct Instance {
     const ModuleInfo *module;
@@ -49,6 +52,7 @@ struct Instance {
     std::uint32_t base;
     int rank;
     std::uint64_t verified_epoch;
+    const std::uint8_t *quiet = &kNotQuiet;   // SoftIndex::quiet
     // The words in_place() looks at one by one, beside the rest of what a lookup reads of an instance. Null when it does not do that:
     // no words to check, or a module that is checked in full every time.
     const std::uint32_t *checks = module->fixed_base && module->check_count ? module->checks : nullptr;
@@ -300,7 +304,7 @@ Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const 
     std::size_t at = 0;
     while (at < g_instances.size() && g_instances[at].rank >= rank) ++at;
     check_program_units();
-    return g_instances.insert(at, Instance{m, soft && !soft->groups.empty() ? soft : nullptr, base, rank, g_soft_epoch});
+    return g_instances.insert(at, Instance{m, soft && !soft->groups.empty() ? soft : nullptr, base, rank, g_soft_epoch, soft ? &soft->quiet : &kNotQuiet});
 }
 
 const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
@@ -333,6 +337,7 @@ Resolved resolve_header(std::uint32_t pc, bool needs_entry);
 
 // An instance whose memory is another now. Nothing that was checked before holds any longer: the epoch moves on.
 void drop_instance(std::size_t k) {
+    if (code_watch::verifying()) code_watch::check_module(g_instances[k].module);
     if (g_stats.on) ++g_stats.erased;
     g_instances.erase(k);
     ++g_soft_epoch;
@@ -454,6 +459,11 @@ std::uint32_t share_asked(std::uint32_t count) {
 // in_place() without its debugging switches (make_route saw that they are off): the same words, the same cursor. The word this instance
 // will be asked for at the next lookup lies `ahead` checks further on if that one walks as far as this one; its cache lines are fetched now.
 inline bool still_in_place(Instance &i, std::uint32_t pc, std::uint32_t ahead) {
+    if (__atomic_load_n(i.quiet, __ATOMIC_ACQUIRE)) {   // the check would find nothing; what it leaves behind is the same
+        if (i.verified_epoch != g_soft_epoch) i.verified_epoch = fault(16) ? i.verified_epoch : g_soft_epoch;
+        else if (!fault(17)) ++g_spot_cursor;
+        return true;
+    }
     if (!i.checks || (i.verified_epoch != g_soft_epoch && !fault(7))) [[unlikely]] return in_place(i, pc) != nullptr;
     const std::uint32_t *check = i.checks + 2 * (g_spot_cursor % i.check_count);
     if (!fault(8)) ++g_spot_cursor;
@@ -690,6 +700,7 @@ void record_miss(std::uint32_t pc) {
 
 #ifdef PS2_DISPATCH_FAULTS
 std::pair<std::uint64_t, std::uint64_t> dispatch_check_counts() { return {g_lookup_check.compared, g_lookup_check.differences}; }
+std::uint32_t dispatch_spot_cursor() { return g_spot_cursor; }
 #endif
 
 std::string dispatch_stats_line() {
@@ -773,7 +784,17 @@ void set_program_units(bool on) {
 
 bool program_units_on() { return !g_index.empty() || g_units.empty(); }
 
+// Tells code_watch.cpp about module k. Its module and its flag stay where they are (deques that only grow), until register_modules().
+void watch_module(std::size_t k) {
+    if (!code_watch::on()) return;
+    std::vector<const std::uint32_t *> groups;
+    groups.reserve(g_soft[k].groups.size());
+    for (const auto &[entry, group] : g_soft[k].groups) groups.push_back(group);
+    code_watch::add(g_modules[k], &g_soft[k].quiet, std::move(groups));
+}
+
 void register_modules(const ModuleInfo *modules, std::uint32_t count) {
+    code_watch::forget();
     g_modules.assign(modules, modules + count);
     g_ranks.assign(count, 0);
     g_soft.assign(count, SoftIndex{});
@@ -790,6 +811,7 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     for (std::uint32_t k = 0; k < count; ++k) {
         g_module_span = std::max(g_module_span, modules[k].size);
         g_relocatable = g_relocatable || !modules[k].fixed_base;
+        watch_module(k);
     }
 }
 
@@ -876,6 +898,7 @@ void push_module(const ModuleInfo &m, int rank, ModuleKind kind, std::vector<std
     g_module_span = std::max(g_module_span, m.size);
     g_relocatable = g_relocatable || !m.fixed_base;
     if (!fault(13)) g_instances.forget_walks();
+    watch_module(g_modules.size() - 1);
 }
 
 }  // namespace
@@ -998,6 +1021,7 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
         Instance &i = g_instances[k];
         if (i.base >= end || i.base + i.module->size <= base) continue;
         if (!in_place(i, i.base)) {
+            if (code_watch::verifying()) code_watch::check_module(i.module);
             g_instances.erase(k);
             --k;
             ++g_soft_epoch;
@@ -1069,6 +1093,7 @@ void read_dispatch_switches() {
         ps2::os::at_exit(lookup_check_summary);
     }
     g_lookup_watched = g_stats.on || g_lookup_check.on;
+    code_watch::read_switch();
 #ifndef __EMSCRIPTEN__
     InterpRange r;
     if (const char *s = std::getenv("PS2_INTERP_RANGE"); s && *s) {
@@ -1162,6 +1187,7 @@ void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) {
     // only has at run time (a jr in a chain of branches in delay slots, codegen.cpp runtime_slot): no new function for the code to call,
     // so the headers it is built against and the builds of every game stay as they are.
     if (entry & 2u) [[unlikely]] return delay_slot_at(c, entry & ~3u);
+    if (code_watch::verifying()) [[unlikely]] code_watch::check_at(c.pc);   // translated code comes here when its check failed
     // `pending << 2 | 1`: translated code whose words changed under a synchronous handler goes on at c.pc in the interpreter, with the
     // plain instructions it ran in that block still to be charged (interp.hpp, interpret_from).
     if (entry & 1u) [[unlikely]] [[clang::musttail]] return interpret_from(c, entry, depth);

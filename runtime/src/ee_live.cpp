@@ -20,6 +20,7 @@ void frame_tick() {}
 #else
 
 #include "live_build.hpp"
+#include "code_watch.hpp"
 #include "dispatch_cache.hpp"
 
 #include "eerecomp_gen.hpp"
@@ -2090,6 +2091,7 @@ void drain_misses() {
 
 void frame_tick() {
     bump_soft_epoch();
+    code_watch::tick();
     if (!g || !g->ready) return;
     g->log_frame.store(ps2::frame_count(), std::memory_order_relaxed);
     if (g->verbose && ps2::frame_count() % 300 == 0)

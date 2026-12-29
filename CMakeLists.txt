@@ -164,6 +164,7 @@ else()
         runtime/src/memory.cpp
         runtime/src/os.cpp
         runtime/src/dispatch.cpp
+        runtime/src/code_watch.cpp
         runtime/src/interp.cpp
         runtime/src/ee_tier1.cpp
         recomp/r5900.cpp
@@ -325,12 +326,21 @@ if(NOT EMSCRIPTEN)
     endif()
     # The module lookup remembers its walks and still answers as if it did not: made-up code windows rewritten in every way, a random run
     # against the trace of the lookup before, fifteen faults put in on purpose, no game needed: ninja ps2modulelookuptest
-    add_executable(ps2modulelookuptest EXCLUDE_FROM_ALL tests/module_lookup.cpp runtime/src/dispatch.cpp)
+    add_executable(ps2modulelookuptest EXCLUDE_FROM_ALL tests/module_lookup.cpp runtime/src/dispatch.cpp runtime/src/code_watch.cpp)
     target_include_directories(ps2modulelookuptest PRIVATE runtime/src recomp)
-    target_compile_definitions(ps2modulelookuptest PRIVATE PS2_DISPATCH_FAULTS)
+    target_compile_definitions(ps2modulelookuptest PRIVATE PS2_DISPATCH_FAULTS PS2_CODE_WATCH_FAULTS)
     target_link_libraries(ps2modulelookuptest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2modulelookuptest PRIVATE synchronization)
+    endif()
+    # Checks of loaded code that are left out while nobody writes its pages (PS2_CODE_WATCH): real live libraries whose code is changed in every way
+    # a game or the runner writes memory, the same answers and cycles with it off, on and in verify, no game needed: ninja ps2codewatchtest
+    add_executable(ps2codewatchtest EXCLUDE_FROM_ALL tests/code_watch.cpp runtime/src/dispatch.cpp runtime/src/code_watch.cpp)
+    target_include_directories(ps2codewatchtest PRIVATE runtime/src recomp)
+    target_compile_definitions(ps2codewatchtest PRIVATE PS2_DISPATCH_FAULTS PS2_CODE_WATCH_FAULTS)
+    target_link_libraries(ps2codewatchtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2codewatchtest PRIVATE synchronization)
     endif()
     # Fixed-base overlay loaded_at() fail hint keeps repeated misses O(1) without skipping live RAM checks: ninja ps2dispatchfailhinttest
     add_executable(ps2dispatchfailhinttest EXCLUDE_FROM_ALL tests/dispatch_fail_hint.cpp)

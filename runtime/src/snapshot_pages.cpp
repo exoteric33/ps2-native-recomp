@@ -19,6 +19,7 @@ namespace ps2::snapshot {
 namespace {
 
 std::atomic<Pages *> active{nullptr};
+void (*other_user)() = nullptr;
 static_assert(decltype(active)::is_always_lock_free);
 
 bool protect(void *base, std::size_t bytes, bool read_only) noexcept {
@@ -101,6 +102,9 @@ struct Pages::Handler {
 #endif
 };
 
+bool tracking() { return active.load(std::memory_order_acquire) != nullptr; }
+void before_tracking(void (*fn)()) { other_user = fn; }
+
 bool Pages::add(void *base, std::size_t bytes) {
     constexpr std::size_t max_pages = 64 * 1024 * 1024 / page_size;
     const auto start = reinterpret_cast<std::uintptr_t>(base);
@@ -137,6 +141,7 @@ bool Pages::begin() {
         undo_.reset(new (std::nothrow) std::uint8_t[pages_ * page_size]);
         if (!undo_) return false;
     }
+    if (other_user) other_user();
     Pages *expected = nullptr;
     if (!active.compare_exchange_strong(expected, this, std::memory_order_release)) return false;
     for (std::size_t i = 0; i < regions_used_; ++i) {

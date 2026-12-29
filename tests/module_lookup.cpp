@@ -8,12 +8,18 @@
 //   3. The same with PS2_DISPATCH_CHECK=1, which makes every lookup the long way too and compares.
 //   4. Fifteen faults put in on purpose (PS2_DISPATCH_FAULTS builds them into this test's own copy of dispatch.cpp), each in a program of
 //      its own: 1 and 2 must notice every one of them, and so must 3.
+//   5. 1 to 3 once more with PS2_CODE_WATCH=1 and =verify (runtime/src/code_watch.cpp): checks left out while nobody writes the code's
+//      pages must not change any answer either, so the number is the same one. Six faults of that kind, each noticed.
 //
 // `ps2modulelookuptest speed` prints what a lookup costs with a list as in Metal Gear Solid 3's jungle.
 #include "../runtime/src/dispatch_cache.hpp"
+#ifndef MODULE_LOOKUP_OLD
+#include "../runtime/src/code_watch.hpp"
+#endif
 #include "../runtime/src/interp.hpp"
 #include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
+#include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
@@ -25,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -348,6 +355,9 @@ std::uint64_t random_run(std::uint64_t seed, int steps) {
             ps2::invalidate_window_instances();
         } else if (what < 970) {
             ps2::bump_soft_epoch();
+#ifndef MODULE_LOOKUP_OLD
+            ps2::code_watch::tick();
+#endif
         } else if (what < 980) {   // a module made from what is there
             if (saved.empty() && modules < 40) {
                 const std::uint32_t base = kBases[r(3)], size = 0x1000u << r(2);
@@ -516,6 +526,21 @@ int main(int argc, char **argv) {
         return twice ? differences != 0 || !compared : failed || trace != kTrace;
     };
     if (mode == "run") return runs(std::atoi(argv[2]), argc > 3);
+    if (mode == "watch") {   // watch <1 or verify> <fault> [twice]
+        namespace watch = ps2::code_watch;
+        ps2::os::set_env("PS2_CODE_WATCH", argv[2]);
+        ps2::read_dispatch_switches();
+        const int fault = std::atoi(argv[3]);
+        if (!watch::on()) return std::printf("  this system cannot watch pages: left out\n"), fault != 0;
+        watch::g_eager = true;
+        watch::g_fault = fault < 10 ? fault : 0;
+        const bool wrong = runs(fault < 10 ? 0 : fault, argc > 4);
+        const watch::Counts c = watch::counts();
+        std::printf("  %llu pages closed, %llu writes caught, %llu checks would have been left out wrongly\n", static_cast<unsigned long long>(c.closed),
+                    static_cast<unsigned long long>(c.faults), static_cast<unsigned long long>(c.failed));
+        if (watch::verifying() && fault) return c.failed != 0;   // the answers stay right, and it is said
+        return wrong || c.failed || c.closed < 1000 || c.faults < 1000;
+    }
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);   // a fault may end its program with a crash: no window about it
 #endif
@@ -532,6 +557,21 @@ int main(int argc, char **argv) {
             std::printf("  %s\n", f ? "NOT NOTICED" : "FAILED");
             ++bad;
         }
+    // Faults 1 to 4 are in code_watch.cpp, 16 and 17 in dispatch.cpp: those two change what a left-out check leaves behind, so only the
+    // number shows them, and verify leaves none out.
+    for (const auto &[watch, fault, twice] : std::vector<std::tuple<const char *, int, bool>>{{"1", 0, false}, {"1", 0, true}, {"verify", 0, false},
+             {"1", 1, false}, {"1", 2, false}, {"1", 3, false}, {"1", 4, false}, {"1", 16, false}, {"1", 17, false},
+             {"verify", 1, false}, {"verify", 2, false}, {"verify", 3, false}, {"verify", 4, false}}) {
+        std::printf("PS2_CODE_WATCH=%s, %s%s:\n", watch, fault ? ("fault " + std::to_string(fault)).c_str() : "as it is", twice ? ", every lookup made twice" : "");
+        std::string command = std::string("\"") + argv[0] + "\" watch " + watch + " " + std::to_string(fault) + (twice ? " twice" : "");
+#ifdef _WIN32
+        command = "\"" + command + "\"";
+#endif
+        const int code = std::system(command.c_str());
+        if ((code == 0) == (fault == 0)) continue;
+        std::printf("  %s\n", fault ? "NOT NOTICED" : "FAILED");
+        ++bad;
+    }
     std::printf("module lookup: %s\n", bad ? "FAILED" : "PASS, every fault noticed");
     return bad != 0;
 #endif

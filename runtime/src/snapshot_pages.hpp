@@ -54,4 +54,10 @@ private:
     std::size_t logged_ = 0;
 };
 
+// Does a checkpoint's tracking hold the pages now?
+bool tracking();
+// Called before a checkpoint makes pages read-only. For the other user of page protection on main memory (code_watch.cpp), which then
+// opens its pages and stays away while tracking() is true.
+void before_tracking(void (*fn)());
+
 } // namespace ps2::snapshot

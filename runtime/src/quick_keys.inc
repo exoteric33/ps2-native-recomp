@@ -8,7 +8,8 @@
 // does the work at the first frame boundary after the request, the same safe point `--save-state` uses (a request makes vblank
 // ask for it, run() serves it): it serializes the machine into memory, which is the only part that must stand still. The files
 // are written by a worker thread, so a save costs the game the time of the serializing (about a tenth of a second for God of War
-// II), not the time of the disk. The picture of a report is read back by the thread that draws, at its next present.
+// II), not the time of the disk. The picture of a report is read back by the thread that draws, at its next present or, when
+// the emulation stops for the report before there is one, from the picture it showed last.
 
 namespace quick {
 
@@ -685,36 +686,79 @@ bool g_shot_done = false, g_shot_ok = false;
 gs::DisplayRegs g_last_regs{};  // the last picture the drawing thread presented
 bool g_have_regs = false;
 
-// Called by the thread that draws, for every picture it presents. It is the one thread that may read the GPU back.
-void on_present(const gs::DisplayRegs &regs) {
-    g_last_regs = regs;
-    g_have_regs = true;
-    if (!g_shot_wanted.load(std::memory_order_relaxed) || !g_shot_wanted.exchange(false)) return;
+std::string g_shot_why;               // why there is none (g_shot_ok false); under g_shot_lock like the picture
+std::atomic<bool> g_shot_now{false};  // the emulation waits for the picture and posts no further one
+constexpr int kShotWaitMs = 2000;     // everything is drawn by then, so this is the time for one read-back; only a stuck driver uses it up
+
+// Reads the picture of `regs` back, on the thread that draws; false: `why` says it for info.txt.
+bool read_picture(const gs::DisplayRegs &regs, std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uint32_t &h, std::string &why) {
+    if (gs::display(regs, pixels, w, h) && w && h) return true;
+    why = (regs.pmode & 3u) ? "the renderer could not read it back" : "the game had the display switched off, so the screen was black";
+    return false;
+}
+
+void take_shot() {
     std::vector<std::uint32_t> pixels;
     std::uint32_t w = 0, h = 0;
-    const bool ok = gs::display(regs, pixels, w, h);
+    std::string why = "no picture had been shown yet";
+    const bool ok = g_have_regs && read_picture(g_last_regs, pixels, w, h, why);
     {
         std::lock_guard<std::mutex> hold(g_shot_lock);
         g_shot.swap(pixels);
         g_shot_w = w;
         g_shot_h = h;
+        g_shot_why = std::move(why);
         g_shot_ok = ok;
         g_shot_done = true;
     }
     g_shot_cv.notify_all();
 }
 
-// The picture on the screen now. With a drawing thread that thread takes it at its next present (a frame away); without one the
-// calling thread draws, so it takes the picture itself. `drawing_thread` is the emergency path: the window thread is the drawing
-// thread, and the emulation does not answer.
-bool take_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uint32_t &h, bool drawing_thread) {
-    if (drawing_thread) return g_have_regs && gs::display(g_last_regs, pixels, w, h);
+// Called by the thread that draws, for every picture it presents. It is the one thread that may read the GPU back.
+void on_present(const gs::DisplayRegs &regs) {
+    g_last_regs = regs;
+    g_have_regs = true;
+    if (g_shot_wanted.load(std::memory_order_relaxed) && g_shot_wanted.exchange(false)) take_shot();
+}
+
+// Called by the same thread each time it looks for work. The emulation posts a picture and then waits for its time, which can be most of a
+// frame: F9 pressed in that wait finds the picture shown already, and the report is written before the next one is posted. The
+// emulation asks here then, and gets the picture that is on the screen.
+void picture_tick() {
+    if (!g_shot_now.load(std::memory_order_relaxed) || !g_shot_now.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> hold(g_shot_lock);
+        if (g_shot_done) return;  // a present came first after all
+    }
+    take_shot();
+}
+
+// The picture on the screen: the first one presented after the key, or, when none came before the emulation stopped for the report, the one
+// that is shown. Without a drawing thread the calling thread draws, so it takes the picture itself. `drawing_thread` is the emergency path:
+// the window thread is the drawing thread, and the emulation does not answer. False: `why` says why there is none.
+bool take_picture(std::vector<std::uint32_t> &pixels, std::uint32_t &w, std::uint32_t &h, bool drawing_thread, std::string &why) {
+    if (drawing_thread) {
+        why = "no picture had been shown yet";
+        return g_have_regs && read_picture(g_last_regs, pixels, w, h, why);
+    }
     if (!gs::queue::active()) {
         g_shot_wanted = false;
-        return gs::display(pixels, w, h);
+        // The other renderer still has the picture of the last vertical blank. gs::display would make the next one here, half drawn, and
+        // the coming blank would then show that instead of its own.
+        if (const gs::Backend *b = gs::backend(); b && b->picture(pixels, w, h) && w && h) return true;
+        return read_picture(gs::display_regs(), pixels, w, h, why);
     }
     std::unique_lock<std::mutex> hold(g_shot_lock);
-    if (!g_shot_cv.wait_for(hold, std::chrono::milliseconds(500), [] { return g_shot_done; }) || !g_shot_ok) return false;
+    if (!g_shot_done) {
+        g_shot_now = true;
+        gs::queue::render().wake();
+    }
+    const bool answered = g_shot_cv.wait_for(hold, std::chrono::milliseconds(kShotWaitMs), [] { return g_shot_done; });
+    g_shot_now = false;
+    g_shot_wanted = false;
+    if (!answered) why = "the drawing thread did not answer within " + std::to_string(kShotWaitMs / 1000) + " seconds";
+    else if (!g_shot_ok) why = g_shot_why;
+    if (!answered || !g_shot_ok) return false;
     pixels = g_shot;
     w = g_shot_w;
     h = g_shot_h;
@@ -815,7 +859,7 @@ std::string pick_lines(const std::string &text, std::initializer_list<const char
     return out;
 }
 
-std::string report_info(bool emergency, const fs::path &dir, bool has_state, bool has_card, bool has_picture, std::size_t state_bytes) {
+std::string report_info(bool emergency, const fs::path &dir, bool has_state, bool has_card, bool has_picture, const std::string &no_picture, std::size_t state_bytes) {
     std::string t;
     const auto add = [&](const std::string &label, const std::string &value) {
         t += label;
@@ -840,7 +884,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     t += "\nfiles:\n";
     t += has_state ? "    report.state       the machine at that moment (ps2run <program> --load-state report.state)\n" : "    (no save state)\n";
     t += has_card ? "    report.state.ps2   the memory card at that moment\n" : "    (no memory card copy)\n";
-    t += has_picture ? "    picture.png        the picture on the screen\n" : "    (no picture)\n";
+    t += has_picture ? std::string("    picture.png        the picture on the screen\n") : "    (no picture: " + no_picture + ")\n";
     t += "    log.txt            the last lines of the runner's log\n";
     if (has_state) t += "\nsave state size: " + megabytes(state_bytes) + "\n";
     if (emergency) t += "\nThe emulation did not answer F9 within " + std::to_string(kGiveUpMs / 1000) + " seconds, so this report was written by the window.\nThe game is probably hanging inside the runner.\n";
@@ -893,7 +937,9 @@ void report(bool emergency) {
     const bool has_card = memory_card_image(card, !emergency);
     std::vector<std::uint32_t> pixels;
     std::uint32_t w = 0, h = 0;
-    const bool has_picture = take_picture(pixels, w, h, emergency) && w && h;
+    std::string no_picture;
+    const bool has_picture = take_picture(pixels, w, h, emergency, no_picture);
+    if (!has_picture) std::fprintf(stderr, "[keys] the report has no picture: %s\n", no_picture.c_str());
     // the pad recording since the last quick save or load (or the start of the run), and the state it began from: with those the
     // report can be replayed (docs/replay.md)
     std::string inputs;
@@ -911,7 +957,7 @@ void report(bool emergency) {
     // The home folder shows as "~" in the text files of the report (ps2/hide_home.hpp): a report is posted in public,
     // and the paths in it would name the player. The log copy has it already; the paths of info.txt and the recording's header do not.
     const std::string log = os::hide_home(g_options.recent_log ? g_options.recent_log(kReportLines) : std::string("(the log was not captured in this run)\n"));
-    const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, state.size()));
+    const std::string info = os::hide_home(report_info(emergency, dir, has_state, has_card, has_picture, no_picture, state.size()));
     if (!inputs.empty()) inputs = os::hide_home(std::move(inputs));  // only the report's copy: the recording itself keeps the real paths
     worker().post([dir, state = std::move(state), card = std::move(card), pixels = std::move(pixels), w, h, log, info, has_state, has_card, has_picture, inputs = std::move(inputs), inputs_state, inputs_card]() {
         std::string why;

@@ -631,6 +631,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2vuregtest PRIVATE synchronization)
     endif()
+    # every F9 problem report has its picture, or info.txt says why not: a made-up renderer and the software one, no game needed: ninja ps2reportpicturetest
+    add_executable(ps2reportpicturetest EXCLUDE_FROM_ALL tests/report_picture.cpp)
+    target_include_directories(ps2reportpicturetest PRIVATE runtime/src recomp "${PS2_WGPU_DIR}/include")
+    target_link_libraries(ps2reportpicturetest PRIVATE ps2runtime Threads::Threads)
+    if(WIN32)
+        target_link_libraries(ps2reportpicturetest PRIVATE synchronization)
+    endif()
     # the GS message ring between two threads (wrap, full ring, held batches, sleeps and wake-ups), no game needed: ninja ps2queuestresstest
     add_executable(ps2queuestresstest EXCLUDE_FROM_ALL tests/gs_queue_stress.cpp)
     target_include_directories(ps2queuestresstest PRIVATE runtime/src)

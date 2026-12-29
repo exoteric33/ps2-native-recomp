@@ -102,6 +102,7 @@ bool vblank_tick();
 void service();
 void finish();
 void on_present(const gs::DisplayRegs &regs);
+void picture_tick();
 std::string card_note(const std::filesystem::path &state_file);
 }
 
@@ -953,6 +954,7 @@ bool vblank_tick() { return false; }
 void service() {}
 void finish() {}
 void on_present(const gs::DisplayRegs &) {}
+void picture_tick() {}
 std::string card_note(const std::filesystem::path &) { return {}; }
 }
 bool replay_begin() { return false; }
@@ -1737,6 +1739,7 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
     }
     core_sample(Who::Render);
     crash::test_poll(crash::Thread::Gpu);
+    quick::picture_tick();  // the emulation may be waiting for the picture of an F9 report
     return gs::render_pending([&](const gs::DisplayRegs &regs) {
         quick::on_present(regs);  // the picture for an F9 report is taken here, on the thread that may read the GPU
         if (before_present) before_present();

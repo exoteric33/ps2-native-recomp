@@ -253,10 +253,12 @@ if(NOT EMSCRIPTEN)
         target_include_directories(ps2lobbylisttest PRIVATE host)
         target_link_libraries(ps2lobbylisttest PRIVATE Threads::Threads)
 
-        # The quick-menu session browser is independent of SDL and librats; exercise selection and pagination directly.
-        add_executable(ps2lobbyuitest EXCLUDE_FROM_ALL tests/lobby_ui.cpp host/quickmenu.cpp)
+        # The quick-menu session browser, without SDL: selection and pagination. And what a host is told while it waits (lobby_meet.cpp).
+        add_executable(ps2lobbyuitest EXCLUDE_FROM_ALL tests/lobby_ui.cpp host/quickmenu.cpp host/lobby_meet.cpp host/lobby_list.cpp)
         target_include_directories(ps2lobbyuitest PRIVATE host)
         target_compile_definitions(ps2lobbyuitest PRIVATE PS2_NETPLAY)
+        target_link_libraries(ps2lobbyuitest PRIVATE Threads::Threads)
+        ps2_link_librats(ps2lobbyuitest)
     endif()
 
     # Rollback state must restore the memory card and controller pressure state along with the machine.

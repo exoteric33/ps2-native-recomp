@@ -1,8 +1,14 @@
+#include "lobby_meet.hpp"
 #include "quickmenu.hpp"
 
+#include <librats/node/node.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -71,11 +77,48 @@ static quickmenu::Values::LobbyRoom room(int i, const std::string &title = "") {
 }
 
 // ps2lobbyuitest [a folder for pictures of the page]
+// Hosting a disc without a number, with a yes to the DHT: the window must not blame the list, which nobody asked. The node is never started,
+// so nothing leaves this PC. 0: as it should be.
+static int hosting_without_a_number() {
+#ifdef _WIN32
+    _putenv_s("PS2_NETPLAY_LAN", "0");
+    _putenv_s("PS2_NETPLAY_DHT", "");
+#else
+    setenv("PS2_NETPLAY_LAN", "0", 1);
+    unsetenv("PS2_NETPLAY_DHT");
+#endif
+    librats::NodeConfig config;
+    librats::Node node(config);
+    bool asked = false;
+    std::string said;
+    ps2::host::LobbyWays ways;
+    ways.list = true;
+    ways.ask_dht = [&] { return asked = true; };
+    ways.say = [&](const std::string &text) { said = text; };
+    ps2::host::LobbyMeet meet(node, std::string(), ways);
+    meet.host(std::string(), false, true);
+    for (int i = 0; i < 500 && said.find("(DHT)") == std::string::npos; ++i) {
+        meet.look();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    meet.stop();
+    if (!asked || said.find("(DHT)") == std::string::npos) return 1;
+    if (said.find("no disc number") == std::string::npos || said.find("does not answer") != std::string::npos) {
+        std::printf("said: %s\n", said.c_str());
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *const pictures = argc > 1 ? argv[1] : nullptr;
     if (const int bad = question_test(pictures)) {
         std::printf("FAIL: the question in the window, check %d\n", bad);
         return 20 + bad;
+    }
+    if (const int bad = hosting_without_a_number()) {
+        std::printf("FAIL: hosting a disc without a number, check %d\n", bad);
+        return 50 + bad;
     }
     quickmenu::Menu menu;
     menu.open();

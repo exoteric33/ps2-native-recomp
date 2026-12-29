@@ -131,6 +131,7 @@ struct LobbyMeet::Impl {
     std::map<std::string, Dial> dials;  // by PeerId
     std::map<std::string, std::string> stun_addresses;
     std::string own_peer, serial, token, other;
+    std::string dht_why;  // under text_mutex: why the DHT is asked about
     bool pal = true, delayed = true, listed = false, stun_said = false;
 
     Impl(librats::Node &n, LobbyWays w) : node(n), ways(std::move(w)) {}
@@ -225,7 +226,13 @@ struct LobbyMeet::Impl {
             show("Waiting for player 2\n" + why + "\nThe game is on the public network (DHT) instead.");
             return;
         }
-        if (!dht_asked && ways.ask_dht) dht_wanted = true;  // look() asks
+        if (!dht_asked && ways.ask_dht) {
+            {
+                std::lock_guard<std::mutex> lock(text_mutex);
+                dht_why = why;  // said again after a yes
+            }
+            dht_wanted = true;  // look() asks
+        }
         show("Waiting for player 2\n" + why + "\nOnly your own network finds this game now.");
     }
 
@@ -376,7 +383,12 @@ void LobbyMeet::look() {
         p.dht_wanted = false;
         const bool yes = p.ways.ask_dht();
         p.dht_allowed = yes;
-        if (yes) p.other_way("The list of games does not answer.");
+        std::string why;
+        {
+            std::lock_guard<std::mutex> lock(p.text_mutex);
+            why = p.dht_why;
+        }
+        if (yes) p.other_way(why);
     }
     std::string line;
     {

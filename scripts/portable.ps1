@@ -429,6 +429,51 @@ function Show-Version($tool) {
     Say ("  {0,-11} {1}" -f $tool.Name, $start.Line)
 }
 
+# The program of the probe in scripts/cxx.sh, line for line (tests\portable_compiler.ps1 compares the two): what setup.sh rejects must
+# not count as working here, or every build stops at the same place.
+$compilerProbe = @'
+#ifndef __clang__
+#error not clang
+#endif
+#include <format>
+typedef int v4i __attribute__((vector_size(16)));
+int main() {
+  v4i a = {1, 2, 3, 4};
+  return __builtin_reduce_or(__builtin_elementwise_min(a, a)) != 7 || std::format("{}", 1).size() != 1;
+}
+'@
+
+# Lets the compiler build that program, which is never run. Returns why it cannot ('' when it can). A compiler that lost some of its
+# headers or libraries still starts (a player's report: 'mm_malloc.h' file not found, at every try). It works in the user's temp
+# folder, as cxx.sh does, and passes plain file names only: no folder name has to be quoted.
+function Test-Compiler($tool) {
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ('ps2-compiler-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    try {
+        [IO.File]::WriteAllText((Join-Path $folder 't.cpp'), $compilerProbe + "`n")
+        $start = New-Object Diagnostics.ProcessStartInfo
+        $start.FileName = Join-Path (Join-Path $Dir $tool.Name) $tool.Probe
+        $start.Arguments = '-std=c++20 t.cpp -o t.exe'
+        $start.WorkingDirectory = $folder
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        # not 2>&1: Windows PowerShell turns the first line a program writes there into an exception
+        $start.RedirectStandardError = $true
+        $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+        try { $process = [Diagnostics.Process]::Start($start) }
+        catch { return ($_.Exception.Message -split "`n")[0].Trim() }
+        $lines = @($process.StandardError.ReadToEnd() -split "`r?`n")
+        $process.WaitForExit()
+        if ($process.ExitCode -eq 0) { return '' }
+        $first = @($lines | Where-Object { $_ -match 'error:' }) + @("exit code $($process.ExitCode)")
+        return $first[0].Trim()
+    }
+    finally {
+        # a virus scanner may still hold the new program: a leftover in the temp folder is no reason to stop
+        try { [IO.Directory]::Delete($folder, $true) } catch { }
+    }
+}
+
 function Main {
     $started = Get-Date
     if ($Dir.Length -gt 70) {
@@ -452,7 +497,11 @@ function Main {
     foreach ($tool in $tools) {
         if ($Force -or -not (Is-Installed $tool)) { $todo += $tool.Name; continue }
         $problem = (Test-Start $tool).Problem
-        if ($problem) { Say "$($tool.Name) is there but does not start ($problem): fetching it again"; $todo += $tool.Name }
+        if ($problem) { Say "$($tool.Name) is there but does not start ($problem): fetching it again"; $todo += $tool.Name; continue }
+        if ($tool.Name -eq 'llvm-mingw') {
+            $problem = Test-Compiler $tool
+            if ($problem) { Say "$($tool.Name) is there but cannot build a program ($problem): fetching it again"; $todo += $tool.Name }
+        }
     }
     if ($todo.Count -gt 0) {
         $root = [IO.Path]::GetPathRoot($Dir)
@@ -487,7 +536,18 @@ function Main {
     }
 
     Say 'Checking that every tool starts:'
-    foreach ($tool in $tools) { Show-Version $tool }
+    foreach ($tool in $tools) {
+        Show-Version $tool
+        if ($tool.Name -ne 'llvm-mingw' -or $todo -notcontains $tool.Name) { continue }   # one that was there was tried above
+        $problem = Test-Compiler $tool
+        if ($problem) {
+            # without its marker it counts as missing, so the next try (also the app's) fetches it again
+            Remove-Item -LiteralPath (Marker $tool) -Force
+            Fail ("The compiler was just unpacked but cannot build a program: $problem`n" +
+                  "  A virus scanner or a failing drive can remove files. Let the virus scanner leave this folder alone: $Dir`n" +
+                  '  Then restart the PC and try again; the compiler is fetched again then.')
+        }
+    }
 
     $size = (Get-ChildItem -LiteralPath $Dir -Recurse -Force -File | Measure-Object Length -Sum).Sum
     Say ''

@@ -3592,6 +3592,10 @@ function Get-FailureMessage($b) {
             default { return 'The one file could not be written. Is there enough free space in the folder you chose?' }
         }
     }
+    # scripts\portable.ps1 says this, started by the app ('tools') or by setup.sh ('setup'); only the log's last lines have it in both cases
+    if ($tail -match 'just unpacked but cannot build a program') {
+        return 'The compiler was downloaded again but still does not work: a virus scanner is probably removing files from the app''s folder. Let it leave that folder alone, restart the PC and press Try again.'
+    }
     switch ($b.Stage.Id) {
         'tools' {
             if ($b.Error -match 'SHA-256') { return 'A downloaded file failed its checksum test and was thrown away. Please try again. If it keeps failing, a proxy or virus scanner may be changing the download.' }

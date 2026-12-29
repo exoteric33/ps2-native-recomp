@@ -102,6 +102,7 @@ struct BgJob {
     // translate_missing_async: the game continues while the worker builds from a snapshot. A change to data in the
     // window does not invalidate the result. The library checks its code against memory when entered.
     bool miss = false;
+    std::uint32_t seen = 0;               // the look (State::look) that last found the window as the image has it
     bool focused = false;                 // only what the entry points reach (the window was translated as a whole before)
     bool region = false;                  // code of the program itself
     std::uint32_t miss_pc = 0;
@@ -128,7 +129,13 @@ struct Watch {
     int stable = 0;                       // how many checks in a row saw the same content
     bool handled = false;                 // this content was looked at already (a job was made, or none was needed)
     int jobs = 0;                         // background jobs made for this window so far
+    std::vector<std::uint64_t> units;     // unit_hashes() of this content, once start_background has asked for them
 };
+
+// How a look at the windows finds out whether one has changed (PS2_WINDOW_LOOK=hash, pages or verify). Hash: every window is read from its
+// start to its end and hashed. Pages: each page of memory is read once a look, or not at all when code_watch.cpp knows that nobody has written to it,
+// and compared with what it was; what comes out is the same. Both: the two ways side by side, and the run stops at the first difference.
+enum class LookBy { Hash, Pages, Both };
 
 // A view of a translated module (reuse, below): its code, fewer entries, fewer check words. Never freed: the dispatcher points at it.
 struct View {
@@ -216,6 +223,11 @@ struct State {
     std::vector<Started> started;
     int bg_failures = 0;
     std::uint64_t looks = 0, look_us = 0, look_max_us = 0;   // the cost of frame_tick's look at the windows
+    std::uint64_t look_hashed = 0, last_us = 0, last_read = 0;   // bytes hashed; the time and the bytes read when the last line was said
+    LookBy look_by = LookBy::Hash;
+    std::uint32_t look = 0;               // the number of this look
+    std::uint64_t builds_asked = 0;       // how often a look asked whether a build still fits its window
+    std::uint64_t look_trace = 0;         // what every look found, in one number (watch_trace)
     std::mutex mutex;                     // guards queue, done, worker_started
     std::condition_variable wake;
     std::deque<std::shared_ptr<BgJob>> queue;
@@ -318,11 +330,12 @@ bool is_cache_library(const fs::path &p, std::string &prefix) {
 
 // The memory the image in the window at base takes up now: window_extent with that window's cap from the executable (a window that
 // is not one of the program's, such as loaded code found without a segment, keeps the default cap).
-std::uint32_t extent_at(std::uint32_t base) {
+std::uint32_t cap_at(std::uint32_t base) {
     for (std::size_t i = 0; i < g->windows.size(); ++i)
-        if (g->windows[i] == base) return recomp::window_extent(g_ram, kRamSize, base, g->window_caps[i]);
-    return recomp::window_extent(g_ram, kRamSize, base);
+        if (g->windows[i] == base) return g->window_caps[i];
+    return recomp::kWindowCap;
 }
+std::uint32_t extent_at(std::uint32_t base) { return recomp::window_extent(g_ram, kRamSize, base, cap_at(base)); }
 
 std::vector<std::uint8_t> read_file(const fs::path &p) {
     std::ifstream in(p, std::ios::binary);
@@ -1826,13 +1839,14 @@ bool has_return(const std::uint8_t *p, std::size_t n) {
     return false;
 }
 
-bool all_zero(const std::uint8_t *p, std::size_t n) {
-    for (std::size_t i = 0; i + 8 <= n; i += 8) {
-        std::uint64_t w;
-        std::memcpy(&w, p + i, 8);
-        if (w) return false;
-    }
-    return true;
+// Does the window hold code: is there a return in it? By pages this is for a window all of whose pages this look has asked for.
+bool holds_code(std::uint32_t base, std::uint32_t extent) {
+    const auto by_words = [&] { return has_return(g_ram + base, extent); };
+    if (g->look_by == LookBy::Hash) return by_words();
+    bool found = false;
+    for (std::uint32_t at = 0; at < extent && !found; at += code_watch::kLookPage) found = code_watch::look_at((base + at) / code_watch::kLookPage).returns;
+    if (g->look_by == LookBy::Both && found != by_words()) code_watch::differs("a window was taken for code by one way of looking and for data by the other");
+    return found;
 }
 
 constexpr std::uint32_t kWatchEvery = 8;      // frames between two looks at the windows (about 0.13 s)
@@ -1860,7 +1874,7 @@ bool inside_started(std::uint32_t base, std::uint32_t extent, const std::vector<
 // The content of window `base` (extent bytes) has stopped changing. Starts translating it in the background unless something serves it.
 // False when it has to wait for the worker (the window is looked at again at the next look).
 bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
-    if (all_zero(g_ram + base, extent) || !has_return(g_ram + base, extent)) return true;   // empty, or data
+    if (!holds_code(base, extent)) return true;   // empty, or data
     if (ps2::window_covered(base, extent)) {   // the build or an earlier library has this code
         // A quick library from an earlier run, or one made while the window was loading: the better one is made now that it is back.
         if (g->fast.empty() || w.jobs >= kJobsPerWindow) return true;
@@ -1874,8 +1888,8 @@ bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
     // An earlier translation of this window serves its content as it is now (other data, the same code): nothing to translate.
     if (reuse_for_window(base, extent)) return true;
     if (w.jobs >= kJobsPerWindow) return true;
-    const std::vector<std::uint64_t> units = unit_hashes(g_ram + base, extent);
-    if (inside_started(base, extent, units)) return true;
+    if (w.units.empty()) w.units = unit_hashes(g_ram + base, extent);   // kept while the window waits for a place among the builds
+    if (inside_started(base, extent, w.units)) return true;
     if (g->active.size() >= kMaxActive) return false;
     auto job = std::make_shared<BgJob>();
     job->base = base;
@@ -1885,10 +1899,73 @@ bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
     job->frame = ps2::frame_count();
     job->quick = g->two_step;
     ++w.jobs;
-    g->started.push_back({base, extent, units});
+    job->seen = g->look;
+    g->started.push_back({base, extent, w.units});
     if (g->verbose) say("window 0x%08X settled (%u KiB, image %s): translating it in the background while the game goes on", base, extent / 1024, job->name.c_str());
     enqueue(job);
     return true;
+}
+
+// recomp::window_extent() from the pages of this look, and whether any page of the window is another than at the look before. Every page is asked
+// for, so that the next look can say the same of each.
+std::uint32_t seen_extent(std::uint32_t base, std::uint32_t cap, bool &changed) {
+    std::uint32_t size = 0;
+    while (size < cap && base <= kRamSize && size + recomp::kWindowUnit <= kRamSize - base) {
+        bool empty = true, other = false;
+        for (std::uint32_t at = 0; at < recomp::kWindowUnit; at += code_watch::kLookPage) {
+            const code_watch::Seen page = code_watch::look_at((base + size + at) / code_watch::kLookPage);
+            empty &= page.empty;
+            other |= page.changed;
+        }
+        if (empty && size) break;
+        changed |= other;
+        if (empty) return recomp::kWindowUnit;   // the first unit counts, whatever it holds
+        size += recomp::kWindowUnit;
+    }
+    return size ? size : recomp::kWindowUnit;
+}
+
+// Does the window of a job still hold the image the job was made from? The look before found that it does, so only pages that have
+// changed since are compared.
+bool still_fits(BgJob &job) {
+    const std::uint32_t size = static_cast<std::uint32_t>(job.image.size());
+    ++g->builds_asked;
+    const auto by_bytes = [&] { return extent_at(job.base) == size && std::memcmp(g_ram + job.base, job.image.data(), size) == 0; };
+    if (g->look_by == LookBy::Hash || job.base % recomp::kWindowUnit || job.base >= kRamSize || size > kRamSize - job.base) return by_bytes();
+    const bool all = job.seen + 1 != g->look;
+    job.seen = g->look;
+    bool changed = false, fits = seen_extent(job.base, cap_at(job.base), changed) == size;
+    if (fits && (changed || all))
+        for (std::uint32_t at = 0; at < size && fits; at += code_watch::kLookPage)
+            if (all || code_watch::look_at((job.base + at) / code_watch::kLookPage).changed) fits = std::memcmp(g_ram + job.base + at, job.image.data() + at, code_watch::kLookPage) == 0;
+    if (g->look_by == LookBy::Both && fits != by_bytes()) code_watch::differs(fits ? "a background build was kept although its window has changed" : "a background build was dropped although its window is the same");
+    return fits;
+}
+
+// Is the window another than at the look before, and how far does it reach now?
+bool window_changed(Watch &w, std::uint32_t base, std::uint32_t cap, std::uint32_t &extent) {
+    bool changed = false;
+    if (g->look_by != LookBy::Pages) {
+        extent = recomp::window_extent(g_ram, kRamSize, base, cap);
+        const std::uint64_t hash = hash_words(g_ram + base, extent);
+        changed = hash != w.hash || extent != w.extent;
+        w.hash = hash;
+        g->look_hashed += extent;
+    }
+    if (g->look_by != LookBy::Hash) {
+        bool other = false;
+        const std::uint32_t seen = seen_extent(base, cap, other);
+        other |= seen != w.extent;
+        if (g->look_by == LookBy::Both && (seen != extent || other != changed)) {
+            char text[200];
+            std::snprintf(text, sizeof text, "the look at the window 0x%08X: by hash %u KiB, %s; by pages %u KiB, %s", base, extent / 1024, changed ? "changed" : "the same", seen / 1024, other ? "changed" : "the same");
+            code_watch::differs(text);
+        }
+        extent = seen;
+        changed = other;
+    }
+    g->look_trace = (g->look_trace ^ (static_cast<std::uint64_t>(base) << 32 | extent | (changed ? 1u : 0u))) * 0x100000001B3ull;
+    return changed;
 }
 
 // A build whose window has changed (it is still being loaded, or the game put other code there) is of no use: end it, so that the
@@ -1896,13 +1973,12 @@ bool start_background(Watch &w, std::uint32_t base, std::uint32_t extent) {
 void drop_stale_jobs() {
     for (std::size_t i = 0; i < g->active.size();) {
         const std::shared_ptr<BgJob> job = g->active[i];
-        const std::uint32_t size = static_cast<std::uint32_t>(job->image.size());
         // An upgrade (the quick library's code again with the normal flags) is never stale: it is made from its own copy of the image, its
         // result is checked word by word against the window whenever it is entered, and it only replaces a library that already serves
         // this code. A game that keeps data inside the code's 16 KiB units (Metal Gear Solid 3's stage images) changes the window all the time,
         // and before this the build of 60 to 90 s was ended every time, so that code stayed on the slower -O0 build for good.
         const bool state_ok = (job->state == kQueued || job->state == kRunning) && !job->upgrade && !job->miss;
-        if (state_ok && !job->cancel.load() && (extent_at(job->base) != size || std::memcmp(g_ram + job->base, job->image.data(), size) != 0)) {
+        if (state_ok && !job->cancel.load() && !still_fits(*job)) {
             job->cancel = true;
             if (job->state == kQueued) {
                 std::lock_guard lock(g->mutex);
@@ -2035,6 +2111,8 @@ void queue_unmarked() {
 
 void watch_windows() {
     const auto began = Clock::now();
+    ++g->look;
+    if (g->look_by != LookBy::Hash) code_watch::begin_look();
     drop_stale_jobs();
     queue_unmarked();
     queue_pending_upgrades();
@@ -2043,16 +2121,15 @@ void watch_windows() {
         const std::uint32_t base = g->windows[i];
         if (base >= kRamSize || kRamSize - base < recomp::kWindowUnit) continue;
         Watch &w = g->watch[i];
-        const std::uint32_t extent = recomp::window_extent(g_ram, kRamSize, base, g->window_caps[i]);
-        const std::uint64_t hash = hash_words(g_ram + base, extent);
-        if (hash != w.hash || extent != w.extent) {
+        std::uint32_t extent = 0;
+        if (window_changed(w, base, g->window_caps[i], extent)) {
             static const std::string trace = ps2::os::env("PS2_EE_LIVE_WATCH");   // debugging: hex bases of windows whose changes are said
-            if (!trace.empty() && trace.find(lb::hex(base, 8)) != std::string::npos) say("window 0x%08X changed: %u KiB, hash %016llx", base, extent / 1024, static_cast<unsigned long long>(hash));
-            w.hash = hash;
+            if (!trace.empty() && trace.find(lb::hex(base, 8)) != std::string::npos) say("window 0x%08X changed: %u KiB, hash %016llx", base, extent / 1024, static_cast<unsigned long long>(hash_words(g_ram + base, extent)));
             w.extent = extent;
+            w.units.clear();
             w.stable = 0;
             w.handled = false;
-            if (!g->prepare_started && !all_zero(g_ram + base, extent) && has_return(g_ram + base, extent) && !ps2::window_covered(base, extent)) prepare_in_background();
+            if (!g->prepare_started && holds_code(base, extent) && !ps2::window_covered(base, extent)) prepare_in_background();
             continue;
         }
         if (w.handled || ++w.stable < kSettledChecks) continue;
@@ -2067,11 +2144,23 @@ void watch_windows() {
     ++g->looks;
     g->look_us += us;
     g->look_max_us = std::max(g->look_max_us, us);
-    if (g->verbose && g->looks % 100 == 0)
-        say("background watch: %llu looks at %zu windows, %.0f us each on average, %.0f us at most", static_cast<unsigned long long>(g->looks), g->windows.size(), static_cast<double>(g->look_us) / static_cast<double>(g->looks), static_cast<double>(g->look_max_us));
+    if (g->verbose && g->looks % 100 == 0) {
+        const std::uint64_t read = g->look_hashed + (g->look_by == LookBy::Hash ? 0 : code_watch::counts().looked_read * code_watch::kLookPage);
+        say("background watch: %llu looks at %zu windows, %.0f us each on average, %.0f us at most; the last 100: %.0f us and %.0f KiB read each; found %016llX", static_cast<unsigned long long>(g->looks), g->windows.size(),
+            static_cast<double>(g->look_us) / static_cast<double>(g->looks), static_cast<double>(g->look_max_us), static_cast<double>(g->look_us - g->last_us) / 100.0, static_cast<double>(read - g->last_read) / 102400.0,
+            static_cast<unsigned long long>(g->look_trace));
+        g->last_us = g->look_us;
+        g->last_read = read;
+    }
 }
 
 }  // namespace
+
+// For tests: what every look at the windows has found so far, and what they cost.
+std::uint64_t watch_trace() { return g ? g->look_trace : 0; }
+std::uint64_t watch_time_us() { return g ? g->look_us : 0; }
+std::uint64_t watch_hashed() { return g ? g->look_hashed : 0; }
+std::uint64_t watch_builds() { return g ? g->builds_asked : 0; }
 
 void drain_misses() {
     if (!g || !g->ready) return;
@@ -2274,6 +2363,8 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     const std::string bg = ps2::os::env("PS2_EE_LIVE_BG");
     g->background = bg != "0" && bg != "off";
     g->verbose = !ps2::os::env("PS2_EE_LIVE_VERBOSE").empty();
+    const std::string by = ps2::os::env("PS2_WINDOW_LOOK");
+    g->look_by = by == "hash" ? LookBy::Hash : by == "pages" ? LookBy::Pages : by == "verify" || code_watch::verifying() ? LookBy::Both : code_watch::on() ? LookBy::Pages : LookBy::Hash;
     g->watch.assign(g->windows.size(), Watch{});
     ps2::os::at_exit(quit_worker);   // even with the window watch off, a miss can start a worker
     ps2::os::at_run_end(stop_at_run_end);

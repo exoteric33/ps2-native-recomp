@@ -36,6 +36,10 @@
 // drawing thread inside the trip's lock, the vector thread blocked on that lock at its next XGKICK) and the VIF1 loads were not put back
 // with the drawing thread alone. Prints "depth trip through VIF1: 0 failed" when all is well. Built by CMake: ninja ps2depthtriptest.
 //
+// `depth_trip watch`, with PS2_DEPTH_TRIP=1 and PS2_CODE_WATCH=1 (runtime/src/code_watch.cpp closes pages of main memory, too): a made-up module has
+// check words beside the depth buffer, on a page the trip guards, and on a page of its own that the watch has closed. The words are changed
+// and put back while a trip is armed and while none is: the module must be out and in again at once, and the depth must be the real one.
+//
 // `depth_trip crash` (only when built with -DDEPTH_TRIP_CRASH and host/crash.cpp, as tests/depth_trip.py does): the crash report must
 // still come with the trip's guard handler in place. It installs the runner's crash handlers (host/crash.cpp), arms a trip (the
 // guard handler is installed then: a vectored handler on Windows, a SIGSEGV action chained to the crash report's on Linux), reads the
@@ -46,7 +50,11 @@
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
 #include "gs/queue.hpp"
+#include "code_watch.hpp"
+#include "dispatch_cache.hpp"
 #include "hw.hpp"
+#include "interp.hpp"
+#include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
@@ -496,6 +504,53 @@ int vif_main() {
 
 }  // namespace
 
+int watch_main() {
+    constexpr std::uint32_t kNear = 0x100, kFar = 0x20000, kFirst = kBuffer + 0x940;   // the buffer begins on the page of kNear
+    static const std::uint16_t entries[] = {1};
+    static const UnitInfo unit{0, 4, [](Cpu &, std::uint32_t, std::uint32_t) {}, entries};
+    static const std::uint32_t checks[] = {kNear, 0x11111111u, kFar, 0x22222222u};
+    static const ModuleInfo module{"made up", kBuffer, 0x40000, checks, 2, &unit, 1};
+    const auto put = [](std::uint32_t at, std::uint32_t v) { std::memcpy(ram(kBuffer + at), &v, 4); };
+    put(kNear, checks[1]), put(kFar, checks[3]);
+    read_dispatch_switches();
+    register_modules(&module, 1);
+    const std::uint32_t size = bytes_of(gs::PSMZ32, kWidth, 32);
+    const auto in_place = [] { return bump_soft_epoch(), window_module_in_place(kBuffer); };
+    std::uint64_t real = 0;
+    int wrong_code = 0, wrong_depth = 0;
+    std::uint32_t closed = 0;
+    for (int round = 0; round < 48; ++round) {
+        for (int n = 0; n < 5000; ++n) code_watch::tick();   // long enough for every page that may be closed
+        closed += code_watch::counts().shut;
+        scene(gs::PSMZ32);
+        if (round % 8 < 6) store_row(0, kFirst);   // armed from here on
+        for (int n = 0; n < (round % 3 ? 5000 : 0); ++n) code_watch::tick();
+        wrong_code += !in_place();
+        const std::uint32_t k = round % 2;
+        const auto change = [&](std::uint32_t v) {
+            if (round % 4 < 2) put(checks[2 * k], v);
+            else std::thread([&] { put(checks[2 * k], v); }).join();
+        };
+        change(0);
+        wrong_code += in_place();
+        change(checks[2 * k + 1]);
+        wrong_code += !in_place();
+        if (round % 8 < 6) {
+            const std::uint64_t seen = fnv(ram(kFirst), size);
+            if (!real) real = seen;
+            wrong_depth += seen != real;
+            over_and_back(gs::PSMZ32);
+            load(kFirst, kZbp * 32, gs::PSMZ32, 0, 0, kWidth, 32);
+        }
+        after(gs::PSMZ32);
+    }
+    const gs::TripCounts c = gs::trip_counts();
+    std::printf("watch: depth %016llx, the module's checks wrong %d times, the depth %d times\n", static_cast<unsigned long long>(real), wrong_code, wrong_depth);
+    std::fprintf(stderr, "[test] watch: kept %u, made right %u, pages closed %u\n%s\n", c.kept, c.resolved, closed, code_watch::line().c_str());
+    if (code_watch::on() && (closed < 48 || code_watch::counts().failed)) std::printf("watch: nothing was closed, or a check failed\n"), ++wrong_code;
+    return wrong_code + wrong_depth != 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]) == "vif") return vif_main();
     const bool crash_test = argc > 1 && std::string(argv[1]) == "crash";
@@ -519,7 +574,10 @@ int main(int argc, char **argv) {
         gs::close_backend();
     });
     std::uint32_t rounds_counted = 0;
-    if (argc > 1 && std::string(argv[1]) == "timing") {
+    int bad = 0;
+    if (argc > 1 && std::string(argv[1]) == "watch") {
+        bad = watch_main();
+    } else if (argc > 1 && std::string(argv[1]) == "timing") {
         const int rounds = argc > 2 ? std::atoi(argv[2]) : 200;
         setup(gs::PSMZ32);
         memory_sum(gs::PSMZ32);
@@ -575,5 +633,5 @@ int main(int argc, char **argv) {
     gs::queue::render().wake();
     render.join();
     if (rounds_counted) std::printf(", drawing thread %.2f downloads a round\n", (static_cast<double>(reads) - 2) / rounds_counted);
-    return 0;
+    return bad;
 }

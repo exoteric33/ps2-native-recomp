@@ -4,6 +4,7 @@
 #include "gif.hpp"
 #include "queue.hpp"
 #include "raster.hpp"
+#include "../code_watch.hpp"
 #include "../hw.hpp"
 #include "../kernel.hpp"
 #ifdef PS2_GPU
@@ -1823,6 +1824,7 @@ void resolve(Pick pick) {
                 g_armed_count.fetch_sub(1);
                 g_counts.resolved.fetch_add(1);
                 a.freed.fetch_add(1);
+                code_watch::take_back(a.page_lo, a.page_hi);
                 queue::notify(a.freed);
             }
         } else {
@@ -1848,9 +1850,9 @@ bool on_fault(std::uintptr_t address) {
         bool held = false;
         for (const Armed &a : g_armed) held = held || (a.state.load() != kFree && covers(a));
         if (held) continue;  // armed again meanwhile: that one too
-        // Nothing holds the page (any more): it was made right just now or by another thread meanwhile. Nothing else guards main
-        // memory, so open the page.
-        queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
+        // Nothing holds the page (any more): it was made right just now or by another thread meanwhile, or the watch over loaded code
+        // has closed it (code_watch.cpp, PS2_CODE_WATCH), which must know that it is written. So open the page.
+        if (!code_watch::reopen(address)) queue::guard(page_down(reinterpret_cast<std::uint8_t *>(address)), queue::guard_page(), false);
         return true;
     }
 }
@@ -1896,9 +1898,13 @@ bool arm(const DownloadKey &key, std::uint8_t *data, std::uint32_t qwords) {
             full = true;
             continue;
         }
-        if (!queue::guard(page_lo, static_cast<std::size_t>(page_hi - page_lo), true)) return false;
         Armed &a = g_armed[slot];
         const bool replaced = a.state.load() == kArmed;
+        if (!replaced) code_watch::lend(page_lo, page_hi);
+        if (!queue::guard(page_lo, static_cast<std::size_t>(page_hi - page_lo), true)) {
+            if (!replaced) code_watch::take_back(page_lo, page_hi);
+            return false;
+        }
         if (!++g_next_id) ++g_next_id;
         a.id.store(g_next_id);
         a.lo.store(lo);

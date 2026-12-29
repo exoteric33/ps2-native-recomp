@@ -62,7 +62,8 @@ inline bool span_ok(std::uint32_t base, std::uint32_t off, const std::uint32_t *
 // The live soft table starts with the index of its shared values. Before those values
 // come groups {entry offset, range count, ranges...}. Each range gives a byte offset,
 // a word count and the index of its first expected word relative to the group.
-inline bool soft_ok(std::uint32_t base, const std::uint32_t *group) {
+// Never inlined: the runner sets the range count to 0 while nobody can write the words unnoticed (code_watch.cpp), so it is read anew at every call.
+[[gnu::noinline]] inline bool soft_ok(std::uint32_t base, const std::uint32_t *group) {
     for (std::uint32_t i = 0; i < group[1]; ++i) {
         const auto *range = group + 2 + 3 * i;
         if (!span_ok(base, range[0], group + range[2], range[1])) return false;

@@ -342,6 +342,15 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2codewatchtest PRIVATE synchronization)
     endif()
+    # The looks at the code windows find the same with every page read and with only those that somebody may have written (PS2_WINDOW_LOOK,
+    # PS2_CODE_WATCH): random writes over windows inside each other, faults put in on purpose, and the time for 13 big windows, no game needed: ninja ps2windowlooktest
+    add_executable(ps2windowlooktest EXCLUDE_FROM_ALL tests/window_look.cpp runtime/src/dispatch.cpp runtime/src/code_watch.cpp)
+    target_include_directories(ps2windowlooktest PRIVATE runtime/src recomp)
+    target_compile_definitions(ps2windowlooktest PRIVATE PS2_DISPATCH_FAULTS PS2_CODE_WATCH_FAULTS)
+    target_link_libraries(ps2windowlooktest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2windowlooktest PRIVATE synchronization)
+    endif()
     # Fixed-base overlay loaded_at() fail hint keeps repeated misses O(1) without skipping live RAM checks: ninja ps2dispatchfailhinttest
     add_executable(ps2dispatchfailhinttest EXCLUDE_FROM_ALL tests/dispatch_fail_hint.cpp)
     target_include_directories(ps2dispatchfailhinttest PRIVATE runtime/src)

@@ -27,7 +27,7 @@ namespace ps2 {
 // The soft checks of one module, by entry offset (ee_live.hpp, SoftChecks).
 struct SoftIndex {
     std::unordered_map<std::uint32_t, const std::uint32_t *> groups;   // entry offset -> group in the library
-    std::uint8_t quiet = 0;   // code_watch.cpp: the module's check words are as translated, and nobody can write them unnoticed
+    code_watch::Checks checks;   // PS2_CODE_WATCH: which of the module's check words are as translated, with nobody able to write them unnoticed
 };
 
 bool CoveringModule::soft_entry(std::uint32_t offset) const { return soft && soft->groups.count(offset) != 0; }
@@ -44,7 +44,7 @@ std::set<std::string> g_module_misses;
 constexpr std::uint32_t kModuleMagic = 0x32524E53u;
 // The "xff2" objects of Shadow of the Colossus: same search, the size sits at 0x14
 constexpr std::uint32_t kXffMagic = 0x32666678u;
-constexpr std::uint8_t kNotQuiet = 0;
+const code_watch::Checks kNotWatched;
 
 struct Instance {
     const ModuleInfo *module;
@@ -52,7 +52,7 @@ struct Instance {
     std::uint32_t base;
     int rank;
     std::uint64_t verified_epoch;
-    const std::uint8_t *quiet = &kNotQuiet;   // SoftIndex::quiet
+    const code_watch::Checks *watched = &kNotWatched;   // SoftIndex::checks
     // The words in_place() looks at one by one, beside the rest of what a lookup reads of an instance. Null when it does not do that:
     // no words to check, or a module that is checked in full every time.
     const std::uint32_t *checks = module->fixed_base && module->check_count ? module->checks : nullptr;
@@ -145,7 +145,9 @@ struct DispatchStats {
 };
 DispatchStats g_stats;
 
-bool loaded_at(const ModuleInfo &m, std::uint32_t base, std::uint32_t *fail_hint = nullptr) {
+// `watched`: what code_watch.cpp knows of the module's check words. The pieces it vouches for hold what they were translated from, so the answer
+// and the first word that differs are the same without reading them.
+bool loaded_at(const ModuleInfo &m, std::uint32_t base, std::uint32_t *fail_hint = nullptr, const code_watch::Checks *watched = nullptr) {
     if (m.fixed_base) {
         if (base != m.fixed_base) return false;
     } else if (ld32(base + (ld32(base) == kXffMagic ? 0x14u : 0x2Cu)) != m.size) {
@@ -161,21 +163,33 @@ bool loaded_at(const ModuleInfo &m, std::uint32_t base, std::uint32_t *fail_hint
             return false;
         }
     }
-    std::uint32_t k = 0;
-    for (; k < m.check_count; ++k)
-        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) {
-            if (g_stats.on) {
-                ++g_stats.full_checks;
-                g_stats.words += k + 1;
+    std::uint64_t words = 0;
+    const auto differs = [&](std::uint32_t first, std::uint32_t count) {
+        for (std::uint32_t k = first; k < first + count; ++k)
+            if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) {
+                words += k - first + 1;
+                if (fail_hint) *fail_hint = k;
+                return true;
             }
-            if (fail_hint) *fail_hint = k;
-            return false;
-        }
+        words += count;
+        return false;
+    };
+    bool same = true;
+    if (watched && !watched->pieces.empty()) {
+        if (!__atomic_load_n(&watched->quiet, __ATOMIC_ACQUIRE))
+            for (const code_watch::Checks::Piece &p : watched->pieces)
+                if (!__atomic_load_n(&p.quiet, __ATOMIC_ACQUIRE) && differs(p.first, p.count)) {
+                    same = false;
+                    break;
+                }
+    } else {
+        same = !differs(0, m.check_count);
+    }
     if (g_stats.on) {
         ++g_stats.full_checks;
-        g_stats.words += k;
+        g_stats.words += words;
     }
-    return true;
+    return same;
 }
 
 // The word a call checks turns with each call, so every translated code word
@@ -245,7 +259,7 @@ std::uint32_t audit_interval() {
     static std::uint32_t countdown = 0;
     // A module's first use after its memory may have changed (the epoch moved) is checked in full, later calls spot check.
     if (full || !i.module->fixed_base || i.verified_epoch != g_soft_epoch) {
-        if (!loaded_at(*i.module, i.base)) return nullptr;
+        if (!loaded_at(*i.module, i.base, nullptr, i.watched)) return nullptr;
         i.verified_epoch = g_soft_epoch;
         return &i;
     }
@@ -304,7 +318,7 @@ Instance *add_instance(std::uint32_t base, const ModuleInfo *m, int rank, const 
     std::size_t at = 0;
     while (at < g_instances.size() && g_instances[at].rank >= rank) ++at;
     check_program_units();
-    return g_instances.insert(at, Instance{m, soft && !soft->groups.empty() ? soft : nullptr, base, rank, g_soft_epoch, soft ? &soft->quiet : &kNotQuiet});
+    return g_instances.insert(at, Instance{m, soft && !soft->groups.empty() ? soft : nullptr, base, rank, g_soft_epoch, soft ? &soft->checks : &kNotWatched});
 }
 
 const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
@@ -459,7 +473,7 @@ std::uint32_t share_asked(std::uint32_t count) {
 // in_place() without its debugging switches (make_route saw that they are off): the same words, the same cursor. The word this instance
 // will be asked for at the next lookup lies `ahead` checks further on if that one walks as far as this one; its cache lines are fetched now.
 inline bool still_in_place(Instance &i, std::uint32_t pc, std::uint32_t ahead) {
-    if (__atomic_load_n(i.quiet, __ATOMIC_ACQUIRE)) {   // the check would find nothing; what it leaves behind is the same
+    if (__atomic_load_n(&i.watched->quiet, __ATOMIC_ACQUIRE)) {   // the check would find nothing; what it leaves behind is the same
         if (i.verified_epoch != g_soft_epoch) i.verified_epoch = fault(16) ? i.verified_epoch : g_soft_epoch;
         else if (!fault(17)) ++g_spot_cursor;
         return true;
@@ -507,7 +521,7 @@ bool soft_same(std::uint32_t base, const std::uint32_t *group) {
     if (g_stats.on) return resolve_modules(pc, true, serving);   // it counts and takes the time
     for (std::uint32_t n = 0; n < r.later; ++n) {
         const std::uint32_t k = g_asked[r.modules + n];
-        if (loaded_at(g_modules[k], g_modules[k].fixed_base, &g_fail_hint[k])) return resolve_modules(pc, true, serving);
+        if (loaded_at(g_modules[k], g_modules[k].fixed_base, &g_fail_hint[k], &g_soft[k].checks)) return resolve_modules(pc, true, serving);
     }
     return serving || !g_relocatable || pc >= kRamSize ? Resolved{} : resolve_header(pc, true);
 }
@@ -636,7 +650,7 @@ Resolved resolve_modules(std::uint32_t pc, bool needs_entry, bool serving) {
                 // below could only agree with it or send us on to the next module; skipping it first saves one pass over every check word
                 // (tens of thousands) for each call into code the module has no entry for, which the interpreter makes all the time.
                 if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
-                if (!loaded_at(m, m.fixed_base, &g_fail_hint[k])) continue;
+                if (!loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) continue;
                 const Instance *added = add_instance(m.fixed_base, &m, rank, &g_soft[k]);
                 if (!needs_entry) return {added, nullptr, 0};
                 if (const std::uint16_t entry = module_entry(*added, pc, unit)) return {added, unit, entry};
@@ -784,13 +798,13 @@ void set_program_units(bool on) {
 
 bool program_units_on() { return !g_index.empty() || g_units.empty(); }
 
-// Tells code_watch.cpp about module k. Its module and its flag stay where they are (deques that only grow), until register_modules().
+// Tells code_watch.cpp about module k. Its module and its checks stay where they are (deques that only grow), until register_modules().
 void watch_module(std::size_t k) {
     if (!code_watch::on()) return;
     std::vector<const std::uint32_t *> groups;
     groups.reserve(g_soft[k].groups.size());
     for (const auto &[entry, group] : g_soft[k].groups) groups.push_back(group);
-    code_watch::add(g_modules[k], &g_soft[k].quiet, std::move(groups));
+    code_watch::add(g_modules[k], g_soft[k].checks, std::move(groups));
 }
 
 void register_modules(const ModuleInfo *modules, std::uint32_t count) {
@@ -942,7 +956,7 @@ std::vector<CoveringModule> modules_covering(std::uint32_t pc) {
 bool window_reused(std::uint32_t base, std::uint32_t size) {
     for (std::size_t k = 0; k < g_modules.size(); ++k) {
         const ModuleInfo &m = g_modules[k];
-        if (g_kinds[k] == kViewCovers && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
+        if (g_kinds[k] == kViewCovers && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) return true;
     }
     return false;
 }
@@ -960,7 +974,7 @@ bool view_in_place(std::uint32_t pc, UnitFn unit) {
         if (!u || u->function != unit) continue;
         const std::uint32_t off = pc - m.fixed_base;
         const auto &served = g_view_served[k];
-        if (std::binary_search(served.begin(), served.end(), off) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
+        if (std::binary_search(served.begin(), served.end(), off) && loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) return true;
     }
     return false;
 }
@@ -976,7 +990,7 @@ bool window_covered(std::uint32_t base, std::uint32_t size) {
     // A view that serves only part of its module (ee_live.cpp, add_view_module) does not count: the window still wants a translation of its own.
     for (std::size_t k = 0; k < g_modules.size(); ++k) {
         const ModuleInfo &m = g_modules[k];
-        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k])) return true;
+        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) return true;
     }
     return false;
 }
@@ -1034,7 +1048,7 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
             if (g_ranks[k] != rank || !m.fixed_base) continue;
             if (m.fixed_base >= end || m.fixed_base + m.size <= base) continue;
             if (std::any_of(g_instances.begin(), g_instances.end(), [&](const Instance &i) { return i.module == &m; })) continue;
-            if (loaded_at(m, m.fixed_base, &g_fail_hint[k])) add_instance(m.fixed_base, &m, rank, &g_soft[k]);
+            if (loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) add_instance(m.fixed_base, &m, rank, &g_soft[k]);
         }
     }
     // Collect active instances overlapping [base, end).

@@ -3,6 +3,7 @@
 #include "hw.hpp"
 #include "io.hpp"
 #include "sio2.hpp"
+#include "sif.hpp"
 #include "spu2.hpp"
 #include "../hw.hpp"
 #include "../load_stats.hpp"
@@ -997,19 +998,45 @@ std::uint64_t run_until_ee_interrupt(std::uint64_t ee_cycles) { return run_impl(
 
 bool idle() { return !kernel::current() && kernel::g_events.empty(); }
 
-void dump() {
-    using namespace kernel;
-    for (const auto &[id, m] : g_modules) std::fprintf(stderr, "[iop] module %d %s at 0x%08X\n", id, m.name.c_str(), m.base);
-    for (const auto &[id, t] : g_threads)
-        std::fprintf(stderr, "[iop] thread %d status %d prio %d wait %d/%d pc 0x%08X (%s)\n", id, t.status, t.priority, t.wait, t.wait_id,
-                     id == g_current ? g_cpu.pc : t.context.pc, wait_words(t).c_str());
-}
-
 // The name of the module whose code holds an address, for the thread list ("" when none does).
 static std::string module_of(std::uint32_t address) {
     for (const auto &[id, m] : kernel::g_modules)
         if (address >= m.base && address - m.base < m.size) return m.name;
     return {};
+}
+
+// What a thread's line of dump() says beyond its state: where a waiting thread was called from (the loop that sleeps), how long a
+// DelayThread asked for (a0, which the import stub leaves alone), and the RPC call its server function has not returned from.
+static std::string wait_details(const kernel::Thread &t, const Cpu &cpu) {
+    using namespace kernel;
+    std::string out;
+    char b[64];
+    if (t.status == kWait || t.status == kWaitSuspend) {
+        const std::uint32_t ra = cpu.r[31];
+        std::snprintf(b, sizeof b, ", ra 0x%08X", ra);
+        out += b;
+        for (const auto &[id, m] : g_modules)
+            if (ra >= m.base && ra - m.base < m.size) {
+                std::snprintf(b, sizeof b, "+0x%X)", ra - m.base);
+                out += " (" + m.name + b;
+                break;
+            }
+        if (t.wait == kWaitDelay) {
+            std::snprintf(b, sizeof b, ", asked %u us", cpu.r[4]);
+            out += b;
+        }
+    }
+    return out + sif::iop_thread_running_call(t.rpc_server);
+}
+
+void dump() {
+    using namespace kernel;
+    for (const auto &[id, m] : g_modules) std::fprintf(stderr, "[iop] module %d %s at 0x%08X\n", id, m.name.c_str(), m.base);
+    for (const auto &[id, t] : g_threads) {
+        const Cpu &cpu = id == g_current ? g_cpu : t.context;
+        std::fprintf(stderr, "[iop] thread %d status %d prio %d wait %d/%d pc 0x%08X (%s)%s\n", id, t.status, t.priority, t.wait, t.wait_id,
+                     cpu.pc, wait_words(t).c_str(), wait_details(t, cpu).c_str());
+    }
 }
 
 std::string thread_summary() {

@@ -1851,14 +1851,25 @@ void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t threa
 }
 
 void dump() {
-    for (const auto &[id, c] : g_held_calls) std::fprintf(stderr, "[sif] endpoint 0x%08X call fn %u is waiting for its reply\n", id, c.rpc_number);
+    for (const auto &[id, c] : g_held_calls)
+        std::fprintf(stderr, "[sif] endpoint 0x%08X call fn %u is waiting for its reply (server 0x%08X)\n", id, c.rpc_number,
+                     server_id_of_endpoint(c.server_data));
     if (g_hle_waited) std::fprintf(stderr, "[sif] %llu calls waited for their server's thread\n", static_cast<unsigned long long>(g_hle_waited));
     for (const auto &[thread, list] : g_hle_waiting)
         for (const WaitingCall &w : list)
             std::fprintf(stderr, "[sif] call fn %u to 0x%08X waits for its server's thread 0x%08X\n", w.call.rpc_number,
                          w.call.server_data ^ kServerXor, thread);
-    for (const auto &[queue, list] : g_requests)
-        if (!list.empty()) std::fprintf(stderr, "[sif] queue 0x%08X has %zu requests\n", queue, list.size());
+    for (const auto &[queue, list] : g_requests) {
+        if (list.empty()) continue;
+        std::string calls;
+        for (std::size_t i = 0; i < list.size() && i < 8; ++i) {
+            char item[48];
+            std::snprintf(item, sizeof item, "%s server 0x%08X fn %u", i ? "," : "", server_id_of_endpoint(list[i].call.server_data),
+                          list[i].call.rpc_number);
+            calls += item;
+        }
+        std::fprintf(stderr, "[sif] queue 0x%08X has %zu requests:%s%s\n", queue, list.size(), calls.c_str(), list.size() > 8 ? ", ..." : "");
+    }
     for (const auto &[id, b] : g_binds) std::fprintf(stderr, "[sif] bind to 0x%08X is waiting\n", id);
     for (const auto &[id, n] : g_absent_servers)
         std::fprintf(stderr, "[sif] no server 0x%08X: a bind to it timed out, %llu later binds were answered after one frame\n", id,
@@ -1896,6 +1907,16 @@ void dump() {
         line += item;
     }
     if (!line.empty()) std::fprintf(stderr, "[sif] RPC servers of IOP modules:%s\n", line.c_str());
+}
+
+// For the thread's line in iop::dump(): the call a server thread took and has not answered. g_held_calls (in the save state already)
+// is keyed by the endpoint, which the thread keeps in rpc_server.
+std::string iop_thread_running_call(std::uint32_t endpoint) {
+    const auto it = g_held_calls.find(endpoint);
+    if (it == g_held_calls.end()) return {};
+    char b[80];
+    std::snprintf(b, sizeof b, ", runs call fn %u of server 0x%08X", it->second.rpc_number, server_id_of_endpoint(it->second.server_data));
+    return b;
 }
 
 // The thread list of the F9 report asks these three; they only read.

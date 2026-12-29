@@ -1124,6 +1124,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2sifheldtest PRIVATE synchronization)
     endif()
+    # the stop log names what a hanging IOP sound driver waits for (private issue 56, no game needed): ninja ps2iopwaitlogtest
+    add_executable(ps2iopwaitlogtest EXCLUDE_FROM_ALL tests/iop_wait_log.cpp)
+    target_include_directories(ps2iopwaitlogtest PRIVATE runtime/src)
+    target_link_libraries(ps2iopwaitlogtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iopwaitlogtest PRIVATE synchronization)
+    endif()
     # a bind to an RPC server nobody registered waits once, later binds to it are answered within a frame (Mercenaries, no game needed): ninja ps2sifbindtest
     add_executable(ps2sifbindtest EXCLUDE_FROM_ALL tests/sif_bind_wait.cpp)
     target_include_directories(ps2sifbindtest PRIVATE runtime/src)

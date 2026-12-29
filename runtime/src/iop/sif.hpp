@@ -29,6 +29,7 @@ void dump();
 std::string rpc_call_of_ee_semaphore(int sema);
 std::string open_calls_text();
 std::string iop_thread_rpc_wait(int thread, int queue);
+std::string iop_thread_running_call(std::uint32_t endpoint);  // for iop::dump(): the unanswered call of the server this thread serves
 // How many SIF commands with this id came from the EE with no IOP handler for them this run (dropped, as the console does).
 std::uint64_t unhandled_commands(std::uint32_t cid);
 

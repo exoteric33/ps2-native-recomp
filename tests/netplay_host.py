@@ -72,10 +72,11 @@ def wait(q, d, what, seconds):
     while time.time() < end and what not in text(d) and q.poll() is None: time.sleep(.2)
     return what in text(d)
 
-# Select and Start open the menu; five times up from Resume is the session list, its first row is Host. Every question: left, then Cross.
+# Select and Start open the menu; five times up from Resume is the session list, which opens without a question; its first row is Host.
+# Hosting is the one thing asked: "Back" is highlighted, so left, then Cross.
 steps, frame = ["0 plug 0", "60 button 0 back 20", "66 button 0 start 10"], 130
 # (long pauses: when the search starts the window can stand still for seconds, and two steps in one go would arrive in the wrong order)
-for button, pause in [("dpup", 40)] * 5 + [("a", 180), ("dpleft", 90), ("a", 600), ("a", 180), ("dpleft", 90), ("a", 25)]:
+for button, pause in [("dpup", 40)] * 5 + [("a", 180), ("a", 180), ("dpleft", 90), ("a", 25)]:
     steps.append("%d button 0 %s 6" % (frame, button)); frame += pause
 def play(names): return "".join("%d button 0 %s 5\n" % (n, names[n // 15 % len(names)]) for n in range(1800, 7000, 15))
 

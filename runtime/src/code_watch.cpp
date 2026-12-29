@@ -30,10 +30,12 @@ namespace ps2::code_watch {
 
 #ifdef PS2_CODE_WATCH_FAULTS
 int g_fault = 0;
+std::uint32_t g_system_page = 0;
 bool g_eager = false, g_whole = false;
 static bool fault(int n) { return g_fault == n; }
 #else
 static constexpr bool g_eager = false, g_whole = false;
+static constexpr std::uint32_t g_system_page = 0;
 static constexpr bool fault(int) { return false; }
 #endif
 
@@ -65,6 +67,7 @@ bool g_closed[kPages];
 std::uint8_t g_lent[kPages];                    // how many depth round trips hold it (lend)
 std::uint32_t g_now = 0, g_next_due = kNever;
 bool g_ready = false;       // the handler is there
+bool g_asked_for = false;   // PS2_CODE_WATCH is set: say more than one line at the end
 bool g_away = false;        // somebody else has the pages (tick)
 Counts g_counts;
 std::atomic<std::uint64_t> g_faults{0};
@@ -192,11 +195,13 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS *e) {
     return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool install() {
+std::uint32_t system_page() {
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
-    return info.dwPageSize == kPage && AddVectoredExceptionHandler(1, on_fault) != nullptr;
+    return info.dwPageSize;
 }
+
+bool install() { return AddVectoredExceptionHandler(1, on_fault) != nullptr; }
 
 // The library's table sits in its read-only data: writable from now on (a private copy of those pages). False when it is no plain data.
 bool open_table(const std::uint32_t *from, const std::uint32_t *to) {
@@ -235,8 +240,9 @@ void on_fault(int sig, siginfo_t *info, void *context) {
     sigaction(SIGSEGV, &g_previous, nullptr);   // the access faults again and the system ends the run
 }
 
+std::uint32_t system_page() { return static_cast<std::uint32_t>(sysconf(_SC_PAGESIZE)); }
+
 bool install() {
-    if (sysconf(_SC_PAGESIZE) != static_cast<long>(kPage)) return false;
     struct sigaction action{};
     action.sa_sigaction = on_fault;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -259,6 +265,7 @@ bool open_table(const std::uint32_t *from, const std::uint32_t *to) {
     return covered >= hi && mprotect(reinterpret_cast<void *>(lo), hi - lo, PROT_READ | PROT_WRITE) == 0;
 }
 #else
+std::uint32_t system_page() { return 0; }
 bool install() { return false; }
 bool open_table(const std::uint32_t *, const std::uint32_t *) { return false; }
 #endif
@@ -335,15 +342,25 @@ void report(const Item &i, const char *when) {
     halt("PS2_CODE_WATCH=verify: a check that would have been left out failed");
 }
 
+// Nothing is closed from here on: exit() destroys the lists above while other threads may still write main memory. A run that ends by a crash
+// inside the watch still holds the lock: then nothing is said and nothing is opened, instead of waiting for ever.
 void at_end() {
-    if (on() && g_ready) std::fprintf(stderr, "%s\n", line().c_str());
+    if (!on()) return;
+    for (int n = 0; g_busy.test_and_set(std::memory_order_acquire); std::this_thread::yield())
+        if (++n > 100000) return;
+    g_busy.clear(std::memory_order_release);
+    if (g_asked_for || !g_items.empty() || g_counts.closed) std::fprintf(stderr, "%s\n", line().c_str());
+    Hold hold;
+    release_all();
+    g_mode = Mode::Off;
 }
 
 }  // namespace
 
 void read_switch() {
     const std::string v = os::env("PS2_CODE_WATCH");
-    const Mode mode = v.empty() || v == "0" ? Mode::Off : v == "verify" ? Mode::Verify : Mode::On;
+    const Mode mode = v == "0" ? Mode::Off : v == "verify" ? Mode::Verify : Mode::On;
+    g_asked_for = !v.empty();
     if (mode == g_mode) return;
     if (on()) {
         forget();
@@ -352,8 +369,9 @@ void read_switch() {
     if (mode == Mode::Off) return;
     if (!g_ready) {
         std::fill(std::begin(g_due), std::end(g_due), kNever);
-        if (!install()) {
-            std::fprintf(stderr, "[code-watch] off: this system has no page protection the runner can use\n");
+        // Pages of 4 KiB only (a Mac with an Apple chip has 16): everything here counts in them. The whole of main memory must be on pages of its own.
+        if ((g_system_page ? g_system_page : system_page()) != kPage || reinterpret_cast<std::uintptr_t>(g_ram) % kPage || !install()) {
+            if (g_asked_for) std::fprintf(stderr, "[code-watch] off: this system has no page protection the runner can use\n");
             return;
         }
         g_ready = true;
@@ -361,7 +379,7 @@ void read_switch() {
         os::at_exit(at_end);
     }
     g_mode = mode;
-    std::fprintf(stderr, "[code-watch] %s\n", mode == Mode::Verify ? "watching pages with loaded code, every check is still made" : "checks of loaded code nobody has written to are left out");
+    if (g_asked_for) std::fprintf(stderr, "[code-watch] %s\n", mode == Mode::Verify ? "watching pages with loaded code, every check is still made" : "checks of loaded code nobody has written to are left out");
 }
 
 void add(const ModuleInfo &m, Checks &checks, std::vector<const std::uint32_t *> groups) {
@@ -451,13 +469,13 @@ void tick() {
     ++g_counts.refreshes;
     g_counts.written += faults != g_faults_seen;
     g_faults_seen = faults;
-    if (g_counts.refreshes % 1800 == 0) std::fprintf(stderr, "%s\n", line().c_str());
+    if (g_asked_for && g_counts.refreshes % 1800 == 0) std::fprintf(stderr, "%s\n", line().c_str());
     const bool away = g_options.goes_back() || snapshot::tracking();   // save points protect the same pages
     if (away && !g_away) release();
     g_away = away;
     ++g_now;
     if (away) return;
-    if (Hold hold; g_next_due <= g_now) {
+    if (Hold hold; on() && g_next_due <= g_now) {   // still on: the run may be ending on another thread (at_end)
         const std::uint64_t stop = g_counts.compared + kWordsATick;
         std::uint32_t budget = kPagesATick;
         std::uint32_t p = 0;

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-// PS2_CODE_WATCH=1 (off by default): the checks that loaded code is unchanged are answered without reading memory while nobody has written to
+// On by default on Windows and Linux with an x86-64 processor (PS2_CODE_WATCH=0 turns it off): the checks that loaded code is unchanged are answered without reading memory while nobody has written to
 // the pages the code lies in. Every check is still asked at the same place and at the same time, and the answer is the same, so a game
 // runs the same to the cycle whatever is watched and since when.
 //
@@ -19,6 +19,10 @@
 //
 // PS2_CODE_WATCH=verify watches the same way but leaves nothing out: every check is made, and the run stops when one fails whose item is quiet.
 // That is a little stricter than needed: a lookup that goes the long way (dispatch.cpp, in_place) reads its words with the watch on, too.
+// PS2_CODE_WATCH=1 is the same as no switch, but says so at the start and prints its counters now and then.
+//
+// Main memory must only be written by this process's own instructions. A write the system makes for us (fread, ReadFile, recv ...) into a page
+// that is closed fails without a fault: read into a buffer and copy. tests/ram_writers.py looks for such calls.
 namespace ps2::code_watch {
 
 enum class Mode : std::uint8_t { Off, On, Verify };
@@ -96,6 +100,7 @@ std::string line();
 // quiet with only one of its pages closed, a module when only one piece of its checks is. For the looks: 5 a write does not show that the page was
 // open, 6 an open page counts as unwritten, 7 only half of a page is compared.
 extern int g_fault;
+extern std::uint32_t g_system_page;   // not 0: pretend that the system's pages have this size
 extern bool g_eager;   // a page is closed again one to three refreshes later, however often it is written
 extern bool g_whole;   // the check words of a module are one piece, as they were at first: for a comparison of the time it takes
 #endif

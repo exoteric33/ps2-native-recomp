@@ -1,11 +1,14 @@
 // PS2_CODE_WATCH leaves out checks of loaded code while nobody writes the pages it lies in (runtime/src/code_watch.cpp), and must not change
-// anything a game can notice: which block sees a changed word, when it sees it, and the cycles. No game needed: ninja ps2codewatchtest.
+// anything a game can notice: which block sees a changed word, when it sees it, and the cycles. It is on without any switch.
+// No game needed: ninja ps2codewatchtest.
 //
 // Made-up guest code is translated by the live compiler into real libraries and then changed in every way memory is written: guest stores of
 // every width through every mirror, from translated code and from the interpreter, inside the refresh in which the code has just run and across a
 // page boundary; writes of the runner itself (plain, rep movsb, 32 bytes at once, a whole reload, another thread), checkpoints that are rolled
 // back, saved and loaded states; a page that holds code and a word that is written all the time. Every answer, the budget left, the epoch and the
 // place of the spot checks go into one number. It must be the same with the watch off, on and in verify, and faults put in on purpose must show.
+// A system without the watch (a Mac, a processor that is not x86-64, pages that are not 4 KiB: the last is pretended here everywhere) must stay
+// off by itself and give the same number. And a run must end cleanly while another thread still writes to closed pages.
 //
 // The random runs over made-up modules, against the number of the lookup before any of this, are in module_lookup.cpp.
 #include "code_watch.hpp"
@@ -66,7 +69,26 @@ constexpr std::uint32_t sll(std::uint32_t rd, std::uint32_t rt, std::uint32_t sa
 constexpr std::uint32_t jal(std::uint32_t target) { return 3u << 26 | (target >> 2 & 0x03FFFFFFu); }
 constexpr std::uint32_t jalr(std::uint32_t rs) { return rs << 21 | 31u << 11 | 9u; }
 
-int g_mode = 0;   // 0 off, 1 on, 2 verify
+int g_mode = 0;   // 0 off, 1 on (no switch), 2 verify, 3 no switch on a system with bigger pages, 4 the end of a run
+
+// What runs for ever may still write main memory while exit() takes everything down: the first object made and so the last destroyed keeps the
+// program alive meanwhile.
+std::atomic<bool> g_linger{false};
+struct Last {
+    ~Last() {
+        if (g_linger.load()) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+};
+#if defined(_WIN32) || defined(__linux__)
+[[gnu::init_priority(101)]] Last g_last;
+#else
+Last g_last;
+#endif
+#if (defined(_WIN32) || defined(__linux__)) && defined(__x86_64__)
+constexpr bool kHasWatch = true;
+#else
+constexpr bool kHasWatch = false;
+#endif
 
 [[noreturn]] void fail(const char *what) {
     std::printf("  FAIL %s\n", what);
@@ -309,6 +331,24 @@ void two_threads() {
     check(!wrong.load() && (!g_mode || caught > 100), "writes of two threads");
 }
 
+// main() returns while a thread goes on writing to every page that is closed.
+[[noreturn]] void end_while_writing() {
+    for (int n = 0; n < 6; ++n) ps2::ee::live::frame_tick();
+    const auto c = ps2::code_watch::counts();
+    std::printf("  %u pages closed when the run ends\n", c.shut);
+    std::printf("trace 0 failed 0 closed %u caught 0\n", c.shut);
+    std::fflush(stdout);
+    g_linger = true;
+    std::atomic<int> rounds{0};
+    std::thread([&rounds] {
+        for (std::uint32_t n = 0;; ++n, ++rounds)
+            for (std::uint32_t a = kBase; a < kBase + kSize; a += 0x1000) poke(a + 0xF00, n);
+    }).detach();
+    while (rounds.load() < 10) std::this_thread::yield();
+    for (int n = 0; n < 6; ++n) ps2::ee::live::frame_tick();
+    std::exit(0);
+}
+
 std::vector<std::uint8_t> program() {
     std::vector<std::uint8_t> e(0x100, 0);
     const auto h16 = [&](std::size_t at, std::uint16_t v) { std::memcpy(e.data() + at, &v, 2); };
@@ -330,9 +370,11 @@ int child(int mode, int fault, const fs::path &folder) {
     ps2::os::set_env("PS2_EE_LIVE_QUICK", "off");
     ps2::os::set_env("PS2_EE_LIVE_FOCUS", "");
     ps2::os::set_env("PS2_EE_LIVE_BG", "0");
-    ps2::os::set_env("PS2_CODE_WATCH", mode == 2 ? "verify" : mode == 1 ? "1" : "");
+    ps2::os::set_env("PS2_CODE_WATCH", mode == 2 ? "verify" : mode == 0 ? "0" : "");
+    if (mode == 3) ps2::code_watch::g_system_page = 16384;
     ps2::read_dispatch_switches();
-    if (mode && !ps2::code_watch::on()) return 77;
+    if (ps2::code_watch::on() != (kHasWatch && mode && mode != 3)) return 76;
+    if (!ps2::code_watch::on()) g_mode = 0;   // what is expected of it below
     ps2::code_watch::g_eager = true;
     ps2::code_watch::g_fault = fault;
     poke(kProgram, kJrRa);
@@ -341,10 +383,11 @@ int child(int mode, int fault, const fs::path &folder) {
     if (!ps2::ee::live::active()) return 77;
     check(ps2::ee::live::translate_missing(kRoot) && ps2::has_code(kRoot), "the made-up code is translated");
     check(ps2::has_code(kMain) && ps2::has_code(kF) && ps2::has_code(kG) && ps2::has_code(kH), "the pieces behind the pointers too");
+    if (mode == 4) end_while_writing();
     one_side_open();
     one_run(4000, folder);
     const auto c = ps2::code_watch::counts();
-    if (mode && !fault) {
+    if (g_mode && !fault) {
         check(c.quiet > 0 || c.faults > 100, "checks were left out");
         write_code();
         two_threads();
@@ -397,6 +440,13 @@ int main(int argc, char **argv) {
     const fs::path folder = fs::temp_directory_path() / ("ps2-code-watch-test-" + std::to_string(stamp));
     fs::create_directories(folder);
     int bad = 0;
+    // The switch itself.
+    using ps2::code_watch::Mode;
+    for (const auto &[text, expected] : {std::pair{"", Mode::On}, {"0", Mode::Off}, {"1", Mode::On}, {"verify", Mode::Verify}, {"", Mode::On}, {"0", Mode::Off}}) {
+        ps2::os::set_env("PS2_CODE_WATCH", text);
+        ps2::code_watch::read_switch();
+        if (ps2::code_watch::g_mode != (kHasWatch ? expected : Mode::Off)) std::printf("PS2_CODE_WATCH=%s: the wrong mode\n", text), ++bad;
+    }
     std::printf("filling the cache of translated code\n");   // so that every run after it finds the same libraries ready
     Answer first = start(argv[0], 0, 0, folder);
     std::error_code ec;
@@ -406,24 +456,23 @@ int main(int argc, char **argv) {
         return 77;
     }
     bad += first.code != 0;
-    Answer runs[3];
-    for (int mode = 0; mode < 3; ++mode) {
-        std::printf("the watch %s\n", mode == 0 ? "off" : mode == 1 ? "on" : "in verify");
+    Answer runs[4];
+    for (const int mode : {0, 3, 1, 2}) {
+        std::printf("the watch %s\n", mode == 0 ? "off" : mode == 1 ? "on, as it is without a switch" : mode == 2 ? "in verify" : "without a switch, where pages have 16 KiB");
+        const bool watched = kHasWatch && (mode == 1 || mode == 2);
         runs[mode] = start(argv[0], mode, 0, folder);
-        if (runs[mode].code == 77) {
-            std::printf("code watch: SKIP, this system cannot watch pages\n");
-            fs::remove_all(folder, ec);
-            return bad ? 1 : 77;
-        }
-        if (runs[mode].code != 0 || runs[mode].trace != runs[0].trace || runs[mode].failed || (mode && (runs[mode].closed < 500 || runs[mode].caught < 200))) std::printf("  FAILED\n"), ++bad;
+        if (runs[mode].code != 0 || runs[mode].trace != runs[0].trace || runs[mode].failed || (watched ? runs[mode].closed < 500 || runs[mode].caught < 200 : runs[mode].closed || runs[mode].caught)) std::printf("  FAILED\n"), ++bad;
     }
-    for (int fault = 1; fault <= 4; ++fault)
+    std::printf("the end of a run while a thread writes\n");
+    const Answer end = start(argv[0], 4, 0, folder);
+    if (end.code || (kHasWatch && end.closed < 3)) std::printf("  FAILED\n"), ++bad;
+    for (int fault = 1; kHasWatch && fault <= 4; ++fault)
         for (int mode = 1; mode < 3; ++mode) {
             std::printf("fault %d, the watch %s\n", fault, mode == 1 ? "on" : "in verify");
             const Answer a = start(argv[0], mode, fault, folder);
             if (mode == 1 ? a.code == 0 && a.trace == runs[0].trace : !a.failed) std::printf("  NOT NOTICED\n"), ++bad;
         }
     fs::remove_all(folder, ec);
-    std::printf("code watch: %s\n", bad ? "FAILED" : "PASS, every fault noticed");
+    std::printf("code watch: %s\n", bad ? "FAILED" : kHasWatch ? "PASS, every fault noticed" : "PASS, there is no watch on this system and every check is made");
     return bad != 0;
 }

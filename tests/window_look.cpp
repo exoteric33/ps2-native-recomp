@@ -242,7 +242,7 @@ int child(char **a) {
     const int fault = std::atoi(a[5]);
     const fs::path folder = a[6];
     ps2::os::set_env("PS2_WINDOW_LOOK", look == "-" ? "" : look);
-    ps2::os::set_env("PS2_CODE_WATCH", watch == "-" ? "" : watch);
+    ps2::os::set_env("PS2_CODE_WATCH", watch == "-" ? "0" : watch);
     ps2::os::set_env("PS2_DISPATCH_STATS", "1");
     ps2::read_dispatch_switches();
     if (watch != "-" && !ps2::code_watch::on()) return 77;

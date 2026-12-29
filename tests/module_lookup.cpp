@@ -505,6 +505,7 @@ int main(int argc, char **argv) {
     return g_failed != 0;
 #else
     // The runs of one program: as it is (fault 0) or with a fault, looking up twice or not.
+    if (mode != "watch") ps2::os::set_env("PS2_CODE_WATCH", "0");   // it is on without a switch
     const auto runs = [&](int fault, bool twice) {
         if (twice) {
 #ifdef _WIN32

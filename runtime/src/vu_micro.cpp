@@ -870,7 +870,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
     case 0x10: store_vi(r, 1, (clip_flags() & 0xFFFFFFu) == (w & 0xFFFFFFu) ? 1u : 0u); break;
     case 0x11:
         r.clip = w & 0xFFFFFFu;
-        if (u.pipe) u.pipe->set_clip(r.clip, u.pipe->t - 4u);
+        if (u.pipe) u.pipe->set_clip(r.clip, u.pipe->t);  // read four cycles later, like the flags of a CLIP
         break;
     case 0x12: store_vi(r, 1, (clip_flags() & w & 0xFFFFFFu) ? 1u : 0u); break;
     case 0x13: store_vi(r, 1, ((clip_flags() | w) & 0xFFFFFFu) == 0xFFFFFFu ? 1u : 0u); break;
@@ -1682,9 +1682,9 @@ __attribute__((noinline)) bool packet_waits_slow(std::uint32_t pc, const Entry &
         cur.mac_rem = cur.mac_rem > sc ? static_cast<std::uint8_t>(cur.mac_rem - sc) : 0u;
         cur.clip_rem = cur.clip_rem > sc ? static_cast<std::uint8_t>(cur.clip_rem - sc) : 0u;
         cur.q_rem = cur.q_rem > sc ? static_cast<std::uint8_t>(cur.q_rem - sc) : 0u;
-        const std::uint8_t fkind = upper_pipe_flag_kind(hi);
-        if (fkind == 1u) cur.mac_rem = 4u;
-        else if (fkind == 2u) cur.clip_rem = 4u;
+        const unsigned fkind = pipe_flag_kind(lo, hi);
+        if (fkind & 1u) cur.mac_rem = 4u;
+        if (fkind & 2u) cur.clip_rem = 4u;
         if (u.q_set) cur.q_rem = u.q_set;
         else if (waits_q(lo, hi)) cur.q_rem = 0u;
         cur.real = step_norm(cur.real, u, sr);

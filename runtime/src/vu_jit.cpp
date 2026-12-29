@@ -1682,12 +1682,7 @@ bool Translator::lower(std::uint32_t w, std::uint32_t pc) {
         c_.get(kR);
         c_.i32c(imm24);
         c_.store(kOffClip);
-        ring_clip([&] { c_.i32c(imm24); },
-                  [&] {
-                      c_.get(kT);
-                      c_.i32c(4);
-                      c_.op(kOpSub);
-                  });
+        ring_clip([&] { c_.i32c(imm24); }, [&] { c_.get(kT); });
         break;
     case 0x12:
         set_vi(1, [&] {
@@ -1821,6 +1816,7 @@ void Translator::fsset(std::uint32_t w) {
     c_.i32c(imm12 & 0xFC0u);
     c_.op(kOpOr);
     c_.store(kOffStatus);
+    store_t();  // force_mac puts the cycle of this pair next to the flags
     fl();
     c_.get(kR);
     c_.call(kForceMac);

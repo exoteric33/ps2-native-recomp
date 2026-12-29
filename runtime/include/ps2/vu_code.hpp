@@ -238,7 +238,7 @@ inline bool is_xgkick(std::uint32_t lo, std::uint32_t hi) {
     return !(hi & 0x80000000u) && lower_major(lo) == 0x40 && (lo & 0x7FFu) == 0x6FCu;
 }
 
-// Flag pipeline kind written by an upper instruction: bit 0 = MAC/status, bit 1 = CLIP.
+// Flag pipeline kind written by an upper instruction: bit 0 = MAC/status, bit 1 = CLIP. pipe_flag_kind (below) is the one for a pair.
 inline unsigned upper_pipe_flag_kind(std::uint32_t hi) {
     const unsigned dest = (hi >> 21) & 15u, funct = hi & 63u;
     if (funct < 0x3C) {
@@ -251,6 +251,12 @@ inline unsigned upper_pipe_flag_kind(std::uint32_t hi) {
     if (index == 0x2E) return 1u;  // OPMULA always writes xyz
     if (!dest) return 0u;
     return (index <= 0x0F || (index >= 0x18 && index <= 0x1C) || index == 0x1E || (index >= 0x20 && index <= 0x2A) || index == 0x2C || index == 0x2D) ? 1u : 0u;
+}
+
+// The same for a whole pair: the lower instructions FCSET (clip) and FSSET (sticky status bits) write through the pipeline too.
+inline unsigned pipe_flag_kind(std::uint32_t lo, std::uint32_t hi) {
+    const unsigned lower = (hi & 0x80000000u) ? 0u : lower_major(lo) == 0x11u ? 2u : lower_major(lo) == 0x15u ? 1u : 0u;
+    return upper_pipe_flag_kind(hi) | lower;
 }
 
 // Propagate interpreter-handoff sites (`handoff[pc >> 3]`) backward in O(N) time so a handoff never
@@ -387,8 +393,8 @@ inline void propagate_handoff(const std::uint8_t *code, std::uint32_t mask, cons
                     pull = true;
                 }
             }
-            const unsigned fkind = upper_pipe_flag_kind(hi);
-            const bool flushes_status = (fkind & 1u) != 0u || (has_lower && lower_major(lo) == 0x15u);
+            const unsigned fkind = pipe_flag_kind(lo, hi);
+            const bool flushes_status = (fkind & 1u) != 0u;
             if (!pull && (d > 0 || u_div_st)) {
                 if (d > 0 && step <= 3u && fkind != 0u) {
                     pull = true;

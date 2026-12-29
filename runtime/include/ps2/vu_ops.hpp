@@ -500,6 +500,8 @@ PS2_VU_INLINE void clip(Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
 
 // The MAC, status and clip flags an instruction sets can be read four cycles later, and `t` counts cycles, not instructions:
 // it is the cycle the current pair issued at, after the stalls of ps2::vu::issue_cycle (or of the compiled program's plan).
+// FCSET and FSSET go the same way: programs set the flags for the next turn of a loop while those of this turn are still on their way and not
+// read yet (#342: the clipping of Gitaroo Man).
 struct FlagPipe {
     std::uint32_t t = vu::kStartCycle;
     std::uint32_t mac_ts[8] = {}, mac_v[8] = {}, status_v[8] = {}, clip_ts[8] = {}, clip_v[8] = {};
@@ -560,10 +562,8 @@ struct FlagPipe {
         clip_ts[i] = at;
         clip_v[i] = clip;
     }
-    PS2_VU_INLINE void force_mac(std::uint32_t mac, std::uint32_t status) {
-        set_mac(mac, status);
-        mac_ts[(mh - 1) & 7u] = t - 4u;
-    }
+    // FSSET, after the upper instruction of its pair: the new sticky bits with the newest MAC and low status bits, one more entry.
+    PS2_VU_INLINE void force_mac(std::uint32_t mac, std::uint32_t status) { set_mac(mac, status); }
     PS2_VU_INLINE unsigned mac_slot() const {
         for (unsigned k = 1; k <= 8; ++k) {
             const unsigned i = (mh - k) & 7u;

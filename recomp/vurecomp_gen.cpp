@@ -551,7 +551,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
     case 0x08: c = std::format("set_vi(r, {}, r.vi[{}] + {}u); ", it, is, imm15); break;
     case 0x09: c = std::format("set_vi(r, {}, r.vi[{}] - {}u); ", it, is, imm15); break;
     case 0x10: c = std::format("set_vi(r, 1, (fl.clip() & 0xFFFFFFu) == {}u ? 1u : 0u); ", w & 0xFFFFFFu); break;
-    case 0x11: c = std::format("r.clip = {}u; fl.set_clip(r.clip, fl.t - 4u); ", w & 0xFFFFFFu); break;
+    case 0x11: c = std::format("r.clip = {}u; fl.set_clip(r.clip, fl.t); ", w & 0xFFFFFFu); break;
     case 0x12: c = std::format("set_vi(r, 1, (fl.clip() & {}u) ? 1u : 0u); ", w & 0xFFFFFFu); break;
     case 0x13: c = std::format("set_vi(r, 1, ((fl.clip() | {}u) & 0xFFFFFFu) == 0xFFFFFFu ? 1u : 0u); ", w & 0xFFFFFFu); break;
     case 0x14: c = std::format("set_vi(r, {}, (fl.status() & 0xFFFu) == {}u ? 1u : 0u); ", it, imm12); l.reads_flags = l.reads_status = true; break;
@@ -1003,7 +1003,7 @@ std::string generate_as(const Program &p0, std::string &name, const std::vector<
             // delay slot -> 4 cycles, JR pair -> 3, 1st pred -> 2, 2nd pred -> 1.
             unsigned depth_mac = 0, depth_clip = 0;
             const auto note_write = [&](std::uint32_t wpc, unsigned d) {
-                const unsigned k = ps2::vu::upper_pipe_flag_kind(word(p.code, wpc + 4));
+                const unsigned k = ps2::vu::pipe_flag_kind(word(p.code, wpc), word(p.code, wpc + 4));
                 if (k & 1u) depth_mac = std::max(depth_mac, d);
                 if (k & 2u) depth_clip = std::max(depth_clip, d);
             };
@@ -1824,7 +1824,8 @@ namespace ps2::vurecomp {
 //     (PR #328). The limit is 4000000 cycles.
 // 37: VU0 programs that call subroutines in their own code (BAL, JR back) are compiled, the divide unit included.
 // 38: a VU1 program the generator refused is tried again with the calls (BAL) and returns (JR) in its own code kept in one function.
-const char *const kGeneratorVersion = "vurecomp 38";
+// 39: the flags an FCSET or FSSET writes can be read four cycles later, like those of a CLIP or an ADD (#342).
+const char *const kGeneratorVersion = "vurecomp 39";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

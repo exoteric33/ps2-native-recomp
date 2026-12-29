@@ -74,9 +74,15 @@ bool is_set(const char *name) {
     return !v.empty() && v != "0";
 }
 
-int g_plugged = -1;  // not asked yet; the host program has read its switch file by the first reset()
+int g_plugged = -1;  // the controller is emulated. Not asked yet; the host program has read its switch file by the first reset()
+bool g_converter = false;  // the converter is on port 1. A player who pulls it out while the game runs leaves the controller with an empty port
+bool g_by_switch = false;  // a switch asked for it: it stays, whatever plug() says
 bool switch_on() {
-    if (g_plugged < 0) g_plugged = is_set("PS2_USB_SINGSTAR") || is_set("PS2_MIC1") || is_set("PS2_MIC2") || is_set("PS2_USB_MIC_TEST");
+    if (g_plugged < 0) {
+        g_by_switch = is_set("PS2_USB_SINGSTAR") || is_set("PS2_MIC1") || is_set("PS2_MIC2") || is_set("PS2_USB_MIC_TEST");
+        g_converter = g_by_switch;
+        g_plugged = g_by_switch;
+    }
     return g_plugged != 0;
 }
 
@@ -85,7 +91,7 @@ bool g_trace = false;
 bool g_tone = false;  // built-in test source: 440 Hz left, 660 Hz right
 double g_phase = 0;
 
-constexpr std::uint32_t kPortCcs = 1, kPortPes = 2, kPortPss = 4, kPortPrs = 0x10, kPortPps = 0x100, kPortCsc = 0x10000, kPortPssc = 0x40000,
+constexpr std::uint32_t kPortCcs = 1, kPortPes = 2, kPortPss = 4, kPortPrs = 0x10, kPortPps = 0x100, kPortCsc = 0x10000, kPortPesc = 0x20000, kPortPssc = 0x40000,
                         kPortPrsc = 0x100000;
 constexpr std::uint32_t kIntWdh = 2, kIntSf = 4, kIntFno = 0x20, kIntRhsc = 0x40;
 
@@ -288,7 +294,10 @@ void handle_setup(const std::uint8_t *s) {
 // ---- transfer descriptors ----
 enum Result { kPending, kDone };
 
-bool device_answers(unsigned fa) { return fa == g_dev.addr || (g_dev.has_pending && fa == g_dev.pending_addr); }
+bool device_answers(unsigned fa) {
+    if (!(g_hc.port[0] & kPortCcs)) return false;  // pulled out
+    return fa == g_dev.addr || (g_dev.has_pending && fa == g_dev.pending_addr);
+}
 
 void finish_td(std::uint32_t td, std::uint32_t d0, unsigned cc) {
     wr32(td, (d0 & 0x0FFFFFFFu) | (cc << 28));
@@ -467,6 +476,18 @@ void port_reset_done(unsigned p) {
     update_irq();
 }
 
+// The converter goes into or out of port 1 under the driver's eyes: the port's status changes and the driver is told.
+void set_connected(bool on) {
+    std::uint32_t &st = g_hc.port[0];
+    if (st & kPortPes) st |= kPortPesc;
+    st &= ~(kPortCcs | kPortPes | kPortPss | kPortPrs);
+    st |= kPortCsc;
+    if (on) st |= kPortCcs;
+    device_reset();
+    g_hc.int_status |= kIntRhsc;
+    update_irq();
+}
+
 void rh_port_write(unsigned p, std::uint32_t v) {
     std::uint32_t &st = g_hc.port[p];
     const bool connected = (st & kPortCcs) != 0;
@@ -498,7 +519,11 @@ void set_capture(CaptureFn fn) { g_capture = fn; }
 
 bool enabled() { return switch_on(); }
 
-void plug_for_test(bool on) { g_plugged = on; }
+void plug_for_test(bool on) {
+    g_plugged = on;
+    g_converter = on;
+    g_by_switch = false;
+}
 
 void step_frame() {
     if (switch_on()) process_frame();
@@ -522,7 +547,7 @@ void reset() {
     device_reset();
     g_hc.rh_status = 0;
     // The converter is plugged into the first port before the console starts: connected, powered, "connect status changed" pending.
-    g_hc.port[0] = kPortCcs | kPortPps | kPortCsc;
+    g_hc.port[0] = g_converter ? kPortCcs | kPortPps | kPortCsc : kPortPps;
     g_hc.port[1] = kPortPps;
 }
 
@@ -676,10 +701,26 @@ void plug_into(const std::uint32_t (&regs)[0x18]) {
     g_hc.ctl_head = regs[0x08];
     g_hc.bulk_head = regs[0x0A];
     if (((g_hc.control >> 6) & 3u) == 2u) {
-        g_hc.int_status |= kIntRhsc;
+        if (g_converter) g_hc.int_status |= kIntRhsc;
         start_ticking();
     }
 }
+}
+
+void plug(bool on) {
+    const bool controller = switch_on();
+    on = on || g_by_switch;
+    if (on == g_converter) return;
+    g_converter = on;
+    if (controller) {
+        set_connected(on);
+        return;
+    }
+    // so far only the unplugged controller's registers: the same as a state from such a run that is loaded with the converter
+    std::uint32_t regs[0x18];
+    std::memcpy(regs, g_stub, sizeof regs);
+    g_plugged = 1;
+    plug_into(regs);
 }
 
 void state(ps2::state::Stream &s) {
@@ -727,6 +768,8 @@ void state(ps2::state::Stream &s) {
         g_hc = hc;
         g_dev = dev;
         check_loaded();
+        // the port is as it is now, not as it was when the state was made
+        if (((g_hc.port[0] & kPortCcs) != 0) != g_converter) set_connected(g_converter);
     } else plug_into(regs);
 }
 

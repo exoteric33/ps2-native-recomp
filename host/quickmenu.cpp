@@ -117,9 +117,10 @@ constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "",
 constexpr int kTableRows = 10, kTableRowsMin = 6;  // lines of the binding table shown at once (fewer in a low window); the table scrolls
 constexpr int kMainPageChars = 48, kKeysPageChars = 64;
 constexpr int kRoomForRows = 19;  // the main page's letters are chosen as if it had this many rows, so they stay the same with 14 or 19
-constexpr Command kSoundRows[] = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow};
+constexpr Command kSoundRows[] = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow,
+                                  Command::microphone1, Command::microphone2};
 constexpr int kSoundPageChars = 58;
-constexpr int kSoundRowCount = 5;  // and "Back" below them
+constexpr int kSoundRowCount = 7;  // and "Back" below them
 
 constexpr std::uint32_t rgba(int r, int g, int b, int a) {
     return static_cast<std::uint32_t>(r) | static_cast<std::uint32_t>(g) << 8 | static_cast<std::uint32_t>(b) << 16 | static_cast<std::uint32_t>(a) << 24;
@@ -754,13 +755,15 @@ int Menu::volume_at(int x, int y, bool dragging) const {
 
 void Menu::draw_sound(int window_width, int window_height, const Values &values, Picture &out) {
     static const std::string kTitleText = "Sound - the game waits", kHint = "Left / right: change     Esc / Circle: back";
-    static const char *const kLabels[kSoundRowCount] = {"Volume", "Mute", "Mute in the background", "Output device", "When the game is slow"};
+    static const char *const kLabels[kSoundRowCount] = {"Volume", "Mute", "Mute in the background", "Output device", "When the game is slow", "Microphone 1", "Microphone 2"};
     // what the highlighted row does, at most kSoundPageChars letters
     static const char *const kHelp[kSoundRowCount + 1] = {"A short tone lets you hear the new volume.",
                                                           "No sound at all. The game itself runs on as before.",
                                                           "Silent while another window is in front.",
                                                           "Where the sound comes out. It changes at once.",
-                                                          "Stretched: slower, no gaps. As it comes: with gaps.", ""};
+                                                          "Stretched: slower, no gaps. As it comes: with gaps.",
+                                                          "Player 1 in SingStar. Off: no microphone is ever opened.",
+                                                          "Player 2 in SingStar. Off: no microphone is ever opened.", ""};
     const int pad = 8, bar_pad = 5, value_col = 28, value_chars = kSoundPageChars - value_col;
     const int units_w = 2 * pad + 2 * bar_pad + kSoundPageChars * 6;
     // 238: about the keys page's height, so that both pages come out in the same size of letters
@@ -779,10 +782,16 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
     c.fill(out.width - frame, 0, frame, out.height, kFrame);
     const auto fit_text = [](const std::string &t, int max) { return static_cast<int>(t.size()) <= max ? t : t.substr(0, static_cast<std::size_t>(max - 3)) + "..."; };
     const auto choice = [&](const std::string &t) { return "< " + fit_text(t, value_chars - 4) + " >"; };
+    const auto microphone = [&](const Values::Mic &m) {
+        if (values.mics_locked) return std::string("set outside the menu");
+        const std::string state = m.missing ? " (missing)" : m.failed ? " (not open)" : "";
+        return "< " + fit_text(m.name, value_chars - 4 - static_cast<int>(state.size())) + state + " >";
+    };
     const std::string shown[kSoundRowCount] = {
         "", choice(values.mute ? "on" : "off"), choice(values.mute_background ? "on" : "off"),
         values.device_locked ? "set outside the menu" : choice(values.sound_device),
-        values.slow_locked ? std::string(values.sound_as_it_comes ? "as it comes" : "stretched") + " (set outside)" : choice(values.sound_as_it_comes ? "as it comes" : "stretched")};
+        values.slow_locked ? std::string(values.sound_as_it_comes ? "as it comes" : "stretched") + " (set outside)" : choice(values.sound_as_it_comes ? "as it comes" : "stretched"),
+        microphone(values.mics[0]), microphone(values.mics[1])};
     const int text_x = (pad + bar_pad) * s, inner_w = out.width - 2 * pad * s, value_x = text_x + value_col * 6 * s;
     int y = page.space.edge * s;
     c.text(text_x, y, s, kTitleText, kTitle);
@@ -799,6 +808,15 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
         if (lit) c.fill(pad * s, y, inner_w, row_h, kBar);
         c.text(text_x, y + text_dy, s, kLabels[i], color);
         c.text(value_x, y + text_dy, s, shown[i], color);
+        if (const bool second = kSoundRows[i] == Command::microphone2; second || kSoundRows[i] == Command::microphone1) {
+            // what the microphone hears now: 10 small blocks between the label and the value
+            const Values::Mic &m = values.mics[second];
+            const int block = 6 * s, x = text_x + 15 * block;
+            for (int b = 0; m.open && b < 10; ++b) {
+                if (b < m.level) c.fill(x + b * block, y + text_dy, block - s, 7 * s, color);
+                else c.fill(x + b * block, y + text_dy + 3 * s, block - s, s, lit ? kBarDim : kDim);
+            }
+        }
         if (kSoundRows[i] != Command::volume) continue;
         // the bar: 20 blocks, one for every 5 percent
         const int block = 6 * s;
@@ -827,6 +845,12 @@ void Menu::draw_sound(int window_width, int window_height, const Values &values,
     if (at == Command::sound_device && values.device_locked) help = "Set by SDL_AUDIO_DEVICE_NAME; remove it to choose here.";
     else if (at == Command::sound_device && static_cast<int>(values.sound_device.size()) > value_chars - 4) help = values.sound_device;  // too long for its row
     if (at == Command::sound_slow && values.slow_locked) help = "Set by PS2_AUDIO_STRETCH; remove it to choose here.";
+    if (at == Command::microphone1 || at == Command::microphone2) {
+        const Values::Mic &m = values.mics[at == Command::microphone2];
+        if (values.mics_locked) help = m.missing ? "Set by PS2_MIC1 / PS2_MIC2, and it is not plugged in." : "Set by PS2_MIC1 / PS2_MIC2; remove them to choose here.";
+        else if (!m.note.empty()) help = m.note;
+        else if (static_cast<int>(m.name.size()) > value_chars - 4) help = m.name;  // too long for its row
+    }
     if (!values.sound_note.empty() && (at == Command::sound_device || at == Command::volume || at == Command::none)) help = values.sound_note;
     c.text(text_x, y, s, fit_text(help, kSoundPageChars), kTitle);
     y += page.space.print * s;

@@ -68,6 +68,9 @@ struct Config {
     int volume = 100;               // percent; 100 is the game's own loudness
     bool mute = false;
     bool mute_background = false;   // silent while the window is not in front
+    // SingStar's microphones, player 1 and 2 (host/mic.hpp): "" off, "default" the system's, or a device's name; player 2 also "channel2", the
+    // second channel of player 1's device
+    std::string microphone[2];
     std::string sound_device;       // the output device's name, "" for the system's default
     bool sound_as_it_comes = false; // a game that runs slow: false its sound is stretched, true it plays as it comes, with gaps
 };
@@ -104,6 +107,7 @@ std::string with_mute(const std::string &file_text, bool on);
 std::string with_mute_background(const std::string &file_text, bool on);
 std::string with_sound_device(const std::string &file_text, const std::string &name);  // "" is written as "default"
 std::string with_sound_when_slow(const std::string &file_text, bool as_it_comes);
+std::string with_microphone(const std::string &file_text, int player, const std::string &choice);  // player 0 or 1; "" is written as "off"
 
 const char *input_mode_word(InputMode mode);  // "keyboard_mouse", "controller"
 const char *input_mode_name(InputMode mode);  // "Keyboard + Mouse", "Controller"

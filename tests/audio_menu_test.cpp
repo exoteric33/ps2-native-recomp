@@ -13,7 +13,11 @@
 #include <SDL_syswm.h>
 #endif
 
+#include "iop/usb.hpp"
 #include "keymap.hpp"
+#include "mic.hpp"
+#include "ps2/state.hpp"
+#include "ps2/system.hpp"
 #include "quickmenu.hpp"
 #include "sound_out.hpp"
 #include "stretch.hpp"
@@ -200,7 +204,7 @@ keymap::Config read(const std::string &text, std::size_t problems, const std::st
     return c;
 }
 
-bool as_today(const keymap::Config &c) { return c.volume == 100 && !c.mute && !c.mute_background && c.sound_device.empty() && !c.sound_as_it_comes; }
+bool as_today(const keymap::Config &c) { return c.volume == 100 && !c.mute && !c.mute_background && c.sound_device.empty() && !c.sound_as_it_comes && c.microphone[0].empty() && c.microphone[1].empty(); }
 
 void test_settings() {
     check(as_today(keymap::defaults()), "the defaults are today's sound");
@@ -220,6 +224,89 @@ void test_settings() {
     c = read("volume = 60 %\r\nmute = yes\r\nsound_device = Default\r\nsound_when_slow = as it comes\r\n", 0, "other spellings, Windows line ends");
     check(c.volume == 60 && c.mute && c.sound_device.empty() && c.sound_as_it_comes, "other spellings count");
     check(read("volume = 0\n", 0, "0").volume == 0, "volume 0");
+}
+
+void test_microphone_settings() {
+    const std::string old = "# mine\nlook = sharp\nvolume = 35\n";  // (without the lines: off, test_settings)
+    std::string t = keymap::with_microphone(keymap::with_microphone(old, 0, "Mikrofon (\xC3\x9C" "ber #2)"), 1, "channel2");
+    check(t == old + "microphone1 = Mikrofon (\xC3\x9C" "ber #2)\nmicrophone2 = channel2\n", "the microphones' lines: " + t);
+    keymap::Config c = read(t, 0, "the microphones' lines");
+    check(c.microphone[0] == "Mikrofon (\xC3\x9C" "ber #2)" && c.microphone[1] == "channel2" && c.volume == 35, "both come back");
+    t = keymap::with_microphone(keymap::with_microphone(t, 0, "default"), 1, "");
+    check(t == old + "microphone1 = default\nmicrophone2 = off\n", "changed in place: " + t);
+    c = read(t, 0, "default and off");
+    check(c.microphone[0] == "default" && c.microphone[1].empty(), "default and off come back");
+    c = read("microphone1 = System default\r\nmicrophone2 = Channel 2\r\n", 0, "microphones, other spellings");
+    check(c.microphone[0] == "default" && c.microphone[1] == "channel2", "other spellings of the microphones count");
+    c = read("microphone1 = channel2\nmicrophone2 =\n", 1, "channel 2 of itself");
+    check(c.microphone[0].empty() && c.microphone[1].empty(), "player 1 cannot have its own second channel; an empty line is off");
+}
+
+void test_microphones() {
+    using ps2host::mic_blocks;
+    using ps2host::next_mic;
+    const std::vector<std::string> pc = {"USB Mic", " Odd\nname "};
+    const auto round = [&](bool second, int step) {
+        std::vector<std::string> seen;
+        std::string at;
+        do seen.push_back(at = next_mic(pc, at, step, second));
+        while (!at.empty() && seen.size() < 9);
+        return seen;
+    };
+    check(round(false, 1) == std::vector<std::string>{"default", "USB Mic", "Odd name", ""}, "microphone 1, right: default, the devices, off");
+    check(round(false, -1) == std::vector<std::string>{"Odd name", "USB Mic", "default", ""}, "microphone 1, left");
+    check(round(true, 1) == std::vector<std::string>{"channel2", "default", "USB Mic", "Odd name", ""}, "microphone 2 has channel 2 as well");
+    check(next_mic(pc, "Gone", 1, false) == "default" && next_mic({}, "Gone", -1, false) == "default" && next_mic({}, "default", 1, false).empty(), "from a missing one, with none at all");
+    check(mic_blocks(0) == 0 && mic_blocks(50) == 0 && mic_blocks(32767) == 10 && mic_blocks(3276) == 6 && mic_blocks(110) == 1, "the bar: 0 to 10, 5 dB a block");
+}
+
+// The converter plugged in and pulled out while a game's driver runs (its registers only; the transfers are tests/usb_singstar.cpp's)
+void test_converter() {
+    namespace usb = ps2::iop::usb;
+    const auto reg = [](unsigned n) { return usb::read(0x1F801600u + 4 * n); };
+    const auto set = [](unsigned n, std::uint32_t v) { usb::write(0x1F801600u + 4 * n, v); };
+    const auto save = [] {
+        ps2::state::Writer w;
+        usb::state(w);
+        return w.out;
+    };
+    const auto load = [](const std::vector<std::uint8_t> &data) {
+        ps2::state::Reader r(data.data(), data.size());
+        usb::state(r);
+    };
+    constexpr std::uint32_t kThere = 1, kEnabled = 2, kChanged = 0x10000, kEnabledChanged = 0x20000, kPortInterrupt = 0x40;
+    usb::plug_for_test(false);
+    usb::reset();
+    set(4, 0x80000073u);
+    set(1, 0x90);
+    const auto before = save();
+    usb::plug(false);
+    check(!usb::enabled() && save() == before, "off and off again: nothing changes, in a save state either");
+    usb::plug(true);
+    check(usb::enabled() && (reg(0x15) & (kThere | kChanged)) == (kThere | kChanged) && (reg(3) & kPortInterrupt) && reg(1) == 0x90, "plugged in: the driver's settings stay, it is told");
+    set(0x15, 0x1F0000);
+    set(0x15, kEnabled);
+    set(3, 0x7F);
+    check((reg(0x15) & 0x1F0003) == (kThere | kEnabled), "the driver has taken it");
+    const auto with = save();
+    usb::plug(true);
+    check(save() == with, "plugged in twice: nothing changes");
+    usb::plug(false);
+    check((reg(0x15) & 0x1F0003) == (kChanged | kEnabledChanged) && (reg(3) & kPortInterrupt), "pulled out: the port is empty, the driver is told");
+    const auto pulled = save();
+    load(with);
+    check(!(reg(0x15) & kThere) && (reg(0x15) & kChanged), "a state made with it, loaded after it was pulled out: the port is empty");
+    load(before);
+    check(!(reg(0x15) & (kThere | kChanged)), "a state from before it, loaded after it was pulled out: the port is empty");
+    usb::plug(true);
+    check((reg(0x15) & (kThere | kChanged)) == (kThere | kChanged), "plugged in again");
+    load(pulled);
+    check((reg(0x15) & (kThere | kChanged)) == (kThere | kChanged), "a state made after it was pulled out, loaded with it: it is there");
+    usb::plug_for_test(false);
+    usb::reset();
+    load(pulled);
+    check(!usb::enabled() && !(reg(0x15) & kThere) && reg(1) == 0x90, "the same state in a run that never had it");
+    usb::reset();
 }
 
 void test_devices() {
@@ -256,7 +343,8 @@ bool to_sound(Menu &m) {
     return false;
 }
 
-const std::vector<Command> kRows = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow};
+const std::vector<Command> kRows = {Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow,
+                                    Command::microphone1, Command::microphone2};
 const std::vector<std::pair<int, int>> kSizes = {{1280, 720}, {960, 720}, {374, 287}, {640, 480}, {1920, 1080}, {3840, 2160}};
 
 void test_page() {
@@ -298,10 +386,46 @@ void test_page() {
         for (int y = 0; y < h; ++y)
             if (m.select_at(p.x + p.width / 2, y) && (rows.empty() || rows.back() != m.side())) rows.push_back(m.side());
         check(percents.size() == 21 && *percents.begin() == 0 && *percents.rbegin() == 100, "all 21 volumes are on the bar in " + size);
-        check(rows == std::vector<Command>{Command::volume, Command::mute, Command::mute_background, Command::sound_device, Command::sound_slow, Command::none}, "the mouse finds every row in " + size);
+        std::vector<Command> all = kRows;
+        all.push_back(Command::none);
+        check(rows == all, "the mouse finds every row in " + size);
         check(m.volume_at(-500, 0, true) == 0 && m.volume_at(w + 500, 0, true) == 100, "a drag past the bar's ends stays 0 and 100");
         m.back();
         check(m.volume_at(w / 2, h / 2, true) == -1, "no bar on the main page");
+    }
+    // the microphones' rows: each state looks different, and the bar grows with the sound
+    Menu m;
+    m.open();
+    to_sound(m);
+    const auto drawn = [&m](const quickmenu::Values &v) {
+        quickmenu::Picture p;
+        m.draw(1280, 720, v, p);
+        return p.rgba;
+    };
+    std::set<std::vector<std::uint32_t>> looks;
+    quickmenu::Values v = values();
+    looks.insert(drawn(v));
+    v.mics[0].name = "USB Mic";
+    looks.insert(drawn(v));
+    v.mics[0].missing = true;
+    looks.insert(drawn(v));
+    v.mics[0].missing = false, v.mics[0].failed = true;
+    looks.insert(drawn(v));
+    v.mics[0].failed = false, v.mics_locked = true;
+    looks.insert(drawn(v));
+    check(looks.size() == 5, "off, chosen, missing, not open and set outside look different");
+    v.mics_locked = false;
+    v.mics[0].level = 10;
+    const auto closed = drawn(v);
+    v.mics[0].open = true;
+    long before = 0;
+    for (int level = 0; level <= 10; ++level) {
+        v.mics[0].level = level;
+        const auto now = drawn(v);
+        long differ = 0;
+        for (std::size_t i = 0; i < now.size(); ++i) differ += now[i] != closed[i];
+        check(differ > before, "the microphone's bar at " + std::to_string(level));
+        before = differ;
     }
 }
 
@@ -324,7 +448,7 @@ void write_ppm(const std::string &path, const quickmenu::Picture &p, int w, int 
 }
 
 void pictures(const std::string &folder) {
-    for (const auto &[w, h] : std::vector<std::pair<int, int>>{{1280, 720}, {374, 287}}) {
+    for (const auto &[w, h] : std::vector<std::pair<int, int>>{{1280, 720}, {374, 287}, {1920, 1080}}) {
         const std::string size = "-" + std::to_string(w) + "x" + std::to_string(h) + ".ppm";
         quickmenu::Values v = values();
         quickmenu::Picture p;
@@ -339,7 +463,7 @@ void pictures(const std::string &folder) {
         to_sound(m);
         m.draw(w, h, v, p);
         write_ppm(folder + "/sound" + size, p, w, h);
-        for (int i = 0; i < 6; ++i, m.move(1)) {  // every row's help line
+        for (int i = 0; i < 8; ++i, m.move(1)) {  // every row's help line
             m.draw(w, h, v, p);
             write_ppm(folder + "/sound-row" + std::to_string(i) + size, p, w, h);
         }
@@ -354,7 +478,22 @@ void pictures(const std::string &folder) {
         m.move(1);
         m.draw(w, h, v, p);
         write_ppm(folder + "/sound-locked" + size, p, w, h);
+        v.sound_note.clear();
+        v.mics[0] = {"Microphone (USB Audio)", true, false, false, 6, ""};
+        v.mics[1] = {"Microphone 1, channel 2", true, false, false, 2, "For two microphones on one plug, like SingStar's own."};
         m.move(2);
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/sound-mics" + size, p, w, h);
+        v.mics[0] = {ps2sound::shown_device("Headset Microphone (CORSAIR HS80 RGB Wireless Receiver)", 1), false, true, false, 0, "It is not plugged in. It is used again when it comes back."};
+        m.move(-1);
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/sound-mic-missing" + size, p, w, h);
+        v.mics_locked = true;
+        m.draw(w, h, v, p);
+        write_ppm(folder + "/sound-mics-locked" + size, p, w, h);
+        v.mics_locked = false;
+        v.sound_note = "Your device does not open: the default one plays.";
+        m.move(3);
         v.sound_device = "System default";
         v.device_locked = false;
         v.volume = 0;
@@ -364,7 +503,8 @@ void pictures(const std::string &folder) {
 }
 
 // ---- the window's own code. Commands: key:<SDL key name>, held:<the same, as a key that repeats>, pad:<SDL button name>, bar:<percent> (press on the volume's
-// bar), drag:<percent>, up, row:<n> (click it), removed, added (the device that plays, SDL's events), away (another window comes to the front), front (ours
+// bar), drag:<percent>, up, row:<n> (click it), removed, added (the device that plays, SDL's events), micgone, micback (the same for the microphone),
+// frame (what the game's thread does after a picture; says whether the converter is plugged in), hear, netplay (the first one: this run is a session), away (another window comes to the front), front (ours
 // again), wait:<ms>. Windows, with SDL's own screen and a hidden window: scale:<percent>:<n> (the screen gets this scale, then row n is clicked),
 // finger:<percent>:<n> (the same with a finger, while the mouse's pointer is somewhere else)
 
@@ -390,7 +530,7 @@ void mouse(const std::string &where, bool press) {
             if (m.volume_at(x, y, false) == n) from = from < 0 ? x : from, to = x;
     } else {
         for (int yy = 0; yy < 720; ++yy)
-            if (m.select_at(480, yy) && (n < 5 ? m.side() == kRows[static_cast<std::size_t>(n)] : m.side() == Command::none)) from = from < 0 ? yy : from, to = yy;
+            if (m.select_at(480, yy) && (n < static_cast<int>(kRows.size()) ? m.side() == kRows[static_cast<std::size_t>(n)] : m.side() == Command::none)) from = from < 0 ? yy : from, to = yy;
         y = (from + to) / 2;
         from = to = 480;
     }
@@ -463,7 +603,9 @@ void screen_scale(const std::string &what, bool finger) {
 #endif
 
 int window(int count, char **commands) {
+    if (count && std::string(commands[0]) == "netplay") ps2::g_options.netplay_enabled = true;
     if (!open_window(false)) return 1;
+    ps2::iop::usb::reset();  // the console starts
     poll_input();
     for (int i = 0; i < count; ++i) {
         const std::string c = commands[i], what = c.substr(c.find(':') + 1);
@@ -500,6 +642,20 @@ int window(int count, char **commands) {
             e.type = c == "added" ? SDL_AUDIODEVICEADDED : SDL_AUDIODEVICEREMOVED;
             e.adevice.which = c == "added" ? 0 : 2;  // SDL's first open device is number 2
             push(e);
+        } else if (c == "micgone" || c == "micback") {
+            e.type = c == "micback" ? SDL_AUDIODEVICEADDED : SDL_AUDIODEVICEREMOVED;
+            e.adevice.which = c == "micback" ? 0 : 3;  // the first microphone is opened after the device that plays
+            e.adevice.iscapture = 1;
+            push(e);
+        } else if (c == "frame") {
+            ps2host::mic_game_frame();
+            std::fprintf(stderr, "converter: %s\n", ps2::iop::usb::read(0x1F801654u) & 1u ? "in" : "out");
+        } else if (c == "hear") {  // what the game gets from the microphones now, and the menu's bars
+            std::vector<std::int16_t> lr(2 * 1440);
+            ps2host::mic_capture(lr.data(), 1440);
+            int most[2] = {0, 0};
+            for (std::size_t s = 0; s < lr.size(); ++s) most[s % 2] = std::max(most[s % 2], std::abs(static_cast<int>(lr[s])));
+            std::fprintf(stderr, "heard: %d %d, bars %d %d\n", most[0], most[1], ps2host::mic_blocks(ps2host::mic_peak(0)), ps2host::mic_blocks(ps2host::mic_peak(1)));
         } else if (c == "away" || c == "front") {
             static SDL_Window *other = nullptr;  // (on the dummy screen a window that is shown takes the focus)
             if (c == "away") {
@@ -538,7 +694,10 @@ int main(int argc, char **argv) {
     test_gain();
     test_pipe();
     test_settings();
+    test_microphone_settings();
     test_devices();
+    test_microphones();
+    test_converter();
     test_page();
     std::printf("audio menu test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

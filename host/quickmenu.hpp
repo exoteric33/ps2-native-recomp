@@ -21,7 +21,7 @@ enum class Command {
     key_edit,           // controls page: the highlighted cell waits for input (capturing() is true)
     key_defaults,       // controls page: confirmed restore defaults from modal popup
     sound,              // the main menu's entry that opens the Sound page (the menu switches page by itself)
-    volume, mute, mute_background, sound_device, sound_slow,  // the Sound page's rows
+    volume, mute, mute_background, sound_device, sound_slow, microphone1, microphone2,  // the Sound page's rows
     lobby, lobby_host, lobby_refresh, lobby_join, lobby_back, lobby_incompatible, lobby_full
 };
 
@@ -81,6 +81,14 @@ struct Values {
     bool sound_as_it_comes = false;
     bool slow_locked = false;      // PS2_AUDIO_STRETCH is set
     std::string sound_note;        // a message about the device ("... is not there: ..."), shown instead of the row's help
+    struct Mic {
+        std::string name = "off";  // "off", "System default", "Microphone 1, channel 2", "Microphone (USB Audio)"
+        bool open = false;         // sound can come: its bar is shown
+        bool missing = false, failed = false;  // not plugged in; there, but it does not open
+        int level = 0;             // how loud it is now: 0 to 10 blocks
+        std::string note;          // what is special about it, shown instead of the row's help
+    } mics[2];
+    bool mics_locked = false;      // PS2_MIC1 or PS2_MIC2 is set
 };
 
 // The panel: straight (not premultiplied) RGBA, one std::uint32_t per pixel with red in the low byte, placed at x, y in window pixels.

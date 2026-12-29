@@ -197,6 +197,10 @@ std::string with_sound_device(const std::string &file_text, const std::string &n
 std::string with_sound_when_slow(const std::string &file_text, bool as_it_comes) {
     return with_line(file_text, "soundwhenslow", std::string("sound_when_slow = ") + (as_it_comes ? "as_it_comes" : "stretched"));
 }
+std::string with_microphone(const std::string &file_text, int player, const std::string &choice) {
+    const std::string name = player ? "microphone2" : "microphone1";
+    return with_line(file_text, name, name + " = " + (choice.empty() ? "off" : choice));
+}
 
 const char *input_mode_word(InputMode mode) {
     switch (mode) {
@@ -561,6 +565,16 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else bad((name == "mute" ? "mute" : "mute_in_background") + std::string(" is on or off, ignored"));
             continue;
         }
+        if (name == "microphone1" || name == "microphone2") {
+            std::string &mic = config.microphone[name == "microphone2"];
+            const std::string text = trim(whole.substr(whole.find('=') + 1)), v = squash(text);  // the whole line: a device's name may hold " #"
+            if (text.empty() || v == "off" || v == "none" || v == "no" || v == "0") mic.clear();
+            else if (v == "default" || v == "systemdefault") mic = "default";
+            else if (v != "channel2") mic = text;
+            else if (name == "microphone2") mic = "channel2";
+            else bad("microphone1 is off, default or a device's name (channel2 is for microphone2), ignored");
+            continue;
+        }
         if (name == "sounddevice") {
             config.sound_device = trim(whole.substr(whole.find('=') + 1));  // the whole line: a device's name may hold " #"
             if (squash(config.sound_device) == "default" || squash(config.sound_device) == "systemdefault") config.sound_device.clear();
@@ -730,6 +744,11 @@ std::string default_file_text() {
         "# mute_in_background = off\n"
         "# sound_device = default\n"
         "# sound_when_slow = stretched\n"
+        "\n# The microphones of players 1 and 2 for SingStar; the quick menu (F1, Sound) writes these lines. off (no microphone is ever\n"
+        "# opened), default (the system's), or a device's name as the menu wrote it. microphone2 can also be channel2: the second channel\n"
+        "# of player 1's device, for two microphones on one plug. PS2_MIC1 and PS2_MIC2, when one is set, win over both lines.\n"
+        "# microphone1 = off\n"
+        "# microphone2 = off\n"
         "\n# The controller; the quick menu (F1, Change keys) writes these lines. input_mode: keyboard_mouse (the keyboard, the mouse and a\n"
         "# controller work together) or controller (only the controller plays, the keyboard still opens the menu). controller_port1_guid\n"
         "# and controller_port1_name: the controller chosen for player 1. pad_ and a button's name from above: which button of your\n"

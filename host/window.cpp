@@ -201,6 +201,8 @@ std::string g_sound_note;     // the page's message about the device
 bool g_device_locked = false, g_slow_locked = false;  // SDL_AUDIO_DEVICE_NAME / PS2_AUDIO_STRETCH is set: keys.ini does not count
 bool g_sound_played = false;  // a device was open at some time in this run
 bool g_volume_drag = false;   // the left button went down on the volume's bar and is still held
+int g_mic_level[2] = {};      // the page's bars beside the microphones, 0 to 10 blocks
+Uint32 g_mic_level_at = 0;    // when they were last looked at
 bool g_menu_redraw = false;  // show the picture again: the panel changed while the game sends none
 quickmenu::Picture g_menu_picture;
 SDL_Texture *g_menu_texture = nullptr;  // the panel for the SDL renderer (PS2_SDL_RENDERER=1)
@@ -1185,6 +1187,26 @@ void show_panel(const quickmenu::Picture *p) {
 #endif
 }
 
+// What the Sound page says about player 1's or 2's microphone.
+quickmenu::Values::Mic mic_row(int player) {
+    const ps2host::MicStatus s = ps2host::mic_status(player);
+    quickmenu::Values::Mic row;
+    row.open = s.open;
+    row.missing = s.missing;
+    row.failed = s.failed;
+    row.level = s.open ? g_mic_level[player] : 0;
+    if (s.choice.empty() || ps2host::mic_by_switch()) return row;
+    if (player == 1 && s.choice == ps2host::kMicChannel2) {
+        row.name = "Microphone 1, channel 2";
+        row.note = s.mono ? "Microphone 1 has one channel only: player 2 is silent." : s.open ? "For two microphones on one plug, like SingStar's own." : "Microphone 1 is not open: player 2 is silent.";
+        return row;
+    }
+    row.name = s.choice == "default" ? "System default" : ps2sound::shown_device(s.choice, ps2sound::find_device(ps2host::mic_devices(), s.choice) + 1);
+    if (s.missing) row.note = "It is not plugged in. It is used again when it comes back.";
+    if (s.failed) row.note = "It does not open: in use, or not allowed by the system.";
+    return row;
+}
+
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
@@ -1247,6 +1269,10 @@ void menu_paint(bool show_again = true) {
         v.sound_as_it_comes = g_pipe && !g_pipe->stretch();
         v.slow_locked = g_slow_locked;
         v.sound_note = g_sound_note;
+        if (g_menu.on_sound_page()) {
+            v.mics_locked = ps2host::mic_by_switch();
+            for (int player = 0; player < 2; ++player) v.mics[player] = mic_row(player);
+        }
         g_menu.draw(w, h, v, g_menu_picture);
     } else {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
@@ -1266,6 +1292,20 @@ void menu_paint(bool show_again = true) {
         g_menu_texture_h = p.height;
     }
     if (g_menu_texture) SDL_UpdateTexture(g_menu_texture, nullptr, p.rgba.data(), p.width * 4);
+}
+
+// The bars of the microphones while the Sound page is shown. They rise at once and fall block by block; the page is drawn again only when one moved.
+void menu_mic_levels() {
+    if (!g_menu.is_open() || !g_menu.on_sound_page() || SDL_GetTicks() - g_mic_level_at < 60) return;
+    g_mic_level_at = SDL_GetTicks();
+    bool moved = false;
+    for (int player = 0; player < 2; ++player) {
+        const int level = std::max(ps2host::mic_blocks(ps2host::mic_peak(player)), g_mic_level[player] - 1);
+        const int shown = std::max(level, 0);
+        moved = moved || shown != g_mic_level[player];
+        g_mic_level[player] = shown;
+    }
+    if (moved) menu_paint();
 }
 
 // the SDL renderer: the panel on top of the game's picture, in window pixels (the game's picture is drawn with a logical size)
@@ -1549,9 +1589,13 @@ void switch_sound_device(bool wanted_is_gone = false) {
     std::fprintf(stderr, "[audio] the sound now plays on %s\n", g_sound_open.empty() ? "the system's default device" : g_sound_open.c_str());
 }
 
+// The microphones of keys.ini. A netplay session has none of them: only this PC's game would hear them, and the two games must stay the same.
+std::string mic_choice(int player) { return ps2::g_options.netplay_enabled ? std::string() : g_keys.microphone[player]; }
+
 // keys.ini was read (again)
 void sound_settings_changed() {
     if (!g_pipe) return;  // open_window has not got there yet
+    ps2host::mic_choose(mic_choice(0), mic_choice(1));  // (nothing before mic_start, or when nothing changed)
     if (!g_slow_locked) g_pipe->set_stretch(!g_keys.sound_as_it_comes);
     if (!g_device_locked && g_keys.sound_device != g_sound_wanted) switch_sound_device();
 }
@@ -1858,6 +1902,21 @@ void menu_command(quickmenu::Command c, int step) {
         set_notice(std::string("Sound when the game is slow: ") + (g_keys.sound_as_it_comes ? "as it comes" : "stretched"));
         std::fprintf(stderr, "[menu] sound when the game is slow: %s\n", g_keys.sound_as_it_comes ? "as it comes" : "stretched");
         break;
+    case Command::microphone1:
+    case Command::microphone2: {
+        if (ps2host::mic_by_switch()) {
+            set_notice("The microphones are set by PS2_MIC1 / PS2_MIC2; remove them to choose here");
+            break;
+        }
+        const int player = c == Command::microphone2;
+        std::string &mic = g_keys.microphone[player];
+        mic = ps2host::next_mic(ps2host::mic_devices(), mic, step, player == 1);
+        rewrite_keys_file([player](const std::string &t) { return keymap::with_microphone(t, player, g_keys.microphone[player]); }, "microphone");
+        std::fprintf(stderr, "[menu] microphone %d: %s\n", player + 1, mic.empty() ? "off" : mic == "default" ? "the system's default" : mic.c_str());
+        g_mic_level[player] = 0;
+        ps2host::mic_choose(mic_choice(0), mic_choice(1));
+        break;
+    }
     case Command::keys:
         // the menu stays open behind the card (the game keeps holding); the card's own buttons close it when they save or load
         show_key_card("Keys in the quick menu");
@@ -2178,7 +2237,10 @@ void poll() {
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
         if (e.type == SDL_AUDIODEVICEADDED || e.type == SDL_AUDIODEVICEREMOVED) {
-            if (e.adevice.iscapture) ps2host::mic_device_event(e.type == SDL_AUDIODEVICEADDED, e.adevice.which);
+            if (e.adevice.iscapture) {
+                ps2host::mic_device_event(e.type == SDL_AUDIODEVICEADDED, e.adevice.which);
+                if (g_menu.is_open()) menu_paint();
+            }
             sound_device_event(e.adevice);
             continue;
         }
@@ -2248,6 +2310,7 @@ void poll() {
         menu_paint();
     }
 #endif
+    menu_mic_levels();
     g_gain.set(wanted_gain());  // (the window may have come to the front or left it)
     if (g_menu_redraw) menu_show_again();
     if (ps2::hitch::on() && ps2::hitch::ms_since(after_events) > ps2::hitch::threshold_ms() / 3)
@@ -2551,6 +2614,7 @@ void on_vblank() {
         if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
         g_last = 0;
     }
+    ps2host::mic_game_frame();
 }
 
 // The quick menu with threads: the emulation thread waits here, at the end of its frame, until the menu closes.
@@ -2918,7 +2982,9 @@ bool open_window(bool fullscreen) {
     ps2::g_options.on_rollback = [] { if (g_pipe) g_pipe->flush(); };
     // Also without a device: one can come later (plugged in, chosen in the menu). Until then the pipe drops what it cannot hold.
     if (g_audio || ps2::os::env("PS2_DUMP_AUDIO").empty()) ps2::set_audio_sink(queue_audio);
-    ps2host::mic_start();
+    if (ps2::g_options.netplay_enabled && !(g_keys.microphone[0].empty() && g_keys.microphone[1].empty()))
+        std::fprintf(stderr, "[mic] netplay: the microphones of keys.ini stay off in this session\n");
+    ps2host::mic_start(mic_choice(0), mic_choice(1));
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     match_port1_controller();
@@ -3119,6 +3185,7 @@ int run_window(const std::function<int()> &emulate, const std::function<int()> &
         const auto t1 = WaitLog::Clock::now();
         pace();
         hold_for_menu();
+        ps2host::mic_game_frame();  // a microphone chosen in the menu: the converter goes in here, between two frames of the game
         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a frame of the emulation thread that took long, and what it waited for (docs/hitches.md)
             static auto last = WaitLog::Clock::now();
             static double last_cpu = ps2::hitch::thread_cpu_ms();

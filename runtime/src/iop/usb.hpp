@@ -13,12 +13,15 @@ class Stream;
 namespace ps2::iop::usb {
 
 // The host program fills `frames` stereo frames (left = player 1, right = player 2, signed 16-bit, 48000 Hz) into `dst` and returns how many it
-// had; the rest is silence. Called on the thread that runs the game; set it before that thread starts and take it away after it has ended.
+// had; the rest is silence. Called on the thread that runs the game; set it on that thread, or while it does not run.
 using CaptureFn = int (*)(std::int16_t *dst, int frames);
 void set_capture(CaptureFn fn);
 
-// True when a switch asked for the converter (see usb.cpp); otherwise the controller has no device.
+// True when the controller is emulated: a switch asked for the converter (see usb.cpp), or plug() has put it in. Otherwise its registers are a stub.
 bool enabled();
+// The player plugs the converter in or pulls it out, at any time: before the console starts, or on the game's thread between two frames. The game's
+// driver is told as by a real port. One that a switch asked for stays in.
+void plug(bool on);
 // Runs one 1 ms frame of the controller (lists, done queue, interrupt) without the scheduler: for tests.
 void step_frame();
 // Plugs the converter in or out whatever the switches say, for tests; reset() must follow.

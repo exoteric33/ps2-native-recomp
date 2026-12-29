@@ -495,8 +495,8 @@ runs the same build steps as the command line.
 - **Faults.** There is no memory protection or fault handling like on the console. A game that depends on it does not work.
 - **Patches written into memory while the game runs** have no effect on translated code.
 - **Some hardware.** There is nothing yet for the network adapter, light guns or the camera. The only USB device is the
-  SingStar microphone converter, off unless asked for: `PS2_MIC1=<part of a microphone's name>` for player 1, `PS2_MIC2=...`
-  for player 2, `PS2_MIC_LIST=1` lists them. Singing with a real voice is not checked yet.
+  SingStar microphone converter. Choose the microphones in the game's menu (F1, *Sound*); they stay off unless you do. A player
+  sang with the original SingStar microphones on Linux; others are not checked yet.
 - **Most games** have not been tried. A game is only known to work if somebody played it (see [*What runs*](#what-runs)).
 
 ## Credits and license

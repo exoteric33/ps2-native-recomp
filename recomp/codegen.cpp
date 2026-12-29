@@ -362,8 +362,8 @@ private:
                     out_ << "checked_" << label(a) << ":\n";
                 }
             } else if (p_.inline_guards.count(a)) {
-                // Pure straight-line transition (e.g. hard word 16 -> soft word 17): keep pending_
-                // intact so mfc0 $9 (Count) matches interp.cpp, charging pending_ only if soft_ok fails.
+                // Pure straight-line transition (e.g. hard word 16 -> soft word 17): pending_ stays as it is and is
+                // charged here only if soft_ok fails.
                 block_start_ = UINT32_MAX;
                 emit_inline_guard(a, pending_);
             }
@@ -545,12 +545,28 @@ private:
         }
         if (p_.is_code(t))
             return check + std::format("{}[[clang::musttail]] return {}(c, {}u, depth);", rebase(), unit_name(layout_.unit_of(t)), id_of(t));
-        // A transfer outside the image goes straight to dispatch. Adding a scheduling point
-        // here changes the timing of the MGS3 intro.
-        return std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
+        // Outside the image, or a place in it that was not translated: the dispatcher. It never looks at the budget, so live code asks here as
+        // for any other jump back. What is in the image depends on what was in memory when it was translated, and a loop over two pieces of
+        // code would never let the scheduler in. The build's code keeps its timing: no scheduling point.
+        return (live_window() ? check : "") + std::format("c.pc = {}; [[clang::musttail]] return dispatch(c, 0u, depth);", pc(t));
     }
 
     bool live_window() const { return options_.live_stamp && !relocatable_; }
+
+    // Live code shows hardware the exact time, as the interpreter does, so that nobody can tell where a block began: that depends on words of
+    // memory that change. An instruction that calls something which looks at the clock or starts something has the
+    // plain ones before it charged first. A load or a store hands their number to its slow path instead (late()), so that memory costs nothing.
+    static bool sees_time(const Insn &i) {
+        switch (i.op) {
+        case Mfc0: case Mtc0: case Ei: case Di: case Ctc2: case Vcallms: case Vcallmsr: return true;
+        case Cfc2: return i.fs() >= 16;
+        case Qmfc2: case Qmtc2: return (i.word & 1u) != 0;
+        default: return false;
+        }
+    }
+
+    // The last arguments of a load or a store in live code (memory.hpp): the plain instructions of this block that are not charged yet.
+    std::string late() const { return live_window() && pending_ ? std::format(", c, {}u", pending_) : ""; }
 
     static bool may_interrupt(const Insn &i) { return i.op == Ei || (i.op == Mtc0 && i.rd() == 12); }
 
@@ -740,15 +756,15 @@ private:
     std::string store_epoch_expr(const Insn &i) {
         const std::uint32_t rt = i.rt();
         switch (i.op) {
-        case Sb: return std::format("st8_epoch({}, static_cast<std::uint8_t>({}))", address(i), w(rt));
-        case Sh: return std::format("st16_epoch({}, static_cast<std::uint16_t>({}))", address(i), w(rt));
-        case Sw: return std::format("st32_epoch({}, {})", address(i), w(rt));
-        case Sd: return std::format("st64_epoch({}, {})", address(i), d(rt));
-        case Swc1: return std::format("st32_epoch({}, {})", address(i), f(i.ft()));
-        case Swl: return std::format("swl_epoch({}, {})", reg(rt), address(i));
-        case Swr: return std::format("swr_epoch({}, {})", reg(rt), address(i));
-        case Sdl: return std::format("sdl_epoch({}, {})", reg(rt), address(i));
-        case Sdr: return std::format("sdr_epoch({}, {})", reg(rt), address(i));
+        case Sb: return std::format("st8_epoch({}, static_cast<std::uint8_t>({}), c, {}u)", address(i), w(rt), pending_);
+        case Sh: return std::format("st16_epoch({}, static_cast<std::uint16_t>({}), c, {}u)", address(i), w(rt), pending_);
+        case Sw: return std::format("st32_epoch({}, {}, c, {}u)", address(i), w(rt), pending_);
+        case Sd: return std::format("st64_epoch({}, {}, c, {}u)", address(i), d(rt), pending_);
+        case Swc1: return std::format("st32_epoch({}, {}, c, {}u)", address(i), f(i.ft()), pending_);
+        case Swl: return std::format("swl_epoch({}, {}, c, {}u)", reg(rt), address(i), pending_);
+        case Swr: return std::format("swr_epoch({}, {}, c, {}u)", reg(rt), address(i), pending_);
+        case Sdl: return std::format("sdl_epoch({}, {}, c, {}u)", reg(rt), address(i), pending_);
+        case Sdr: return std::format("sdr_epoch({}, {}, c, {}u)", reg(rt), address(i), pending_);
         default: throw std::runtime_error(std::string("not an mmio store: ") + name(i.op));
         }
     }
@@ -1293,6 +1309,7 @@ private:
     void simple(const Insn &i, bool in_slot = false) {
         const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
         const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
+        if (live_window() && sees_time(i)) flush();
         switch (i.op) {
         case Sll: if (i.word) set_w(rd, std::format("{} << {}", w(rt), sa)); break;
         case Srl: set_w(rd, std::format("{} >> {}", w(rt), sa)); break;
@@ -1393,16 +1410,18 @@ private:
             if (const auto e = field(i)) set_d(rt, std::format("{} + static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int16_t>({})))", d(rs), *e));
             else set_d(rt, std::format("{} + static_cast<std::uint64_t>({}ll)", d(rs), i.simm()));
             break;
-        case Ldl: if (rt) line(std::format("ldl({}, {});", reg(rt), address(i))); break;
-        case Ldr: if (rt) line(std::format("ldr({}, {});", reg(rt), address(i))); break;
-        case Lwl: if (rt) line(std::format("lwl({}, {});", reg(rt), address(i))); break;
-        case Lwr: if (rt) line(std::format("lwr({}, {});", reg(rt), address(i))); break;
+        case Ldl: if (rt) line(std::format("ldl({}, {}{});", reg(rt), address(i), late())); break;
+        case Ldr: if (rt) line(std::format("ldr({}, {}{});", reg(rt), address(i), late())); break;
+        case Lwl: if (rt) line(std::format("lwl({}, {}{});", reg(rt), address(i), late())); break;
+        case Lwr: if (rt) line(std::format("lwr({}, {}{});", reg(rt), address(i), late())); break;
         case Sdl: case Sdr: case Swl: case Swr:
         case Sb: case Sh: case Sw: case Sd: case Swc1: {
             const std::string guard = (!in_slot && live_window())
                 ? intact_guard(i.pc, i.pc + 4, epoch_exit(pc(i.pc + 4), "", pending_ + 1u)) : "";
             if (!guard.empty()) {
                 line(std::format("if ({}) [[unlikely]] {{ {} }}", store_epoch_expr(i), guard));
+            } else if (live_window() && pending_) {
+                line("(void)" + store_epoch_expr(i) + ";");
             } else {
                 switch (i.op) {
                 case Sdl: line(std::format("sdl({}, {});", reg(rt), address(i))); break;
@@ -1420,23 +1439,23 @@ private:
             break;
         }
         case Lq:
-            if (rt) line(std::format("ld128({} & ~15u, {});", address(i), reg(rt)));
-            else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch); }}", address(i)));
+            if (rt) line(std::format("ld128({} & ~15u, {}{});", address(i), reg(rt), late()));
+            else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch{}); }}", address(i), late()));
             break;
-        case Sq: line(std::format("st128({} & ~15u, {});", address(i), reg(rt))); break;
-        case Lb: if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int8_t>(ld8({}));", rt, address(i))); else line(std::format("(void)ld8({});", address(i))); break;
-        case Lbu: if (rt) line(std::format("c.r[{}].d[0] = ld8({});", rt, address(i))); else line(std::format("(void)ld8({});", address(i))); break;
-        case Lh: if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int16_t>(ld16({}));", rt, address(i))); else line(std::format("(void)ld16({});", address(i))); break;
-        case Lhu: if (rt) line(std::format("c.r[{}].d[0] = ld16({});", rt, address(i))); else line(std::format("(void)ld16({});", address(i))); break;
-        case Lw: if (rt) line(std::format("set32(c.r[{}], ld32({}));", rt, address(i))); else line(std::format("(void)ld32({});", address(i))); break;
-        case Lwu: if (rt) line(std::format("c.r[{}].d[0] = ld32({});", rt, address(i))); else line(std::format("(void)ld32({});", address(i))); break;
-        case Ld: if (rt) line(std::format("c.r[{}].d[0] = ld64({});", rt, address(i))); else line(std::format("(void)ld64({});", address(i))); break;
-        case Lwc1: line(std::format("{} = ld32({});", f(i.ft()), address(i))); break;
+        case Sq: line(std::format("st128({} & ~15u, {}{});", address(i), reg(rt), late())); break;
+        case Lb: if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int8_t>(ld8({}{}));", rt, address(i), late())); else line(std::format("(void)ld8({}{});", address(i), late())); break;
+        case Lbu: if (rt) line(std::format("c.r[{}].d[0] = ld8({}{});", rt, address(i), late())); else line(std::format("(void)ld8({}{});", address(i), late())); break;
+        case Lh: if (rt) line(std::format("c.r[{}].sd[0] = static_cast<std::int16_t>(ld16({}{}));", rt, address(i), late())); else line(std::format("(void)ld16({}{});", address(i), late())); break;
+        case Lhu: if (rt) line(std::format("c.r[{}].d[0] = ld16({}{});", rt, address(i), late())); else line(std::format("(void)ld16({}{});", address(i), late())); break;
+        case Lw: if (rt) line(std::format("set32(c.r[{}], ld32({}{}));", rt, address(i), late())); else line(std::format("(void)ld32({}{});", address(i), late())); break;
+        case Lwu: if (rt) line(std::format("c.r[{}].d[0] = ld32({}{});", rt, address(i), late())); else line(std::format("(void)ld32({}{});", address(i), late())); break;
+        case Ld: if (rt) line(std::format("c.r[{}].d[0] = ld64({}{});", rt, address(i), late())); else line(std::format("(void)ld64({}{});", address(i), late())); break;
+        case Lwc1: line(std::format("{} = ld32({}{});", f(i.ft()), address(i), late())); break;
         case Lqc2:
-            if (i.ft()) line(std::format("ld128({} & ~15u, {});", address(i), vf(i.ft())));
-            else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch); }}", address(i)));
+            if (i.ft()) line(std::format("ld128({} & ~15u, {}{});", address(i), vf(i.ft()), late()));
+            else line(std::format("{{ Reg128 scratch; ld128({} & ~15u, scratch{}); }}", address(i), late()));
             break;
-        case Sqc2: line(std::format("st128({} & ~15u, {});", address(i), vf(i.ft()))); break;
+        case Sqc2: line(std::format("st128({} & ~15u, {}{});", address(i), vf(i.ft()), late())); break;
 
         case Plzcw: if (rd) line(std::format("mmi::plzcw({}, {});", reg(rd), reg(rs))); break;
         case Pmfhl: if (rd) line(std::format("mmi::pmfhl(c, {}, {}u);", reg(rd), sa)); break;
@@ -1825,7 +1844,8 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
                  "    ps2::g_live_soft_epoch = host->soft_epoch;\n"
                  "    ps2::g_watch_on = host->watch_on;\n"
                  "    ps2::g_watch_base = host->watch_base;\n"
-                 "    ps2::g_watch_end = host->watch_end;\n";
+                 "    ps2::g_watch_end = host->watch_end;\n"
+                 "    ps2::g_live_store_end = host->watch_on ? 0u : ps2::kRamSize;\n";
         table << "    *count = " << module_count << "u;\n    return gen::kModules;\n}\n\n";
         table << "PS2_LIVE_EXPORT const std::uint32_t *ps2_ee_live_soft(std::uint32_t module, std::uint32_t *count) {\n    *count = 0;\n    switch (module) {\n"
               << soft_cases.str() << "    default: break;\n    }\n    return nullptr;\n}\n";

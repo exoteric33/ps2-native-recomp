@@ -79,10 +79,74 @@ std::uint8_t *g_live_spr = nullptr;
 const std::uint64_t *g_live_soft_epoch = nullptr;
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
+std::uint32_t g_live_store_end = 0;   // 0: every store looks the long way until the host is known
+// A store that is not plain main memory (memory.hpp): the write watch, the scratchpad and, while the watch is on, main memory. Only a register is
+// left for slow_st* or, with instructions that wait, for late_st*, which charges them; memory never touches c.
+#define PS2_LIVE_STORE(N, T)                                                                                           \
+    void st##N##_other(std::uint32_t a, T v) {                                                                         \
+        watched<T>(a, static_cast<std::uint32_t>(v));                                                                  \
+        if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }                                                  \
+        slow_st##N(a, v);                                                                                              \
+    }                                                                                                                  \
+    bool st##N##_other(std::uint32_t a, T v, Cpu &c, std::uint32_t n) {                                                \
+        watched<T>(a, static_cast<std::uint32_t>(v));                                                                  \
+        if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return false; }                                            \
+        return late_st##N(a, v, c, n);                                                                                 \
+    }
+PS2_LIVE_STORE(8, std::uint8_t)
+PS2_LIVE_STORE(16, std::uint16_t)
+PS2_LIVE_STORE(32, std::uint32_t)
+PS2_LIVE_STORE(64, std::uint64_t)
+#undef PS2_LIVE_STORE
+void st128_other(std::uint32_t a, const Reg128 &v) {
+    watched<Reg128>(a, v.w[0]);
+    if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(p, &v, 16); return; }
+    slow_st128(a, v);
+}
+void st128_other(std::uint32_t a, const Reg128 &v, Cpu &c, std::uint32_t n) {
+    watched<Reg128>(a, v.w[0]);
+    if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(p, &v, 16); return; }
+    late_st128(a, v, c, n);
+}
 void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::musttail]] return g_ee_host->dispatch(c, entry, depth); }
 #define X(R, name, params, args) \
     R name params { return g_ee_host->name args; }
 PS2_EE_LIVE_FUNCTIONS(X)
 #undef X
+// The accesses that are not memory (memory.hpp): the n plain instructions before this one that are not charged yet are charged for as long
+// as the access takes, and given back, because the block charges them at its end.
+namespace {
+struct Charged {
+    Cpu &c;
+    const std::int32_t n;
+    const std::uint64_t epoch = *g_live_soft_epoch;
+    Charged(Cpu &cpu, std::uint32_t waiting) : c(cpu), n(static_cast<std::int32_t>(waiting)) { c.budget -= n; }
+    ~Charged() { c.budget += n; }
+    bool moved() const { return *g_live_soft_epoch != epoch; }
+};
+}  // namespace
+#define PS2_LIVE_LATE(N, T)                                                                                                     \
+    T late_ld##N(std::uint32_t a, Cpu &c, std::uint32_t n) {                                                                   \
+        const Charged now(c, n);                                                                                               \
+        return slow_ld##N(a);                                                                                                  \
+    }                                                                                                                          \
+    bool late_st##N(std::uint32_t a, T v, Cpu &c, std::uint32_t n) {                                                           \
+        const Charged now(c, n);                                                                                               \
+        slow_st##N(a, v);                                                                                                      \
+        return now.moved();                                                                                                    \
+    }
+PS2_LIVE_LATE(8, std::uint8_t)
+PS2_LIVE_LATE(16, std::uint16_t)
+PS2_LIVE_LATE(32, std::uint32_t)
+PS2_LIVE_LATE(64, std::uint64_t)
+#undef PS2_LIVE_LATE
+void late_ld128(std::uint32_t a, Reg128 &out, Cpu &c, std::uint32_t n) {
+    const Charged now(c, n);
+    slow_ld128(a, out);
+}
+void late_st128(std::uint32_t a, const Reg128 &v, Cpu &c, std::uint32_t n) {
+    const Charged now(c, n);
+    slow_st128(a, v);
+}
 }  // namespace ps2
 #endif

@@ -332,7 +332,10 @@ inline bool ordinary(std::uint32_t r) { return (r & kAbs) - 0x00800000u < 0x7EFF
 inline __attribute__((noinline)) std::uint32_t add_long(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) { return pack(fcr, add_value(unpack(a), unpack(b))); }
 // The console cuts the smaller operand at the guard bit of the larger one before it adds: ~0 << (difference - 1), made as
 // (-128 << difference) >> 8, which is ~0 for the larger operand itself.
-inline __attribute__((always_inline)) std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+#ifdef __OPTIMIZE__
+__attribute__((always_inline))   // without optimisation a copy in every place only makes the frames big (vu.hpp, PS2_VU4)
+#endif
+inline std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     using u32x4 = std::uint32_t __attribute__((vector_size(16)));
     using s32x4 = std::int32_t __attribute__((vector_size(16)));
     using u16x8 = std::uint16_t __attribute__((vector_size(16)));

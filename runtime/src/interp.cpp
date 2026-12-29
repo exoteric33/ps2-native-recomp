@@ -25,12 +25,16 @@
 // It does what recomp/codegen.cpp writes for the same instructions, and charges cycles the way the translated code does, so that a game
 // goes the same way (the same state, the same emulated time) whichever of the two ran a piece of code:
 //   - a plain instruction costs 1, a branch with its delay slot costs 2, whether the branch is taken or not;
-//   - translated code adds the plain instructions up and charges them in blocks: at the next branch (together with the branch's 2), before
-//     a syscall, before COP0 register 25 (the performance counters), at the entry of a block that a branch can reach (a label) and at
+//   - the preemption point of a backward branch (budget below zero: preempt()) is the same;
+//   - what hardware sees. There are two kinds of translated code, and the interpreter stands in for one of them (stands_for_live()):
+//     Code the live translator makes shows hardware the exact time: every instruction before the one that reads or
+//     writes a register is charged by then. So here each instruction is charged when it has run, and nothing depends on where a block begins.
+//     Every jump back is a preemption point, a jump through a register other than ra and one to another piece of code too.
+//     Code the build made adds the plain instructions up and charges them in blocks: at the next branch (together with the branch's 2),
+//     before a syscall, before COP0 register 25 (the performance counters), at the entry of a block that a branch can reach (a label) and at
 //     the end of a 16 KiB unit. Hardware that is read or written in the middle of a block (a timer, a DMA channel) sees the time of the
 //     last charge, not the exact instruction. So that the interpreter shows hardware the same time, it keeps the same count and charges at
-//     the same places: a label is a target of a branch or jump that the scan of the 16 KiB around it finds (labels_for);
-//   - the preemption point of a backward branch (budget below zero: preempt()) is the same.
+//     the same places: a label is a target of a branch or jump that the scan of the 16 KiB around it finds (labels_for).
 // The first port of this was upstream's pull request 33 (commit 686d9aa, "An EE interpreter for code the translation lacks", MIT), which
 // follows codegen.cpp the same way; this one follows our codegen.cpp (floating point flags, the performance counters, branches in delay
 // slots, the cycle count).
@@ -477,7 +481,7 @@ inline Insn fetch(std::uint32_t pc) {
 
 // ---------------------------------------------------------------------------------------------------------------- labels
 
-// Where translated code charges the plain instructions it has added up (the top of this file): at the blocks' starts. A label of the
+// Where the build's code charges the plain instructions it has added up (the top of this file): at the blocks' starts. A label of the
 // translation is a target of a branch or jump (inside its unit, or an entry of the unit when it is in another one), a function entry and
 // the start of a 16 KiB unit. The interpreter finds the targets by looking through the 16 KiB around the code it runs, and a bit more on
 // both sides (a branch reaches 128 KiB; functions do not branch that far), once per frame and 16 KiB of code and again when the game has
@@ -600,6 +604,13 @@ inline void charge(Cpu &c, std::uint32_t n) {
 
 enum class Go { Continue, Return, Dispatch };
 
+// The interpreter stands in for one of two translations (the top of this file). Normally the build has nothing for this code and the live
+// translator is going to (codegen.cpp, live_window()). With PS2_INTERP_RANGE or PS2_EE_TIER1=all it stands in for the build's own.
+bool stands_for_live() {
+    static const bool build = interp_forced_any() || os::env("PS2_EE_TIER1") == "all";
+    return !build;
+}
+
 // A branch or jump with its delay slot has run, and the code goes on at `pc`. A backward one is where translated code may be preempted.
 inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &pc) {
     if (target <= from && c.budget < 0 && preempt_at(c, target)) {
@@ -610,11 +621,19 @@ inline Go jump(Cpu &c, std::uint32_t target, std::uint32_t from, std::uint32_t &
     return Go::Continue;
 }
 
+// A jump back through a register is a preemption point in live-translated code (codegen.cpp, live_jr_check), wherever it goes. True when the
+// scheduler wants the thread back: the caller returns.
+inline bool stopped_at_register_jump(Cpu &c, std::uint32_t target, std::uint32_t from) {
+    if (target > from || c.budget >= 0 || !stands_for_live() || !preempt_at(c, target)) return false;
+    c.pc = target | kUnwind;
+    return true;
+}
+
 // What the flow of control does once the instruction in hand has run (codegen.cpp, Next).
 struct Next {
     enum Kind { Jump, Call, Return, Indirect, IndirectCall };
     Kind kind;
-    std::uint32_t pc;    // Jump, Call: the target
+    std::uint32_t pc;    // Jump, Call: the target. Indirect: the address of the jr
     std::uint32_t ret;   // Call, IndirectCall: where the callee returns to
     std::uint32_t var;   // Return, Indirect, IndirectCall: the target
     bool known() const { return kind == Jump || kind == Call; }
@@ -640,6 +659,7 @@ Go transfer(Cpu &c, const Next &n, std::uint32_t from, std::uint32_t depth, std:
         c.pc = n.var;
         return Go::Return;
     case Next::Indirect:
+        if (stopped_at_register_jump(c, n.var, n.pc)) return Go::Return;
         c.pc = n.var;
         return Go::Dispatch;
     case Next::IndirectCall:
@@ -691,7 +711,7 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     case Jr: {
         has_condition = false;
         const std::uint32_t dst = w(c, x.rs());
-        to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, 0, 0, dst};
+        to = Next{x.rs() == 31 ? Next::Return : Next::Indirect, p, 0, dst};
         break;
     }
     case Jalr: {
@@ -781,9 +801,20 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
     if (!pending && ee::live::nothing_at(pc)) [[unlikely]] return missing_code(c, pc);
     const bool forced_any = interp_forced_any();
     const bool native = ee::tier1::supported && ee::tier1::enabled();
-    const Labels *labels = labels_for(pc);
+    const bool live = stands_for_live();
+    static constexpr std::uint64_t kNoLabels[kRegionWords / 64] = {};
+    const Labels *labels = live ? nullptr : labels_for(pc);
     std::uint32_t seen_epoch = modules_epoch();
     bool resumed = pending != 0;
+    // n plain instructions have run. For live code they are charged now, so `pending` stays 0 below; for the build's at the next charge point.
+    const auto ran = [&](std::uint32_t n) {
+        if (live) charge(c, n);
+        else pending += n;
+    };
+    if (live) {
+        charge(c, pending);
+        pending = 0;
+    }
     bool check = false;          // at the start of a block that a branch reached: look for translated code
     std::uint32_t from = pc;     // the branch that reached it
 
@@ -805,15 +836,17 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
             check = false;
         }
         for (;;) {
-            if (pc - labels->base >= kRegionBytes || labels->epoch != *g_epoch) [[unlikely]] labels = labels_for(pc);
-            if (pending && labels->is(pc)) {
-                charge(c, pending);
-                pending = 0;
+            if (!live) {
+                if (pc - labels->base >= kRegionBytes || labels->epoch != *g_epoch) [[unlikely]] labels = labels_for(pc);
+                if (pending && labels->is(pc)) {
+                    charge(c, pending);
+                    pending = 0;
+                }
             }
             ee::tier1::Result block;
             if (native && !g_turn_trace && !(forced_any && interp_forced(pc))) {
-                block = ee::tier1::run(c, pc, labels->bits, labels->generation);
-                pending += block.plain;
+                block = live ? ee::tier1::run(c, pc, kNoLabels, 0) : ee::tier1::run(c, pc, labels->bits, labels->generation);
+                ran(block.plain);   // an access that is not memory has not run yet: simple() below makes it, at the exact time
                 pc += 4 * block.plain;
                 if (!block.slow && block.branch.op == Invalid) continue;
             }
@@ -838,7 +871,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                     }
                     if (!simple(c, i)) return;
                 }
-                ++pending;
+                ran(1u);
                 pc += 4u;
                 continue;
             }
@@ -909,6 +942,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
             case Jr: {
                 const std::uint32_t target = compiled ? block.value : w(c, i.rs());
                 if (!slot(c, ds)) return;
+                if (i.rs() != 31 && stopped_at_register_jump(c, target, i.pc)) return;
                 c.pc = target;
                 // A handler or scheduler may return through another register. These
                 // are dispatcher sentinels, never entry points in guest memory.

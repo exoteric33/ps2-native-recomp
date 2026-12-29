@@ -16,12 +16,14 @@ extern const std::uint64_t *g_live_soft_epoch;
 
 using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
 
-#ifdef __OPTIMIZE__
-inline constexpr std::uint32_t kMaxDepth = 192;
+// The same limit without optimisation (the live translator's quick libraries, and a unit whose optimised build crashed the compiler). Every game
+// call keeps one unit's frame, at most about 10 KB there, so this many need 2 MB; the smallest stack a game runs on has 8.
+#ifdef PS2_LIVE_EE
+// Too deep comes back to the main loop, which lets the scheduler in when the slice is over. call() and the interpreter (call_quiet) do that at
+// a callee of depth 192, so a call inside one library has to as well: it asks before it adds one.
+inline constexpr std::uint32_t kMaxDepth = 191;
 #else
-// Unoptimized (-O0) ee-live quick builds do not reuse stack slots across blocks,
-// so large units can use tens of KiB per frame; cap call depth to avoid stack overflow.
-inline constexpr std::uint32_t kMaxDepth = 16;
+inline constexpr std::uint32_t kMaxDepth = 192;
 #endif
 
 struct UnitInfo {

@@ -690,8 +690,8 @@ def test_boundary_edge_cases_and_linear_scaling(recomp, tmp):
     assert f"L_{BASE + 0x0C0:08X}:" in u_w2 and 0x0C0 in soft_w2, \
         "tentative() must stop on always_branch instead of rejecting on unreachable INVALID at +8"
 
-    # 4i. EI, MTC0 Status, and hard->soft word-16->17 boundary must not flush c.budget between mfc0 $9 reads
-    #     (preserving Count parity with interp.cpp).
+    # 4i. EI, MTC0 Status, and hard->soft word-16->17 boundary charge what ran before them
+    #     (hardware sees the exact time, as in interp.cpp).
     MFC0_T0_9 = (16 << 26) | (8 << 16) | (9 << 11)
     MFC0_T1_9 = (16 << 26) | (9 << 16) | (9 << 11)
     SUBU_V0_T1_T0 = (9 << 21) | (8 << 16) | (2 << 11) | 35
@@ -721,7 +721,7 @@ def test_boundary_edge_cases_and_linear_scaling(recomp, tmp):
         fn_end = u_cnt.index("c.r[31].w[0]", fn_start)
         seg = u_cnt[fn_start:fn_end]
         assert f"L_{BASE + off + 8:08X}:" not in seg, f"EI/MTC0 at +0x{off:x} must not insert artificial label at pc+4"
-        assert "c.budget -= 1;" not in seg, f"EI/MTC0 at +0x{off:x} must not flush budget before second mfc0 $9"
+        assert seg.count("c.budget -= 1;") >= 2, f"EI/MTC0 at +0x{off:x} and the mfc0 $9 after it must be charged up to there"
         assert f"!hard_ok(0x{BASE + off + 4:08X}u)" in seg, \
             f"EI/MTC0 at +0x{off:x} must revalidate via checks_ok() and view_in_place()"
     b16_start = u_cnt.index(f"L_{BASE + 0x140:08X}:")
@@ -731,14 +731,14 @@ def test_boundary_edge_cases_and_linear_scaling(recomp, tmp):
     assert not has_local_check(u_cnt, 0x180), "no guard inside the straight-line block (the entry checks words 17..19)"
     t_cnt = parse_soft((out_cnt / "table.cpp").read_text())
     assert {0x180, 0x184, 0x188, 0x18C} <= set(t_cnt.get(0x140, {})), "the entry must check the words past word 16"
-    assert "c.budget -= 20;" in seg_b16, "straight-line function crossing word 16 -> 17 must charge all 20 cycles at jr ra"
+    assert "c.budget -= 14;" in seg_b16 and "c.budget -= 4;" in seg_b16, "14 before the first mfc0 $9, 1 before EI, 1 before the second, 4 at jr ra"
     ext_start = u_cnt.index(f"L_{BASE + 0x100:08X}:")
     irq_start = u_cnt.index(f"L_{BASE + 0x120:08X}:")
     direct = u_cnt[ext_start:irq_start]
     interrupted = u_cnt[irq_start:b16_start]
     target = f"c.pc = 0x{BASE - 0x40:08X}u; [[clang::musttail]] return dispatch(c, 0u, depth);"
-    assert target in direct and "preempt_at(c," not in direct, \
-        "a backward jump out of the image must preserve dispatch timing (MGS3)"
+    assert target in direct and "preempt_at(c," in direct[:direct.index(target)], \
+        "a backward jump out of the image is a scheduling point like any other"
     assert interrupted.count(target) == 2, "both exits must dispatch the external target"
     assert "if (c.budget < 0 && preempt_at(c," in interrupted[:interrupted.index(target)], \
         "a failed delay-slot revalidation must check for preemption before handing off"
@@ -810,7 +810,7 @@ def test_boundary_edge_cases_and_linear_scaling(recomp, tmp):
         for k in range(n_ch):
             pc = BASE + 0x100 + 8 * k
             words.extend([beq(4, 0, pc, pc + 8), sw(9, 8, 0)])
-            entries += ["--entry", f"{pc:08x}"]
+            entries += ["--entry", f"{pc:x}"]   # without the zeros in front: Windows allows 32,767 characters in all
         words.extend([JR_RA, NOP])
         put(big_ch, 0x100, words)
         entries += ["--entry", f"{BASE + 0x100 + 8 * n_ch:08x}"]

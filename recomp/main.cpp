@@ -142,7 +142,7 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
 
 int usage() {
     std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--programs dir] [--probes file] [--toggles file] [--out dir] [--stats]\n");
-    std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
+    std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--memory <32 MiB dump>] [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
 
@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     if (std::strcmp(argv[1], "--live-image") == 0) {
         if (argc < 3) return usage();
-        std::string image_path = argv[2], out_dir, expected_name;
+        std::string image_path = argv[2], out_dir, expected_name, memory_path;
         std::uint32_t base = 0;
         std::uint64_t stamp = 0;
         bool have_base = false, have_stamp = false, dense_checks = false;
@@ -184,6 +184,7 @@ int main(int argc, char **argv) {
                     have_stamp = true;
                 } else if (arg == "--out" && i + 1 < argc) out_dir = argv[++i];
                 else if (arg == "--expect-name" && i + 1 < argc) expected_name = argv[++i];
+                else if (arg == "--memory" && i + 1 < argc) memory_path = argv[++i];
                 else if (arg == "--entry" && i + 1 < argc) {
                     const unsigned long long value = std::stoull(argv[++i], nullptr, 16);
                     if (value > UINT32_MAX) return usage();
@@ -207,6 +208,17 @@ int main(int argc, char **argv) {
             request.entries = std::move(entries);
             request.stamp = stamp;
             request.sparse_checks = !dense_checks;
+            if (!memory_path.empty()) {   // what pointers_into() of runtime/src/ee_live.cpp finds: words of the whole memory that point into the image
+                std::ifstream memory(ps2::os::path(memory_path), std::ios::binary);
+                if (!memory) throw std::runtime_error("cannot open the memory dump");
+                std::set<std::uint32_t> found;
+                for (std::uint32_t word; memory.read(reinterpret_cast<char *>(&word), 4);) {
+                    std::uint32_t there = 0;
+                    if (word - base < request.image.size() && !(word & 3u)) std::memcpy(&there, request.image.data() + (word - base), 4);
+                    if (there) found.insert(word);
+                }
+                request.candidates.assign(found.begin(), found.end());
+            }
             const LiveResult result = generate_live(request, ps2::os::path(out_dir));
             std::printf("live-image %s base=0x%08X bytes=%zu sparse=%d ok=%d code=%zu units=%zu accepted=%zu rejected=%zu\n",
                         name.c_str(), base, request.image.size(), request.sparse_checks, result.ok, result.code,

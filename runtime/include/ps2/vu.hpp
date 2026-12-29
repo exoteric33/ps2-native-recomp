@@ -239,7 +239,9 @@ inline std::uint32_t rand_next(std::uint32_t r) {
 // The template argument says whether the MAC register and the low four status bits are wanted. The recompiler passes
 // 0 when the next thing that touches them, on the straight line after the instruction, is another instruction that
 // sets them (recomp::vu0_flags_dead). The sticky status bits are kept either way.
-#if defined(__clang__) || defined(__GNUC__)
+// Calls in code compiled without optimisation (the live translator's quick libraries): there every copy of a helper keeps its own variables in
+// the frame of the unit around it, up to 552 KB for one function, and it takes longer to compile without being faster.
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__OPTIMIZE__)
 #define PS2_VU4 inline __attribute__((always_inline))
 #define PS2_VU4_INLINE __attribute__((always_inline))
 #else

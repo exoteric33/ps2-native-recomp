@@ -74,7 +74,7 @@ namespace {
 
 // Bump when recomp/codegen.cpp or recomp/analysis.cpp change what they write for the same code in a way the headers do not show: an
 // old library would otherwise still be loaded (the cache also drops libraries of another runner version by the stamp).
-constexpr const char *kGeneratorVersion = "ee-live 7";   // 7: epoch-cached full soft checks on live sparse code
+constexpr const char *kGeneratorVersion = "ee-live 8";   // 8: hardware sees the exact time and every jump back is a scheduling point; 7: epoch-cached full soft checks on live sparse code
 
 using Clock = lb::Clock;
 

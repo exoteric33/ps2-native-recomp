@@ -284,6 +284,25 @@ if(NOT EMSCRIPTEN)
             target_link_libraries(${target} PRIVATE synchronization)
         endif()
     endforeach()
+    # Interpreted, tier 1 and live-translated code show hardware the same time, made-up code, needs a C++ compiler:
+    # ninja ps2eetiercyclestest
+    add_executable(ps2eetiercyclestest EXCLUDE_FROM_ALL tests/ee_tier_cycles.cpp)
+    target_include_directories(ps2eetiercyclestest PRIVATE runtime/src recomp)
+    target_link_libraries(ps2eetiercyclestest PRIVATE ps2runtime Threads::Threads)
+    if(WIN32)
+        target_link_libraries(ps2eetiercyclestest PRIVATE synchronization)
+    endif()
+    # The loads, stores and code checks of live-translated code against a plain model of memory, at the levels its libraries are made with (the
+    # finished one and the quick one). No game and nothing of the runtime linked: ninja ps2eeliveaccesstest ps2eeliveaccessquicktest
+    foreach(level O1 O0)
+        set(target ps2eeliveaccesstest)
+        if(level STREQUAL "O0")
+            set(target ps2eeliveaccessquicktest)
+        endif()
+        add_executable(${target} EXCLUDE_FROM_ALL tests/ee_live_access.cpp)
+        target_include_directories(${target} PRIVATE runtime/include)
+        target_compile_options(${target} PRIVATE -${level})
+    endforeach()
     # the live translator's check of pointers into a loaded program: its verdicts, and that it is quick (no game needed): ninja ps2liveguesstest
     add_executable(ps2liveguesstest EXCLUDE_FROM_ALL tests/live_guess.cpp)
     target_include_directories(ps2liveguesstest PRIVATE ${CMAKE_SOURCE_DIR})

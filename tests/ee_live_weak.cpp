@@ -1509,7 +1509,7 @@ int main() {
                     ps2::set32(ps2::g_cpu.r[31], ps2::kHandlerReturn);
                     ps2::g_cpu.budget = 1000;
                     ps2::interpret_from(ps2::g_cpu, entry_pc, 1);
-                    check(comp_v0 == ps2::g_cpu.r[2].w[0] && comp_v0 == 0u && comp_v1 == ps2::g_cpu.r[3].w[0] &&
+                    check(comp_v0 == ps2::g_cpu.r[2].w[0] && comp_v0 == 2u && comp_v1 == ps2::g_cpu.r[3].w[0] &&
                               comp_b == ps2::g_cpu.budget, label);
                 }
             };
@@ -1531,7 +1531,7 @@ int main() {
             check(ps2::g_cpu.pc == ps2::kHandlerReturn && ps2::g_cpu.r[2].w[0] == 91u && ps2::g_cpu.budget == 980,
                   "mutated word 17 caught by entry guard with exact 20-cycle accounting");
             // Change only the delay slot of the jr ra after the second mfc0 $9: the entry's check covers the whole
-            // first block, so the stale code is refused before the first mfc0 and the Count delta stays 0.
+            // first block, so the stale code is refused before the first mfc0 and the Count delta stays 2.
             poke(cnt_w16_mtc + 0x4C, addiu(3, 0, 1));
             ps2::invalidate_window_instances();
             run_both(cnt_w16_mtc, 0x10001u, "changed delay slot after word 17: Count delta and budget match interpreter");

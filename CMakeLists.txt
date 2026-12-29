@@ -421,6 +421,15 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eeliveflattest PRIVATE synchronization)
     endif()
+    # Loaded code beside data that keeps changing is translated once more after the first change, not again and again (issue 343),
+    # a made-up program and window, needs a C++ compiler on the PATH: ninja ps2eelivelooptest
+    add_executable(ps2eelivelooptest EXCLUDE_FROM_ALL tests/ee_live_loop.cpp runtime/src/dispatch.cpp runtime/src/ee_live.cpp recomp/eerecomp_gen.cpp)
+    target_include_directories(ps2eelivelooptest PRIVATE runtime/src recomp)
+    target_compile_definitions(ps2eelivelooptest PRIVATE PS2_DISPATCH_FAULTS PS2_LIVE_FAULTS)
+    target_link_libraries(ps2eelivelooptest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eelivelooptest PRIVATE synchronization)
+    endif()
     # The libraries earlier runs left are opened by several threads first (live_build.hpp, open_ahead): no file stays open, broken and missing
     # ones do no harm, no game needed: ninja ps2liveopenaheadtest
     add_executable(ps2liveopenaheadtest EXCLUDE_FROM_ALL tests/live_open_ahead.cpp)

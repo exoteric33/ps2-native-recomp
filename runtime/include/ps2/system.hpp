@@ -164,7 +164,7 @@ std::uint64_t scheduled_at(int event);
 bool preempt(Cpu &c);
 
 bool has_code(std::uint32_t pc);
-void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served);
+void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served, bool lasting = false);   // lasting: only what loose libraries serve counts (ee_live.hpp)
 void raise_intc(unsigned cause);
 void request_reschedule();
 void cut_slice(std::int64_t cycles);  // the slice now running ends at most this many cycles from now

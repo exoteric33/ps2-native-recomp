@@ -71,10 +71,22 @@ namespace fs = std::filesystem;
 
 namespace ps2::ee::live {
 
+// Faults that tests/ee_live_loop.cpp puts in on purpose, one at a time, to see that each is noticed. Only its own copy of this file has them.
+#ifdef PS2_LIVE_FAULTS
+int g_live_fault = 0;
+#endif
+
 namespace {
+
+#ifdef PS2_LIVE_FAULTS
+bool live_fault(int n) { return g_live_fault == n; }
+#else
+constexpr bool live_fault(int) { return false; }
+#endif
 
 // Bump when recomp/codegen.cpp or recomp/analysis.cpp change what they write for the same code in a way the headers do not show: an
 // old library would otherwise still be loaded (the cache also drops libraries of another runner version by the stamp).
+// Not for loose libraries: they are a new kind beside the others, and those are written as before.
 constexpr const char *kGeneratorVersion = "ee-live 8";   // 8: hardware sees the exact time and every jump back is a scheduling point; 7: epoch-cached full soft checks on live sparse code
 
 using Clock = lb::Clock;
@@ -104,8 +116,10 @@ struct BgJob {
     bool miss = false;
     std::uint32_t seen = 0;               // the look (State::look) that last found the window as the image has it
     bool focused = false;                 // only what the entry points reach (the window was translated as a whole before)
+    bool loose = false;                   // code translated before, with data beside it that changes: every block checks only itself (seen_before)
     bool region = false;                  // code of the program itself
     std::uint32_t miss_pc = 0;
+    std::vector<std::uint32_t> asked;     // what the game missed: miss_pc, and what it missed while the build before was under way (take_waiting)
     std::vector<std::uint32_t> served;    // region, or a window mostly_known: calls that something translated serves already
     // The upgrade of a quick library of the program functions that an image calls (translate_program_calls): how many functions, the
     // stretch of the program that is code (LiveRequest::text_begin, text_end) as the quick library had it, the calls that something
@@ -248,6 +262,15 @@ struct State {
     std::set<std::uint32_t> async_pcs;    // misses a background build was started for and has not finished (emulation thread only)
     std::map<std::uint32_t, int> async_tries;   // builds started for misses, by image base: a window that keeps changing is not chased
     std::uint64_t async_misses = 0, async_jobs = 0;
+    // Code that is asked for again although it was translated. Emulation thread only.
+    struct Asked {
+        std::array<std::uint32_t, 64> words{};   // the memory from the address on at the last build for it
+        int builds = 0;                          // builds of nearly the same words before that one
+        bool seen = false;
+    };
+    std::map<std::uint32_t, Asked> asked;
+    std::map<std::uint32_t, int> reused_at;      // how often a view was made for a miss there
+    std::map<std::uint32_t, std::array<std::uint8_t, 64>> waiting;   // misses while a build was under way, and the memory there: the next build has them, too
     // Reuse: views of translated modules for code that memory holds again under another image name. Emulation thread only.
     // PS2_EE_LIVE_REUSE=0 turns it off; 1 is the first reuse only (a jr can go to any entry of its unit, a whole window is translated at
     // a miss unless a view serves nearly all of an earlier translation); 2, the default, adds jr switches bounded by their jump tables and
@@ -979,8 +1002,10 @@ ViewPlan plan_view(const ps2::CoveringModule &source, std::uint32_t pc, double w
         const auto to = [&](std::uint32_t target) {
             if (target >= m.size) return;   // outside the module (or below it): the dispatcher
             const std::int64_t t = index_of(target);
+            // Of a module whose translated words are all check words, a word that is none was not translated (LiveRequest::served: something else
+            // had it), and its code goes there through the dispatcher. Of any other module it cannot be told.
             if (t >= 0) out.push_back(static_cast<std::uint32_t>(t));
-            else if (ok) ok = no("is inside the module but was not translated by it", target);
+            else if (ok && !source.all_hard()) ok = no("is inside the module but was not translated by it", target);
         };
         const recomp::Insn i = recomp::decode(ck[2 * k + 1], base + off);
         const recomp::Flow f = recomp::flow(i.op);
@@ -1257,6 +1282,7 @@ bool add_view(const ps2::ModuleInfo &m, int rank, ViewPlan &&plan, const std::st
 // The modules that cover pc, the better rank first and the newest first among equals (the latest image is the likeliest to be back).
 std::vector<ps2::CoveringModule> reuse_candidates(std::uint32_t pc) {
     std::vector<ps2::CoveringModule> c = ps2::modules_covering(pc);
+    std::erase_if(c, [](const ps2::CoveringModule &m) { return ps2::loose_module(*m.module); });   // serves what it can by itself: nothing to view
     std::reverse(c.begin(), c.end());
     std::stable_sort(c.begin(), c.end(), [](const ps2::CoveringModule &a, const ps2::CoveringModule &b) { return a.rank > b.rank; });
     return c;
@@ -1360,6 +1386,67 @@ bool mostly_known(std::uint32_t pc, std::string &how) {
     return false;
 }
 
+// Code that was translated before and is asked for again. A library of a window is out as soon as one word it translated is another,
+// and some of these words are data the game keeps writing: a pointer somewhere in memory happened to point at them, or a switch the translator could
+// not follow. Translated the same way again, the code is out again at the next change (Monster Hunter 2, issue 343: a function of 83,000
+// instructions, every 18 s for the whole session). So the second translation is a loose one: no word decides for all of it, each block checks
+// the words it runs and nothing else (LiveRequest::loose_checks). What is code in it is then served for good, whatever the data does.
+struct Again {
+    bool loose = false;
+    bool enough = false;                   // the game puts other code there again and again: no more builds for this address
+    std::vector<std::uint32_t> entries;    // what the libraries serve that were made of this code before
+};
+
+constexpr int kNearlySame = 48;            // of 64 words from the address on: the same code with some words changed, not another program
+constexpr int kVersionsBuilt = 16;         // builds for one address and nearly the same words in one run
+constexpr int kReusedOften = 3;            // views made for one address: then a loose library is made, which needs no more of them
+
+// How many words from pc on run whenever pc is entered: up to the first branch, jump or call and its delay slot, 16 at most.
+std::uint32_t first_block(std::uint32_t pc) {
+    std::uint32_t n = 0;
+    while (n < 16 && pc + 4 * n < kRamSize - 4) {
+        const recomp::Insn i = recomp::decode(ld32(pc + 4 * n), pc + 4 * n);
+        ++n;
+        if (recomp::has_delay_slot(i.op)) return pc + 4 * n < kRamSize - 4 ? n + 1 : n;
+        if (recomp::flow(i.op) != recomp::Flow::None || i.op == recomp::Op::Syscall) break;
+    }
+    return n;
+}
+
+// Asked once for every build that a miss starts.
+Again seen_before(std::uint32_t pc) {
+    Again a;
+    ps2::KnownCode known = ps2::known_code(pc, first_block(pc));
+    State::Asked &last = g->asked[pc];
+    std::array<std::uint32_t, 64> now{};
+    std::memcpy(now.data(), g_ram + pc, std::min<std::size_t>(sizeof now, kRamSize - pc));
+    int same = 0;
+    for (std::size_t k = 0; k < now.size(); ++k) same += now[k] == last.words[k];
+    last.builds = last.seen && same >= kNearlySame ? last.builds + 1 : 0;
+    last.words = now;
+    last.seen = true;
+    a.loose = (known.same || known.loose || last.builds >= 2) && !live_fault(1);
+    a.enough = last.builds >= kVersionsBuilt && !live_fault(2);
+    a.entries = std::move(known.entries);
+    return a;
+}
+
+// What the game missed while a build was under way: that one did not have it, and each would be a build of its own, one after the other, most of
+// it the same code (Metal Gear Solid 3's jungle: ten libraries for one image).
+void note_waiting(std::uint32_t pc) {
+    if (pc > kRamSize - 64 || g->waiting.size() >= 1024) return;
+    std::memcpy(g->waiting[pc].data(), g_ram + pc, 64);
+}
+
+// Those of them that lie in the image, whose memory is as it was then, and that nothing serves by now.
+std::vector<std::uint32_t> take_waiting(std::uint32_t base, std::uint32_t size) {
+    std::vector<std::uint32_t> out;
+    for (auto at = g->waiting.lower_bound(base); at != g->waiting.end() && at->first - base < size; at = g->waiting.erase(at))
+        if (std::memcmp(at->second.data(), g_ram + at->first, 64) == 0 && !g->failed.count(at->first) && !live_fault(3)) out.push_back(at->first);
+    ps2::filter_served_addrs(out, base, size, false);
+    return out;
+}
+
 // The library made with the normal flags for image `name` is in: the views of its quick library are made again from it.
 void refresh_views(const std::string &name) {
     std::vector<std::pair<std::uint32_t, std::string>> stale;   // {base, source}
@@ -1411,6 +1498,8 @@ void worker_main(int kind) {
         request.name = job->name;
         request.focused = job->focused;
         request.sparse_checks = job->sparse;
+        request.loose_checks = job->loose;
+        if (job->loose) request.name += ps2::kLooseName;
         request.candidates = job->candidates;
         request.entries = job->entries;
         if (job->calls) {
@@ -1702,9 +1791,10 @@ void finish_background(const std::shared_ptr<BgJob> &job) {
         // A successful handoff resets the retry budget. A later overlay at the same
         // address still deserves a build, even after many successful replacements.
         if (ps2::has_code(job->miss_pc)) g->async_tries.erase(job->base);
-        if (!job->sparse || job->region) remember(job->name, job->base, job->image, {job->miss_pc}, job->region);
-        say("switched in after %.1f s of background translation for the miss at 0x%08X (%s 0x%08X, image %s, %u KiB%s): translate %.1f, compile %.1f, link %.1f, %zu entry points, %zu instructions, %zu files",
-            lb::seconds_since(job->queued), job->miss_pc, job->region ? "program code at" : "window", job->base, job->name.c_str(), size / 1024, job->quick ? ", quick" : "", job->timing.generate, job->timing.compile, job->timing.link, job->entry_points,
+        std::erase_if(job->asked, [&](std::uint32_t pc) { return !job->accepted.count(pc); });
+        if (!job->sparse || job->region) remember(job->name, job->base, job->image, job->asked, job->region);
+        say("switched in after %.1f s of background translation for the miss at 0x%08X (%s 0x%08X, image %s, %u KiB%s%s): translate %.1f, compile %.1f, link %.1f, %zu entry points, %zu instructions, %zu files",
+            lb::seconds_since(job->queued), job->miss_pc, job->region ? "program code at" : "window", job->base, job->name.c_str(), size / 1024, job->quick ? ", quick" : "", job->loose ? ", each block checks itself" : "", job->timing.generate, job->timing.compile, job->timing.link, job->entry_points,
             job->code, job->files);
         if (job->quick) {
             fs::path marker;
@@ -2518,7 +2608,9 @@ bool program_image(std::uint32_t pc, std::uint32_t &base, std::uint32_t &size) {
 // The targets of the calls and jumps (jal, j) of the image that point into the image and that something translated already serves
 // (the build, a library made earlier, in place now). A translation of a miss in the program's own code leaves them alone: they stay
 // calls through the dispatcher, and the library holds what is new, not the whole call tree below the one function that was missed.
-std::vector<std::uint32_t> served_calls(const std::vector<std::uint8_t> &image, std::uint32_t base) {
+//
+// `lasting`: only what loose libraries serve counts, for a loose library: what the others serve is out at the next change of the data.
+std::vector<std::uint32_t> served_calls(const std::vector<std::uint8_t> &image, std::uint32_t base, bool lasting = false) {
     std::vector<std::uint32_t> targets;
     for (std::size_t at = 0; at + 4 <= image.size(); at += 4) {
         std::uint32_t word;
@@ -2529,8 +2621,18 @@ std::vector<std::uint32_t> served_calls(const std::vector<std::uint8_t> &image, 
     }
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-    ps2::filter_served_addrs(targets, base, static_cast<std::uint32_t>(image.size()), true);
+    ps2::filter_served_addrs(targets, base, static_cast<std::uint32_t>(image.size()), true, lasting);
     return targets;
+}
+
+// For a loose library: the candidates get the functions of the libraries that had this code before, so that all of it is made again once and
+// not one function after the other, and what loose libraries serve already stays theirs.
+void add_known_entries(std::vector<std::uint32_t> &candidates, std::vector<std::uint32_t> entries, std::uint32_t base, std::uint32_t size) {
+    std::erase_if(entries, [&](std::uint32_t pc) { return pc - base >= size; });
+    ps2::filter_served_addrs(entries, base, size, false, true);
+    candidates.insert(candidates.end(), entries.begin(), entries.end());
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 }
 
 // A translation of the program's own segment: its code is the stretch the program's analysis reached, the rest of the segment is data
@@ -2703,34 +2805,39 @@ bool translate_missing(std::uint32_t pc) {
     // A view that serves nearly all of an earlier translation of this window is in place: what is missing is new code, translated alone.
     const bool whole_done = g->whole.count(name) != 0 || (flat && flat_whole_present(pc, base, size)) || (!region && !flat && ps2::window_reused(base, size));
     static const bool force_focus = !ps2::os::env("PS2_EE_LIVE_FOCUS").empty();   // debugging: every miss translates only what it reaches
+    // This very code was translated before, and data beside it has changed since: a loose library (seen_before).
+    Again again = seen_before(pc);
     // Most of the window is code translated before (a view serves at least half of a whole translation of it): what is missing is translated,
     // and calls to what is served stay calls through the dispatcher.
     std::string known;
-    const bool partly = !whole_done && !region && !flat && !force_focus && mostly_known(pc, known);
+    const bool partly = !again.loose && !whole_done && !region && !flat && !force_focus && mostly_known(pc, known);
     if (g->verbose) say("miss 0x%08X: %s", pc, ps2::module_report(pc).c_str());
     if (region) say("no translated code at 0x%08X (the program's own code, not reached by the build): translating it now, the game waits", pc);
     else if (partly) say("no translated code at 0x%08X (window 0x%08X, image %s, %u KiB): most of the window is code translated before (%s), translating only what is missing, the game waits", pc, base, name.c_str(), size / 1024, known.c_str());
-    else say("no translated code at 0x%08X (%s 0x%08X, image %s, %u KiB): translating it now, the game waits", pc, flat ? "loaded code at" : "window", base, name.c_str(), size / 1024);
+    else say("no translated code at 0x%08X (%s 0x%08X, image %s, %u KiB)%s: translating it now, the game waits", pc, flat ? "loaded code at" : "window", base, name.c_str(), size / 1024, again.loose ? ", translated before, with data beside it that changes" : "");
 
     recomp::LiveRequest request;
     request.base = base;
     request.image = image;
     request.name = name;
-    request.focused = region || whole_done || partly || force_focus;
+    request.focused = region || whole_done || partly || force_focus || again.loose;
+    request.loose_checks = again.loose;
+    if (again.loose) request.name += ps2::kLooseName;
     // Loaded code keeps the sparse checks (the first words of its entries): with every word checked, a few changed data words in a big
     // overlay take its whole library out of use (Metal Gear Solid 3: 29 of 543172 words, then a new 30 s stop).
     request.sparse_checks = flat;
     if (region) limit_to_new_code(request, {pc});
-    if (partly) request.served = served_calls(request.image, base);
+    if (partly || (again.loose && !region)) request.served = served_calls(request.image, base, again.loose);
     const auto pointers_began = Clock::now();
     request.candidates = pointers_into(base, size);
     if (g->verbose && region) say("%zu pointers into the program's code, %zu of them follow a return", request.candidates.size(), function_starts(request.candidates).size());
     if (region) request.candidates = function_starts(std::move(request.candidates));
+    if (again.loose) add_known_entries(request.candidates, std::move(again.entries), base, size);
     const double pointers_s = lb::seconds_since(pointers_began);
     // The first translation of a whole window is the long one: it is compiled with little optimisation (the game waits for it), and the
     // same code is made again with the normal flags in the background afterwards. Large flat loaded-code regions (e.g. Ratchet: Deadlocked's
     // 4 MiB level/station overlay) can also reach hundreds of functions on a focused miss, so use two-step for flat focused misses too.
-    const bool quick = (!request.focused || flat) && g->two_step;
+    const bool quick = (!request.focused || flat) && g->two_step && !again.loose;
     request.entries.push_back(pc);
     std::size_t static_calls = 0, known_entries = 0;
     // An image that is translated as a whole now: the calls the program itself makes into the window, and what entries.txt knows of this
@@ -2813,6 +2920,7 @@ bool translate_missing_async(std::uint32_t pc) {
     if (pc <= kRamSize - 256)
         for (const std::shared_ptr<BgJob> &j : g->active)
             if (!j->upgrade && !j->cancel && pc - j->base < j->image.size() && j->image.size() - (pc - j->base) >= 256 && std::memcmp(j->image.data() + (pc - j->base), g_ram + pc, 256) == 0) {
+                note_waiting(pc);
                 g->async_pcs.insert(pc);
                 return false;
             }
@@ -2838,23 +2946,39 @@ bool translate_missing_async(std::uint32_t pc) {
     ps2::check_program_units();   // the game may have written over boot code that was serving some calls
     std::vector<std::uint8_t> image(g_ram + base, g_ram + base + size);
     const std::string name = (region ? "main_" : "") + recomp::window_name(base, image.data(), image.size());
-    if (reuse_for_miss(pc, std::string(region ? "program code at 0x" : flat ? "loaded code at 0x" : "window 0x") + lb::hex(base, 8) + ", image " + name)) return true;
+    bool served = false;
+    if (reuse_for_miss(pc, std::string(region ? "program code at 0x" : flat ? "loaded code at 0x" : "window 0x") + lb::hex(base, 8) + ", image " + name)) {
+        // A view of this code is out at the next change of its data, and the next one is made: a loose library ends that. The game has the view meanwhile.
+        if (++g->reused_at[pc] != kReusedOften || std::any_of(g->active.begin(), g->active.end(), [](const std::shared_ptr<BgJob> &j) { return j->loose; })) return true;
+        served = true;
+    }
     // A build for this image is already under way (the window settled earlier).
     for (const std::shared_ptr<BgJob> &j : g->active)
         if (j->base == base && j->name == name && !j->upgrade && !j->cancel) {
+            if (served) return true;
+            note_waiting(pc);
             g->async_pcs.insert(pc);
             return false;
         }
     int &tries = g->async_tries[base];
     if (tries >= 4) {
+        if (served) return true;
         g->failed.insert(pc);
+        say("0x%08X: the last %d libraries made for the code at 0x%08X did not fit any more when they were ready; no more are made for this address, tier 1 runs it", pc, tries, base);
+        return false;
+    }
+    Again again = seen_before(pc);
+    if (again.enough) {
+        if (served) return true;
+        g->failed.insert(pc);
+        say("0x%08X: the game has changed this code %d times and a library was made each time; no more are made for this address, tier 1 runs it", pc, kVersionsBuilt);
         return false;
     }
     ++tries;
     static const bool force_focus = !ps2::os::env("PS2_EE_LIVE_FOCUS").empty();
     const bool whole_done = g->whole.count(name) != 0 || (flat && flat_whole_present(pc, base, size)) || (!region && !flat && ps2::window_reused(base, size));
     std::string known;
-    const bool partly = !whole_done && !region && !flat && !force_focus && mostly_known(pc, known);
+    const bool partly = !again.loose && !whole_done && !region && !flat && !force_focus && mostly_known(pc, known);
     auto job = std::make_shared<BgJob>();
     job->base = base;
     job->image = std::move(image);
@@ -2864,19 +2988,23 @@ bool translate_missing_async(std::uint32_t pc) {
     job->miss_pc = pc;
     job->region = region;
     job->sparse = flat;
-    job->focused = region || whole_done || partly || force_focus;
+    job->loose = again.loose;
+    job->focused = region || whole_done || partly || force_focus || again.loose;
     job->quick = !job->focused && g->two_step && g->background;   // with the watch off, no upgrade would follow
-    job->entries.push_back(pc);
+    job->asked = take_waiting(base, size);
+    if (std::find(job->asked.begin(), job->asked.end(), pc) == job->asked.end()) job->asked.push_back(pc);
+    job->entries = job->asked;
     job->candidates = pointers_into(base, size);
     if (region) job->candidates = function_starts(std::move(job->candidates));
-    if (region || partly) job->served = served_calls(job->image, base);
+    if (again.loose) add_known_entries(job->candidates, std::move(again.entries), base, size);
+    if (region || partly || again.loose) job->served = served_calls(job->image, base, again.loose && !region);
     g->bg_seen.insert(name);
-    g->async_pcs.insert(pc);
+    if (!served) g->async_pcs.insert(pc);
     ++g->async_jobs;
-    say("no translated code at 0x%08X (%s 0x%08X, image %s, %u KiB): the game continues during background translation%s%s%s", pc, region ? "program code at" : flat ? "loaded code at" : "window", base, name.c_str(), size / 1024,
-        partly ? " (only what is missing: " : "", known.c_str(), partly ? ")" : "");
+    say("no translated code at 0x%08X (%s 0x%08X, image %s, %u KiB): the game continues during background translation%s%s%s%s", pc, region ? "program code at" : flat ? "loaded code at" : "window", base, name.c_str(), size / 1024,
+        again.loose ? " (translated before, with data beside it that changes: from now on each block checks itself)" : "", partly ? " (only what is missing: " : "", known.c_str(), partly ? ")" : "");
     enqueue(job);
-    return false;
+    return served;
 }
 
 }  // namespace ps2::ee::live

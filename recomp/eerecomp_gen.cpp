@@ -58,7 +58,17 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> checks_for_window(const Snr
     return checks;
 }
 
+#ifdef PS2_LIVE_FAULTS
+int g_check_fault = 0;   // tests/ee_live_loop.cpp, as g_live_fault of runtime/src/ee_live.cpp
+#endif
+
 namespace {
+
+#ifdef PS2_LIVE_FAULTS
+bool check_fault(int n) { return g_check_fault == n; }
+#else
+constexpr bool check_fault(int) { return false; }
+#endif
 
 constexpr std::uint32_t kHeadWords = 16;
 
@@ -163,7 +173,10 @@ struct SoftTable {
     }
 };
 
-void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t unit_bits) {
+// `loose`: the image holds data beside its code that the game keeps writing, and some of it was taken for code. No word may decide for the whole
+// library then, and no block may depend on a word it does not run itself: every block is a group of its own, exactly the words from its first to
+// its last, so what is code is served as long as it is unchanged, whatever happens around it (runtime/src/ee_live.cpp).
+void live_checks(Translation &t, const Slots &slots, bool sparse, bool loose, std::uint32_t unit_bits) {
     Program &p = *t.program;
     const Image &image = *t.image;
     const auto index = [&](std::uint32_t pc) { return (pc - p.base) / 4; };
@@ -182,7 +195,9 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
     // entry into proven code can still have an unproven suffix or an inline fetch.
     for (const auto entry : p.entries) {
         if (!p.is_code(entry)) continue;
-        if (seeded && !p.is_proven_code(entry)) {
+        if (loose) {
+            p.weak.insert(entry);
+        } else if (seeded && !p.is_proven_code(entry)) {
             p.weak.insert(entry);
         } else if (seeded && !p.proven_entries.count(entry)) {
             visit_head(entry, live_head(image, p, slots, entry, false), [&](auto pc) {
@@ -269,7 +284,7 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
             for (const auto fw : blk.extra)
                 if (!hard[index(fw)]) need_blk = true;
             if (need_blk) {
-                Head h = (p.weak.count(pc) || needs_check(pc))
+                Head h = !loose && (p.weak.count(pc) || needs_check(pc))
                     ? live_head(image, p, slots, pc, false)
                     : Head{blk.end, {}};
                 h.end = std::max(h.end, blk.end);
@@ -280,6 +295,8 @@ void live_checks(Translation &t, const Slots &slots, bool sparse, std::uint32_t 
                     group_words.push_back(word);
                 });
                 std::sort(group_words.begin(), group_words.end());
+                if (loose && check_fault(1) && group_words.size() > 1) group_words.pop_back();             // the last word is not checked
+                if (loose && check_fault(2) && !entry && before != unseen) { end = h.end; continue; }      // a block inside a function has no check
                 group_words.erase(std::unique(group_words.begin(), group_words.end()), group_words.end());
                 const auto start = table.groups.size();
                 for (const auto word : group_words) {
@@ -618,7 +635,7 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         Search search;
         search.whole_image = !request.focused;
         search.after_return = !request.focused;
-        search.weak_speculative = request.sparse_checks;
+        search.weak_speculative = request.sparse_checks || request.loose_checks;
         search.candidates = request.candidates;
         search.served.insert(request.served.begin(), request.served.end());
         const auto began = std::chrono::steady_clock::now();
@@ -645,7 +662,7 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         std::vector<Translation> translations{{&image, &program, nullptr, request.prefix, false, request.name, size, {}, true, request.base}};
         const auto slots = prepare_entries(translations.front(), options);
         options.entries_prepared = true;
-        live_checks(translations.front(), slots, request.sparse_checks, options.unit_bits);
+        live_checks(translations.front(), slots, request.sparse_checks || request.loose_checks, request.loose_checks, options.unit_bits);
         for (std::uint32_t pc = program.base; pc < program.end; pc += 4) result.code += program.is_code(pc);
         const auto coding = std::chrono::steady_clock::now();
         generate(translations, options);

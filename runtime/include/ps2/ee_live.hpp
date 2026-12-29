@@ -103,6 +103,7 @@ struct CoveringModule {
     int rank;
     const SoftIndex *soft;
     bool soft_entry(std::uint32_t offset) const;
+    bool all_hard() const;   // every word it translated is one of its check words (no block has checks of its own)
 };
 std::vector<CoveringModule> modules_covering(std::uint32_t pc);
 // Adds a view of a module: the same translated code (the same unit functions), but only the entries whose code is word for word what
@@ -113,6 +114,19 @@ std::vector<CoveringModule> modules_covering(std::uint32_t pc);
 void add_view_module(const ModuleInfo &view, int rank, bool covers, std::vector<std::uint32_t> served = {});
 // Is a view that covers its module (add_view_module with `covers`) in place for the window at `base` over its first `size` bytes?
 bool window_reused(std::uint32_t base, std::uint32_t size);
+// A library whose blocks each check their own words and nothing else (recomp::LiveRequest::loose_checks): its name ends with this. It is always "in
+// place", which says nothing about the window around it, so window_covered() does not count it.
+inline constexpr const char *kLooseName = "_loose";
+bool loose_module(const ModuleInfo &m);
+
+// What the modules translated so far know of the code at pc, whether they are in place or not. `words`: how many words from pc on
+// its first block has. Only modules count of which memory still holds at least half: of another program loaded over them they know nothing.
+struct KnownCode {
+    bool same = false;                     // one of them has an entry at pc, and that block is what memory holds: this code was translated before
+    bool loose = false;                    // one of them is loose: the image has data that changes beside its code
+    std::vector<std::uint32_t> entries;    // `same`: every entry of the modules it is true for, sorted
+};
+KnownCode known_code(std::uint32_t pc, std::uint32_t words);
 // Are all check words of the fixed base module m (a module or a view) what memory holds now? A question only, like window_covered().
 bool module_in_place(const ModuleInfo &m);
 

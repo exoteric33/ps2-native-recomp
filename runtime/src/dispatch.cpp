@@ -16,9 +16,11 @@
 #include <cstdio>
 #include <deque>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,7 @@ struct SoftIndex {
 };
 
 bool CoveringModule::soft_entry(std::uint32_t offset) const { return soft && soft->groups.count(offset) != 0; }
+bool CoveringModule::all_hard() const { return !soft || soft->groups.empty(); }
 
 namespace {
 
@@ -961,6 +964,72 @@ bool window_reused(std::uint32_t base, std::uint32_t size) {
     return false;
 }
 
+bool loose_module(const ModuleInfo &m) { return m.name && std::string_view(m.name).ends_with(kLooseName); }
+
+namespace {
+
+// Does memory hold at least half of the words module k was translated from (its check words and those of its groups)?
+bool mostly_there(std::size_t k) {
+    const ModuleInfo &m = g_modules[k];
+    std::size_t same = 0, of = m.check_count;
+    for (std::uint32_t n = 0; n < m.check_count; ++n) same += ld32(m.fixed_base + m.checks[2 * n]) == m.checks[2 * n + 1];
+    for (const auto &[entry, group] : g_soft[k].groups) {
+        if (!group[1]) ++same, ++of;   // PS2_CODE_WATCH knows that the group is as translated (code_watch.hpp)
+        for (std::uint32_t r = 0; r < group[1]; ++r) {
+            const std::uint32_t *range = group + 2 + 3 * r;
+            of += range[1];
+            for (std::uint32_t n = 0; n < range[1]; ++n) same += ld32(m.fixed_base + range[0] + 4 * n) == group[range[2] + n];
+        }
+    }
+    return 2 * same >= of;
+}
+
+}  // namespace
+
+KnownCode known_code(std::uint32_t pc, std::uint32_t words) {
+    KnownCode known;
+    for (std::size_t k = 0; k < g_modules.size(); ++k) {
+        const ModuleInfo &m = g_modules[k];
+        if (g_kinds[k] != kModule || !m.fixed_base || pc - m.fixed_base >= m.size || pc >= kRamSize) continue;
+        const std::uint32_t first = pc - m.fixed_base;
+        const UnitInfo *unit = module_unit(m, first);
+        const bool entry = unit && unit->entries[(first - unit->base) >> 2], loose = loose_module(m);
+        if ((!entry && (!loose || known.loose)) || !mostly_there(k)) continue;
+        known.loose |= loose;
+        if (!entry) continue;
+        const auto group = g_soft[k].groups.find(first);
+        // The word the module was translated from: a check word of its own, or one of the entry's group.
+        const auto was = [&](std::uint32_t off) -> std::optional<std::uint32_t> {
+            std::uint32_t lo = 0, hi = m.check_count;
+            while (lo < hi) {
+                const std::uint32_t mid = (lo + hi) / 2;
+                if (m.checks[2 * mid] < off) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < m.check_count && m.checks[2 * lo] == off) return m.checks[2 * lo + 1];
+            if (group == g_soft[k].groups.end()) return std::nullopt;
+            const std::uint32_t *g = group->second;
+            if (!g[1]) return ld32(m.fixed_base + off);   // PS2_CODE_WATCH knows that the group is as translated (code_watch.hpp)
+            for (std::uint32_t r = 0; r < g[1]; ++r)
+                if (const std::uint32_t *range = g + 2 + 3 * r; off - range[0] < 4u * range[1]) return g[range[2] + (off - range[0]) / 4u];
+            return std::nullopt;
+        };
+        bool same = words != 0;
+        for (std::uint32_t n = 0; n < words && same; ++n) {
+            const auto then = was(first + 4 * n);
+            same = then && *then == ld32(pc + 4 * n);
+        }
+        if (!same) continue;
+        known.same = true;
+        for (std::uint32_t u = 0; u < m.count; ++u)
+            for (std::uint32_t at = 0; at < m.units[u].size; at += 4)
+                if (m.units[u].entries[at >> 2]) known.entries.push_back(m.fixed_base + m.units[u].base + at);
+    }
+    std::sort(known.entries.begin(), known.entries.end());
+    known.entries.erase(std::unique(known.entries.begin(), known.entries.end()), known.entries.end());
+    return known;
+}
+
 bool module_in_place(const ModuleInfo &m) { return m.fixed_base && loaded_at(m, m.fixed_base); }
 
 bool window_module_in_place(std::uint32_t pc) { return instance_for(pc) != nullptr; }
@@ -990,7 +1059,7 @@ bool window_covered(std::uint32_t base, std::uint32_t size) {
     // A view that serves only part of its module (ee_live.cpp, add_view_module) does not count: the window still wants a translation of its own.
     for (std::size_t k = 0; k < g_modules.size(); ++k) {
         const ModuleInfo &m = g_modules[k];
-        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) return true;
+        if (g_kinds[k] != kViewPartial && m.fixed_base && base >= m.fixed_base && base - m.fixed_base <= m.size && (!loose_module(m) || fault(18)) && size <= m.size - (base - m.fixed_base) && loaded_at(m, m.fixed_base, &g_fail_hint[k], &g_soft[k].checks)) return true;
     }
     return false;
 }
@@ -1027,7 +1096,7 @@ bool has_code(std::uint32_t pc) {
 // Evaluates each covering fixed-base module's check words at most once instead of
 // once per address (and avoids per-address backward XFF scans), turning 20-45 s
 // quadratic stalls in ee_live::pointers_into() / served_calls() into <5 ms.
-void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served) {
+void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, std::uint32_t size, bool keep_served, bool lasting) {
     if (addrs.empty()) return;
     const std::uint32_t end = base + size;
     // Validate existing instances overlapping [base, end) once.
@@ -1065,7 +1134,7 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
             continue;
         }
         for (const Instance *inst : active) {
-            if (pc - inst->base >= inst->module->size) continue;
+            if (pc - inst->base >= inst->module->size || (lasting && !loose_module(*inst->module))) continue;
             const UnitInfo *mu = nullptr;
             if (module_entry(*inst, pc, mu)) {
                 served[n] = 1;
@@ -1076,7 +1145,7 @@ void filter_served_addrs(std::vector<std::uint32_t> &addrs, std::uint32_t base, 
     // A module without a fixed base (relocatable SNR2 / xff2) is only found by its header: ask has_code() for the addresses left, so the
     // answer stays the per-address one. Games with code windows alone skip this (g_relocatable is false). It runs after the loop above
     // because instance_for() adds and drops instances, which would leave the pointers in `active` dangling.
-    if (g_relocatable)
+    if (g_relocatable && !lasting)
         for (std::size_t n = 0; n < addrs.size(); ++n)
             if (!served[n]) served[n] = has_code(addrs[n]);
     std::size_t kept = 0;

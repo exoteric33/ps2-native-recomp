@@ -37,8 +37,8 @@ public:
     // Writes up to `frames` frames; fewer only when the input ran short. tempo is the input consumed per output frame: 1 (or more)
     // copies, below 1 stretches by 1 / tempo. Smallest tempo: 0.05.
     std::size_t pull(std::int16_t *out, std::size_t frames, double tempo);
-    // Drops everything waiting and starts again at the newest frame.
-    void flush();
+    // Drops everything waiting but the newest `keep` frames and starts again there.
+    void flush(std::size_t keep = 0);
     // Where the output stands in the input: the input frames from here to head() are what is waiting.
     double position() const { return stretching_ ? nom_ : static_cast<double>(read_); }
     double waiting() const { return static_cast<double>(head()) - position(); }
@@ -83,6 +83,7 @@ struct PipeStats {
     std::uint64_t at_cap = 0;               // frames made at the slowest tempo allowed
     double consumed = 0;                    // game frames those made up
     double slowest = 1.0;                   // slowest tempo asked for
+    double left_out = 0;                    // game frames left out by fast forward (not in consumed)
     double first = -1.0, last = -1.0;       // device time of the first sound and of the latest block
 };
 
@@ -119,6 +120,12 @@ public:
     bool stretch() const { return stretch_.load(std::memory_order_relaxed); }
     // Drop what is waiting (a state was loaded); the device thread does it before its next block.
     void flush() { flush_.store(true, std::memory_order_relaxed); }
+    // Fast forward (the emulation thread, between two pushes). On: what plays fades out in kFastRamp frames, then the device gets silence and
+    // only the newest kFastKeepMs of the game's sound are kept. Off: exactly those play next, faded in, so there is no backlog and the
+    // device does not run short. The speed of the game is measured anew from there: the fast time is no measure for the stretcher.
+    void set_fast(bool on);
+    static constexpr int kFastRamp = 480;        // 10 ms
+    static constexpr double kFastKeepMs = 90.0;  // as much as waits in normal play (the window's clock steers to it)
 
     // ---- device thread. Fills `frames` frames. `overlay` (may be null) is applied to the whole block, before the taps see it.
     void render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t) = nullptr);
@@ -131,6 +138,7 @@ public:
 private:
     double choose_tempo(double now, double waiting_ms);
     void fade(std::int16_t *lr, std::size_t frames, bool in);
+    void fast_silence(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t));
 
     static constexpr double kStall = 0.25;    // a gap this long between two pushes of sound is not counted as running time (a long frame, a hold)
     static constexpr double kHeld = 0.4;      // no new sound for this long: the game is held, what is left plays out at the plain speed
@@ -141,6 +149,9 @@ private:
     Stretcher stretcher_;
     std::atomic<bool> flush_{false};
     std::atomic<bool> stretch_{true};  // PipeConfig::stretch, as it is now
+    std::atomic<bool> fast_{false};         // fast forward is on
+    std::atomic<std::uint32_t> fast_starts_{0};  // how often it began: the device thread also sees one that was over before its next block
+    std::atomic<bool> fast_silent_{false};  // written by the device thread: the sound has faded out
     std::atomic<double> position_{0.0}, tempo_{1.0}, last_push_{-1.0};
     std::atomic<double> device_block_ms_{0.0};  // callback granularity, for recovery headroom
     std::atomic<double> rate_{1.0}, frame_gap_{0.0};  // from the emulation thread: speed of the game, longest recent frame (seconds)
@@ -158,6 +169,10 @@ private:
 
     // device thread only
     double level_ms_ = -1.0, last_render_ = -1.0;
+    std::uint32_t fast_seen_ = 0;
+    bool fast_out_ = false;    // fading out
+    float fast_gain_ = 1.0f;
+    double left_out_ = 0.0;
     bool stretch_was_ = true;  // what the last block was made with
     bool starved_ = true, playing_ = false, fade_in_ = false, prev_complete_ = false, last_live_ = false;
     std::int16_t last_[2] = {0, 0};

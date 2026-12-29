@@ -97,6 +97,9 @@ struct Backend {
 
 void offer(const Backend &backend);  // host/main.cpp: one is linked into this program; PS2_GS=<its name> takes it
 extern std::atomic<const Backend *> g_backend;  // the one in use, none: null
+// The next pictures are not shown, though they are made as ever (fast forward: no more pictures than the screen can take). Set and read on the
+// thread that draws.
+inline std::atomic<bool> g_leave_out{false};
 inline bool backend_on() { return g_backend.load(std::memory_order_relaxed) != nullptr; }
 
 // The one in use, opened on first use; the drawing thread only. Null: none, or it could not be opened (then the painter was started).

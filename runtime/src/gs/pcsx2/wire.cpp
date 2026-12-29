@@ -1,6 +1,7 @@
 // Part of ps2-native-recomp, GPL-3.0-or-later.
 // Connects PCSX2's graphics part to our drawing thread (gs/backend.hpp). Every call here comes on that thread.
 #include "gs/backend.hpp"
+#include "ps2_loss.h"
 #include "gs/gs.hpp"
 #include "gs/pcsx2/game_list.hpp"
 #include "gs/pcsx2/pcsx2_gs.hpp"
@@ -1174,3 +1175,5 @@ const Backend& backend()
 }
 
 } // namespace ps2::gs::pcsx2
+
+bool ps2_gs_leave_out() { return ps2::gs::g_leave_out.load(std::memory_order_relaxed); } // asked by GSRenderer::VSync

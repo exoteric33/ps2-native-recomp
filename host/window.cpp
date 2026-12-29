@@ -77,6 +77,7 @@
 #include <thread>
 #include <vector>
 
+#include "fast_forward.hpp"
 #include "keymap.hpp"
 #include "mic.hpp"
 #include "quickmenu.hpp"
@@ -223,6 +224,18 @@ std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 slowhint::Watch g_slow_watch;  // the classic renderer is too slow for the resolution (show_speed looks once a second, the window's thread)
 std::string g_slow_text;       // its line, or why the chosen renderer does not draw, waiting for show_notice
+// Fast forward (host/fast_forward.hpp). The window's thread looks at the key, the emulation thread waits less while it counts (pace).
+std::atomic<bool> g_fast{false};
+std::atomic<int> g_fast_speed{fastfwd::kDefaultSpeed};  // the ceiling, from keys.ini
+std::atomic<std::uint64_t> g_fast_frames{0};            // frames emulated while it was on
+fastfwd::Pace g_fast_pace;                              // the emulation thread's
+fastfwd::Key g_fast_key;                                // from here on the window thread's
+fastfwd::Pictures g_fast_pictures;
+fastfwd::Meter g_fast_meter;
+unsigned g_fast_shown = 0;   // pictures shown since the key went down, for the log
+std::uint64_t g_fast_from = 0;  // g_fast_frames then
+std::string g_fast_text;     // ">> 3.2x" in the corner, empty while it is off
+bool g_fast_seen = false;    // it was on at some time in this second (show_speed)
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
 
@@ -738,6 +751,7 @@ void load_keys() {
     }
     for (const std::string &p : problems) std::fprintf(stderr, "[keys] %s, %s\n", g_keys_path.c_str(), p.c_str());
     g_keys = config;
+    g_fast_speed.store(config.fast_speed);
     ps2::set_deinterlace_mode(config.deinterlace);
     if (!g_look_forced && config.look >= 0) g_look = config.look;
     g_keys.look = g_look;
@@ -919,9 +933,8 @@ void mouse_stick_value(std::uint8_t &x, std::uint8_t &y) {
     y = level(g_keys.mouse_invert & 2 ? -g_mouse_vy : g_mouse_vy);
 }
 
-// the keyboard and the mouse as the first controller
-void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std::uint8_t &rx, std::uint8_t &ry) {
-    static const std::uint16_t kDpad[] = {kUp, kDown, kLeft, kRight};
+// Is one of the keys or mouse buttons of this action down?
+bool action_down(int action) {
     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
     // mouse buttons only count while the window is the one in front (a click on another window is not for the game)
     const bool focus = !g_window || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
@@ -939,11 +952,15 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
         default: return input > 0 && input < SDL_NUM_SCANCODES && keys[input] != 0;
         }
     };
-    const auto any = [&](int action) {
-        for (int input : g_keys.inputs[action])
-            if (down(input)) return true;
-        return false;
-    };
+    for (int input : g_keys.inputs[action])
+        if (down(input)) return true;
+    return false;
+}
+
+// the keyboard and the mouse as the first controller
+void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, std::uint8_t &rx, std::uint8_t &ry) {
+    static const std::uint16_t kDpad[] = {kUp, kDown, kLeft, kRight};
+    const auto any = action_down;
     for (int i = 0; i < 4; ++i)
         if (any(keymap::DpadUp + i)) pressed |= kDpad[i];
     static const struct {
@@ -1210,7 +1227,7 @@ quickmenu::Values::Mic mic_row(int player) {
 // Makes the panel (the menu, or the note after it) for the window's size and hands it to the one who draws (or takes it away).
 void menu_paint(bool show_again = true) {
     if (show_again) g_menu_redraw = true;
-    g_overlay_on = g_menu.is_open() || g_question.is_open() || !g_note_text.empty();
+    g_overlay_on = g_menu.is_open() || g_question.is_open() || !g_note_text.empty() || !g_fast_text.empty();
     if (!g_overlay_on) {
         if (g_gpu_present) show_panel(nullptr);
         return;
@@ -1272,8 +1289,11 @@ void menu_paint(bool show_again = true) {
             for (int player = 0; player < 2; ++player) v.mics[player] = mic_row(player);
         }
         g_menu.draw(w, h, v, g_menu_picture);
-    } else {
+    } else if (!g_note_text.empty()) {
         quickmenu::Menu::draw_note(w, h, g_note_text, g_menu_picture);
+    } else {  // fast forward: the same small panel, in the top right corner
+        quickmenu::Menu::draw_note(w, h, g_fast_text, g_menu_picture);
+        g_menu_picture.x = std::max(0, w - g_menu_picture.width - g_menu_picture.y);
     }
     const quickmenu::Picture &p = g_menu_picture;
     if (g_gpu_present) {
@@ -2184,6 +2204,57 @@ void show_notice() {
     }
 }
 
+double audio_seconds();
+bool no_limit();
+
+// Once per pass of poll(): is the fast forward key held, and may it count? Also the speed in the corner of the picture.
+void update_fast_forward() {
+    bool down = action_down(keymap::FastForward);
+    for (SDL_GameController *pad : g_pads) down = down || pad_bind_pressed(pad, g_keys.pad_inputs[keymap::FastForward]);
+    if (down && ps2::g_options.netplay_enabled) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "[netplay] fast forward does nothing during a session: both players' games keep the same time\n");
+        said = true;
+    }
+    // the key-up may never come when the window loses the focus (a scripted run plays its controllers without one)
+    const bool focus = !g_script.empty() || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
+    const bool was = g_fast_key.active();
+    const bool on = g_fast_key.update(down, focus && !g_menu.is_open() && !g_question.is_open() && !ps2::g_options.netplay_enabled && !no_limit());
+    if (!on && !was) return;
+    g_fast_seen = true;
+    const double now = audio_seconds(), full_rate = ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0;
+    const std::uint64_t frames = g_fast_frames.load();
+    if (on && !was) {
+        SDL_DisplayMode mode;
+        const int display = SDL_GetWindowDisplayIndex(g_window);
+        g_fast_pictures.begin(display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 ? mode.refresh_rate : 0);
+        g_fast_meter.begin(now, frames);
+        g_fast_shown = 0;
+        g_fast_from = frames;
+        g_fast_text = g_fast_meter.text();
+        g_fast.store(true, std::memory_order_release);
+    } else if (!on) {
+        g_fast.store(false, std::memory_order_release);
+        g_fast_text.clear();
+        std::fprintf(stderr, "[pace] fast forward for %.1f s, %.1f times full speed, %u of %llu pictures shown\n", g_fast_meter.seconds(now),
+                     g_fast_meter.average(now, frames, full_rate), g_fast_shown, static_cast<unsigned long long>(frames - g_fast_from));
+    } else if (g_fast_meter.update(now, frames, full_rate)) {
+        g_fast_text = g_fast_meter.text();
+    } else {
+        return;
+    }
+    if (g_note_text.empty() && !g_menu.is_open() && !g_question.is_open()) menu_paint(false);  // (a note stays in front; show_notice paints after it)
+}
+
+// Is the next picture to be shown? In normal play every one is, in fast forward no more than the screen can take. The others are left out
+// as in a run without a window: what the graphics chip computes is the same.
+bool picture_due(double now) { return !g_fast_key.active() || g_fast_pictures.due(now); }
+void picture_shown(double now) {
+    if (!g_fast_key.active()) return;
+    g_fast_pictures.shown(now);
+    ++g_fast_shown;
+}
+
 // PS2_HITCH_LOG=<ms>: SDL_PollEvent also pumps the system's messages and looks for controllers; say when it, or the handling of
 // one event, took long (docs/hitches.md).
 bool timed_poll_event(SDL_Event &e) {
@@ -2290,6 +2361,7 @@ void poll() {
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
+    update_fast_forward();
     show_notice();
 #ifdef PS2_NETPLAY
     if (g_menu.is_open() && g_menu.on_lobby_page() && SDL_GetTicks() - g_lobby_last_paint >= 400) {
@@ -2324,6 +2396,11 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
 }
 
 void present() {
+    const double now = audio_seconds();
+    const bool show = picture_due(now);
+    ps2::gs::g_leave_out.store(!show);  // PCSX2's renderer has to make every picture
+    if (show) picture_shown(now);
+    else if (!ps2::gs::backend_on()) return;
     if (g_gpu_present) {
         ps2::present_frame();
         return;
@@ -2380,6 +2457,18 @@ void wait_until(std::uint64_t target) {
 
 void pace() {
     if (no_limit()) return;
+    const bool fast = g_fast.load(std::memory_order_acquire);
+    if (g_fast_pace.look(fast) != fastfwd::Change::none) {
+        if (g_pipe) g_pipe->set_fast(fast);
+        g_last = 0;  // the clock starts anew
+    }
+    if (fast) {
+        const auto frame = static_cast<std::uint64_t>(static_cast<double>(SDL_GetPerformanceFrequency()) / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0));
+        wait_until(g_fast_pace.due(SDL_GetPerformanceCounter(), frame, g_fast_speed.load(std::memory_order_relaxed)));
+        g_fast_frames.fetch_add(1);
+        if (g_audio) note_audio();
+        return;
+    }
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
     if (g_audio && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
@@ -2476,7 +2565,7 @@ void watch_slow(double seconds, double frames, double card_wait) {
     s.card_wait = card_wait;
     s.scale = g_scale_now;
     s.classic = !g_other_renderer;
-    s.may_show = !no_limit() && !g_menu.is_open() && !(SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+    s.may_show = !no_limit() && !g_fast_seen && !g_menu.is_open() && !(SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
     SDL_DisplayMode mode;
     if (const int display = SDL_GetWindowDisplayIndex(g_window); display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0) s.screen_hz = mode.refresh_rate;
     static const bool log = std::getenv("PS2_PRESENT_LOG") != nullptr;
@@ -2518,6 +2607,7 @@ void show_speed() {
     refresh_title();
     const double card = ps2::card_wait::total_seconds();
     watch_slow(seconds, static_cast<double>(frames), card - card_start);
+    g_fast_seen = g_fast_key.active();
     card_start = card;
     start = now;
     frames = 0;
@@ -2803,6 +2893,7 @@ void finish_audio() {
                          static_cast<double>(s.at_cap) / 48000.0, g_pipe->config().max_ratio);
         else
             std::fprintf(stderr, "[audio] stretching is off (PS2_AUDIO_STRETCH=0, or 'as it comes' in the quick menu)\n");
+        if (s.left_out > 0) std::fprintf(stderr, "[audio] fast forward left out %.2f s of the game's sound\n", s.left_out / 48000.0);
         pushlog().write();
         g_dump.close();
         g_heard.close();
@@ -3232,15 +3323,23 @@ int run_window(const std::function<int()> &emulate, const std::function<int()> &
             poll();
         }
         window_stage("drawing the pictures of the emulation (render_pending)");
+        const auto draw = [&] {  // at most one picture per call
+            const double now = audio_seconds();
+            const bool show = picture_due(now);
+            ps2::gs::g_leave_out.store(!show);  // PCSX2's renderer makes every picture and is told
+            const ps2::Rendered rendered = ps2::render_pending(g_gpu_present && show, g_gpu_present || !show ? none : copy, show_speed, 8.0);
+            if (show && rendered == ps2::Rendered::presented) picture_shown(now);
+            return rendered;
+        };
         if (!waits().on) {
-            if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) {
+            if (draw() == ps2::Rendered::idle) {
                 window_stage("waiting for the emulation to post work (wait_render_work)");
                 ps2::wait_render_work(4);
             }
             continue;
         }
         const auto t0 = WaitLog::Clock::now();
-        const bool idle = ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle;
+        const bool idle = draw() == ps2::Rendered::idle;
         const auto t1 = WaitLog::Clock::now();
         if (idle) {
             window_stage("waiting for the emulation to post work (wait_render_work)");

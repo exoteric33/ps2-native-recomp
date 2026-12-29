@@ -692,6 +692,18 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	m_last_draw_n = s_n;
 	m_last_transfer_n = s_transfer_n;
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: fast forward leaves pictures out; the pool still ages and the frames still count
+	if (ps2_gs_leave_out())
+	{
+		if (!idle_frame)
+			g_gs_device->AgePool();
+		g_perfmon.EndFrame(idle_frame);
+		if (BeginPresentFrame(true))
+			EndPresentFrame();
+		PerformanceMetrics::Update(registers_written, fb_sprite_frame, true);
+	}
+	else
+#endif
 	// Skip presentation when running uncapped while vsync is on.
 	if (skip_frame || g_gs_device->ShouldSkipPresentingFrame())
 	{

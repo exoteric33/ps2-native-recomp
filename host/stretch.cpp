@@ -57,8 +57,9 @@ void Stretcher::publish_keep() {
     keep_.store(static_cast<std::uint64_t>(std::max<std::int64_t>(0, keep)), std::memory_order_release);
 }
 
-void Stretcher::flush() {
-    read_ = static_cast<std::int64_t>(head());
+void Stretcher::flush(std::size_t keep) {
+    // never back to what was played already: the producer may have written over it
+    read_ = std::max(static_cast<std::int64_t>(head()) - static_cast<std::int64_t>(keep), stretching_ ? cont_ : read_);
     stretching_ = false;
     pend_pos_ = pend_len_ = 0;
     publish_keep();
@@ -222,6 +223,7 @@ constexpr double kRecoveredUp = 0.03;  // a healthy producer with enough buffere
 constexpr double kSmoothUp = 0.15;     // the tempo may rise only this fast (seconds); it may fall at once
 constexpr std::size_t kFade = 96;      // 2 ms: the fade at the edges of a stretch of sound, so a start or a cut does not click
 constexpr double kDropAbove = 500.0 * (kRate / 1000.0);  // more than this waiting: the new sound is dropped (the device stopped)
+constexpr double kDropAboveFast = 2000.0 * (kRate / 1000.0);  // the same in fast forward, where one block of the device is many times its length of game sound
 
 }  // namespace
 
@@ -251,7 +253,8 @@ void SoundPipe::push(const std::int16_t *lr, std::size_t frames, double now) {
     wait_since_ = 0.0;
     last_push_t_ = now;
     last_push_.store(now, std::memory_order_relaxed);
-    if (static_cast<double>(stretcher_.head()) - position_.load(std::memory_order_relaxed) > kDropAbove) {
+    const bool fast = fast_.load(std::memory_order_relaxed) || fast_silent_.load(std::memory_order_relaxed);
+    if (static_cast<double>(stretcher_.head()) - position_.load(std::memory_order_relaxed) > (fast ? kDropAboveFast : kDropAbove)) {
         dropped_ += frames;
         return;
     }
@@ -296,7 +299,36 @@ void SoundPipe::frame(double now) {
     frame_gap_.store(longest, std::memory_order_relaxed);
 }
 
+void SoundPipe::set_fast(bool on) {
+    if (on == fast_.load(std::memory_order_relaxed)) return;
+    if (on) {
+        fast_starts_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        marks_count_ = 0;
+        last_push_t_ = pace_frame_time_ = -1.0;
+        wait_since_ = 0.0;
+        pace_limit_ms_ = config_.pace_ms;
+        rate_.store(1.0, std::memory_order_relaxed);
+        frame_gap_.store(0.0, std::memory_order_relaxed);
+    }
+    fast_.store(on, std::memory_order_release);
+}
+
 // ---- device thread
+
+// A block of fast forward after the fade.
+void SoundPipe::fast_silence(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t)) {
+    std::memset(out, 0, frames * 4);
+    if (overlay) overlay(out, frames);
+    if (playing_) heard_tap.add(out, frames);
+    last_render_ = now;
+    tempo_.store(1.0, std::memory_order_relaxed);
+    position_.store(stretcher_.position(), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    stats_.last = now;
+    stats_.left_out = left_out_;
+    stats_.consumed = stretcher_.position() - left_out_;
+}
 
 double SoundPipe::choose_tempo(double now, double waiting_ms) {
     const double rate = rate_.load(std::memory_order_relaxed), gap = frame_gap_.load(std::memory_order_relaxed);
@@ -323,6 +355,23 @@ void SoundPipe::fade(std::int16_t *lr, std::size_t frames, bool in) {
 
 void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (*overlay)(std::int16_t *, std::size_t)) {
     device_block_ms_.store(frames * 1000.0 / kRate, std::memory_order_relaxed);
+    const bool fast = fast_.load(std::memory_order_acquire);
+    if (const std::uint32_t starts = fast_starts_.load(std::memory_order_relaxed); starts != fast_seen_) {
+        fast_seen_ = starts;
+        fast_out_ = !fast_silent_.load(std::memory_order_relaxed);
+    }
+    if (fast_silent_.load(std::memory_order_relaxed)) {
+        if (flush_.exchange(false, std::memory_order_relaxed)) stretcher_.flush();
+        const double before = stretcher_.position();
+        stretcher_.flush(static_cast<std::size_t>(kFastKeepMs * (kRate / 1000.0)));
+        left_out_ += std::max(0.0, stretcher_.position() - before);
+        prev_complete_ = last_live_ = false;  // the sound ended on purpose: no running dry, no last sample to let die away
+        starved_ = true;
+        level_ms_ = -1.0;
+        if (fast) return fast_silence(out, frames, now, overlay);
+        position_.store(stretcher_.position(), std::memory_order_relaxed);  // before the flag: push() must not see the old length with the normal limit
+        fast_silent_.store(false, std::memory_order_release);
+    }
     const bool stretch = stretch_.load(std::memory_order_relaxed);
     if (stretch != stretch_was_) {  // the player switched it (the quick menu)
         stretch_was_ = stretch;
@@ -378,6 +427,20 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
         fade(out, made, true);
         fade_in_ = false;
     }
+    const bool fast_out = fast_out_;
+    if (fast_out || fast_gain_ < 1.0f) {
+        const float step = fast_out ? -1.0f / kFastRamp : 1.0f / kFastRamp;
+        for (std::size_t i = 0; i < made; ++i) {
+            fast_gain_ = std::max(0.0f, std::min(1.0f, fast_gain_ + step));
+            for (int ch = 0; ch < 2; ++ch) out[i * 2 + ch] = static_cast<std::int16_t>(std::lrintf(static_cast<float>(out[i * 2 + ch]) * fast_gain_));
+        }
+        if (fast_out && (fast_gain_ <= 0.0f || made < frames)) {  // done, or there was no more sound to fade
+            if (!stretch && fast_gain_ > 0.0f) fade(out, made, false);
+            fast_gain_ = 0.0f;
+            fast_out_ = false;
+            fast_silent_.store(true, std::memory_order_relaxed);
+        }
+    }
     if (made < frames) std::memset(out + made * 2, 0, (frames - made) * 4);
     if (stretch && made == 0 && last_live_) {  // the sound just stopped (it ran dry or was cleared): let the last sample die away instead of a step to zero
         for (std::size_t i = 0; i < std::min(frames, kFade); ++i)
@@ -390,7 +453,7 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
     }
     // "ran dry": a piece of sound that ended because there was no more (inside this block, or exactly at the end of the one before)
     std::uint64_t dry = 0;
-    if (playing_ && ((made > 0 && made < frames) || (made == 0 && prev_complete_))) dry = 1;
+    if (!fast_out && playing_ && ((made > 0 && made < frames) || (made == 0 && prev_complete_))) dry = 1;
     prev_complete_ = made == frames;
     const bool began = made > 0 && !playing_;
     if (began) {
@@ -405,14 +468,15 @@ void SoundPipe::render(std::int16_t *out, std::size_t frames, double now, void (
     position_.store(stretcher_.position(), std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.played += made;
-    if (playing_) stats_.silence += frames - made;
+    if (playing_ && !fast_out) stats_.silence += frames - made;
     stats_.dry += dry;
     if (stretcher_.stretching() && made > 0) stats_.stretched += made;
     if (capped && made > 0) stats_.at_cap += made;
     if (made > 0) stats_.slowest = std::min(stats_.slowest, tempo);
     stats_.first = first_;
     stats_.last = now;
-    stats_.consumed = stretcher_.position();
+    stats_.left_out = left_out_;
+    stats_.consumed = stretcher_.position() - left_out_;
 }
 
 PipeStats SoundPipe::stats() const {

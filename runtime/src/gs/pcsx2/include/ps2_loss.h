@@ -19,5 +19,8 @@ bool ps2_gs_check_failed(const char* file, int line, const char* func, const cha
 // A copy that reached past a texture's edge and was cut to fit. Told a few times only.
 void ps2_gs_copy_cut(const char* what, int left, int top, int right, int bottom, int width, int height, std::uint32_t to_x, std::uint32_t to_y, int to_width, int to_height);
 
+// The runner wants this picture made but not shown (fast forward).
+bool ps2_gs_leave_out();
+
 // PS2_GS_LOSE=<frame>:<way>, for tests only: is this way of losing the device due now? (shim.cpp lists them)
 bool ps2_gs_test_loss(const char* way);

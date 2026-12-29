@@ -1,4 +1,5 @@
 #include "keymap.hpp"
+#include "fast_forward.hpp"
 
 #include "ps2/pace.hpp"
 
@@ -47,6 +48,7 @@ constexpr Info kInfo[ActionCount] = {
     {"select", ""},
     {"roll", "roll: while it is held, the walk keys push the right stick as well, which is God of War's evade roll"},
     {"rage", "one key that presses L3 and R3 together (God of War's rage)"},
+    {"fast_forward", "fast forward: the game runs faster while this key is held (how much: fast_forward_speed, below). Not in netplay"},
     {"help", "a key that shows the key card at once (none by default: F1 opens the quick menu, whose Keys entry shows the card)"},
     {"menu", "another key for the quick menu (none by default: F1 opens it; on a controller: hold Select, then press Start, or press the Guide button)"},
 };
@@ -352,7 +354,7 @@ bool assign_pad_input(Config &config, int action, PadBind bind, std::vector<int>
         for (int other = 0; other < ActionCount; ++other) {
             if (other == action) continue;
             if (config.pad_inputs[other] != bind) continue;
-            config.pad_inputs[other] = (other < kChangeableCount) ? old : PadBind{};
+            config.pad_inputs[other] = (other < kChangeableCount && other != FastForward) ? old : PadBind{};
             changed.push_back(other);
             swapped += std::string(" ") + action_label(other) +
                 (config.pad_inputs[other].kind == PadBindKind::None ? " lost it." : " got " + pad_bind_name(config.pad_inputs[other]) + ".");
@@ -396,6 +398,7 @@ Config defaults() {
     set(Select, {SDL_SCANCODE_TAB, SDL_SCANCODE_BACKSPACE});
     set(Roll, {SDL_SCANCODE_LCTRL, kMouseX1});
     set(Rage, {SDL_SCANCODE_V});
+    set(FastForward, {SDL_SCANCODE_T});  // (parse() takes it away again when the player's file has T for something else)
     set(Help, {});  // H used to be the key card; it was easy to hit by mistake, F1 opens the quick menu now
     set(Menu, {});
     const auto set_pad_btn = [&](Action a, SDL_GameControllerButton b) {
@@ -450,6 +453,7 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
     // a few spellings people will try
     actions["jump"] = Cross, actions["x"] = Cross, actions["pause"] = Start, actions["keycard"] = Help;
     int number = 0;
+    bool fast_line = false;  // the file says which key fast forward has
     std::size_t pos = 0;
     while (pos <= text.size()) {
         std::size_t end = text.find('\n', pos);
@@ -587,6 +591,14 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else bad("sound_when_slow is stretched or as_it_comes, ignored");
             continue;
         }
+        if (name == "fastforwardspeed") {
+            char *tail = nullptr;
+            const long v = std::strtol(value.c_str(), &tail, 10);
+            if (value.empty() || *tail || !(v == 0 || (v >= fastfwd::kMinSpeed && v <= fastfwd::kMaxSpeed)))
+                bad("fast_forward_speed is a number from 2 to 10, or 0 for no ceiling, ignored");
+            else config.fast_speed = static_cast<int>(v);
+            continue;
+        }
         if (name == "inputmode") {
             InputMode mode = InputMode::KeyboardMouse;
             if (parse_input_mode(value, mode)) config.input_mode = mode;
@@ -660,7 +672,15 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             continue;
         }
         config.inputs[it->second] = inputs;
+        if (it->second == FastForward) fast_line = true;
     }
+    // A file from before fast forward: its default key counts only when the player has not given that key to something else.
+    if (!fast_line)
+        std::erase_if(config.inputs[FastForward], [&](int input) {
+            for (int a = 0; a < ActionCount; ++a)
+                if (a != FastForward && std::find(config.inputs[a].begin(), config.inputs[a].end(), input) != config.inputs[a].end()) return true;
+            return false;
+        });
 }
 
 namespace {
@@ -702,6 +722,9 @@ std::string default_file_text() {
         "mouse_speed = 1\n"
         "mouse_invert = off\n"
         "mouse_deadzone = 0\n"
+        "\n# Fast forward: how many times faster than normal the game may run while the fast_forward key is held, 2 to 10; 0 is as fast as\n"
+        "# the PC can. For a button of the controller write a line like pad_fast_forward = leftstick (none by default).\n"
+        "fast_forward_speed = 4\n"
         "\n# How the picture is enlarged to the window (F2 in the game goes through these and writes the choice here):\n"
         "#   sharp_edges   sharp, and the jagged stairs along edges are smoothed (the default)\n"
         "#   sharp         a cubic enlargement plus light sharpening: text and the health bar keep their edges\n"
@@ -779,6 +802,7 @@ std::string card_text(const Config &c) {
     line("Select", list(c, Select));
     line("D-pad (menus)", list(c, DpadUp) + ", " + list(c, DpadDown) + ", " + list(c, DpadLeft) + ", " + list(c, DpadRight));
     line("L3, R3 (sticks pressed in)", list(c, L3) + ", " + list(c, R3));
+    line("Fast forward (while held)", list(c, FastForward) + (c.pad_inputs[FastForward].kind == PadBindKind::None ? "" : ", on the controller " + pad_bind_name(c.pad_inputs[FastForward])));
     t += "\nF1: the quick menu (save, load, picture look, resolution, full screen, sound, show or change keys, quit)";
     if (!c.inputs[Menu].empty()) t += "; also " + list(c, Menu);
     t += "\nOn a controller: hold Select, then press Start (or press the Guide button)\n";
@@ -793,7 +817,7 @@ const char *action_label(int action) {
     static const char *const labels[kChangeableCount] = {
         "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Left stick Up", "Left stick Down", "Left stick Left", "Left stick Right",
         "Right stick Up", "Right stick Down", "Right stick Left", "Right stick Right", "Cross", "Circle", "Square", "Triangle",
-        "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select", "Roll", "Rage (L3 + R3)"};
+        "L1", "R1", "L2", "R2", "L3", "R3", "Start", "Select", "Roll", "Rage (L3 + R3)", "Fast forward"};
     return action >= 0 && action < kChangeableCount ? labels[action] : action_name(action);
 }
 
@@ -843,7 +867,7 @@ bool assign_input(Config &config, int action, int input, std::vector<int> &chang
         std::vector<int> &keys = config.inputs[other];
         if (std::find(keys.begin(), keys.end(), input) == keys.end()) continue;
         keys.erase(std::remove(keys.begin(), keys.end(), input), keys.end());
-        if (other < kChangeableCount)  // (help and menu only lose the key)
+        if (other < kChangeableCount && other != FastForward)  // (fast forward, help and menu only lose the key)
             for (int k : moved)
                 if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
         changed.push_back(other);

@@ -259,6 +259,13 @@ void test_microphone_words() {
     check(mic2_choice(sony, "USB Mic", true) == "USB Mic" && mic2_choice(sony, "default", true) == "default", "nor another one");
     check(mic2_choice(stereo, "", false).empty() && mic2_choice("default", "", false).empty() && mic2_choice("", "", false).empty(), "an ordinary one does not, nor off");
     check(mic2_choice("", kMicChannel2, true) == kMicChannel2 && mic2_choice(stereo, kMicChannel2, true) == kMicChannel2, "the player's own channel 2 stays");
+    // the converter by its colours
+    using ps2host::mic_colour_name;
+    check(mic_colour_name(0, sony, "") == "SingStar USB blue" && mic_colour_name(1, sony, "") == "SingStar USB blue", "the converter's first channel is the blue microphone");
+    check(mic_colour_name(1, kMicChannel2, sony) == "SingStar USB red", "its second channel is the red one");
+    check(mic_colour_name(1, kMicChannel2, stereo) == "Blue mic, channel 2", "channel 2 of another device");
+    check(mic_colour_name(0, stereo, "").empty() && mic_colour_name(1, "default", sony).empty() && mic_colour_name(0, "", "").empty(), "other choices keep their names");
+    for (const char *n : {"SingStar USB blue", "SingStar USB red", "Blue mic, channel 2"}) check(std::string(n).size() <= static_cast<std::size_t>(quickmenu::kSoundPageChars - 28 - 4), std::string(n) + " fits its field");
     // names
     const auto cut = [](const std::string &name, int room, const std::string &wanted) {
         const std::string now = short_mic_name(name, room);
@@ -282,10 +289,12 @@ void test_microphone_words() {
     says(mic_note(1, b, second), "blue player 1, red player 2", "channel 2 of another one");
     says(mic_note(1, a, shut), "not open", "channel 2 of one that is not open");
     says(mic_note(1, a, mono), "one channel only", "channel 2 of one with one channel");
-    says(mic_note(0, a, a), "Both players hear this one. Set Microphone 2 to channel 2.", "the same twice, row 1");
-    says(mic_note(1, a, a), "Both players hear this one. Two on one plug: channel 2.", "the same twice, row 2");
-    says(mic_note(0, a, refused), "Chosen for both players. Set Microphone 2", "twice, and the second does not open, row 1");
-    says(mic_note(1, a, refused), "Chosen for both players. Two on one plug", "twice, and the second does not open, row 2");
+    says(mic_note(0, b, b), "Set the red mic to channel 2.", "the same ordinary one twice, row 1");
+    says(mic_note(1, b, b), "Pick channel 2 here.", "the same ordinary one twice, row 2");
+    says(mic_note(0, a, a), "Both hear this one. Set the red mic to SingStar USB red.", "the same twice, row 1");
+    says(mic_note(1, a, a), "Both hear this one. Pick SingStar USB red here.", "the same twice, row 2");
+    says(mic_note(0, a, refused), "Chosen for both. Set the red mic", "twice, and the second does not open, row 1");
+    says(mic_note(1, a, refused), "Chosen for both. Pick SingStar USB red here.", "twice, and the second does not open, row 2");
     says(mic_note(0, gone, gone), "not plugged in", "twice, and not there");
     says(mic_note(0, refused, off), "does not open", "one that does not open");
     check(mic_note(0, a, b).empty() && mic_note(1, a, b).empty() && mic_note(0, off, off).empty() && mic_note(1, off, off).empty() && mic_note(0, a, second).empty(), "nothing special: no note");

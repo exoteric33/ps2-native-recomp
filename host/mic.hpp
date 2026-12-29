@@ -53,6 +53,13 @@ inline std::string mic2_choice(const std::string &one, const std::string &two, b
     return !two_chosen && two.empty() && singstar_converter(one) ? kMicChannel2 : two;
 }
 
+// What the rows of the Sound page call a choice that is SingStar's converter, as its colours: the first channel is the blue microphone, the
+// second one the red. "" for any other choice (the page then writes the device's name). `one` is what player 1 has, for the second channel.
+inline std::string mic_colour_name(int player, const std::string &choice, const std::string &one) {
+    if (player && choice == kMicChannel2) return singstar_converter(one) ? "SingStar USB red" : "Blue mic, channel 2";
+    return singstar_converter(choice) ? "SingStar USB blue" : "";
+}
+
 // The loudest sample as the blocks of the menu's bar: 0 to 10, one for every 5 dB from -50 dB up.
 inline int mic_blocks(int peak) {
     return peak <= 0 ? 0 : std::clamp(static_cast<int>(std::ceil((20.0 * std::log10(peak / 32768.0) + 50.0) / 5.0)), 0, 10);
@@ -72,13 +79,15 @@ inline std::string mic_note(int player, const MicStatus &one, const MicStatus &t
     const MicStatus &s = player ? two : one;
     if (s.choice.empty()) return "";
     if (player && s.choice == kMicChannel2) {
-        if (s.mono) return "Microphone 1 has one channel only: player 2 is silent.";
-        if (!s.open) return "Microphone 1 is not open: player 2 is silent.";
+        if (s.mono) return "The blue mic has one channel only: red is silent.";
+        if (!s.open) return "The blue mic is not open: red is silent.";
         return singstar_converter(one.choice) ? "SingStar's own plug: blue is player 1, red is player 2." : "Two on one plug. SingStar's: blue player 1, red player 2.";
     }
     if (s.missing) return "It is not plugged in. It is used again when it comes back.";
-    if (one.choice == two.choice)  // (some systems open a device only once: then only player 1 hears it)
-        return std::string(one.open && two.open ? "Both players hear this one. " : "Chosen for both players. ") + (player ? "Two on one plug: channel 2." : "Set Microphone 2 to channel 2.");
+    if (one.choice == two.choice) {  // (some systems open a device only once: then only player 1 hears it)
+        const std::string fix = singstar_converter(one.choice) ? "SingStar USB red" : "channel 2";
+        return std::string(one.open && two.open ? "Both hear this one. " : "Chosen for both. ") + (player ? "Pick " + fix + " here." : "Set the red mic to " + fix + ".");
+    }
     if (s.failed) return "It does not open: in use, or not allowed by the system.";
     return "";
 }

@@ -9,6 +9,12 @@ on:
   pull_request:
     paths-ignore: ['**.md']
   workflow_dispatch:
+    inputs:
+      only:
+        description: Which jobs to run (mac for the Mac's job alone)
+        type: choice
+        options: [all, mac]
+        default: all
 
 permissions:
   contents: read
@@ -27,9 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-24.04 }
-          - { name: macos-arm64, os: macos-15 }   # macos-14 images are retired on 2026-11-02
+        # The Mac alone when a run started by hand asks for that, otherwise both. macos-14 images are retired on 2026-11-02.
+        include: ${{ fromJSON(inputs.only == 'mac' && '[{"name":"macos-arm64","os":"macos-15"}]' || '[{"name":"linux-x86_64","os":"ubuntu-24.04"},{"name":"macos-arm64","os":"macos-15"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -78,7 +83,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2savelocktest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest ps2rollbackstatetest chdunpack
-          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest ps2eeliveflattest ps2eeliveweaktest ps2eeliverelinktest ps2eelivereuse2test ps2bilinearcuttest
+          ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest ps2bilinearcuttest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
 
@@ -115,10 +120,6 @@ jobs:
           build/ci/ps2romdirtest
           build/ci/ps2cardfilestest
           build/ci/ps2rollbackstatetest
-          build/ci/ps2eeliveflattest
-          build/ci/ps2eeliveweaktest
-          build/ci/ps2eeliverelinktest
-          build/ci/ps2eelivereuse2test
           "$CXX_BIN" -std=c++20 -O2 tests/stretch_test.cpp host/stretch.cpp -o build/ci/stretchtest
           build/ci/stretchtest
           "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
@@ -140,22 +141,32 @@ jobs:
       # Live translation: the runtime translates PS2 code to C++ while a made-up program runs and compiles it with the runner's own
       # C++ compiler (on the Mac, Apple's clang). Its own step, so it cannot hide the results above. Every test runs even if one
       # fails; exit code 77 means "no compiler found, skipped", which counts as a failure here, since the compile is what we test.
+      # On Linux they run a second time as on a Mac, which has no first tier and no write watch: the game waits for every translation
+      # there. So a mistake that only a Mac player would meet shows on Linux too, and on a developer's PC with the same switches. The two
+      # tests of the write watch are left out then: they set its switch themselves.
       - name: Live translation tests (made-up programs, no disc)
         timeout-minutes: 20
         run: |
-          live="ps2eeliveupgradetest ps2eelivelisttest ps2eelivereusetest ps2eelivereuse2test ps2eeliveimagetest ps2eeliverelinktest ps2eeliveflattest ps2windowlooktest ps2codewatchtest"
-          ninja -C build/ci $live
-          failed=0
-          for t in $live; do
-            echo "== $t"
-            rc=0
-            args=
-            if [ "$t" = ps2windowlooktest ]; then args=random; fi   # its other part only measures times
-            build/ci/$t $args || rc=$?
-            echo "== $t exit code $rc"
-            [ "$rc" -eq 0 ] || failed=1
-          done
-          exit $failed
+          live="ps2eeliveweaktest ps2eelivelooptest ps2eeliveupgradetest ps2eelivelisttest ps2eelivereusetest ps2eelivereuse2test ps2eeliveimagetest ps2eeliverelinktest ps2eeliveflattest"
+          watch="ps2windowlooktest ps2codewatchtest"
+          ninja -C build/ci $live $watch
+          failed=
+          run() {   # run <how> <tests> <switches...>: every test, with these switches in its environment
+            how=$1; tests=$2; shift 2
+            for t in $tests; do
+              echo "== $t ($how)"
+              rc=0
+              args=
+              if [ "$t" = ps2windowlooktest ]; then args=random; fi   # its other part only measures times
+              began=$SECONDS
+              env "$@" build/ci/$t $args || rc=$?
+              echo "== $t ($how) exit code $rc, $((SECONDS - began)) s"
+              [ "$rc" -eq 0 ] || failed="$failed $t($how)"
+            done
+          }
+          run "as built" "$live $watch"
+          if [ "$RUNNER_OS" = Linux ]; then run "as a Mac" "$live" PS2_EE_TIER1=none PS2_CODE_WATCH=0; fi
+          [ -z "$failed" ] || { echo "failed:$failed"; exit 1; }
 
       - name: Free test programs (ps2autotests), one on macOS
         if: runner.os == 'macOS'
@@ -183,7 +194,7 @@ jobs:
     # PCSX2's graphics part (pcsx2-gs), which players get on Windows and on Linux. A job of its own, so the tests above keep their time.
     # There is no graphics card here: it compiles, and the parts that need none are tested. macOS leaves the renderer out.
     name: pcsx2-renderer-linux
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -222,7 +233,7 @@ jobs:
     # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop
     # compiling unnoticed again. No game, no tests: building ps2runtime is the check.
     name: web-ps2runtime
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -275,17 +275,20 @@ void one_run(int steps, const fs::path &folder) {
             host_write(static_cast<int>(r(3)), kBase, original.data(), original.size());
             g_now = {};
         } else if (what < 97) {   // ahead of time, then back
-            const Pieces before = g_now;
-            check(pages.begin(), "begin a checkpoint");
-            ps2::checkpoint_dispatch(true);
-            call(1 + static_cast<int>(r(kWriterCount - 1)), 1 + r(3));
-            if (r(2)) ps2::ee::live::frame_tick();
-            call(0, 0);
-            pages.rollback();
-            pages.discard();
-            ps2::checkpoint_dispatch(false);
-            g_now = before;
-            epoch = *ps2::soft_epoch_ptr();
+            // A Mac has no checkpoints: they find what was written by protecting the pages of memory, as the watch does (runtime/src/snapshot_pages.cpp).
+            if (kHasWatch) {
+                const Pieces before = g_now;
+                check(pages.begin(), "begin a checkpoint");
+                ps2::checkpoint_dispatch(true);
+                call(1 + static_cast<int>(r(kWriterCount - 1)), 1 + r(3));
+                if (r(2)) ps2::ee::live::frame_tick();
+                call(0, 0);
+                pages.rollback();
+                pages.discard();
+                ps2::checkpoint_dispatch(false);
+                g_now = before;
+                epoch = *ps2::soft_epoch_ptr();
+            }
         } else if (what < 98) {   // a state saved, the code changed, the state loaded
             const Pieces before = g_now;
             check(ps2::save_state(state), "save a state");

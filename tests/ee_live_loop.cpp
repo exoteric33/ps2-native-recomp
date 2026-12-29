@@ -19,7 +19,9 @@
 //
 //   ninja -C build/tests ps2eelivelooptest && build/tests/ps2eelivelooptest [part...]
 //
-// With PS2_EE_TIER1=none PS2_CODE_WATCH=0 it runs as on a system without a first tier (a Mac), where the game waits for every library.
+// With PS2_EE_TIER1=none PS2_CODE_WATCH=0 it runs as on a system without a first tier (a Mac), where the game waits for every library. Two things
+// are different there and `patch` and `batch` expect them: nothing else can run changed code, so there is no limit on how often it is translated, and
+// no build is under way while the game runs, so every function that is missed is a library of its own.
 //
 // Parts: slow, fast, patch, never, batch, settle, ways (all of them without a name), then `again <folder>` (a later start with the libraries of a run that
 // was given `keep <folder>` first) and `faults`: the parts once more, each with a fault put into the copies of the runner's code this program is
@@ -27,6 +29,7 @@
 // Needs a C++ compiler the live translator can find (clang++ on the PATH).
 
 #include "../runtime/src/dispatch_cache.hpp"
+#include "../runtime/src/ee_tier1.hpp"
 #include "../runtime/src/interp.hpp"
 #include "ps2/ee_live.hpp"
 #include "ps2/generated.hpp"
@@ -76,6 +79,7 @@ constexpr std::uint32_t kJrRa = 0x03E00008u, kNop = 0;
 
 int g_failed = 0;
 std::uint32_t g_code = 0;   // the version of the game's code
+bool waits() { return !ps2::ee::tier1::present(); }   // the game waits for every library
 
 void check(bool ok, const std::string &what) {
     if (ok) return;
@@ -490,7 +494,8 @@ void patch() {
     const std::size_t made = libraries() - before;
     std::printf("patch: 24 new values for the constant in P, %d of them translated, %zu libraries made; a new one for Q in the same frame gives 0x%X\n", translated, made, at_once);
     check(at_once == 0x123, "a change of a function's first block is seen by the next call in the same frame");
-    check(translated >= 10 && !more && made <= 20, "code the game patches all the time is translated a few times and not for ever");
+    if (waits()) check(translated == 24 && made <= 26, "code the game patches all the time is translated once for every new value");
+    else check(translated >= 10 && !more && made <= 20, "code the game patches all the time is translated a few times and not for ever");
 }
 
 // 4. Data behind a call that never returns.
@@ -523,7 +528,8 @@ void batch() {
     });
     std::printf("batch: ten functions that call one long one: %zu libraries, all native after %.1f s\n", libraries() - before, std::chrono::duration<double>(Clock::now() - began).count());
     check(done, "all ten are translated");
-    check(libraries() - before <= 3, "what is missed while a build is under way comes in together");
+    if (waits()) check(libraries() - before <= kDs + 1, "each of the ten is translated once");   // and F, when this part is the first
+    else check(libraries() - before <= 3, "what is missed while a build is under way comes in together");
 }
 
 // 6. A loose library does not stand for the window: other code that is loaded beside it is translated when it has settled, before anybody calls it.
@@ -706,6 +712,10 @@ constexpr Fault kFaults[] = {
 int faults(const char *self) {
     int missed = 0;
     for (std::size_t k = 0; k < std::size(kFaults); ++k) {
+        if (waits() && (kFaults[k].live == 2 || kFaults[k].live == 3)) {   // no limit and no misses during a build there: nothing to notice
+            std::printf("fault %zu (%s, %s): only with a first tier\n", k, kFaults[k].what, kFaults[k].part);
+            continue;
+        }
         const std::string out = (fs::temp_directory_path() / ("ps2-ee-live-loop-fault-" + std::to_string(k) + ".txt")).string();
         std::string command = std::string("\"") + self + "\" fault " + std::to_string(k) + " " + kFaults[k].part + " > \"" + out + "\" 2>&1";
 #ifdef _WIN32
@@ -725,7 +735,9 @@ int main(int argc, char **argv) {
     // One library per translation: no second build of the same code with other flags in the background.
     setenv_("PS2_EE_LIVE_QUICK", "off");
     std::vector<std::string> parts(argv + 1, argv + argc);
-    if (parts.empty()) parts = {"batch", "settle", "fast", "patch", "never", "ways"};
+    // settle before batch: the library batch makes for its ten functions has only their words to check, stays in place whatever else changes and counts
+    // as one of the whole window, so nothing would be translated ahead of the first call (window_covered in runtime/src/dispatch.cpp).
+    if (parts.empty()) parts = {"settle", "batch", "fast", "patch", "never", "ways"};
     for (std::size_t k = 0; k < parts.size(); ++k) {
         const std::string part = parts[k];
         if (part == "slow") slow();

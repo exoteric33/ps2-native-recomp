@@ -1,0 +1,14 @@
+// The list of open netplay games. Deploy from this folder: npx wrangler deploy. There is no secret and no database.
+{
+  "name": "ps2-lobby",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // no request logs: they would hold the players' addresses
+  "observability": { "enabled": false },
+  "durable_objects": { "bindings": [{ "name": "LOBBY", "class_name": "Lobby" }] },
+  // the free plan only has Durable Objects of the SQLite kind; nothing is ever written to it
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lobby"] }]
+  // No "vars" here: the variable SETTINGS (other numbers for the tests) is given on the command line of the local server only.
+}

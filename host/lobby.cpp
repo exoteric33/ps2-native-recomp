@@ -1,4 +1,6 @@
 #include "lobby.hpp"
+#include "lobby_list.hpp"
+#include "lobby_meet.hpp"
 #include "librats_support.hpp"
 
 #include <librats/node/node.h>
@@ -28,6 +30,7 @@ constexpr std::size_t kHeaderSize = 16;
 constexpr std::size_t kMaxText = 120;
 constexpr auto kRoomLifetime = std::chrono::seconds(12);
 constexpr auto kQueryInterval = std::chrono::seconds(2);
+constexpr auto kKeepList = std::chrono::seconds(60);  // an older one is not shown when the page is opened again
 
 std::string safe_text(const std::string &value) {
     std::string out;
@@ -96,7 +99,7 @@ bool parse_lobby_advert(const std::uint8_t *data, std::size_t size,
     return port != 0;
 }
 
-std::unique_ptr<librats::Node> make_lobby_node() {
+std::unique_ptr<librats::Node> make_lobby_node(bool dht_too) {
     librats::NodeConfig config;
     config.listen_port = 0;
     config.protocol = kProtocol;
@@ -105,11 +108,13 @@ std::unique_ptr<librats::Node> make_lobby_node() {
     config.max_peers = 64;
 
     auto node = std::make_unique<librats::Node>(config);
-    librats::DhtDiscovery::Config dht;
-    dht.data_dir = config.data_dir;
-    dht.search_interval = std::chrono::seconds(5);
-    node->add_subsystem(std::make_unique<librats::DhtDiscovery>(dht));
-    node->add_subsystem(std::make_unique<librats::MdnsDiscovery>());
+    if (dht_too) {
+        librats::DhtDiscovery::Config dht;
+        dht.data_dir = config.data_dir;
+        dht.search_interval = std::chrono::seconds(5);
+        node->add_subsystem(std::make_unique<librats::DhtDiscovery>(dht));
+    }
+    if (lan_possible()) node->add_subsystem(std::make_unique<librats::MdnsDiscovery>());
     return node;
 }
 }  // namespace
@@ -124,12 +129,76 @@ struct LobbyBrowser::Impl {
     std::string game_id;
     bool pal = true;
     std::string status_text = "Not connected";
-    std::vector<LobbyRoom> found;
+    std::vector<LobbyRoom> found, shown;  // what answered itself; that and the list together
     std::map<std::string, std::chrono::steady_clock::time_point> last_seen;
     std::map<std::string, std::chrono::steady_clock::time_point> last_query;
     std::mutex inbox_mutex;
     std::vector<Inbound> inbox;
     std::chrono::steady_clock::time_point started{};
+    // the list; it outlives stop(), so that opening the page again and again asks no more often than the server wants
+    ListRequest request;
+    ListPace pace;
+    std::vector<ListedGame> listed;
+    std::chrono::steady_clock::time_point next_ask{}, listed_at{};
+    std::string list_trouble;   // why there is no new list, "" when all is well
+    bool list_known = false, list_down = false, list_useless = false, dht = false;
+
+    void ask_the_list(std::chrono::steady_clock::time_point now) {
+        if (const auto answer = request.take()) {
+            const int wait = pace.after(*answer);
+            next_ask = now + std::chrono::seconds(wait);
+            int again = 0;
+            std::string refusal;
+            if (answer->status == 200 && read_rooms(answer->body, listed, again)) {
+                listed_at = now;
+                list_known = true;
+                list_down = false;
+                list_trouble.clear();
+            } else if (answer->status == ListRequest::kNoCurl) {
+                list_useless = list_down = true;
+                list_trouble = "The list needs the program curl, and this PC has none.";
+            } else if (answer->status > 0 && !(refusal = read_refusal(answer->body, again)).empty()) {
+                list_trouble = refusal;
+                list_useless = again < 0;  // a wrong request does not get better
+                list_down = list_useless || answer->status == 503;
+            } else {
+                list_trouble = "The list of games does not answer. Next try in " + std::to_string(wait) + " s.";
+                list_down = true;
+            }
+        }
+        if (list_useless || request.running() || now < next_ask) return;
+        request.start("/rooms", {}, 15);
+        next_ask = now + std::chrono::seconds(3);  // (closing the page gives this request up; opening it again and again must not ask each time)
+    }
+    // One list out of both: a room that is in both is one row, with the list's name and age.
+    void merge(std::chrono::steady_clock::time_point now) {
+        shown.clear();
+        const std::string serial = list_serial(game_id);
+        const long passed = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(now - listed_at).count());
+        for (const ListedGame &game : listed) {
+            LobbyRoom room;
+            room.id = game.id;
+            room.address = game.peer;
+            room.game_id = game.serial;
+            room.title = game.name;
+            room.pal = game.pal;
+            room.age = game.age + passed;
+            room.rollback_frames = game.delay ? 0 : 8;
+            room.compatible = game.serial == serial && game.pal == pal;
+            room.other_version = room.compatible && game.build != g_lobby_start.build && game.build != kUnknownBuild &&
+                                 !g_lobby_start.build.empty() && g_lobby_start.build != kUnknownBuild;
+            shown.push_back(std::move(room));
+        }
+        for (const LobbyRoom &room : found) {
+            const auto same = std::find_if(shown.begin(), shown.end(), [&](const LobbyRoom &other) { return other.address == room.address; });
+            if (same == shown.end()) shown.push_back(room);
+            else same->in_progress = room.in_progress;
+        }
+        std::stable_sort(shown.begin(), shown.end(), [](const LobbyRoom &a, const LobbyRoom &b) {
+            const auto rank = [](const LobbyRoom &r) { return !r.compatible ? 2 : r.other_version || r.in_progress ? 1 : 0; };
+            return rank(a) < rank(b);
+        });
+    }
 
     void queue(const librats::PeerId &peer, librats::ByteView bytes) {
         if (bytes.size() > kHeaderSize + 1 + 2 * kMaxText) return;  // longer than any room's notice
@@ -156,7 +225,7 @@ struct LobbyBrowser::Impl {
 LobbyBrowser::LobbyBrowser() : impl_(std::make_unique<Impl>()) {}
 LobbyBrowser::~LobbyBrowser() { stop(); }
 
-bool LobbyBrowser::start(const std::string &game_id, bool pal, std::string &error) {
+bool LobbyBrowser::start(const std::string &game_id, bool pal, std::string &error, bool dht) {
     stop();
     Impl &p = *impl_;
     p.game_id = safe_text(game_id);
@@ -170,8 +239,10 @@ bool LobbyBrowser::start(const std::string &game_id, bool pal, std::string &erro
         p.inbox.clear();
     }
 
-    p.node = make_lobby_node();
-    if (!p.node) return false;
+    p.dht = dht && dht_possible();
+    if (list_server().empty()) p.list_useless = p.list_down = true, p.list_trouble = "The list of games is turned off.";
+    if (std::chrono::steady_clock::now() - p.listed_at > kKeepList) p.listed.clear(), p.list_known = false;
+    p.node = make_lobby_node(p.dht);
     p.node->on(kLobbyChannel, [&p](const librats::Peer &peer, librats::ByteView bytes) {
         p.queue(peer.id(), bytes);
     });
@@ -181,17 +252,8 @@ bool LobbyBrowser::start(const std::string &game_id, bool pal, std::string &erro
         return false;
     }
     p.started = std::chrono::steady_clock::now();
-    p.status_text = "Searching all game sessions via librats DHT and LAN discovery...";
+    poll();
     return true;
-}
-
-void LobbyBrowser::refresh() {
-    Impl &p = *impl_;
-    p.found.clear();
-    p.last_seen.clear();
-    p.last_query.clear();
-    p.started = std::chrono::steady_clock::now();
-    p.status_text = "Refreshing all discovered sessions...";
 }
 
 void LobbyBrowser::poll() {
@@ -199,6 +261,7 @@ void LobbyBrowser::poll() {
     if (!p.node) return;
     const auto now = std::chrono::steady_clock::now();
     p.send_queries(now);
+    p.ask_the_list(now);
 
     std::vector<Impl::Inbound> incoming;
     {
@@ -237,25 +300,26 @@ void LobbyBrowser::poll() {
         return true;
     }), p.found.end());
 
-    if (!p.found.empty()) {
-        const auto compatible = std::count_if(p.found.begin(), p.found.end(), [](const LobbyRoom &room) { return room.compatible; });
-        p.status_text = std::to_string(p.found.size()) + " discovered session(s); " +
-                        std::to_string(compatible) + " match this game and region";
-    } else if (now - p.started > std::chrono::seconds(8)) {
-        p.status_text = "No sessions discovered yet. DHT discovery can take a little while; try Refresh.";
-    } else {
-        p.status_text = "Searching all game sessions via librats DHT and LAN discovery...";
-    }
+    p.merge(now);
+    const auto joinable = std::count_if(p.shown.begin(), p.shown.end(), [](const LobbyRoom &room) { return room.compatible && !room.other_version && !room.in_progress; });
+    const std::string count = p.shown.empty() ? std::string("No open games at the moment") : std::to_string(p.shown.size()) + (p.shown.size() == 1 ? " open game, " : " open games, ") +
+                                                                               std::to_string(joinable) + " to join from here";
+    if (p.dht) p.status_text = now - p.started > std::chrono::seconds(8) || !p.shown.empty() ? count + ". Searching the public network (DHT)..." : "Searching the public network (DHT)...";
+    else if (!p.list_trouble.empty()) p.status_text = p.list_trouble;
+    else p.status_text = !p.list_known ? "Asking for the list of games..." : p.shown.empty() ? count + ". Host one, and others see it here." : count;
 }
 
 void LobbyBrowser::stop() {
     if (!impl_) return;
     Impl &p = *impl_;
+    p.request.cancel();
     if (p.node) {
         p.node->stop();
         p.node.reset();
     }
     p.found.clear();
+    p.shown.clear();
+    p.dht = false;
     p.last_seen.clear();
     p.last_query.clear();
     {
@@ -265,7 +329,9 @@ void LobbyBrowser::stop() {
     p.status_text = "Not connected";
 }
 
-const std::vector<LobbyRoom> &LobbyBrowser::rooms() const { return impl_->found; }
+const std::vector<LobbyRoom> &LobbyBrowser::rooms() const { return impl_->shown; }
 const std::string &LobbyBrowser::status() const { return impl_->status_text; }
+bool LobbyBrowser::list_fails() const { return impl_->list_down && !impl_->dht && dht_possible(); }
+bool LobbyBrowser::searches_dht() const { return impl_->dht; }
 
 }  // namespace ps2::host

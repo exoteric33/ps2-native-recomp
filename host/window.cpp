@@ -1252,13 +1252,11 @@ void menu_paint(bool show_again = true) {
         if (g_menu.on_lobby_page()) {
             g_lobby_browser.poll();
             v.lobby_game_id = ps2::g_options.netplay_game_id;
-            v.lobby_pal = ps2::g_options.pal;
+            v.lobby_pal = ps2::host::g_lobby_start.pal;
             v.lobby_status = g_lobby_override_status.empty() ? g_lobby_browser.status() : g_lobby_override_status;
+            v.lobby_offer_dht = g_lobby_browser.list_fails();
             for (const auto &room : g_lobby_browser.rooms())
-                v.lobby_rooms.push_back({room.title, room.address, room.game_id, room.port,
-                                         static_cast<int>(room.rollback_frames), room.pal,
-                                         room.compatible, room.in_progress});
-            g_menu.set_lobby_rooms(static_cast<int>(v.lobby_rooms.size()));
+                v.lobby_rooms.push_back({room.title, room.address, room.game_id, room.age, room.pal, room.compatible, room.other_version, room.in_progress});
         }
 #endif
         v.volume = g_keys.volume;
@@ -1650,20 +1648,23 @@ void question_answered(bool yes) {
 }
 
 // Host and Join: the game starts again as one side of a session. It comes back only when that did not work.
-void netplay_restart(bool as_host, const std::string &address, std::uint16_t port) {
+void netplay_restart(bool as_host, const ps2::host::LobbyRoom &room) {
     std::string error;
     ps2::flush_memory_card();
+    const bool dht = g_lobby_browser.searches_dht();
+    ps2::host::g_lobby_start.room = as_host ? std::string() : room.id;
+    ps2::host::g_lobby_start.dht = dht && room.id.empty();
     // Stop discovery before replacing this process with the netplay runner. The new image
     // reopens the same persistent librats identity and DHT cache directory.
     g_lobby_browser.stop();
     std::fprintf(stderr, "[netplay] the game starts again as %s\n", as_host ? "the host" : "the joining player");
-    if (ps2::g_options.netplay_relaunch && ps2::g_options.netplay_relaunch(as_host, address, port, error)) {
+    if (ps2::g_options.netplay_relaunch && ps2::g_options.netplay_relaunch(as_host, room.address, as_host ? ps2::g_options.netplay_port : room.port, error)) {
         close_menu(as_host ? "Starting netplay host" : "Joining netplay room");
         ps2::halt(as_host ? "restarting as rollback netplay host" : "restarting as rollback netplay client");
         return;
     }
     std::string restart_error;
-    g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, restart_error);
+    g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::host::g_lobby_start.pal, restart_error, dht);
     g_lobby_override_status = !error.empty() ? error : as_host ? "Could not restart this game as a netplay host." : "Could not restart this game as the joining player.";
     if (!restart_error.empty()) g_lobby_override_status += " (Lobby restart failed: " + restart_error + ")";
     std::fprintf(stderr, "[netplay] it did not: %s\n", g_lobby_override_status.c_str());
@@ -1677,60 +1678,46 @@ void menu_command(quickmenu::Command c, int step) {
     switch (c) {
     case Command::none: menu_paint(); return;  // (Quit asked once: the entry shows the question)
 #ifdef PS2_NETPLAY
-    case Command::lobby:
-        ask("Search for sessions?\nThis puts your IP address on a public network (DHT)\nand on your local one, where other players can see it.", "Search", "Back", [](bool yes) {
-            if (!yes) {
-                g_menu.back();
-                menu_paint();
-                return;
-            }
+    case Command::lobby: {  // nobody but our server learns an address from looking at its list, so nothing is asked
+        g_lobby_override_status.clear();
+        std::string error;
+        if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::host::g_lobby_start.pal, error)) g_lobby_override_status = error;
+        g_lobby_last_paint = SDL_GetTicks();
+        menu_paint();
+        return;
+    }
+    case Command::lobby_dht:
+        ask("Search the old way?\nThis puts your IP address on a public network (DHT)\nand on your local one, where other players can see it.", "Search", "Back", [](bool yes) {
+            if (!yes) return;
             g_lobby_override_status.clear();
             std::string error;
-            if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::g_options.pal, error)) g_lobby_override_status = error;
-            g_lobby_last_paint = SDL_GetTicks();
+            if (!g_lobby_browser.start(ps2::g_options.netplay_game_id, ps2::host::g_lobby_start.pal, error, true)) g_lobby_override_status = error;
             menu_paint();
         });
-        return;
-    case Command::lobby_refresh:
-        g_lobby_override_status.clear();
-        g_lobby_browser.refresh();
-        menu_paint();
         return;
     case Command::lobby_back:
         g_lobby_browser.stop();
         g_lobby_override_status.clear();
         menu_paint();
         return;
-    case Command::lobby_incompatible:
-        g_lobby_override_status = "That session uses a different game serial or PAL/NTSC region. Open that game to join it.";
-        menu_paint();
-        return;
-    case Command::lobby_full:
-        g_lobby_override_status = "That session is already playing and has no open player slot.";
-        menu_paint();
-        return;
     // Asked here, before the restart: the new process has no menu, and a player with only a controller could not answer a system message box.
     case Command::lobby_host:
-        ask("Host this game?\nIt is shown in the public list. Others can see your IP address.\nThe game starts again from the beginning.", "Host", "Back",
-            [](bool yes) { if (yes) netplay_restart(true, {}, ps2::g_options.netplay_port); });
+        ask(std::string("Host this game?\n") + (g_lobby_browser.searches_dht() ? "It is on a public network (DHT). Others can see your IP address." : "It is shown in a public list. Whoever joins can see your IP address.") +
+                "\nThe game starts again from the beginning.", "Host", "Back", [](bool yes) { if (yes) netplay_restart(true, {}); });
         return;
     case Command::lobby_join: {
-        const int room_index = g_menu.lobby_room_index();
-        const auto &rooms = g_lobby_browser.rooms();
-        if (room_index < 0 || static_cast<std::size_t>(room_index) >= rooms.size()) {
-            g_lobby_override_status = "Select a room from the list first.";
-            menu_paint();
+        const std::string address = g_menu.lobby_room();
+        for (const auto &room : g_lobby_browser.rooms()) {
+            if (room.address != address) continue;
+            ask("Join this game?\nThe host can see your IP address.\nThe game starts again from the beginning.", "Join", "Back",
+                [room](bool yes) { if (yes) netplay_restart(false, room); });
             return;
         }
-        const auto room = rooms[static_cast<std::size_t>(room_index)];
-        ask("Join this session?\nThe host can see your IP address.\nThe game starts again from the beginning.", "Join", "Back",
-            [room](bool yes) { if (yes) netplay_restart(false, room.address, room.port); });
+        menu_paint();
         return;
     }
 #else
-    case Command::lobby: case Command::lobby_host: case Command::lobby_refresh:
-    case Command::lobby_join: case Command::lobby_back: case Command::lobby_full:
-    case Command::lobby_incompatible: return;
+    case Command::lobby: case Command::lobby_host: case Command::lobby_join: case Command::lobby_dht: case Command::lobby_back: return;
 #endif
     case Command::resume: close_menu("Resume"); return;
     case Command::save:

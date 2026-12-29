@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lobby_meet.hpp"
 #include "ps2/system.hpp"
 
 #include <cstdint>
@@ -24,9 +25,12 @@ public:
     NetplaySession(const NetplaySession &) = delete;
     NetplaySession &operator=(const NetplaySession &) = delete;
 
-    // Host listens on `port`; client resolves a 64-character PeerId through
-    // librats DHT/mDNS (or accepts a direct host:port for manual diagnostics).
-    // The host can publish a lobby room on the lobby channel while waiting. Whoever finds it may join: the first one with the same game is
+    // Which ways lead to the other player besides the local network and a direct address (said before open()): the list, the DHT.
+    void set_ways(LobbyWays ways);
+
+    // Host listens on `port`; client finds a 64-character PeerId through the list, the local
+    // network or the DHT (or accepts a direct host:port for manual diagnostics).
+    // The host can publish a lobby room while waiting. Whoever finds it may join: the first one with the same game is
     // player 2, and nobody after that is let in (unless verify_initial_state sends the first one away).
     bool open(Role role, const std::string &address, std::uint16_t port, bool pal, std::uint32_t rollback_frames,
               std::uint64_t preferred_epoch, std::string &error, bool wait_for_lobby_peer = false,

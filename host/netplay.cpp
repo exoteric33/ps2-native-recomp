@@ -3,8 +3,6 @@
 
 #include <librats/node/node.h>
 #include <librats/peer/peer_id.h>
-#include <librats/subsystems/dht_discovery.h>
-#include <librats/subsystems/mdns_discovery.h>
 
 #include <algorithm>
 #include <array>
@@ -186,6 +184,8 @@ struct NetplaySession::Impl {
     };
 
     std::unique_ptr<librats::Node> node;
+    LobbyWays ways;
+    std::unique_ptr<LobbyMeet> meet;       // while the players look for each other; never outlives the node
     std::optional<librats::PeerId> peer;
     std::optional<librats::PeerId> requested_peer;
     mutable std::mutex inbox_mutex;
@@ -342,6 +342,7 @@ struct NetplaySession::Impl {
     bool wait_for_player(std::string &error) {
         while (std::chrono::steady_clock::now() < wait_until) {
             if (pump) pump();
+            if (meet) meet->look();
             if (running && !running()) { error = "netplay host wait was cancelled"; return false; }
             for (const auto &message : take_inbox()) {  // only hellos, one of each player (queue)
                 const std::uint8_t *packet = message.bytes.data();
@@ -440,6 +441,7 @@ struct NetplaySession::Impl {
         advertise_lobby.store(false, std::memory_order_release);
         lobby_advert_ready.store(false, std::memory_order_release);
         lobby_session_in_progress.store(false, std::memory_order_release);
+        meet.reset();
         if (node) {
             if (opened && send_control(kLeave)) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // or the other one waits 30 s
             node->stop();
@@ -597,11 +599,14 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     const auto requested_peer = role == Role::Client ? librats::PeerId::from_hex(address) : std::nullopt;
     const bool advertise = role == Role::Host && wait_for_lobby_peer && !game_id.empty();
     const bool use_discovery = advertise || requested_peer.has_value();
+    const std::string data_dir = data_dir_override.empty() ? librats_data_directory() : data_dir_override;
 
     librats::NodeConfig config;
     config.listen_port = role == Role::Host ? port : 0;
     config.protocol = kProtocol;
-    config.data_dir = data_dir_override.empty() ? librats_data_directory() : data_dir_override;
+    // A game in the list has a new PeerId every time (no folder: the library makes one), so that nobody can follow a player through the list
+    // from day to day. The joining player keeps the stored one: the host refuses it for half a minute when the games differ (kRefuseSameGame).
+    config.data_dir = advertise ? std::string() : data_dir;
     config.reactor_threads = 1;
     config.max_peers = 64;
     {
@@ -615,14 +620,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
 
     p.node = std::make_unique<librats::Node>(config);
     // A direct host:port connection must not get confused with unrelated peers
-    // discovered in the public DHT. PeerId joins and hosts use DHT + mDNS.
-    if (use_discovery) {
-        librats::DhtDiscovery::Config dht;
-        dht.data_dir = config.data_dir;
-        dht.search_interval = std::chrono::seconds(5);
-        p.node->add_subsystem(std::make_unique<librats::DhtDiscovery>(dht));
-        p.node->add_subsystem(std::make_unique<librats::MdnsDiscovery>());
-    }
+    // discovered on the way. PeerId joins and hosts use the list, mDNS and, if there is no list, the DHT.
+    if (use_discovery) p.meet = std::make_unique<LobbyMeet>(*p.node, data_dir, p.ways);
     p.node->on(kNetplayChannel, [&p](const librats::Peer &source, librats::ByteView bytes) {
         if (!p.quick(source, bytes)) p.queue(source.id(), bytes);
     });
@@ -657,8 +656,10 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     p.advertise(false);
     p.lobby_advert_ready.store(true, std::memory_order_release);
 
+    if (p.meet && role == Role::Host) p.meet->host(game_id, pal, p.delay != 0);
     if (role == Role::Client) {
         p.requested_peer = requested_peer;
+        if (p.meet) p.meet->join(address);
         if (!p.requested_peer && !address.empty()) {
             p.node->connect(address, port);
         } else if (!p.requested_peer) {
@@ -691,6 +692,13 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
 
         if (!p.peer && p.requested_peer && p.node->peer(*p.requested_peer).has_value()) {
             p.play_with(*p.requested_peer);
+        }
+        if (!p.peer && p.meet) {
+            p.meet->look();
+            if (error = p.meet->over(); !error.empty()) {
+                p.reset();
+                return false;
+            }
         }
         if (!p.peer && !p.requested_peer) {
             const auto peers = p.node->peers();
@@ -737,6 +745,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     }
 
     p.opened = true;
+    if (p.meet) p.meet->stop();
     p.say_connected();
     return true;
 }
@@ -800,11 +809,13 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
         if (p.delay) way = p.measure_delay();
     }
     p.verified = true;
+    if (p.meet) p.meet->stop();  // the room leaves the list
     if (!p.delay) std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
     else std::fprintf(stderr, "[netplay] initial machine state verified; a button takes %.0f ms to the other player and counts %u frames later\n", way, p.delay);
     return true;
 }
 
+void NetplaySession::set_ways(LobbyWays ways) { impl_->ways = std::move(ways); }
 std::uint64_t NetplaySession::rtc_epoch() const { return impl_->epoch; }
 std::uint32_t NetplaySession::rollback_frames() const { return impl_->window; }
 int NetplaySession::local_player() const { return impl_->role == Role::Host ? 1 : 2; }

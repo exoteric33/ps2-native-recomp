@@ -19,7 +19,7 @@ void set_data_dir(const std::string &path) {
 }
 bool expect_incompatible_session(ps2::host::LobbyBrowser &browser, const char *game_id, bool pal,
                                  const std::string &expected_peer, std::string &error) {
-    if (!browser.start(game_id, pal, error)) return false;
+    if (!browser.start(game_id, pal, error, true)) return false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
     bool listed_as_incompatible = false;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -49,6 +49,9 @@ int main() {
     set_data_dir((root / "browser").string());
 
     NetplaySession host;
+    ps2::host::LobbyWays ways;  // this test is about the DHT
+    ways.dht = true;
+    host.set_ways(ways);
     LobbyBrowser browser;
     std::string host_error, browser_error;
     std::atomic<bool> cancel_host{false};
@@ -59,7 +62,7 @@ int main() {
                               "SLUS-20312", "Test Room", (root / "host").string());
     });
 
-    if (!browser.start("SLUS-20312", true, browser_error)) {
+    if (!browser.start("SLUS-20312", true, browser_error, true)) {
         cancel_host.store(true);
         host_thread.join();
         std::filesystem::remove_all(root);

@@ -390,11 +390,75 @@ int next_players_test(const std::filesystem::path &root, std::uint16_t port) {  
     return delayed | rollback;
 }
 
+// Through the list of open games; tests/lobby_client.py starts both sides against a stand-in, tests/lobby_routers.py behind routers.
+//   --list-host <game id> <machine> <seconds>     hosts until a player with the same machine has played 120 frames, or for so long
+//   --list-join <peer> <room> <game id> <machine>
+//   --list-browse <game id> <seconds> [dht]       what the menu would show, a line for every change
+int list_test(char **argv) {
+    using ps2::host::NetplaySession;
+    using Clock = std::chrono::steady_clock;
+    const std::string what = argv[1];
+    const auto from = Clock::now();
+    const auto passed = [&] { return std::chrono::duration<double>(Clock::now() - from).count(); };
+    ps2::host::g_lobby_start.build = "63decf2d00";
+    if (what == "--list-browse") {
+        ps2::host::LobbyBrowser browser;
+        std::string error, last;
+        if (!browser.start(argv[2], false, error)) return fail("the browser did not start", error);
+        double slowest = 0;
+        while (passed() < std::atof(argv[3])) {
+            const double before = passed();
+            browser.poll();
+            slowest = std::max(slowest, passed() - before);
+            std::string now = "status " + browser.status() + (browser.list_fails() ? " [offer the DHT]" : "") + "\n";
+            for (const auto &room : browser.rooms())
+                now += "room " + (room.id.empty() ? "-" : room.id) + " " + room.address.substr(0, 8) + " " + room.game_id + (room.pal ? " PAL " : " NTSC ") +
+                       (!room.compatible ? "other-game" : room.other_version ? "other-version" : room.in_progress ? "full" : "join") + " " + room.title + "\n";
+            if (now != last) std::printf("%.1f s\n%s", passed(), now.c_str());
+            std::fflush(stdout);
+            last = now;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const double before = passed();
+        browser.stop();
+        std::printf("the slowest look took %.0f ms, the end %.0f ms\n", slowest * 1000, (passed() - before) * 1000);
+        return 0;
+    }
+    const bool host = what == "--list-host";
+    NetplaySession session;
+    session.set_delay(3);
+    ps2::host::LobbyWays ways;
+    ways.list = true;
+    ways.build = ps2::host::g_lobby_start.build;
+    if (!host) ways.room = argv[3];
+    ways.ask_dht = [] { std::puts("asked for the DHT"); return false; };
+    ways.say = [&](const std::string &text) { std::printf("%.1f s the window says: %s\n", passed(), text.c_str()); std::fflush(stdout); };
+    session.set_ways(ways);
+    const double limit = host ? std::atof(argv[4]) : 120;
+    const std::uint64_t machine = std::strtoull(argv[host ? 3 : 5], nullptr, 10);
+    std::string error;
+    const bool opened = session.open(host ? NetplaySession::Role::Host : NetplaySession::Role::Client, host ? "" : argv[2], host ? 0 : 28960, false, 8, 1700000000, error, host,
+                                     [&] { return passed() < limit; }, {}, argv[host ? 2 : 4], "Test room", {});
+    if (opened) std::printf("connected after %.1f s\n", passed());
+    Pace pace;
+    if (!opened || !session.verify_initial_state(machine, error) || !play_delayed(session, session.local_player(), 3, 120, 0, pace, error)) {
+        const double before = passed();
+        session.close();
+        std::printf("ended after %.1f s (closing took %.0f ms): %s\n", before, (passed() - before) * 1000, error.c_str());
+        return 1;
+    }
+    std::printf("PASS: played as player %d\n", session.local_player());
+    std::fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the other side's last frames
+    return 0;
+}
+
 int main(int argc, char **argv) {
     using ps2::NetplayPad;
     using ps2::host::LobbyBrowser;
     using ps2::host::NetplaySession;
 
+    if (argc >= 4 && std::string(argv[1]).rfind("--list-", 0) == 0) return list_test(argv);
     const auto unique = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto root = std::filesystem::temp_directory_path() / ("ps2-native-recomp-netplaytest-" + unique);
     const std::string browser_dir = (root / "browser").string();
@@ -424,6 +488,10 @@ int main(int argc, char **argv) {
     LobbyBrowser browser;
     std::string host_error, client_error, lobby_error;
     std::atomic<bool> cancel_host{false};
+    ps2::host::LobbyWays dht;  // this part is about the DHT
+    dht.dht = true;
+    host.set_ways(dht);
+    client.set_ways(dht);
     bool host_open = false, host_verified = false;
     std::thread host_open_thread([&] {
         host_open = host.open(NetplaySession::Role::Host, "", 0, true, 6, 1700000000,
@@ -431,7 +499,7 @@ int main(int argc, char **argv) {
                              "SLUS-20312", "Rollback Test Room", host_dir);
     });
 
-    if (!browser.start("SLUS-20312", true, lobby_error)) {
+    if (!browser.start("SLUS-20312", true, lobby_error, true)) {
         cancel_host.store(true);
         host_open_thread.join();
         return fail("librats lobby browser could not start", host_error, lobby_error);
@@ -470,6 +538,7 @@ int main(int argc, char **argv) {
             return false;
         };
         NetplaySession wrong;
+        wrong.set_ways(dht);
         std::string why;
         const bool came = wrong.open(NetplaySession::Role::Client, room.address, room.port, true, 2, 0, why, false, {}, {}, "SLUS-20312", {}, (root / "wrong").string());
         if (!came) cancel_host.store(true);
@@ -501,7 +570,7 @@ int main(int argc, char **argv) {
 
     // A host remains visible after the second player joins, but its advertisement
     // changes to FULL so new browsers can list it without offering another join slot.
-    if (!browser.start("SLUS-20312", true, lobby_error)) {
+    if (!browser.start("SLUS-20312", true, lobby_error, true)) {
         host.close(); client.close();
         std::filesystem::remove_all(root);
         return fail("session monitor could not start", {}, lobby_error);

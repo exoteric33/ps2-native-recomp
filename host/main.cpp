@@ -16,6 +16,9 @@
 #include "netplay.hpp"
 #include "netplay_args.hpp"
 #include "lobby.hpp"
+#ifdef PS2_NETPLAY
+#include "lobby_list.hpp"
+#endif
 
 #include "big_stack_thread.hpp"
 #ifdef PS2_WINDOW
@@ -132,7 +135,7 @@ int usage() {
                  "              [--record file] [--no-record] [--replay file [--replay-continue]] [--rtc seconds] [--game-dir dir]\n"
 #ifdef PS2_NETPLAY
                  "              [--netplay-host | --netplay-connect host] [--netplay-port n] [--netplay-delay auto|1..8 | --netplay-rollback 2..8]\n"
-                 "              [--netplay-lobby-advertise (wait up to 3 hours)] [--netplay-game-id id]\n"
+                 "              [--netplay-lobby-advertise (wait up to 3 hours)] [--netplay-room id] [--netplay-dht] [--netplay-game-id id]\n"
 #endif
     );
     return 2;
@@ -910,7 +913,8 @@ int main(int argc, char **argv) {
     // Hosts advertise automatically. This flag only extends the no-player waiting period to three hours.
     bool netplay_lobby_advertise = false;
     [[maybe_unused]] bool netplay_asked = false;  // the menu asked before it restarted the game (Host, Join): not once more
-    std::string netplay_game_id;
+    std::string netplay_game_id, netplay_room;  // the room: its id in the list of open games
+    [[maybe_unused]] bool netplay_dht = false;  // the public network (DHT) may be used without asking
     ps2::g_options.disc_program = from_disc;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -987,6 +991,8 @@ int main(int argc, char **argv) {
         else if (a == "--netplay-connect" && i + 1 < argc) netplay_connect = argv[++i];
         else if (a == "--netplay-lobby-advertise") netplay_lobby_advertise = true;
         else if (a == "--netplay-asked") netplay_asked = true;
+        else if (a == "--netplay-dht") netplay_dht = true;
+        else if (a == "--netplay-room" && i + 1 < argc) netplay_room = argv[++i];
         else if (a == "--netplay-game-id" && i + 1 < argc) netplay_game_id = argv[++i];
         else if (a == "--netplay-port" && i + 1 < argc) {
             const unsigned long value = std::strtoul(argv[++i], nullptr, 10);
@@ -1031,6 +1037,10 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "[netplay] --netplay-lobby-advertise requires --netplay-host\n");
         return usage();
     }
+    if (!netplay_room.empty() && netplay_connect.size() != 64) {
+        std::fprintf(stderr, "[netplay] --netplay-room requires --netplay-connect with the host's PeerId\n");
+        return usage();
+    }
     if (netplay_requested) {
         if (ps2::g_options.run_ahead) {
             std::fprintf(stderr, "[netplay] --run-ahead cannot be combined with netplay\n");
@@ -1042,8 +1052,9 @@ int main(int argc, char **argv) {
             return usage();
         }
 #else  // a build without a window cannot ask, so it says it
-        if (netplay_lobby_advertise || netplay_connect.size() == 64)
-            std::fprintf(stderr, "[netplay] others can see your IP address: this uses a public network (DHT) and your local one\n");
+        if (netplay_lobby_advertise) std::fprintf(stderr, "[netplay] this game is shown in a public list; whoever joins can see your IP address\n");
+        else if (!netplay_room.empty()) std::fprintf(stderr, "[netplay] the host can see your IP address\n");
+        else if (netplay_connect.size() == 64) std::fprintf(stderr, "[netplay] others can see your IP address: this uses a public network (DHT) and your local one\n");
 #endif
         if (!ps2::g_options.replay_path.empty() || !ps2::g_options.record_path.empty() || !ps2::g_options.presses.empty() ||
             !ps2::g_options.axis_presses.empty() || ps2::g_options.save_state_frame) {
@@ -1133,6 +1144,10 @@ int main(int argc, char **argv) {
     ps2::g_options.game_dir = ps2::os::utf8(game_dir);
     const std::filesystem::path data_dir = game_dir.empty() ? program_file.parent_path() : game_dir;
 
+#ifdef PS2_NETPLAY
+    ps2::host::g_lobby_start.build = ps2::host::list_build(ps2_build_line());
+    ps2::host::g_lobby_start.pal = ps2::g_options.rate_forced ? ps2::g_options.pal : ps2::host::list_pal(netplay_game_id, ps2::g_options.pal);
+#endif
 #ifdef PS2_WINDOW
 #ifdef PS2_NETPLAY
     if (window && !netplay_requested) {
@@ -1146,8 +1161,8 @@ int main(int argc, char **argv) {
             child_args.reserve(original_args.size() + 8);
             for (std::size_t i = 0; i < original_args.size(); ++i) {
                 const std::string &arg = original_args[i];
-                if (arg == "--netplay-host" || arg == "--netplay-lobby-advertise" || arg == "--netplay-asked") continue;
-                if (arg == "--netplay-connect" || arg == "--netplay-port" || arg == "--netplay-rollback" || arg == "--netplay-delay" || arg == "--netplay-game-id") {
+                if (arg == "--netplay-host" || arg == "--netplay-lobby-advertise" || arg == "--netplay-asked" || arg == "--netplay-dht") continue;
+                if (arg == "--netplay-connect" || arg == "--netplay-room" || arg == "--netplay-port" || arg == "--netplay-rollback" || arg == "--netplay-delay" || arg == "--netplay-game-id") {
                     if (i + 1 < original_args.size()) ++i;
                     continue;
                 }
@@ -1160,7 +1175,12 @@ int main(int argc, char **argv) {
             } else {
                 child_args.push_back("--netplay-connect");
                 child_args.push_back(address);
+                if (!ps2::host::g_lobby_start.room.empty()) {
+                    child_args.push_back("--netplay-room");
+                    child_args.push_back(ps2::host::g_lobby_start.room);
+                }
             }
+            if (ps2::host::g_lobby_start.dht) child_args.push_back("--netplay-dht");
             child_args.push_back("--netplay-asked");
             child_args.push_back("--netplay-port");
             child_args.push_back(std::to_string(port));
@@ -1339,14 +1359,33 @@ int main(int argc, char **argv) {
             std::string why;
             const std::string room_title = ps2::os::env("PS2_WINDOW_TITLE").empty() ? netplay_game_id : ps2::os::env("PS2_WINDOW_TITLE");
             const auto role = netplay_host ? ps2::host::NetplaySession::Role::Host : ps2::host::NetplaySession::Role::Client;
+            ps2::host::LobbyWays ways;
+            ways.list = netplay_lobby_advertise || !netplay_room.empty();
+            ways.room = netplay_room;
+            ways.build = ps2::host::g_lobby_start.build;
+            const bool search = netplay_connect.size() == 64 && netplay_room.empty();  // only a PeerId: the local network and the DHT
+            ways.dht = netplay_dht || (search && !netplay_asked);                      // (asked for just below, or it is in the log)
 #ifdef PS2_WINDOW
             if (!netplay_asked && (netplay_lobby_advertise || netplay_connect.size() == 64) &&
-                !approve_netplay(netplay_host ?
-                    "Host this game?\nIt is shown in the public list. Others can see your IP address." :
-                    "Look for this player?\nThis puts your IP address on a public network (DHT)\nand on your local one.")) {
+                !approve_netplay(netplay_host ? "Host this game?\nIt is shown in a public list. Whoever joins can see your IP address." :
+                                 search       ? "Look for this player?\nThis puts your IP address on a public network (DHT)\nand on your local one." :
+                                                "Join this game?\nThe host can see your IP address.")) {
                 std::fprintf(stderr, "[netplay] declined: the game ends\n");
                 return 1;
             }
+            ways.ask_dht = [] {
+                return approve_netplay("The list of games does not answer.\nSearch the old way? This puts your IP address on a public network (DHT),\nwhere other players can see it.");
+            };
+            ways.say = [](const std::string &text) { netplay_waits(text); };
+#else
+            ways.ask_dht = [] {
+                std::fprintf(stderr, "[netplay] others can see your IP address: the list does not answer, so this uses a public network (DHT)\n");
+                return true;
+            };
+            ways.say = [](const std::string &text) { std::fprintf(stderr, "[netplay] %s\n", text.c_str()); };
+#endif
+            netplay.set_ways(std::move(ways));
+#ifdef PS2_WINDOW
             netplay_waits(netplay_host ? "Waiting for player 2" : "Connecting to the host");
 #endif
             // The reason in the window as well: without a console (Steam Deck) the game would only be gone.
@@ -1356,7 +1395,7 @@ int main(int argc, char **argv) {
                 netplay_ended(reason);
 #endif
             };
-            if (!netplay.open(role, netplay_connect, netplay_port, ps2::g_options.pal, netplay_rollback,
+            if (!netplay.open(role, netplay_connect, netplay_port, ps2::host::g_lobby_start.pal, netplay_rollback,
                               ps2::g_options.rtc_epoch, why, netplay_host && netplay_lobby_advertise, ps2::g_options.netplay_cancel_wait,
                               ps2::g_options.keep_alive, netplay_game_id, room_title)) {
                 ended(why);

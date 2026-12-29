@@ -30,49 +30,49 @@ Every 50 PAL or 60 NTSC frames the peers compare confirmed CPU, cycle, scratchpa
 memory hashes. A mismatch stops play and logs the affected frame. With delayed buttons they compare registers, cycles, scratchpad and
 main memory (a part of it every frame) once a second.
 
-## In-game peer-to-peer session browser
+## The list of open games
 
 When a game is running in its native window, press **F1** (or open the quick menu with the controller Guide button) and select
-**Active netplay sessions**. Discovery shares your network address and PeerId on the public DHT and LAN.
-It also asks a public STUN server (stun.l.google.com) which address the Internet sees.
-Declining the prompt returns to the menu without starting discovery. Host and Join ask once more in the menu, before the
-game starts again. **The host is not asked about each player: whoever finds the room may join, and the first one whose game starts the same is player 2.** Nobody else
-is let in after that. A player whose game does not start the same is sent away and the host goes on waiting (*Who gets in*). All questions are drawn in the game's window and can be answered with a controller alone (Steam Deck). While the host waits, the window says so, and when a session
+**Active netplay sessions**. The page shows the open games of a small server of this project (`server/lobby/`) and those on the
+local network in one list, each once. Everything on it works with a controller alone (Steam Deck).
+
+**Who learns an address:** looking at the list shows yours to nobody but that server, and the list itself holds none. Whoever joins a game and its host get
+each other's at that moment. Host and Join ask before the game starts again. A hosted game has a new PeerId every time, so nobody can follow a player through the
+list; the joining player keeps the stored one, because the host refuses a player whose game differs for half a minute (*Who gets in*) and has to know them again.
+
+Each row has the game's name, PAL or NTSC, how long it has waited, and what can be done:
+
+- **Join** - the same game and region, waiting for its second player.
+- **Another version** - the same game, but the two programs were built from different versions of this project: both players have to update and build again.
+- **Another game** - another disc or region. Start that game to join it.
+- **Full** - two players are in it already, or the host is comparing its game with one (known only for games on the local network and the DHT).
+
+A name is shown in plain letters; one in Japanese gives way to the disc's number, because the menu's font has no other letters.
+
+**Host this game** puts the game into the list and waits for up to three hours. The room leaves the list when the two play or the host gives up, and within
+40 seconds when the program disappears. **The host is not asked about each player: whoever finds the room may join, and the first one whose game starts the same is player 2.** Nobody else
+is let in after that. A player whose game does not start the same is sent away and the host goes on waiting. While the host waits, the window says so, and when a session
 cannot start or ends, it shows the reason until a button is pressed (at most 30 seconds).
-The browser lists responding sessions across
-all game serials and PAL/NTSC regions. The list displays each session's game serial, region, advertised title, short PeerId,
-rollback window, and availability:
 
-- **JOIN** — the room is waiting for its second player and matches the current game's serial and PAL/NTSC region.
-- **FULL** — the host already has a second player, or is comparing its game with one at this moment. It remains visible as an active session, but the current two-player
-  rollback protocol has no additional slot.
-- **OTHER** — the room belongs to another game serial or video region. It is visible in the global list but cannot be joined
-  from the currently loaded game.
+**How the two get to each other:** each asks a STUN server (stun.cloudflare.com, else stun.l.google.com) over the socket the game uses afterwards which port the Internet sees, and tells
+the list. When somebody joins, both dial the other one's address at the same moment for ten seconds, so that both routers let them through. The joining game asks once more after
+8 seconds and gives up after 20, with a sentence that names the way by address: some routers use a new port for every destination, and then this cannot work. Two players in
+one home find each other over the local network (mDNS), which is searched at the same time.
 
-Choose **Host this game** to advertise a waiting session. Once a second player connects, the host updates its advertisement to
-**FULL** rather than disappearing from the browser. When that player is sent away or disappears before the game starts, it is **JOIN** again. When the host exits, its advertisements stop and the room expires from
-browsers after its short heartbeat timeout. Use **Refresh all discovered sessions** to restart discovery queries. The list
-scrolls when more sessions are discovered than fit in the quick menu.
+**Without the server** (no internet, the day's limit of the free plan, no `curl` program on the PC) the page keeps what it shows, says why in the line below, and offers
+**Search the old way**: librats' Mainline DHT, a public network where others can see your IP address. It asks first, and it is slower and does not find every game. A waiting host is asked the same once.
+Nothing touches the DHT otherwise. Builds from before 2026-12-29 know only the DHT and the local network: across the Internet they do not see the games in the list, nor are they seen.
 
-The browser sends both the global session query and a legacy game-specific query so it can also discover waiting rooms from
-older builds. New builds return a versioned advert containing their game metadata and waiting/full state. The browser only
-allows joining a matching `JOIN` session. Disc serials are detected automatically (for example, `SLUS-20312`); ELF builds
-without a recognized disc serial use a sanitized executable name. A machine-state hash is still checked during the netplay
-handshake, so a matching serial and region do not guarantee that two patched builds or save states are identical.
-
-Room discovery uses librats' mDNS subsystem on the local network and its BitTorrent Mainline DHT subsystem across the Internet.
-No API key, user account, custom matchmaking backend or separately operated lobby server is required. Wide-area discovery needs
-ordinary Internet access to bootstrap and is best-effort: a DHT peer mesh is a discovery network, not a central authoritative
-catalog of every running game. The browser can only display sessions advertised by peers it has discovered and connected to.
-The room list and controller traffic use librats channels, so the selected PeerId is the same authenticated identity used for
-the netplay connection.
-
-Selecting Host or Join restarts the runner with the original command-line boot settings. On Linux and macOS the new runner
+Joining and hosting restart the runner with the original command-line boot settings. On Linux and macOS the new runner
 replaces the old one in-place: the process ID, process group and launcher relationship stay, which is important for Steam and
 Steam Deck. On Windows a new process takes over, so a launcher that waits for the old one may think that the game has ended.
 Progress that exists only in RAM is lost;
 the memory card is flushed before restarting. Start from matching game/content, runtime switches, boot arguments, video region
-and initial memory-card contents. A machine-state hash is checked before play starts.
+and initial memory-card contents. A machine-state hash is checked before play starts, so a matching disc number and version do not guarantee that two patched builds or save states are identical.
+
+The requests go through the system's own `curl` (`host/lobby_list.cpp`), started without a window and without a shell, each in a thread of its own: neither the window nor
+the end of the game waits for one. For tests: `PS2_LOBBY_SERVER` (another server, `http://` only on 127.0.0.1; `0` turns the list off), `PS2_NETPLAY_STUN` (`address:port`, `0` for none),
+`PS2_NETPLAY_DHT=0` and `PS2_NETPLAY_LAN=0`.
 
 ## Who gets in
 
@@ -106,17 +106,17 @@ On the host:
 ps2run game.elf --disc game.iso --window --netplay-host --netplay-lobby-advertise --memcard player1.ps2
 ```
 
-On the connecting computer, the lobby handles this automatically. For a manual connection, `--netplay-connect` accepts either
-the host’s 64-character librats PeerId or a directly reachable host name/IP address:
+On the connecting computer, the menu does this by itself. For a manual connection, `--netplay-connect` accepts the
+host’s 64-character librats PeerId together with its room in the list (`--netplay-room`), a PeerId alone (then it is searched on the local network and the DHT), or a directly reachable host name/IP address:
 
 ```sh
-ps2run game.elf --disc game.iso --window --netplay-connect <HOST_PEER_ID> --memcard player2.ps2
+ps2run game.elf --disc game.iso --window --netplay-connect <HOST_PEER_ID> --netplay-room <ROOM> --memcard player2.ps2
 # or, for a direct endpoint:
 ps2run game.elf --disc game.iso --window --netplay-connect 203.0.113.10 --memcard player2.ps2
 ```
 
 A plain `--netplay-host` waits up to 45 seconds for a direct connection without DHT or mDNS.
-Add `--netplay-lobby-advertise` to request discovery and wait up to three hours. Then too the first player who comes is let in without a question.
+Add `--netplay-lobby-advertise` to put the game into the list and wait up to three hours (`--netplay-dht`: also on the public DHT when the list does not answer, without a question). Then too the first player who comes is let in without a question.
 A runner built without a window can host and join as well (leave out `--window`); it has nobody to ask, so it writes the notice about your IP address into the log. The host clock
 must represent 2000–2099 in Japan time. The default host listening port is `28960`. To choose a different port, pass `--netplay-port` on the host and the corresponding
 port on a direct-address client:
@@ -144,8 +144,8 @@ The initial-state check includes the memory-card image. Rollback checkpoints pre
 - Run-ahead (`--run-ahead 1` or `2`) cannot be combined with rollback netplay. Disable it before hosting or joining.
 - Both peers must run the same game build and content, runtime switches, boot arguments and initial memory-card state, and start
   from matching machine state. The initial and periodic checks do not verify disc contents.
-- The host listens on librats UDP and TCP transports on `28960` by default; change this with `--netplay-port`. Clients joining by PeerId use librats DHT/mDNS discovery and do not need the host IP address or a manually configured forwarding rule when peer-to-peer NAT traversal succeeds.
-- mDNS room discovery is local-network only; Mainline DHT discovery is used for Internet peers and does not require a project-owned lobby server or API key. DHT discovery is best-effort and does not provide a central, exhaustive catalog; only sessions advertised by currently discovered/connected peers appear. DHT discovery needs Internet access to bootstrap, and NAT traversal is not guaranteed on every router. When peer-to-peer traversal fails, use a VPN or a directly reachable address with the configured listening port forwarded.
+- The host listens on librats UDP and TCP transports on `28960` by default; change this with `--netplay-port`. Players who join through the list need neither the host IP address nor a forwarding rule when both routers let them through.
+- The way through two routers is not guaranteed. When it fails, use a VPN or a directly reachable address with the configured listening port forwarded. The list works over IPv4 only.
 - Choosing Host or Join from the quick menu restarts the runner from its original command-line boot configuration. On Linux and macOS `exec` keeps the PID that Steam/Steam Deck tracks; on Windows the PID changes. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart. Both peers still need identical initial state.
 - librats uses its Noise-based encrypted and mutually authenticated peer connection by default. This protects the transport from passive interception and unauthenticated peer impersonation; it is not an anti-cheat system, and a peer you willingly connect to can still send malformed or hostile application data.
 - Rollback: a larger window allows more prediction, but replaying a full window can cause a visible hitch.
@@ -186,6 +186,14 @@ BUILD_DIR/ps2netplaytest --direct
 BUILD_DIR/ps2lobbyuitest
 ```
 
+Through the list of open games (about a minute, nothing leaves the PC; a small server and a STUN answerer in Python are part of it):
+
+```sh
+cmake --build BUILD_DIR --target ps2lobbylisttest ps2netplaytest
+python3 tests/lobby_client.py BUILD_DIR
+sudo python3 tests/lobby_routers.py BUILD_DIR/ps2netplaytest    # Linux: two players behind a router each, in network namespaces
+```
+
 On Linux `tests/netplay_host.py` plays the way to *Host this game* with a virtual controller: the menu, the questions, the restart, a second
 copy that joins. It wants a network without a way out, shows no window, and takes a normal runner or a packed game:
 
@@ -196,5 +204,5 @@ unshare -rn python3 tests/netplay_host.py /tmp/run --frames 1200 -- BUILD_DIR/ps
 Running `ps2netplaytest` without `--direct` or running `ps2lobbytest` starts public DHT and LAN discovery.
 `ps2netplaytest` checks global room discovery, the transition from waiting to FULL after a peer joins and back when that peer is sent away, peer handshake, state verification, input-history exchange and corrected-input replay.
 `ps2lobbytest` checks global session listing, PeerId metadata, compatible/incompatible game-ID and PAL/NTSC classification, and host cancellation.
-`ps2lobbyuitest` checks JOIN/FULL/OTHER selection behavior and scrolling through longer session lists.
+`ps2lobbyuitest` checks the page: what can be joined, that the highlight stays on its game when the list changes, scrolling, the mouse, and every size of window (with a folder as argument it saves pictures).
 `ps2rollbackstatetest` checks that restoring a rollback checkpoint restores the memory-card image/dirty status and controller pressure values.

@@ -103,10 +103,6 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
         if (!line.empty()) line += L' ';
         line += quote_argument(ps2::os::path(a).wstring());
     }
-    // One at a time: a process started by another thread between the open and the close below would inherit this log too, and as long as
-    // it runs the folder of this build could not be deleted.
-    static std::mutex one;
-    std::lock_guard lock(one);
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE out_file = CreateFileW(log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     const DWORD log_error = GetLastError();
@@ -117,15 +113,26 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
         if (in_file != INVALID_HANDLE_VALUE) CloseHandle(in_file);
         return false;
     }
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in_file;
-    si.hStdOutput = out_file;
-    si.hStdError = out_file;
+    // Only these two go to the compiler. Without the list it gets every inheritable file the game has open at this moment and holds it until
+    // it ends: a save being written could not be renamed then, and the folder of another build could not be deleted.
+    HANDLE handles[] = {in_file, out_file};
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<unsigned char> memory(size);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in_file;
+    si.StartupInfo.hStdOutput = out_file;
+    si.StartupInfo.hStdError = out_file;
+    si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(memory.data());
     PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | (low ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS), nullptr, nullptr, &si, &pi);
+    const BOOL listed = InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+    const BOOL ok = listed && UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr) &&
+                    CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | (low ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS), nullptr, nullptr, &si.StartupInfo, &pi);
     if (!ok) why = "error " + std::to_string(GetLastError());
+    if (listed) DeleteProcThreadAttributeList(si.lpAttributeList);
     CloseHandle(out_file);
     CloseHandle(in_file);
     if (!ok) return false;

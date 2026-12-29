@@ -64,6 +64,10 @@ struct Dma {
 constexpr std::uint32_t kPageBytes = 528, kPages = 0x4000, kBlockPages = 16;
 constexpr std::size_t kCardBytes = static_cast<std::size_t>(kPageBytes) * kPages;
 
+// Frames after the game's last change until the card file is written, and after a write that failed: each failed one can stop the game for
+// a second (os::replace_file), so not every 50 frames. The end of the run writes at once, whatever the wait.
+constexpr std::uint32_t kWriteAfter = 50, kWriteAfterFailure = 600;
+
 struct Card {
     bool present = false;
     bool looked = false;  // the card file was looked at (once per run: a game resets the IOP several times while it boots)
@@ -79,7 +83,10 @@ struct Card {
     // while that goes on, so a card command and a file write exclude each other.
     std::mutex lock;
     std::atomic<bool> dirty{false};
-    std::atomic<std::uint32_t> quiet{0};  // frames since the last change; the file is written after 50
+    std::atomic<std::uint32_t> quiet{0};  // frames since the last change; the file is written after `wait`
+    std::atomic<std::uint32_t> wait{kWriteAfter};
+    bool finished_aside = false;          // the last write failed only at the very end: the whole card is in "<file>.tmp"
+    bool told = false;                    // and the log says so
     std::uint64_t reads = 0, writes = 0, erases = 0, reported = 0;  // pages read, pages written, blocks erased (one line at the end of the run)
 };
 
@@ -546,6 +553,31 @@ bool restore_backup(const std::string &named, bool empty, std::vector<std::uint8
 #endif
 }
 
+// A write whose finished file could not take the card file's place (another program held one of the two to the end of the run) left the
+// whole new card as "<file>.tmp", and so does a run that is cut off right there. The next successful write uses that name up, so one that
+// is still here, whole and not older than the card file, has the newest saves: it takes its place now. The card it replaces goes to the
+// backups first. Returns true when `data` is that card; `unwritten`: it still cannot be moved, so it is used from memory and written later.
+bool take_finished(Card &c, CardFile got, std::vector<std::uint8_t> &data, bool &unwritten) {
+    namespace fs = std::filesystem;
+    if (got != CardFile::good && got != CardFile::missing && got != CardFile::empty) return false;
+    const std::string temp = c.file + ".tmp";
+    std::vector<std::uint8_t> newer;
+    std::string why;
+    if (read_card_file(temp, newer, why) != CardFile::good) return false;
+    std::error_code error;
+    if (got == CardFile::good) {
+        const fs::file_time_type made = fs::last_write_time(os::path(temp), error);
+        if (error || made < fs::last_write_time(os::path(c.file), error) || error) return false;
+        back_up(c, true);
+        c.backed_up = false;  // the card taken now gets its own copy before this run replaces it
+    }
+    unwritten = !os::move_replacing(temp, c.file, &why);
+    std::fprintf(stderr, "[mc] the newest saves were still in %s, because the last run could not put them into the card file; %s\n", temp.c_str(),
+                 unwritten ? ("they are used now, but the card file still cannot be replaced: " + why).c_str() : "they are in the card file now");
+    data.swap(newer);
+    return true;
+}
+
 // A card file that is there but cannot be used is never taken as a blank card: the game would offer to format it, and the
 // formatted card would then be written over the file and the saves in it would be gone. When the file is damaged (the wrong size,
 // pages that do not fit their ECC, or 0 bytes while backups exist) and a good backup exists, the backup takes its place and the
@@ -606,12 +638,15 @@ void load_card() {
         std::fprintf(stderr, "[mc] note: there is also %s, a card made on a run when %s could not be used; its saves are not on this card.\n", fresh.c_str(),
                      named.c_str());
     }
+    bool unwritten = false;
+    if (take_finished(c, got, data, unwritten)) got = CardFile::good;
     c.crash_file = beside(c.file, "crash");
     if (exists(c.crash_file))
         std::fprintf(stderr, "[mc] note: %s holds the card as it was when the program crashed on an earlier run; %s is the last card written normally.\n",
                      c.crash_file.c_str(), c.file.c_str());
     if (got == CardFile::good) c.data.swap(data);
     else c.data.assign(kCardBytes, 0xFF);
+    c.dirty = unwritten;
     c.present = true;
     std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::good ? "" : " (new, unformatted)");
 }
@@ -843,18 +878,18 @@ namespace {
 
 // Writes the card to its file so that the file is always a whole card, the old one or the new one: the bytes go to
 // "<file>.tmp", are forced to the disk, and the finished file then replaces the old one in one step (os::replace_file). A crash,
-// a kill, a power cut or a full disk in the middle leaves the old card where it was (and a stray .tmp file that the next write
-// overwrites). Before that, a copy of the file there goes to the card's backups folder (back_up). A card that fails the check (the
+// a kill, a power cut or a full disk in the middle leaves the old card where it was. A finished .tmp file that could not take its place
+// stays, and the next write or the next start (take_finished) uses it. Before that, a copy of the file there goes to the card's backups folder (back_up). A card that fails the check (the
 // run ends while the game is in the middle of a save, or something went wrong) is still written, since it is what the game has,
 // but only after the file it replaces was copied, whatever the time since the last copy: so a whole card is never replaced by a
 // broken one without a copy, and the next run finds the file damaged and goes back to that copy.
-bool write_card_file(Card &c, bool hurry) {
+bool write_card_file(Card &c, bool hurry, std::string &why) {
     const std::string problem = card_problem(c.data.data(), c.data.size());
     static bool said = false;
     if (!problem.empty() && !said) std::fprintf(stderr, "[mc] warning: the card the game has now fails the check (%s); the card file is copied before it is replaced\n", problem.c_str());
     said = said || !problem.empty();
     if (!hurry || !problem.empty()) back_up(c, !problem.empty());
-    return os::replace_file(c.file, c.data.data(), c.data.size());
+    return os::replace_file(c.file, c.data.data(), c.data.size(), &why, &c.finished_aside);
 }
 
 // PS2_TEST_CARD_DIRTY=<frame>[,stop][,hold][,crash] is a switch for scripts/test_memcard.py, not for players. At that frame a marker text is
@@ -904,25 +939,28 @@ void write_card(bool hurry) {
     }
     if (!c.dirty.exchange(false)) return;  // another thread wrote it in the meantime
     c.quiet = 0;
-    if (!write_card_file(c, hurry)) {
+    std::string why;
+    if (!write_card_file(c, hurry, why)) {
         static bool complained = false;
-        if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again)\n", c.file.c_str());
+        if (!complained) std::fprintf(stderr, "[mc] cannot write %s (the card stays in memory and is tried again): %s\n", c.file.c_str(), why.c_str());
         complained = true;
+        c.wait = kWriteAfterFailure;
         c.dirty = true;
         return;
     }
+    c.wait = kWriteAfter;
     std::fprintf(stderr, "[mc] card file written: %s\n", c.file.c_str());
     if (g_options.on_memcard_saved) g_options.on_memcard_saved();
 }
 
 }
 
-// every frame: the file is written 50 frames after the card was last changed (a game writes it in many small steps)
+// every frame: the file is written 50 frames after the card was last changed (a game writes it in many small steps), 600 after a write that failed
 void flush_cards() {
     if (snapshot::speculating()) return;
     Card &c = g_card;
     test_hook(c);
-    if (!c.dirty || c.quiet.fetch_add(1) + 1 < 50) return;
+    if (!c.dirty || c.quiet.fetch_add(1) + 1 < c.wait) return;
     write_card(false);
 }
 
@@ -932,6 +970,16 @@ void flush_cards_now(bool hurry) {
     if (snapshot::speculating()) return;
     write_card(hurry);
     Card &c = g_card;
+    if (!c.present || !c.dirty) {
+        c.told = false;
+    } else if (!c.told) {  // this can be the last chance of the run (it is tried again if not): say where the newest saves are
+        c.told = true;
+        if (c.finished_aside)
+            std::fprintf(stderr, "[mc] warning: the newest saves are not in the card file, another program kept it from being replaced. They are safe in %s.tmp, and the next start of the game "
+                         "takes them from there: do not delete that file.\n", c.file.c_str());
+        else
+            std::fprintf(stderr, "[mc] warning: the newest saves could not be written, neither to %s nor beside it. Is the disk full, or the folder read-only?\n", c.file.c_str());
+    }
     const std::uint64_t used = c.reads + c.writes + c.erases;
     if (!hurry && used != c.reported) {  // what the game did with the card, so a log tells at a glance whether it ever saved
         c.reported = used;

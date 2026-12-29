@@ -16,6 +16,7 @@
 #ifdef _WIN32
 #include <io.h>
 #elif !defined(__EMSCRIPTEN__)
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -36,11 +37,17 @@ inline std::string utf8(const std::filesystem::path &p) {
     return std::string(text.begin(), text.end());
 }
 
+// The programs this one starts (the compilers, curl) do not get the file: on Windows a file cannot be renamed or replaced while one of
+// them still has it.
 inline std::FILE *open(const std::string &text, const char *mode) {
 #ifdef _WIN32
-    return _wfopen(path(text).c_str(), std::wstring(mode, mode + std::strlen(mode)).c_str());
+    return _wfopen(path(text).c_str(), (std::wstring(mode, mode + std::strlen(mode)) + L'N').c_str());  // N: not inherited
 #else
-    return std::fopen(text.c_str(), mode);
+    std::FILE *f = std::fopen(text.c_str(), mode);
+#ifndef __EMSCRIPTEN__
+    if (f) fcntl(fileno(f), F_SETFD, FD_CLOEXEC);  // not the mode letter "e", which not every C library knows
+#endif
+    return f;
 #endif
 }
 
@@ -160,7 +167,8 @@ inline bool set_env(const char *name, const std::string &value) {
 // Moves the file `from` over `to` (UTF-8 paths) in one step, and returns only once the new name is on the disk: on Windows
 // MoveFileExW with MOVEFILE_REPLACE_EXISTING and MOVEFILE_WRITE_THROUGH, elsewhere rename() and then a sync of the folder. Without
 // that last part a power cut a moment after the move can bring back the old file, or on some file systems a file of zeros.
-// Returns false (and why, if asked) when the move did not happen. Defined in runtime/src/os.cpp.
+// On Windows another program (a virus scanner, a backup, the search index) can hold a fresh file for a moment; the move is then tried
+// again for up to half a second. Returns false (and why, if asked) when the move did not happen. Defined in runtime/src/os.cpp.
 bool move_replacing(const std::string &from, const std::string &to, std::string *why = nullptr);
 
 // Holds a lock file for as long as this object lives (in practice: the whole run), so that two runs of the program never use the
@@ -186,10 +194,12 @@ private:
 // new one: the bytes go to "<target>.tmp" in the same folder, are forced to the disk, and the finished file then takes the old
 // one's place in one step (move_replacing above). A crash, a kill, a power cut or a full disk in the middle leaves the old file
 // as it was, plus a stray .tmp file that the next write overwrites.
-// Returns false (and why, if asked) when the file was not replaced; the old file is then untouched.
+// Returns false (and why, if asked) when the file was not replaced; the old file is then untouched. The temporary file is deleted then,
+// unless the caller gives `kept`: a finished one that only could not take the old one's place stays, and `kept` says so.
 // PS2_TEST_CUT_BEFORE_RENAME=1 ends the program right before the rename, as a crash there would (tests/save_files.cpp).
-inline bool replace_file(const std::string &target, const void *data, std::size_t size, std::string *why = nullptr) {
+inline bool replace_file(const std::string &target, const void *data, std::size_t size, std::string *why = nullptr, bool *kept = nullptr) {
     const std::string temp = target + ".tmp";
+    if (kept) *kept = false;
     std::FILE *f = open(temp, "wb");
     if (!f) {
         if (why) *why = "cannot create " + temp;
@@ -211,15 +221,12 @@ inline bool replace_file(const std::string &target, const void *data, std::size_
     }
     static const bool cut = !env("PS2_TEST_CUT_BEFORE_RENAME").empty();
     if (cut) std::_Exit(3);
-    // On Windows a virus scanner often opens a file that was just written for a moment, and the rename then fails with "the file
-    // is used by another process" (seen with a 45 MB save state); it is tried again for up to a second.
+    // Twice, so about a second in all when another program holds one of the two files (a virus scanner on a 45 MB save state takes a while).
     std::string failed;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (move_replacing(temp, target, &failed)) return true;
-    }
+    if (move_replacing(temp, target, &failed) || move_replacing(temp, target, &failed)) return true;
     if (why) *why = "cannot replace " + target + ": " + failed;
-    std::filesystem::remove(path(temp), error);
+    if (kept) *kept = true;
+    else std::filesystem::remove(path(temp), error);
     return false;
 }
 

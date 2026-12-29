@@ -114,6 +114,9 @@ void test_quickmenu_rows() {
     m.set_bilinear_entry(true);
     m.set_renderer_entry(false);
     check(m.row_text(quickmenu::Command::renderer, v) == "Renderer: only one in this program", "dim renderer row");
+    quickmenu::Values old_cpu = v;
+    old_cpu.renderer_why = "classic (the new one needs SSE4.1)";
+    check(m.row_text(quickmenu::Command::renderer, old_cpu) == "Renderer: classic (the new one needs SSE4.1)", "dim renderer row, processor too old");
 
     // PCSX2's renderer: Deinterlace and Bilinear MUST be hidden / not visible.
     m.set_picture_entries(false);

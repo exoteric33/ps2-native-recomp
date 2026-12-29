@@ -204,7 +204,8 @@ bool of_the_picture(Command c) { return c == Command::look || c == Command::shar
 bool classic_only(Command c) { return c == Command::deinterlace || c == Command::bilinear; }
 
 std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
-    if (kCommands[i] == Command::renderer) return usable ? "Renderer:  < " + v.renderer + " >" : "Renderer: only one in this program";
+    if (kCommands[i] == Command::renderer)
+        return usable ? "Renderer:  < " + v.renderer + " >" : "Renderer: " + (v.renderer_why.empty() ? std::string("only one in this program") : v.renderer_why);
     if (!usable) {
         // the sharp looks enlarge the picture without the filter; the other three are greyed because of the renderer
         if (kCommands[i] == Command::bilinear) return "Bilinear filter: for Soft and Crisp looks";

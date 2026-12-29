@@ -76,7 +76,7 @@ renderer_classic="the classic graphics draw"
 # PS2_GS_PCSX2: 0 leaves the renderer out, 1 asks for it, unset or auto builds it in where it is known to work: Windows, and Linux on a PC
 # with the headers of X11 or Wayland (its shader compiler, the shaderc library, is loaded when the renderer starts).
 renderer_wanted() {
-  local system header
+  local system header macros
   system=$(uname -s)
   case "${PS2_GS_PCSX2:-auto}" in
     0) return 1 ;;
@@ -88,6 +88,12 @@ renderer_wanted() {
     return 1
   fi
   [ "${PS2_GS_PCSX2:-auto}" = auto ] || return 0
+  # It needs SSE4.1. Left out only when the compiler says that this is an x86 processor without it; no clear answer changes nothing.
+  macros=$'\n'$("$cxx_bin" -march=native -dM -E -x c++ - < /dev/null 2> /dev/null || true)
+  if [[ "$macros" == *$'\n#define __SSE2__ 1'* && "$macros" != *$'\n#define __SSE4_1__ 1'* ]]; then
+    echo "renderer: PCSX2's graphics are left out (this PC's processor has no SSE4.1, which they need), $renderer_classic"
+    return 1
+  fi
   case "$system" in
     MINGW*|MSYS*|CYGWIN*) return 0 ;;
     Linux) ;;

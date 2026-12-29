@@ -104,6 +104,8 @@ extern bool g_backend_open;
 const Backend *open_backend();
 void close_backend();  // at the end of the program, on the drawing thread: it writes its shader cache
 const char *offered_backend();  // the name of the one linked in, or null
+void refuse(const char *why);  // host/main.cpp: one is linked in, but it cannot run on this PC; `why` is a whole sentence
+const char *refused_backend();  // that sentence, or null
 // The game goes on with the other renderer (the linked one or our own). The emulation thread calls it where a state could be saved, with the
 // vector-unit thread idle. False: it goes on as before, `why` says it in a sentence (and the log says more).
 bool use_backend(bool other, std::string &why);

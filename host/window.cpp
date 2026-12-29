@@ -220,7 +220,7 @@ bool g_note_wanted = false;  // a save or load was asked by the menu: the next m
 std::string g_note_text;  // not empty while the note is up
 Uint32 g_note_until = 0;
 slowhint::Watch g_slow_watch;  // the classic renderer is too slow for the resolution (show_speed looks once a second, the window's thread)
-std::string g_slow_text;       // its line, waiting for show_notice
+std::string g_slow_text;       // its line, or why the chosen renderer does not draw, waiting for show_notice
 bool g_overlay_on = false;  // g_menu_picture is laid over the game's picture (the menu, or the note)
 std::uint64_t g_script_extra = 0;  // the pad script's clock goes on while the menu is open (the game's frames stand still)
 
@@ -1202,6 +1202,7 @@ void menu_paint(bool show_again = true) {
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
         v.renderer = ps2::gs::backend_on() ? "new (PCSX2)" : "classic";
+        if (ps2::gs::refused_backend()) v.renderer_why = "classic (the new one needs SSE4.1)";
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_locked = false;
@@ -2828,6 +2829,9 @@ bool open_window(bool fullscreen) {
         if (const char *name = ps2::gs::offered_backend()) {
             ps2::os::set_env("PS2_GS", name);
             std::fprintf(stderr, "[video] renderer %s from %s\n", name, g_keys_path.c_str());
+        } else if (const char *why = ps2::gs::refused_backend()) {
+            std::fprintf(stderr, "[video] %s asks for the pcsx2 renderer. %s The classic one draws\n", g_keys_path.c_str(), why);
+            g_slow_text = std::string(why) + " The classic renderer draws.";
         } else {
             std::fprintf(stderr, "[video] %s asks for the pcsx2 renderer, which is not in this program: the classic one draws\n", g_keys_path.c_str());
         }

@@ -645,6 +645,9 @@ static std::uint32_t g_scale_beyond = 0;  // the resolution asked for when it is
 
 void offer(const Backend &backend) { g_offered = &backend; }
 const char *offered_backend() { return g_offered ? g_offered->name : nullptr; }
+static const char *g_refused = nullptr;
+void refuse(const char *why) { g_refused = why; }
+const char *refused_backend() { return g_refused; }
 
 // The graphics API the other renderer is told when it was chosen at the start because the classic one has no real graphics chip here (init):
 // Direct3D 11. Empty: it was chosen by PS2_GS or keys.ini, and PS2_GS_API or its own automatic choice picks.
@@ -812,7 +815,7 @@ void init() {
         g_backend.store(g_offered);  // opened on the drawing thread, with the window if there is one (attach_window) or at its first use
         return;
     }
-    if (chosen == "pcsx2") std::fprintf(stderr, "[gs] PS2_GS=pcsx2: this program was built without that renderer, the painter draws\n");
+    if (chosen == "pcsx2") std::fprintf(stderr, "[gs] PS2_GS=pcsx2: %s The painter draws\n", g_refused ? g_refused : "This program was built without that renderer.");
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
     // PS2_GS=classic is the painter, as gpu (the word keys.ini and the quick menu use)
@@ -2859,7 +2862,7 @@ bool open_for_window(std::uint32_t scale) {
 // only one swap chain.
 bool change_renderer(bool other, std::string &why) {
     if (!g_offered) {
-        why = "this program has only one renderer";
+        why = g_refused ? g_refused : "this program has only one renderer";
         return false;
     }
     if (other == backend_on()) return true;

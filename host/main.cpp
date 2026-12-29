@@ -768,6 +768,21 @@ const int ps2run_compiled_for_fma = 1;
 const int ps2run_compiled_for_fma = 0;
 #endif
 
+#ifdef PS2_GS_PCSX2
+// PCSX2's renderer is compiled for SSE4.1 even where the rest of the program is not. On a processor without it (before about 2008) the change
+// to it ended the game with an illegal instruction (issue #330). PS2_TEST_NO_SSE41=1: as on such a processor.
+static bool runs_pcsx2_renderer() {
+#if defined(__x86_64__)
+    if (!ps2::gs::pcsx2::kNeedsSse41) return true;
+    const char *test = std::getenv("PS2_TEST_NO_SSE41");
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("sse4.1") && !(test && std::strcmp(test, "1") == 0);
+#else
+    return true;
+#endif
+}
+#endif
+
 int main(int argc, char **argv) {
     // first: what can go wrong from here on is reported (crash::install), and this thread keeps stack for the report
 #ifdef _WIN32
@@ -779,7 +794,8 @@ int main(int argc, char **argv) {
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
 #ifdef PS2_GS_PCSX2
-    ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+    if (runs_pcsx2_renderer()) ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+    else ps2::gs::refuse("PCSX2's renderer needs a processor with SSE4.1, which this PC does not have.");
 #endif
 #ifdef _WIN32
     // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.

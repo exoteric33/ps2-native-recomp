@@ -25,6 +25,7 @@ echo "[1/1] Building x"; touch "$2/lib$(echo "$*" | sed 's/.* //').a"
 S
 cat > "$tmp/bin/cxx" <<'S'
 #!/bin/sh
+case "$*" in *-march=native*) for m in ${T_CPU:-}; do echo "#define __${m}__ 1"; done; exit 0 ;; esac
 grep -q "${T_HEADER:-none}"
 S
 chmod +x "$tmp"/bin/*
@@ -45,6 +46,9 @@ check() {
 export T_NINJA=ok T_SYSTEM=MINGW64_NT-10.0
 check "Windows: by default" yes "renderer: built 1 files" 1
 PS2_GS_PCSX2=0 check "left out" no "" 0
+T_CPU="SSE2 SSSE3" check "a processor without SSE4.1" no "has no SSE4.1" 0
+T_CPU="SSE2 SSSE3 SSE4_1" check "a processor with SSE4.1" yes "renderer: built 1 files" 1
+T_CPU="SSE2 SSSE3" PS2_GS_PCSX2=1 check "a processor without SSE4.1, asked for" yes "renderer: built 1 files" 1
 T_NINJA=error check "a compiler that cannot" no "classic graphics only" 1
 T_NINJA=memory check "out of memory once" yes "fewer files at a time" 2
 export T_SYSTEM=Linux

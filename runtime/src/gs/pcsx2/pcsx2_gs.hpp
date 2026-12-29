@@ -13,6 +13,7 @@ namespace ps2::gs::pcsx2 {
 
 // PCSX2's renderer behind our drawing thread (gs/backend.hpp, wire.cpp).
 const Backend& backend();
+extern const bool kNeedsSse41;  // compiled for SSE4.1: without it nothing here may be called (host/main.cpp asks before it offers the renderer)
 
 enum class Window { none, win32, x11, wayland, macos };
 

@@ -1159,6 +1159,13 @@ std::uint64_t queue_sum()
 
 std::uint64_t own_vertices() { return PS2GSStateAccess::Strips::taken; }
 
+// A plain constant, read before the processor is known to have it.
+#ifdef __SSE4_1__
+extern const bool kNeedsSse41 = true;
+#else
+extern const bool kNeedsSse41 = false;
+#endif
+
 const Backend& backend()
 {
 	static const Backend b = {"pcsx2", open, transfer, end_packet, gif_reset, reset, vsync, read_image, trip_save, trip_restore, trip_read, transfer_registers, picture, attach, resize_window,

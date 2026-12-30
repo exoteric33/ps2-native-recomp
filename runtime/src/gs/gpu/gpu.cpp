@@ -1710,6 +1710,95 @@ bool decode_png_rgba_ps2(const std::string &path, std::uint32_t &out_w, std::uin
     return pcsx2tex::decode_png_rgba(path, g_override_capacity, true, out_w, out_h, out_words);
 }
 
+// PS2_TEX_ASYNC=1: the .png replacements of PS2_TEX_OVERRIDES are read and unpacked on threads of their own. The game's own texture shows until its
+// replacement is ready, so a new scene does not stop the game. Off by default: a replacement then shows in its first frame.
+// The threads know nothing of textures: they keep a finished picture under its file (path, time, size). It goes to the graphics card only when a draw
+// whose texture has that file's name asks for it, so one that is ready late never lands on a texture that has changed in the meantime.
+namespace texload {
+struct Result {
+    bool ok = false;
+    std::uint32_t w = 0, h = 0;
+    std::vector<std::uint32_t> words;
+};
+struct Job {
+    std::string id, path;
+    std::uint32_t max_words = 0;
+};
+struct Shared {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<Job> jobs;
+    std::unordered_set<std::string> asked;            // queued, being read, or done and not fetched yet
+    std::unordered_map<std::string, Result> done;
+    std::deque<std::string> order;                    // the done ones, oldest first
+    std::size_t done_words = 0;
+};
+Shared *g_shared = nullptr;                           // never destroyed: the threads may still run when the program ends
+constexpr std::size_t kMaxDoneWords = 128u << 20;     // 512 MB of pictures nobody fetched; beyond it the oldest go
+constexpr std::size_t kUploadWordsPerFrame = 4u << 20;  // 16 MB a frame go to the graphics card (one larger picture still goes)
+std::uint64_t g_upload_frame = ~0ull;
+std::size_t g_upload_words = 0;
+
+bool on() {
+    static const bool async = os::env("PS2_TEX_ASYNC") == "1";
+    return async;
+}
+
+void work() {
+    Shared &s = *g_shared;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    for (;;) {
+        s.cv.wait(lock, [&] { return !s.jobs.empty(); });
+        const Job job = std::move(s.jobs.front());
+        s.jobs.pop_front();
+        lock.unlock();
+        Result r;
+        r.ok = pcsx2tex::decode_png_rgba(job.path, job.max_words, true, r.w, r.h, r.words);
+        lock.lock();
+        s.done_words += r.words.size();
+        s.done[job.id] = std::move(r);
+        s.order.push_back(job.id);
+        while (s.done_words > kMaxDoneWords && s.order.size() > 1) {
+            const std::string old = std::move(s.order.front());
+            s.order.pop_front();
+            if (const auto it = s.done.find(old); it != s.done.end()) {
+                s.done_words -= it->second.words.size();
+                s.done.erase(it);
+                s.asked.erase(old);
+            }
+        }
+    }
+}
+
+// The picture of a file when it is ready and this frame still has room for it; asks for it otherwise.
+bool fetch(const std::string &id, const std::string &path, Result &out) {
+    if (!g_shared) {
+        g_shared = new Shared;
+        const unsigned cores = std::thread::hardware_concurrency();
+        for (unsigned i = 0, n = std::clamp(cores / 3u, 1u, 6u); i < n; ++i) std::thread(work).detach();
+    }
+    Shared &s = *g_shared;
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.asked.insert(id).second) {
+        s.jobs.push_back({id, path, g_override_capacity});
+        s.cv.notify_one();
+        return false;
+    }
+    const auto it = s.done.find(id);
+    if (it == s.done.end()) return false;
+    const std::size_t words = it->second.words.size();
+    if (g_upload_frame != g_frame_no) g_upload_frame = g_frame_no, g_upload_words = 0;
+    if (g_upload_words && g_upload_words + words > kUploadWordsPerFrame) return false;
+    g_upload_words += words;
+    s.done_words -= words;
+    out = std::move(it->second);
+    s.done.erase(it);
+    s.asked.erase(id);
+    if (const auto o = std::find(s.order.begin(), s.order.end(), id); o != s.order.end()) s.order.erase(o);
+    return true;
+}
+}  // namespace texload
+
 bool write_png_rgba(const std::string &path, std::uint32_t w, std::uint32_t h, const std::uint8_t *rgba) {
     if (!w || !h || !rgba) return false;
     const auto crc32_step = [](std::uint32_t crc, const std::uint8_t *buf, std::size_t len) {
@@ -3272,7 +3361,18 @@ std::uint32_t resolve_tex_override(const std::uint32_t *w, std::uint32_t base_w,
 
     std::uint32_t png_w = 0, png_h = 0;
     std::vector<std::uint32_t> words;
-    if (!decode_png_rgba_ps2(e.active_path, png_w, png_h, words)) {
+    if (texload::on()) {
+        texload::Result r;
+        if (!texload::fetch(e.active_path + "|" + std::to_string(e.disk_mtime_sec) + "|" + std::to_string(e.disk_size), e.active_path, r)) {
+            if (e.alloc) e.alloc->last_frame = g_frame_no;
+            return e.cached_dec;  // the pixels it had, or the game's own texture
+        }
+        if (!r.ok) {
+            e.dirty = false;
+            return 0xFFFFFFFFu;
+        }
+        png_w = r.w, png_h = r.h, words = std::move(r.words);
+    } else if (!decode_png_rgba_ps2(e.active_path, png_w, png_h, words)) {
         e.dirty = false;
         return 0xFFFFFFFFu;
     }

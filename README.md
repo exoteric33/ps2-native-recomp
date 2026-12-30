@@ -566,3 +566,5 @@ PS2_TEX_OVERRIDES=tex_dump ./ps2run game.elf --window
 
 Set `PS2_TEX_OVERRIDES=<folder>` (or `PS2_TEX_OVERRIDE_DIR=<folder>`) to load modified `.png` files from that folder at 1x, 2x, 4x, or 8x resolution. Only files whose size or modification time differs from the `textures_index.tsv` baseline are loaded; set `PS2_TEX_HOT_RELOAD=1` to poll tracked files every 120 frames while the game runs. Screen copies and dynamic text pages are runtime snapshots that should not be edited.
 
+Set `PS2_TEX_ASYNC=1` as well to load these files in the background. The game then does not stop while a new scene's pictures are read; its own texture shows for the moment until each one is ready. Useful for large folders at 4x and more. Texture packs in PCSX2's format are not affected.
+

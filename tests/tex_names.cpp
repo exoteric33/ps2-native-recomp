@@ -1,6 +1,7 @@
 // No game data: the names texture dumps and replacements go by (PS2_TEX_DUMP, PS2_TEX_OVERRIDES, classic renderer).
 // A game may send a 96x96 8-bit texture as a 48x48 PSMCT32 picture and draw it as 128x128, with other textures in the padding. Its name has to stay
 // the same whatever lies next to it, and folders made with the old names (all bytes of the 128x128) have to go on working.
+// Also the loading of replacements in the background (PS2_TEX_ASYNC).
 // ninja ps2texnamestest; ps2texnamestest [scale]. Needs a graphics adapter (without one it says so and returns 0).
 #include "gs/gs.hpp"
 #include "gs/gpu/gpu.hpp"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,7 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ps2::gs;
@@ -360,8 +363,8 @@ std::uint32_t shown() {
     return vram[address32(0, 4, 40, 40) / 4 * scale * scale] & 0xFFFFFFu;
 }
 
-// A red square as a PNG file of its own size (stored, not compressed): replacements for textures of other sizes than the dumped one.
-void write_red_png(const fs::path &to, std::uint32_t side) {
+// A square of one colour as a PNG file of its own size (stored, not compressed): replacements for textures of other sizes than the dumped one.
+void write_png(const fs::path &to, std::uint32_t side, const std::string &rgb) {
     const auto crc = [](const std::string &d) {
         std::uint32_t c = 0xFFFFFFFFu;
         for (unsigned char b : d) { c ^= b; for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u))); }
@@ -370,7 +373,7 @@ void write_red_png(const fs::path &to, std::uint32_t side) {
     const auto be32 = [](std::uint32_t v) { return std::string{static_cast<char>(v >> 24), static_cast<char>(v >> 16), static_cast<char>(v >> 8), static_cast<char>(v)}; };
     const auto chunk = [&](const char *type, const std::string &data) { const std::string body = std::string(type, 4) + data; return be32(static_cast<std::uint32_t>(data.size())) + body + be32(crc(body)); };
     std::string raw;
-    for (std::uint32_t y = 0; y < side; ++y) { raw += '\0'; for (std::uint32_t x = 0; x < side; ++x) raw += "\xFF\x00\x00"s; }
+    for (std::uint32_t y = 0; y < side; ++y) { raw += '\0'; for (std::uint32_t x = 0; x < side; ++x) raw += rgb; }
     std::string z = "\x78\x01"s;
     std::uint32_t a = 1, b = 0;
     for (unsigned char c : raw) a = (a + c) % 65521u, b = (b + a) % 65521u;
@@ -526,6 +529,67 @@ int main(int argc, char **argv) {
         expect(C, beside, false, "only the picture below it is read");
         return failed;
     }
+    if (mode == "plain") {  // no folder: everything in graphics memory after a few draws, as one number
+        set_env("PS2_TEX_DUMP", "");
+        set_env("PS2_TEX_ASYNC", argv[4]);
+        init();
+        use_palette(100);
+        neighbours(A, 10);
+        std::vector<std::uint32_t> all, vram, clut;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            send(A, kFace, picture(1 + i, 48 * 48 * 4));
+            Tex x = t;
+            x.perspective = i & 1u;
+            draw(A, x);
+            std::uint32_t s = 1;
+            gpu::read_state(vram, s, clut);
+            all.insert(all.end(), vram.begin(), vram.end());
+        }
+        std::ofstream(folder / (std::string("plain") + argv[4]), std::ios::binary) << hex(gpu::xxh3::hash(reinterpret_cast<const std::uint8_t *>(all.data()), all.size() * 4));
+        return 0;
+    }
+    if (mode == "async") {  // PS2_TEX_ASYNC=1: the folder has a red picture for `face` and a green one for `other`
+        set_env("PS2_TEX_DUMP", "");
+        set_env("PS2_TEX_OVERRIDES", folder.string());
+        set_env("PS2_TEX_ASYNC", "1");
+        init();
+        constexpr std::uint32_t red = 0x0000FFu, green = 0x00FF00u;
+        const Bytes other = picture(2, 48 * 48 * 4), unknown = picture(44, 48 * 48 * 4);
+        const auto draws = [&] { draw(A, t); return shown(); };
+        // Draws for a while: until `want` shows (true), or until something else than the texture's own colour does (false).
+        const auto until = [&](std::uint32_t want, std::uint32_t own, int ms) {
+            for (int at = 0; at < ms; at += 10) {
+                const std::uint32_t got = draws();
+                if (got == want) return true;
+                if (got != own) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        use_palette(100);
+        neighbours(A, 10);
+        send(A, kFace, unknown);
+        const std::uint32_t own_unknown = draws();
+        send(A, kFace, face);
+        const std::uint32_t own_face = draws();  // asks for the red picture
+        check(own_face != red && own_face != green && own_face != own_unknown, "the first draw does not wait: the game's own texture");
+        send(A, kFace, unknown);  // the texture changes while its picture is on the way
+        bool clean = true;
+        for (int i = 0; i < 50; ++i) {
+            clean &= draws() == own_unknown;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(clean, "a picture that is ready late does not land on other bytes sent there meanwhile");
+        send(A, kFace, other);  // the red picture is ready and nobody has fetched it yet
+        const std::uint32_t own_other = draws();  // asks for the green picture
+        check(own_other != red && own_other != green, "nor on another texture that asks for a picture of its own");
+        check(until(green, own_other, 10000), "which gets its own");
+        send(A, kFace, face);
+        check(until(red, own_face, 10000), "the first texture sent again gets the first picture");
+        send(A, kFace, other);
+        check(draws() == green, "a picture that was loaded before shows at once");
+        return failed;
+    }
     if (mode == "use") {  // a second session with a folder: the same texture first out of a loaded state, then sent again beside other neighbours
         init();
         const bool old_folder = std::string(argv[4]) == "old";
@@ -618,8 +682,8 @@ int main(int argc, char **argv) {
         fs::remove_all("siren-dir", ec);
         fs::create_directories("tex-names-red", ec);
         fs::copy_file(red_png, "tex-names-red/red.png", fs::copy_options::overwrite_existing, ec);
-        write_red_png("tex-names-red/red64.png", 64);
-        write_red_png("tex-names-red/red512.png", 512);
+        write_png("tex-names-red/red64.png", 64, "\xFF\x00\x00"s);
+        write_png("tex-names-red/red512.png", 512, "\xFF\x00\x00"s);
         const auto siren = [&](const char *how) {
             std::fflush(stdout);
             const std::string cmd = "\"" + std::string(argv[0]) + "\" " + scale + " siren siren-dir tex-names-red/red.png " + how;
@@ -633,7 +697,35 @@ int main(int argc, char **argv) {
         failed += siren("use") != 0;
     }
 
-    for (const char *dir : {"tex-names-test", "tex-names-old", "tex-names-new", "tex-names-red", "siren-dir"}) {
+    std::printf(" replacements loaded in the background (PS2_TEX_ASYNC=1)\n");
+    {
+        folder = "tex-names-async";
+        std::error_code ec;
+        fs::remove_all(folder, ec);
+        fs::create_directories(folder, ec);
+        std::ofstream(folder / "textures_index.tsv", std::ios::binary) << sent_as << "\n";
+        write_png("tex-names-red/green.png", 128, "\x00\xFF\x00"s);
+        add_edited(new_name, red_png);
+        add_edited(with_palette(own_key(picture(2, 48 * 48 * 4), t, kFace), palette), "tex-names-red/green.png");
+        const auto child = [&](const std::string &args) {
+            std::fflush(stdout);
+            const std::string cmd = "\"" + std::string(argv[0]) + "\" " + scale + " " + args;
+#ifdef _WIN32
+            return std::system(("\"" + cmd + "\"").c_str());
+#else
+            return std::system(cmd.c_str());
+#endif
+        };
+        failed += child("async tex-names-async") != 0;
+        failed += child("plain tex-names-async 0") != 0;
+        failed += child("plain tex-names-async 1") != 0;
+        std::string off, on;
+        std::ifstream(folder / "plain0") >> off;
+        std::ifstream(folder / "plain1") >> on;
+        check(!off.empty() && off == on, "without a folder the switch changes nothing in graphics memory");
+    }
+
+    for (const char *dir : {"tex-names-test", "tex-names-old", "tex-names-new", "tex-names-red", "tex-names-async", "siren-dir"}) {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }

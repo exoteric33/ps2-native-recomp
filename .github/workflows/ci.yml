@@ -1,6 +1,6 @@
 name: ci
 
-# Builds the tools and the runtime on Linux and macOS and runs the tests that need no disc image and no GPU.
+# Builds the tools and the runtime on Linux, macOS and Windows and runs the tests that need no disc image and no GPU.
 # No warnings-as-errors: only a failed build or a failed test fails a run.
 on:
   push:
@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: Which jobs to run (mac for the Mac's job alone)
+        description: Which jobs to run (mac and windows for that job alone, linux for all but these two)
         type: choice
-        options: [all, mac]
+        options: [all, mac, linux, windows]
         default: all
 
 permissions:
@@ -29,12 +29,12 @@ jobs:
     name: ${{ matrix.name }}
     # A private copy of the repo has few free Actions minutes (macOS counts ten times), so there it runs only when started by hand;
     # a public repo runs it on every push and pull request.
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'windows' }}
     strategy:
       fail-fast: false
       matrix:
-        # The Mac alone when a run started by hand asks for that, otherwise both. macos-14 images are retired on 2026-11-02.
-        include: ${{ fromJSON(inputs.only == 'mac' && '[{"name":"macos-arm64","os":"macos-15"}]' || '[{"name":"linux-x86_64","os":"ubuntu-24.04"},{"name":"macos-arm64","os":"macos-15"}]') }}
+        # The Mac or Linux alone when a run started by hand asks for that, otherwise both. macos-14 images are retired on 2026-11-02.
+        include: ${{ fromJSON(inputs.only == 'mac' && '[{"name":"macos-arm64","os":"macos-15"}]' || inputs.only == 'linux' && '[{"name":"linux-x86_64","os":"ubuntu-24.04"}]' || '[{"name":"linux-x86_64","os":"ubuntu-24.04"},{"name":"macos-arm64","os":"macos-15"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -194,7 +194,7 @@ jobs:
     # PCSX2's graphics part (pcsx2-gs), which players get on Windows and on Linux. A job of its own, so the tests above keep their time.
     # There is no graphics card here: it compiles, and the parts that need none are tested. macOS leaves the renderer out.
     name: pcsx2-renderer-linux
-    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' && inputs.only != 'windows' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -229,11 +229,96 @@ jobs:
           python3 tests/pcsx2_gs_isa.py build/ci/ps2pcsx2gstest
           bash tests/shared_renderer.sh
 
+  windows:
+    # What a player's PC does with the app: the files of the ZIP, our own downloaded tools and nothing else (tests/ci_windows.ps1).
+    name: windows-x86_64
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' && inputs.only != 'linux' }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell   # Windows PowerShell 5.1, which every Windows has, not PowerShell 7
+    steps:
+      - name: Keep the line endings of the ZIP
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - name: Cache the downloads of the tools
+        uses: actions/cache@v4
+        with:
+          path: tools/portable/downloads
+          key: portable-${{ runner.os }}-${{ hashFiles('scripts/portable.ps1') }}
+
+      - name: Cache wgpu-native, SDL2 and DXC
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/wgpu-native
+            third_party/sdl2
+            third_party/dxc
+          key: libraries-${{ runner.os }}-${{ hashFiles('scripts/fetch_wgpu.sh', 'scripts/fetch_sdl2.sh', 'scripts/fetch_dxc.sh') }}
+
+      - name: Our own tools (scripts/portable.ps1)
+        id: tools
+        timeout-minutes: 15
+        run: .\tests\ci_windows.ps1 tools
+
+      - name: Translators (scripts/setup.sh)
+        id: setup
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        timeout-minutes: 10
+        run: .\tests\ci_windows.ps1 setup
+
+      - name: Build a first program and start it without the tools
+        id: first
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # the test listing comes from GitHub's API, which limits anonymous requests
+        run: .\tests\ci_windows.ps1 first
+
+      - name: More free test programs (ps2autotests)
+        if: ${{ !cancelled() && steps.first.outcome != 'skipped' }}
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: .\tests\ci_windows.ps1 programs
+
+      - name: Press Build again
+        if: ${{ !cancelled() && steps.first.outcome != 'skipped' }}
+        timeout-minutes: 15
+        run: .\tests\ci_windows.ps1 again
+
+      - name: Tests without a disc
+        if: ${{ !cancelled() && steps.first.outcome != 'skipped' }}
+        timeout-minutes: 15
+        run: .\tests\ci_windows.ps1 nodisc
+
+      - name: The app's tests
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        timeout-minutes: 10
+        run: .\tests\ci_windows.ps1 app
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-windows-x86_64
+          path: |
+            games/_autotests*/
+            build/*.log
+            build/*/*.log
+          if-no-files-found: ignore
+          retention-days: 3
+
   web:
     # The browser build (scripts/build_web.sh): compile the runtime with the pinned Emscripten SDK so it can't stop
     # compiling unnoticed again. No game, no tests: building ps2runtime is the check.
     name: web-ps2runtime
-    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && inputs.only != 'mac' && inputs.only != 'windows' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

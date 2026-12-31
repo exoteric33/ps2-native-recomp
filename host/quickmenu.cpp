@@ -776,15 +776,15 @@ std::string short_mic_name(const std::string &name, int room) {
 
 void Menu::draw_sound(int window_width, int window_height, const Values &values, Picture &out) {
     static const std::string kTitleText = "Sound - the game waits", kHint = "Left / right: change     Esc / Circle: back";
-    static const char *const kLabels[kSoundRowCount] = {"Volume", "Mute", "Mute in the background", "Output device", "When the game is slow", "Microphone 1", "Microphone 2"};
+    static const char *const kLabels[kSoundRowCount] = {"Volume", "Mute", "Mute in the background", "Output device", "When the game is slow", "Blue mic", "Red mic"};
     // what the highlighted row does, at most kSoundPageChars letters
     static const char *const kHelp[kSoundRowCount + 1] = {"A short tone lets you hear the new volume.",
                                                           "No sound at all. The game itself runs on as before.",
                                                           "Silent while another window is in front.",
                                                           "Where the sound comes out. It changes at once.",
                                                           "Stretched: slower, no gaps. As it comes: with gaps.",
-                                                          "Player 1 in SingStar. Off: no microphone is ever opened.",
-                                                          "Player 2 in SingStar. Off: no microphone is ever opened.", ""};
+                                                          "Blue, player 1. Off: no microphone is ever opened.",
+                                                          "Red, player 2. Off: no microphone is ever opened.", ""};
     const int pad = 8, bar_pad = 5, value_col = 28, value_chars = kSoundPageChars - value_col;
     const int units_w = 2 * pad + 2 * bar_pad + kSoundPageChars * 6;
     // 238: about the keys page's height, so that both pages come out in the same size of letters

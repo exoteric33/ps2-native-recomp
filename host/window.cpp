@@ -1214,11 +1214,9 @@ quickmenu::Values::Mic mic_row(int player) {
     row.level = s.open ? g_mic_level[player] : 0;
     if (s.choice.empty() || ps2host::mic_by_switch()) return row;
     row.note = ps2host::mic_note(player, ps2host::mic_status(0), ps2host::mic_status(1));
-    if (player == 1 && s.choice == ps2host::kMicChannel2) {
-        row.name = "Microphone 1, channel 2";
-        return row;
-    }
-    row.name = s.choice == "default" ? "System default" : ps2sound::shown_device(s.choice, ps2sound::find_device(ps2host::mic_devices(), s.choice) + 1);
+    // SingStar's converter by its colours (blue and red), any other device by its name
+    row.name = ps2host::mic_colour_name(player, s.choice, ps2host::mic_status(0).choice);
+    if (row.name.empty()) row.name = s.choice == "default" ? "System default" : ps2sound::shown_device(s.choice, ps2sound::find_device(ps2host::mic_devices(), s.choice) + 1);
     return row;
 }
 

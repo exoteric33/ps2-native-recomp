@@ -83,7 +83,7 @@ struct Values {
     bool slow_locked = false;      // PS2_AUDIO_STRETCH is set
     std::string sound_note;        // a message about the device ("... is not there: ..."), shown instead of the row's help
     struct Mic {
-        std::string name = "off";  // "off", "System default", "Microphone 1, channel 2", "Microphone (USB Audio)"
+        std::string name = "off";  // "off", "System default", "SingStar USB red", "Microphone (USB Audio)"
         bool open = false;         // sound can come: its bar is shown
         bool missing = false, failed = false;  // not plugged in; there, but it does not open
         int level = 0;             // how loud it is now: 0 to 10 blocks

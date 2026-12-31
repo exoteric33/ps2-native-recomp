@@ -1,6 +1,7 @@
 # Fetches a portable toolchain into one folder, so scripts/port.sh runs on a Windows PC that has nothing installed:
 # no Git, Python, compiler or CMake, and no administrator rights. Downloads only from the official release pages,
-# checks every file against a pinned SHA-256, unpacks the zips and writes env.ps1 + shell.cmd. Safe to run again:
+# checks every file against a pinned SHA-256, unpacks the zips and writes env.ps1 + shell.cmd. BusyBox has a second
+# source for the day its own site does not give it (the busybox.exe of Git for Windows' MinGit-busybox). Safe to run again:
 # whatever is already there and valid is skipped. Details: docs/portable.md
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\portable.ps1             download and unpack what is missing
@@ -103,6 +104,16 @@ else {
     $busybox.Sha256 = '07bb1e5b095b00d68a695481f9240879f33c5724b40aa2308f999d54ed78f075'; $busybox.Size = 719360
 }
 $busybox.Url = "https://frippery.org/files/busybox/$($busybox.File)"
+# The second source, used only when the download above fails: the same program (busybox-w32, the fork Git for Windows
+# ships) inside the MinGit-busybox zip of the release that MinGit comes from. It has every command of Applets and no
+# UTF-8 manifest, so the same one serves both Windows builds above. Both the zip and the exe taken out of it are pinned.
+$busybox.Fallback = @{
+    Name = 'busybox'; File = 'MinGit-2.56.0.2-busybox-64-bit.zip'
+    Url = 'https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.2/MinGit-2.56.0.2-busybox-64-bit.zip'
+    Sha256 = 'a8a9172a6747926648b78a3411f3b94813dd22da8a8ec5dbe61122bc414edd63'; Size = 35287516
+    Member = 'ucrt64/bin/busybox.exe'; MemberSize = 837632
+    MemberSha256 = '1f1ba351c0e5e5cc1fc0316517d0474d782465b636e0e04f42f87d8449410bb3'
+}
 # Space to have free on the drive: the zips plus the unpacked tools (measured 1.25 GB) plus room for wgpu and SDL2.
 $neededBytes = 2GB
 
@@ -117,22 +128,24 @@ $repo = Split-Path -Parent $PSScriptRoot
 
 function Marker($tool) { Join-Path (Join-Path $Dir $tool.Name) '.installed' }
 # What the marker file must say for a tool to count as installed: the hash, and for BusyBox also its list of commands.
-function Stamp($tool) {
-    if ($tool.ContainsKey('Applets')) { return "$($tool.Sha256) $($tool.Applets -join ',')" }
-    return $tool.Sha256
+function Stamp($tool, [string]$hash = $tool.Sha256) {
+    if ($tool.ContainsKey('Applets')) { return "$hash $($tool.Applets -join ',')" }
+    return $hash
 }
+# Installed from either source counts: nothing is fetched again only because it came from the second one.
 function Is-Installed($tool) {
     $marker = Marker $tool
-    (Test-Path -LiteralPath $marker) -and
-        ((Get-Content -LiteralPath $marker -Raw).Trim() -eq (Stamp $tool)) -and
+    if (-not (Test-Path -LiteralPath $marker)) { return $false }
+    $stamps = @(Stamp $tool)
+    if ($tool.ContainsKey('Fallback')) { $stamps += Stamp $tool $tool.Fallback.MemberSha256 }
+    ($stamps -contains (Get-Content -LiteralPath $marker -Raw).Trim()) -and
         (Test-Path -LiteralPath (Join-Path (Join-Path $Dir $tool.Name) $tool.Probe))
 }
 
 # Downloads $tool.Url to $dest. GitHub's servers time out now and then for some players, so a failed try is repeated (5 tries,
 # 5 seconds apart; every try continues the half-finished file). Only when the last one fails does the script stop, and then
 # it says how to fetch the file by hand (docs\fetch-retry.md).
-function Download-File($tool, [string]$dest) {
-    $tries = 5
+function Download-File($tool, [string]$dest, [int]$tries = 5) {
     for ($try = 1; $try -le $tries; $try++) {
         try { Download-Once $tool $dest; return }
         catch {
@@ -189,7 +202,9 @@ function Download-Once($tool, [string]$dest) {
                 $done += $read
                 if ($ForApp -and $clock.ElapsedMilliseconds -ge ($lastBytes + 500)) {
                     $lastBytes = $clock.ElapsedMilliseconds
-                    Say "@app download $done $total"
+                    # The second source is bigger than what the app counts for this tool: show it on the app's scale.
+                    if ($tool.ContainsKey('Shown')) { Say "@app download $([int64]($done * $tool.Shown / $total)) $($tool.Shown)" }
+                    else { Say "@app download $done $total" }
                 }
                 if ($total -gt 5MB -and ($done * 10 / $total) -ge $nextReport -and $nextReport -le 10) {
                     Say ("  {0} of {1} MB ({2}%)" -f (Mb $done), (Mb $total), ($nextReport * 10))
@@ -206,7 +221,7 @@ function Download-Once($tool, [string]$dest) {
     Move-Item -LiteralPath $part -Destination $dest -Force
 }
 
-function Get-Verified($tool) {
+function Get-Verified($tool, [int]$tries = 5) {
     $zip = Join-Path $archives $tool.File
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         if (-not (Test-Path -LiteralPath $zip)) {
@@ -218,7 +233,7 @@ function Get-Verified($tool) {
                 New-Item -ItemType Directory -Force -Path $archives | Out-Null
                 Copy-Item -LiteralPath $hand -Destination $zip -Force
             }
-            else { Download-File $tool $zip }
+            else { Download-File $tool $zip $tries }
         }
         $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
         if ($actual -eq $tool.Sha256) { Say '  checksum ok'; return $zip }
@@ -334,19 +349,85 @@ function Unpack-Zip([string]$zip, [string]$into) {
     }
 }
 
+# The reason of a failed download in one line (the message of Download-File or Get-Verified).
+function Get-Reason([string]$message) {
+    $lines = @($message -split "`r?`n" | ForEach-Object { $_.Trim() })
+    if ($lines.Count -gt 1 -and $lines[0] -match '^Could not reach ') { return "$($lines[0]): $($lines[1])" }
+    $lines[0]
+}
+
+# Takes $member out of the zip into $dest and refuses it unless size and SHA-256 are the pinned ones. Nothing runs it first.
+function Expand-Member([string]$zip, $source, [string]$dest) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $entry = $archive.GetEntry($source.Member)
+        if (-not $entry) { Fail "$($source.File) does not hold $($source.Member)." }
+        $in = $entry.Open()
+        try {
+            $out = [IO.File]::Create($dest)
+            try { $in.CopyTo($out) } finally { $out.Dispose() }
+        }
+        finally { $in.Dispose() }
+    }
+    finally { $archive.Dispose() }
+    $size = (Get-Item -LiteralPath $dest).Length
+    $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLower()
+    if ($size -ne $source.MemberSize -or $hash -ne $source.MemberSha256) {
+        Remove-Item -LiteralPath $dest -Force
+        Fail "$($source.Member) of $($source.File) does not match its pinned size and SHA-256, so it was not used."
+    }
+}
+
+# The program of a one-exe tool with a second source: from its own site, else out of the other release. Returns the exe
+# (checked), the hash the marker gets, the bytes downloaded and the files to delete afterwards.
+function Get-Single($tool) {
+    $other = $tool.Fallback
+    # two tries only: a site that refuses (403) does so every time, and the second source is waiting
+    try {
+        $exe = Get-Verified $tool 2
+        return @{ Exe = $exe; Hash = $tool.Sha256; Bytes = $tool.Size; Remove = @($exe) }
+    }
+    catch { $first = Get-Reason $_.Exception.Message }
+    $leftover = Join-Path $archives "$($tool.File).part"
+    if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Force }
+    Say "  BusyBox's own site did not give it ($first), so it is taken from Git for Windows instead: $(Mb $other.Size) MB"
+    try {
+        $other.Shown = $tool.Size
+        $zip = Get-Verified $other
+        $exe = Join-Path $scratch 'member.exe'
+        Expand-Member $zip $other $exe
+    }
+    catch {
+        $second = Get-Reason $_.Exception.Message
+        Fail ("BusyBox could not be downloaded from either place:`n" +
+              "  $($tool.Url)`n    $first`n  $($other.Url)`n    $second`n" +
+              "  To get it by hand: open one of the two addresses in a browser, keep the file's name ($($tool.File) or $($other.File)), " +
+              "put it into $(Join-Path $repo 'downloads'), then run this again (in the app: press Try again).")
+    }
+    @{ Exe = $exe; Hash = $other.MemberSha256; Bytes = $other.Size; Remove = @($zip) }
+}
+
 function Install-Tool($tool) {
     $target = Join-Path $Dir $tool.Name
-    $zip = Get-Verified $tool
     if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
     New-Item -ItemType Directory -Path $scratch | Out-Null
+    $hash = $tool.Sha256
+    $script:bytesGot = $tool.Size
     if ($tool.ContainsKey('Single')) {
+        $got = Get-Single $tool
+        $hash = $got.Hash
+        $script:bytesGot = $got.Bytes
+        $zips = $got.Remove
         Say '  setting up'
         $root = Join-Path $scratch $tool.Name
         New-Item -ItemType Directory -Path $root | Out-Null
-        Copy-Item -LiteralPath $zip -Destination (Join-Path $root $tool.Single)
-        foreach ($applet in $tool.Applets) { Copy-Item -LiteralPath $zip -Destination (Join-Path $root "$applet.exe") }
+        Copy-Item -LiteralPath $got.Exe -Destination (Join-Path $root $tool.Single)
+        foreach ($applet in $tool.Applets) { Copy-Item -LiteralPath $got.Exe -Destination (Join-Path $root "$applet.exe") }
     }
     else {
+        $zip = Get-Verified $tool
+        $zips = @($zip)
         Say '  unpacking'
         Unpack-Zip $zip $scratch
         $root = $scratch
@@ -364,8 +445,8 @@ function Install-Tool($tool) {
         # give it that name too; the same program behaves as bash when it is called bash.
         Copy-Item -LiteralPath (Join-Path $target 'usr\bin\sh.exe') -Destination (Join-Path $target 'usr\bin\bash.exe') -Force
     }
-    Set-Content -LiteralPath (Marker $tool) -Value (Stamp $tool) -Encoding ASCII
-    if (-not $KeepArchives) { Remove-Item -LiteralPath $zip -Force }
+    Set-Content -LiteralPath (Marker $tool) -Value (Stamp $tool $hash) -Encoding ASCII
+    if (-not $KeepArchives) { foreach ($file in $zips) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force } } }
 }
 
 # The files that make a window "clean": only these tools and Windows itself are on the PATH.
@@ -525,8 +606,9 @@ function Main {
         if ($todo -notcontains $tool.Name) { Say "$label : already there"; continue }
         Say "$label : $(Mb $tool.Size) MB"
         $step = Get-Date
+        $script:bytesGot = $tool.Size
         Install-Tool $tool
-        $downloaded += $tool.Size
+        $downloaded += $script:bytesGot
         Say ("  done in {0:N0} s" -f ((Get-Date) - $step).TotalSeconds)
     }
 

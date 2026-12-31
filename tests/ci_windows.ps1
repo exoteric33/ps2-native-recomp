@@ -22,24 +22,12 @@ Write-Host "Windows PowerShell $($PSVersionTable.PSVersion), Windows $([Environm
 if ($Part -eq 'tools') {
     # a PowerShell of its own, started the way the player's is
     & "$system32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$checkout\scripts\portable.ps1" -KeepArchives | Tee-Object -Variable said
-    if ($LASTEXITCODE -eq 0) { exit 0 }
-    # BusyBox's own site answers GitHub's machines with 403 (it gives the file to a player's PC). The same program is in the BusyBox edition
-    # of MinGit, from the release that portable.ps1 takes MinGit from. Only for this one answer: any other failure is a failure.
-    if ("$said" -notmatch 'ERROR: Could not reach https://frippery\.org/\S+\s+The remote server returned an error: \(403\)') { exit 1 }
-    Write-Host '::warning::frippery.org refused the download of BusyBox (403): the one from Git for Windows takes its place in this run'
-    . "$checkout\scripts\portable.ps1" -KeepArchives
-    $zip = @{ File = 'MinGit-2.56.0.2-busybox-64-bit.zip'; Size = 35287516
-              Sha256 = 'a8a9172a6747926648b78a3411f3b94813dd22da8a8ec5dbe61122bc414edd63' }
-    $zip.Url = "https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.2/$($zip.File)"
-    $from = Join-Path $env:TEMP 'mingit-busybox'
-    New-Item -ItemType Directory -Force -Path $from | Out-Null
-    Unpack-Zip (Get-Verified $zip) $from
-    $program = Get-ChildItem -LiteralPath $from -Recurse -File -Filter busybox.exe | Select-Object -First 1
-    $busybox.File = 'busybox-of-mingit.exe'
-    Copy-Item -LiteralPath $program.FullName -Destination (Join-Path $archives $busybox.File) -Force
-    $busybox.Sha256 = (Get-FileHash -LiteralPath $program.FullName -Algorithm SHA256).Hash.ToLower()
-    $busybox.Size = $program.Length
-    Main
+    if ($LASTEXITCODE -ne 0) { exit 1 }
+    # BusyBox's own site answers GitHub's machines with 403 (it gives the file to a player's PC), so this run usually takes it from the second
+    # source of portable.ps1, which proves that a refusal is survived (tests\portable_fallback.ps1 proves it without a network, in every run).
+    if ("$said" -match "own site did not give it \(([^\n]*?)\), so it is taken from Git for Windows") {
+        Write-Host "::warning::BusyBox came from the second source: $($Matches[1])"
+    }
     exit 0
 }
 
@@ -134,9 +122,7 @@ switch ($Part) {
         $programs = 'ps2thbasetest', 'ps2sifcmdtest', 'ps2sifbindtest', 'ps2vifreadbacktest', 'ps2vuregtest', 'ps2gscopytest', 'ps2clutcpsmtest', 'ps2bilinearcuttest',
             'ps2savetest', 'ps2discinputtest', 'ps2iopboundstest', 'ps2romdirtest', 'ps2cardfilestest', 'ps2rollbackstatetest',
             'ps2cdvdinittest', 'ps2cdvdreadytest', 'ps2cdvdcommandstest', 'ps2fileiolayoutstest', 'ps2discfoldertest',
-            'ps2spu2sametest', 'ps2iopthreadlisttest'
-        # ps2savelocktest is left out: its two stand-in compilers write to one log letter by letter, and here they start at the same moment, so
-        # the letters mix and its check of that log fails. The saves themselves passed. The Linux and Mac jobs run it.
+            'ps2spu2sametest', 'ps2iopthreadlisttest', 'ps2savelocktest'
         Test-One 'compile the test programs' { & ninja -C $build -k 0 @programs chdunpack }
         foreach ($name in $programs) {
             $more = @(if ($name -eq 'ps2savetest') { "$env:TEMP\savetest" })

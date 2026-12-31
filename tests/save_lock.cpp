@@ -69,6 +69,16 @@ double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::d
 
 // ---- the slow "compiler"
 
+// The two compilers run at the same time and write to one log. A line goes out in one write: the C streams may write it letter by letter,
+// and the letters of the two would mix.
+void say(int fd, const std::string &line) {
+#ifdef _WIN32
+    _write(fd, line.data(), static_cast<unsigned>(line.size()));
+#else
+    [[maybe_unused]] const auto written = write(fd, line.data(), line.size());
+#endif
+}
+
 int compiler(int argc, char **argv) {
     std::string output;
     for (int i = 1; i + 1 < argc; ++i)
@@ -79,15 +89,14 @@ int compiler(int argc, char **argv) {
     struct stat want {}, have {};
     if (const std::string watched = os::env(kWatched); !watched.empty() && stat(watched.c_str(), &want) == 0)
         for (int fd = 3; fd < 256; ++fd)
-            if (fstat(fd, &have) == 0 && have.st_ino == want.st_ino && have.st_dev == want.st_dev) std::printf("holds the save\n");
+            if (fstat(fd, &have) == 0 && have.st_ino == want.st_ino && have.st_dev == want.st_dev) say(1, "holds the save\n");
 #endif
     std::size_t got = 0;
     char part[256];
     while (const std::size_t n = std::fread(part, 1, sizeof part, stdin)) got += n;
-    std::printf("%s on standard output, %zu bytes of input\n", links ? "linker" : "compiler", got);
-    std::fflush(stdout);
-    std::fprintf(stderr, "%s on standard error\n", links ? "linker" : "compiler");
-    std::fflush(stderr);
+    const std::string who = links ? "linker" : "compiler";
+    say(1, who + " on standard output, " + std::to_string(got) + " bytes of input\n");
+    say(2, who + " on standard error\n");
     write_file(output + ".started", Bytes(1, 1));
     if (!links) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(os::env(kStay).c_str())));
     write_file(output, Bytes(1, 2));

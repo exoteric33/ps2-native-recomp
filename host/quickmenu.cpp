@@ -996,7 +996,7 @@ void Menu::draw_lobby(int window_width, int window_height, const Values &values,
     std::string status = values.lobby_status;
     if (selected_ >= 1 && selected_ <= lobby_count()) {
         const Values::LobbyRoom &room = lobby_rooms_[static_cast<std::size_t>(selected_ - 1)];
-        if (!room.compatible) status = "Another game or another region (" + cut_to(room.game_id, 24) + "). Start that game to join it.";
+        if (!room.compatible) status = "Another game (" + cut_to(room.game_id, 24) + "). Start that game to join it.";
         else if (room.other_version) status = "Your two programs come from different versions of this project. Both have to update and build again.";
         else if (room.in_progress) status = "Two players are in this game already.";
     }

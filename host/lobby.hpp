@@ -19,7 +19,7 @@ struct LobbyRoom {
     std::uint16_t port = 28960;
     std::uint32_t rollback_frames = 8;  // 0: buttons are delayed instead
     bool pal = true;
-    bool compatible = true;   // same game serial and video region as the current runner
+    bool compatible = true;   // same game ID as the current runner
     bool in_progress = false; // host already has its second player; visible but not joinable
 };
 

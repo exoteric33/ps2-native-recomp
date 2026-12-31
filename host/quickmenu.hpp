@@ -69,7 +69,7 @@ struct Values {
         std::string title, address, game_id;
         long age = -1;             // seconds it has waited; -1: not known
         bool pal = true;
-        bool compatible = true;    // the same game and region
+        bool compatible = true;    // the same game ID
         bool other_version = false;
         bool in_progress = false;
     };

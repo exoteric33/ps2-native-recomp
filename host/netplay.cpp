@@ -1,5 +1,6 @@
 #include "netplay.hpp"
 #include "librats_support.hpp"
+#include "lobby_list.hpp"
 
 #include <librats/node/node.h>
 #include <librats/peer/peer_id.h>
@@ -71,7 +72,8 @@ std::uint64_t get_u64(const std::uint8_t *in) {
 }
 std::uint64_t game_id_hash(const std::string &game_id) {
     std::uint64_t hash = 14695981039346656037ull;
-    for (const unsigned char c : game_id) { hash ^= c; hash *= 1099511628211ull; }
+    const std::string serial = list_serial(game_id);
+    for (const unsigned char c : serial.empty() ? game_id : serial) { hash ^= c; hash *= 1099511628211ull; }
     return hash;
 }
 std::uint64_t clock_us() {
@@ -117,15 +119,17 @@ bool valid_packet(const std::uint8_t *data, std::size_t size) {
     return data && size >= 10 && std::equal(kMagic.begin(), kMagic.end(), data) && data[9] == kVersion;
 }
 bool valid_lobby_query(const std::uint8_t *data, std::size_t size, const std::string &game_id,
-                       bool pal, std::uint8_t &query_version) {
+                       std::uint8_t &query_version) {
     if (!data || size < 16 || !std::equal(kLobbyMagic.begin(), kLobbyMagic.end(), data) ||
         data[9] != kLobbyQuery) return false;
     query_version = data[8];
     const std::size_t game_size = data[12], title_size = data[13];
     if (title_size != 0 || size != 16 + game_size) return false;
     if (query_version == kLegacyLobbyVersion) {
-        if ((data[10] != 0) != pal || game_size == 0 || game_size > 120) return false;
-        return std::string(reinterpret_cast<const char *>(data + 16), game_size) == game_id;
+        if (game_size == 0 || game_size > 120) return false;
+        const std::string query(reinterpret_cast<const char *>(data + 16), game_size);
+        const std::string serial = list_serial(query);
+        return serial.empty() ? query == game_id : serial == list_serial(game_id);
     }
     // Version 2 is a global query. Game id and region are intentionally wildcarded;
     // the browser filters the complete session advertisements locally.
@@ -347,8 +351,7 @@ struct NetplaySession::Impl {
             for (const auto &message : take_inbox()) {  // only hellos, one of each player (queue)
                 const std::uint8_t *packet = message.bytes.data();
                 std::uint32_t status = 0;
-                if ((packet[11] != 0) != pal) status = kOtherRegion;
-                else if (get_u64(packet + 24) != game_id_hash(game_id)) status = kOtherGame;
+                if (get_u64(packet + 24) != game_id_hash(game_id)) status = kOtherGame;
                 else if ((packet[10] != 0) != (delay != 0)) status = kOtherWayToPlay;
                 else if (const auto it = refused.find(message.peer); it != refused.end() && std::chrono::steady_clock::now() < it->second.until) status = it->second.status;
                 if (status) {
@@ -376,7 +379,7 @@ struct NetplaySession::Impl {
                      role == Role::Host ? "player 1" : "player 2", peer ? peer->short_hex().c_str() : "unknown",
                      window, static_cast<unsigned long long>(epoch));
     }
-    // Host: is the player's machine the same as this one? False: that player is forgotten, or `error` says why the session is over.
+    // Host: synchronize the start. False: that player is forgotten, or `error` says why the session is over.
     bool compare_with_player(std::uint64_t state_hash, std::string &error) {
         const auto deadline = std::chrono::steady_clock::now() + kCompareTimeout;
         auto next_send = std::chrono::steady_clock::time_point{};
@@ -400,11 +403,8 @@ struct NetplaySession::Impl {
                 if (packet[8] == kHello) {
                     send_control(kWelcome);
                 } else if (packet[8] == kReady) {
-                    if (get_u64(packet.data() + 24) != state_hash) {
-                        send_control(kStart, state_hash, 2);
-                        send_away(kOtherStart, kDifferentStart, kRefuseSameGame);
-                        return false;
-                    }
+                    if (get_u64(packet.data() + 24) != state_hash)
+                        std::fprintf(stderr, "[netplay] warning: initial machine states differ; play may desync\n");
                     started = true;
                     send_control(kStart, state_hash);
                 } else if (packet[8] == kAck && started) {
@@ -629,7 +629,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         if (!p.advertise_lobby.load(std::memory_order_acquire) ||
             !p.lobby_advert_ready.load(std::memory_order_acquire)) return;
         std::uint8_t query_version = 0;
-        if (!valid_lobby_query(bytes.data(), bytes.size(), p.game_id, p.pal, query_version)) return;
+        if (!valid_lobby_query(bytes.data(), bytes.size(), p.game_id, query_version)) return;
         std::vector<std::uint8_t> response;
         {
             std::lock_guard<std::mutex> lock(p.lobby_advert_mutex);
@@ -720,11 +720,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
                 return false;
             }
             if (packet[8] != kWelcome) continue;
-            if ((packet[11] != 0) != pal) {
-                error = "the host selected a different video region (PAL/NTSC)";
-                p.reset();
-                return false;
-            }
+            p.pal = packet[11] != 0;
             p.window = std::min(p.window, std::clamp<std::uint32_t>(get_u32(packet.data() + 12), 2, 8));
             const auto epoch = get_u64(packet.data() + 16);
             if (!valid_epoch(epoch)) {
@@ -794,9 +790,13 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
                 if (packet[8] == kReject) {
                     error = refusal(get_u32(packet.data() + 32));
                 } else if (packet[8] == kStart) {
-                    if (get_u32(packet.data() + 32) != 0 || get_u64(packet.data() + 24) != state_hash) error = kDifferentStart;
+                    if (get_u32(packet.data() + 32) != 0) error = kDifferentStart;
                     else if (!p.send_control(kAck)) error = "could not acknowledge the host's initial-state message";
-                    else started = true;
+                    else {
+                        if (get_u64(packet.data() + 24) != state_hash)
+                            std::fprintf(stderr, "[netplay] warning: initial machine states differ; play may desync\n");
+                        started = true;
+                    }
                 }
             }
             if (error.empty() && !started && lost) error = p.gone();
@@ -810,8 +810,8 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
     }
     p.verified = true;
     if (p.meet) p.meet->stop();  // the room leaves the list
-    if (!p.delay) std::fprintf(stderr, "[netplay] initial machine state verified; starting rollback netplay\n");
-    else std::fprintf(stderr, "[netplay] initial machine state verified; a button takes %.0f ms to the other player and counts %u frames later\n", way, p.delay);
+    if (!p.delay) std::fprintf(stderr, "[netplay] starting rollback netplay\n");
+    else std::fprintf(stderr, "[netplay] starting netplay; a button takes %.0f ms to the other player and counts %u frames later\n", way, p.delay);
     return true;
 }
 

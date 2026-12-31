@@ -17,8 +17,8 @@ void set_data_dir(const std::string &path) {
     setenv("PS2_NETPLAY_DATA_DIR", path.c_str(), 1);
 #endif
 }
-bool expect_incompatible_session(ps2::host::LobbyBrowser &browser, const char *game_id, bool pal,
-                                 const std::string &expected_peer, std::string &error) {
+bool expect_session(ps2::host::LobbyBrowser &browser, const char *game_id, bool pal,
+                    const std::string &expected_peer, bool compatible, std::string &error) {
     if (!browser.start(game_id, pal, error, true)) return false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
     bool listed_as_incompatible = false;
@@ -26,7 +26,7 @@ bool expect_incompatible_session(ps2::host::LobbyBrowser &browser, const char *g
         browser.poll();
         for (const auto &room : browser.rooms()) {
             if (room.address == expected_peer) {
-                listed_as_incompatible = !room.compatible && !room.in_progress;
+                listed_as_incompatible = room.compatible == compatible && !room.in_progress;
                 browser.stop();
                 return listed_as_incompatible;
             }
@@ -96,14 +96,14 @@ int main() {
         return 1;
     }
 
-    const bool wrong_game_listed = expect_incompatible_session(browser, "SLES-99999", true, found_room.address, browser_error);
-    const bool wrong_region_listed = expect_incompatible_session(browser, "SLUS-20312", false, found_room.address, browser_error);
+    const bool wrong_game_listed = expect_session(browser, "SLES-99999", true, found_room.address, false, browser_error);
+    const bool different_region_listed = expect_session(browser, "SLUS_203.12", false, found_room.address, true, browser_error);
     cancel_host.store(true);
     host_thread.join();
     host.close();
     std::filesystem::remove_all(root);
 
-    if (!wrong_game_listed || !wrong_region_listed || host_open) {
+    if (!wrong_game_listed || !different_region_listed || host_open) {
         std::fprintf(stderr, "lobby filtering or host cancellation failed (host: %s; browser: %s)\n",
                      host_error.c_str(), browser_error.c_str());
         return 1;

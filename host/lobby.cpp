@@ -184,9 +184,7 @@ struct LobbyBrowser::Impl {
             room.pal = game.pal;
             room.age = game.age + passed;
             room.rollback_frames = game.delay ? 0 : 8;
-            room.compatible = game.serial == serial && game.pal == pal;
-            room.other_version = room.compatible && game.build != g_lobby_start.build && game.build != kUnknownBuild &&
-                                 !g_lobby_start.build.empty() && g_lobby_start.build != kUnknownBuild;
+            room.compatible = !serial.empty() && game.serial == serial;
             shown.push_back(std::move(room));
         }
         for (const LobbyRoom &room : found) {
@@ -283,7 +281,8 @@ void LobbyBrowser::poll() {
         room.port = port;
         room.rollback_frames = delayed ? 0 : rollback;
         room.pal = pal;
-        room.compatible = room.game_id == p.game_id && room.pal == p.pal;
+        const std::string serial = list_serial(p.game_id);
+        room.compatible = serial.empty() ? room.game_id == p.game_id : list_serial(room.game_id) == serial;
         room.in_progress = in_progress;
         p.last_seen[room.address] = now;
         const auto existing = std::find_if(p.found.begin(), p.found.end(), [&](const LobbyRoom &other) {

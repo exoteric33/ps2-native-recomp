@@ -1416,7 +1416,7 @@ int main(int argc, char **argv) {
             }
             std::uint64_t hash = 14695981039346656037ull;
             for (const std::uint8_t byte : initial_state) { hash ^= byte; hash *= 1099511628211ull; }
-            if (!netplay.verify_initial_state(hash, why)) {  // the host stays in here until a player with the same start has come
+            if (!netplay.verify_initial_state(hash, why)) {
                 ended(why);
                 return 1;
             }

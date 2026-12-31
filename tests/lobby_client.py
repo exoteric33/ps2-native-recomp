@@ -194,11 +194,11 @@ def others():  # a player whose game differs is sent away and the next one plays
     s = Server()
     host = Player("others-host", s, "--list-host", "SLUS-20312", 7, 90)
     room = room_of(s, "SLUS-20312")
-    code, text = Player("others-wrong", s, "--list-join", room[1], room[0], "SLUS-20312", 8).end()
-    check(code == 1 and "do not start the same" in text, "a player with another machine is told why", text)
+    code, text = Player("others-wrong", s, "--list-join", room[1], room[0], "SLES-99999", 8).end()
+    check(code == 1 and "different PS2 game serial" in text, "a player with another game is told why", text)
     check(room_of(s, "SLUS-20312"), "the room is still in the list after that")
-    code, text = Player("others-right", s, "--list-join", room[1], room[0], "SLUS-20312", 7).end()
-    check(code == 0 and "PASS" in text, "the next player plays", text)
+    code, text = Player("others-right", s, "--list-join", room[1], room[0], "SLUS_203.12", 8).end()
+    check(code == 0 and "PASS" in text and "initial machine states differ" in text, "the next player plays with a different machine", text)
     check(host.end()[0] == 0, "the host plays with the next player", host.text())
     code, text = Player("others-late", s, "--list-join", room[1], room[0], "SLUS-20312", 7).end()
     check(code == 1 and "no longer in the list" in text, "a room that is gone", text)
@@ -241,8 +241,8 @@ def browser():
     time.sleep(5); s.faults["/rooms"] = ["html"]
     text = watch.end()[1]
     rows = [l.split(" ") for l in text.splitlines() if l.startswith("room ")][:4]
-    check([r[5] for r in rows] == ["join", "other-version", "other-game", "other-game"] and "三國無双" in text, "the rows of the menu", text)
-    check("does not answer. Next try in 5 s. [offer the DHT]\nroom" in text and text.count("4 open games, 1 to join from here") == 2, "an error keeps the rows, then all is well again", text)
+    check([r[5] for r in rows] == ["join", "join", "join", "other-game"] and "三國無双" in text, "the rows of the menu", text)
+    check("does not answer. Next try in 5 s. [offer the DHT]\nroom" in text and text.count("4 open games, 3 to join from here") == 2, "an error keeps the rows, then all is well again", text)
     asked = [e["at"] for e in s.seen("/rooms")]
     check(4 <= len(asked) <= 6 and all(b - c > 1.8 for c, b in zip(asked, asked[1:])), "the list is asked for at the server's pace", asked)
     slow = text.split("slowest look took ")[1].split(" ms, the end ")

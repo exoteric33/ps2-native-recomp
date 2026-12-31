@@ -42,16 +42,15 @@ list; the joining player keeps the stored one, because the host refuses a player
 
 Each row has the game's name, PAL or NTSC, how long it has waited, and what can be done:
 
-- **Join** - the same game and region, waiting for its second player.
-- **Another version** - the same game, but the two programs were built from different versions of this project: both players have to update and build again.
-- **Another game** - another disc or region. Start that game to join it.
+- **Join** - the same game ID, waiting for its second player.
+- **Another game** - another game ID. Start that game to join it.
 - **Full** - two players are in it already, or the host is comparing its game with one (known only for games on the local network and the DHT).
 
 A name is shown in plain letters; one in Japanese gives way to the disc's number, because the menu's font has no other letters.
 
 **Host this game** puts the game into the list and waits for up to three hours. The room leaves the list when the two play or the host gives up, and within
-40 seconds when the program disappears. **The host is not asked about each player: whoever finds the room may join, and the first one whose game starts the same is player 2.** Nobody else
-is let in after that. A player whose game does not start the same is sent away and the host goes on waiting. While the host waits, the window says so, and when a session
+40 seconds when the program disappears. **The host is not asked about each player: the first one with the same game ID and play mode is player 2.** Nobody else
+is let in after that. While the host waits, the window says so, and when a session
 cannot start or ends, it shows the reason until a button is pressed (at most 30 seconds).
 
 **How the two get to each other:** each asks a STUN server (stun.cloudflare.com, else stun.l.google.com) over the socket the game uses afterwards which port the Internet sees, and tells
@@ -67,8 +66,8 @@ Joining and hosting restart the runner with the original command-line boot setti
 replaces the old one in-place: the process ID, process group and launcher relationship stay, which is important for Steam and
 Steam Deck. On Windows a new process takes over, so a launcher that waits for the old one may think that the game has ended.
 Progress that exists only in RAM is lost;
-the memory card is flushed before restarting. Start from matching game/content, runtime switches, boot arguments, video region
-and initial memory-card contents. A machine-state hash is checked before play starts, so a matching disc number and version do not guarantee that two patched builds or save states are identical.
+the memory card is flushed before restarting. A matching game ID permits joining even if the build, region or initial machine state differs.
+For reliable play, start from matching game content, runtime settings and state: a mismatch can cause a desync during play.
 
 The requests go through the system's own `curl` (`host/lobby_list.cpp`), started without a window and without a shell, each in a thread of its own: neither the window nor
 the end of the game waits for one. For tests: `PS2_LOBBY_SERVER` (another server, `http://` only on 127.0.0.1; `0` turns the list off), `PS2_NETPLAY_STUN` (`address:port`, `0` for none),
@@ -80,8 +79,7 @@ The same rule for a public room and for `--netplay-host` joined by address: **th
 time (three hours with `--netplay-lobby-advertise`, else 45 seconds), counted from the start and not from the last player.** Only a comparison that has begun may end after it.
 
 - One player at a time is compared. Others who come meanwhile ask again by themselves for 45 seconds and get their turn if the first one is sent away.
-- **The machine differs** (usually another memory card file): the player is told why and their program ends. The same player is refused for the next 30
-  seconds with the same reason and without comparing: nobody ends a game, copies a card and joins again faster than that, so who comes sooner brings the same game.
+- **The machine differs** (for example, another memory card file): both players see a warning in the log, but may start.
 - **The player says hello and then nothing**, or not everything within 15 seconds: sent away, refused for 30 seconds.
 - **The player closes the game or the connection is lost** before the game starts: the host knows at once. This player may come back after 5 seconds.
 - The next player finds the session as the first one did: the host's machine has not run, the clock value stays, and the window of frames, the measured delay, the
@@ -95,10 +93,7 @@ Once the game runs none of this counts: when the other player leaves then, the s
 
 ## Starting a session manually
 
-CMake fetches the pinned librats `3.0.8` source release during the first configure (no API token is used); an Internet connection is needed unless the source is already cached. Build the same game runner on both computers. Use the same game build, disc image, boot arguments, video region, patches and
-initial memory-card contents. The peers must start from the same point; a loaded save state is supported as long as both copies
-are identical. Before play begins, the connection compares a hash of the complete initial machine state and sends the joining player away
-when the hashes differ (*Who gets in*). The host also provides the shared RTC epoch.
+CMake fetches the pinned librats `3.0.8` source release during the first configure (no API token is used); an Internet connection is needed unless the source is already cached. Matching game IDs are required, and compatible protocol and play modes are still necessary. Matching game builds, disc images, boot arguments, video regions, patches and initial machine states are recommended for reliable play. Before play begins, differing initial-state hashes produce a warning, not a rejection (*Who gets in*). The host also provides the shared RTC epoch.
 
 On the host:
 
@@ -137,16 +132,15 @@ ps2run game.elf --window --netplay-connect 203.0.113.10 --netplay-rollback 4
 The accepted range is 2–8 frames. Both peers should use the same setting for clarity, although the handshake negotiates the
 smaller value. The transport supports one connecting peer: the lobby can display many waiting and in-progress sessions, but each individual
 session remains limited to two players. A FULL listing is informational and cannot accept another player.
-The initial-state check includes the memory-card image. Rollback checkpoints preserve that in-memory image and its dirty status along with serialized SIO2 controller state; speculative card writes are not flushed to disk until the session exits.
+The initial-state comparison includes the memory-card image. Rollback checkpoints preserve that in-memory image and its dirty status along with serialized SIO2 controller state; speculative card writes are not flushed to disk until the session exits.
 
 ## Current limitations
 
 - Run-ahead (`--run-ahead 1` or `2`) cannot be combined with rollback netplay. Disable it before hosting or joining.
-- Both peers must run the same game build and content, runtime switches, boot arguments and initial memory-card state, and start
-  from matching machine state. The initial and periodic checks do not verify disc contents.
+- Different game content, runtime settings or initial machine state can cause a desync, which the periodic checks may stop. The initial and periodic checks do not verify disc contents.
 - The host listens on librats UDP and TCP transports on `28960` by default; change this with `--netplay-port`. Players who join through the list need neither the host IP address nor a forwarding rule when both routers let them through.
 - The way through two routers is not guaranteed. When it fails, use a VPN or a directly reachable address with the configured listening port forwarded. The list works over IPv4 only.
-- Choosing Host or Join from the quick menu restarts the runner from its original command-line boot configuration. On Linux and macOS `exec` keeps the PID that Steam/Steam Deck tracks; on Windows the PID changes. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart. Both peers still need identical initial state.
+- Choosing Host or Join from the quick menu restarts the runner from its original command-line boot configuration. On Linux and macOS `exec` keeps the PID that Steam/Steam Deck tracks; on Windows the PID changes. Progress made only in RAM since boot is not preserved; the memory card is flushed before restart.
 - librats uses its Noise-based encrypted and mutually authenticated peer connection by default. This protects the transport from passive interception and unauthenticated peer impersonation; it is not an anti-cheat system, and a peer you willingly connect to can still send malformed or hostile application data.
 - Rollback: a larger window allows more prediction, but replaying a full window can cause a visible hitch.
 - Rollback: both peers wait for each other's inputs at the end of every window, so a slow connection costs frame rate. Two sessions on one PC with added delay
@@ -177,7 +171,7 @@ BUILD_DIR/ps2rollbackstatetest
 
 For a netplay-enabled build, the direct test uses the localhost ports 38961 to 38968. It pauses a peer for 0.5 and
 1.5 seconds, checks corrected inputs, lets a third party flood the host and verifies that both peers detect a
-deliberate mismatch. Its last part (alone: `--next`, about 35 seconds) sends one host a wrong player twice, one who leaves, one who vanishes, one who says hello and then nothing, a crowd of messages and then
+deliberate mismatch. Its last part (alone: `--next`) sends one host a wrong game twice, one who leaves, one who vanishes, one who says hello and then nothing, a crowd of messages and then
 a right player, with delay and with rollback.
 
 ```sh
@@ -203,6 +197,6 @@ unshare -rn python3 tests/netplay_host.py /tmp/run --frames 1200 -- BUILD_DIR/ps
 
 Running `ps2netplaytest` without `--direct` or running `ps2lobbytest` starts public DHT and LAN discovery.
 `ps2netplaytest` checks global room discovery, the transition from waiting to FULL after a peer joins and back when that peer is sent away, peer handshake, state verification, input-history exchange and corrected-input replay.
-`ps2lobbytest` checks global session listing, PeerId metadata, compatible/incompatible game-ID and PAL/NTSC classification, and host cancellation.
+`ps2lobbytest` checks global session listing, PeerId metadata, game-ID classification regardless of PAL/NTSC, and host cancellation.
 `ps2lobbyuitest` checks the page: what can be joined, that the highlight stays on its game when the list changes, scrolling, the mouse, and every size of window (with a folder as argument it saves pictures).
 `ps2rollbackstatetest` checks that restoring a rollback checkpoint restores the memory-card image/dirty status and controller pressure values.

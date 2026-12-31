@@ -71,19 +71,19 @@ int direct_test(const std::filesystem::path &root) {
     bool ok = false;
     std::thread accept([&] {
         ok = host.open(NetplaySession::Role::Host, "", port, false, 4, 1700000000, he, false,
-                       [&] { return waiting.load(); }, [&] { listening = true; }, "TEST", "",
+                       [&] { return waiting.load(); }, [&] { listening = true; }, "SLUS-20312", "",
                        (root / "host").string());
         listening = true;
     });
     while (!listening) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    const bool joined = client.open(NetplaySession::Role::Client, "127.0.0.1", port, false, 4, 0, ce,
-                                    false, {}, {}, "TEST", "", (root / "client").string());
+    const bool joined = client.open(NetplaySession::Role::Client, "127.0.0.1", port, true, 4, 0, ce,
+                                    false, {}, {}, "SLUS_203.12", "", (root / "client").string());
     if (!joined) waiting = false;
     accept.join();
     if (!ok || !joined || client.rtc_epoch() != 1700000000)
         return fail("direct handshake", he, ce);
     std::thread verify([&] { ok = host.verify_initial_state(1234, he); });
-    const bool verified = client.verify_initial_state(1234, ce);
+    const bool verified = client.verify_initial_state(4321, ce);
     verify.join();
     if (!ok || !verified) return fail("verification", he, ce);
 
@@ -240,8 +240,7 @@ int delay_test(const std::filesystem::path &root, unsigned frames, std::uint32_t
     return 0;
 }
 
-// A machine that differs, the same one again, one that leaves, one that vanishes, one that says hello and then nothing, a crowd of messages, and then a right one: all in one session
-// of the host. With delay the right one is somebody new; with rollback it is the first one again, once the host does not refuse them any more.
+// A different game, one that leaves, one that vanishes, one that says hello and then nothing, a crowd of messages, and then a right one.
 int next_player_test(const std::filesystem::path &root, std::uint16_t port, bool delayed) {
     using ps2::host::NetplaySession;
     using Clock = std::chrono::steady_clock;
@@ -275,12 +274,12 @@ int next_player_test(const std::filesystem::path &root, std::uint16_t port, bool
         return s.open(NetplaySession::Role::Client, "127.0.0.1", port, false, window, 0, why, false, {}, {}, "TEST", "", dir(who)) &&
                s.rtc_epoch() == 1700000000 && s.verify_initial_state(machine, why);
     };
-    const std::string differs = "do not start the same";
-    for (int i = 0; i < 2; ++i) {  // compared, then refused without comparing: with the right machine it would be let in
+    for (int i = 0; i < 2; ++i) {
         NetplaySession wrong;
         std::string why;
-        if (comes(wrong, "wrong", i ? 1234 : 99, 2, why)) return bad(i ? "the player who was sent away came straight back in" : "a different machine was let in");
-        if (why.find(differs) == std::string::npos) return bad("the one sent away is not told why", he, why);
+        if (wrong.open(NetplaySession::Role::Client, "127.0.0.1", port, false, 2, 0, why, false, {}, {}, "WRONG", "", dir("wrong")))
+            return bad("a different game was let in");
+        if (why.find("different PS2 game serial") == std::string::npos) return bad("the one sent away is not told why", he, why);
         if (over) return bad("the host's session ended with the wrong player", he);
     }
     const double refused_at = seconds();
@@ -351,7 +350,6 @@ int next_player_test(const std::filesystem::path &root, std::uint16_t port, bool
     if (!until(seconds() + 5, [&] { return refusals > before; })) return bad("the silent player is not refused", he);
     if (over) return bad("the host's session ended with the silent player", he);
 
-    if (!delayed) until(refused_at + 30.5, [] { return false; });
     NetplaySession right;
     std::string ce;
     const bool in = comes(right, delayed ? "right" : "wrong", 1234, 5, ce);
@@ -391,7 +389,7 @@ int next_players_test(const std::filesystem::path &root, std::uint16_t port) {  
 }
 
 // Through the list of open games; tests/lobby_client.py starts both sides against a stand-in, tests/lobby_routers.py behind routers.
-//   --list-host <game id> <machine> <seconds>     hosts until a player with the same machine has played 120 frames, or for so long
+//   --list-host <game id> <machine> <seconds>     hosts until a player has played 120 frames, or for so long
 //   --list-join <peer> <room> <game id> <machine>
 //   --list-browse <game id> <seconds> [dht]       what the menu would show, a line for every change
 int list_test(char **argv) {
@@ -525,7 +523,7 @@ int main(int argc, char **argv) {
         return fail("host room was not discovered via librats mDNS/DHT", host_error, lobby_error);
     }
 
-    // A player with another machine first: the room is full while the host compares, then open again.
+    // A player leaves before starting: the room is full, then open again.
     {
         const auto listed = [&](bool full) {
             const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(12);
@@ -545,15 +543,15 @@ int main(int argc, char **argv) {
         const bool full = came && listed(true);
         host_open_thread.join();
         host_open_thread = std::thread([&] { host_verified = host_open && host.verify_initial_state(0x12345678, host_error); });
-        const bool sent_away = came && !wrong.verify_initial_state(0x99, why) && why.find("do not start the same") != std::string::npos;
-        const bool open_again = sent_away && listed(false);
+        wrong.close();
+        const bool open_again = came && listed(false);
         if (!open_again) {
             cancel_host.store(true);
             host_open_thread.join();
             browser.stop();
             std::filesystem::remove_all(root);
-            return fail(!came ? "the first player did not get to the host" : !full ? "the room is not full while the host compares" :
-                        !sent_away ? "a different machine was not sent away" : "the room is not open again", host_error, why);
+            return fail(!came ? "the first player did not get to the host" : !full ? "the room is not full while the host waits" :
+                        "the room is not open again", host_error, why);
         }
     }
     const bool client_open = client.open(NetplaySession::Role::Client, room.address, room.port, true, 4, 0,

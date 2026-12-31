@@ -37,9 +37,8 @@ public:
               const std::function<bool()> &cancel_wait = {}, const std::function<void()> &pump_events = {},
               const std::string &game_id = {}, const std::string &room_title = {},
               const std::string &data_dir_override = {});
-    // Compares both machines. The host sends a player whose machine differs, who does not answer or who disappears away and waits for the next
-    // one, as long as open() would have waited: false means that nobody came in time or that the wait was cancelled. The joining player gets
-    // the reason. After it rollback_frames() and delay() are those agreed with the player who stayed.
+    // Synchronizes the start and warns if the machines differ. The host waits for another player if one does not answer or disappears.
+    // After it rollback_frames() and delay() are those agreed with the player who stayed.
     bool verify_initial_state(std::uint64_t state_hash, std::string &error);
 
     std::uint64_t rtc_epoch() const;

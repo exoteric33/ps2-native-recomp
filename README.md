@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 106 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 108 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -202,6 +202,8 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Ape Escape 2 (USA) | runs, not played through yet: first it hung in level 1; since a fix the level plays, now at a steady 60 fps (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#259](https://github.com/exoteric33/ps2-native-recomp/issues/259)) | BleedWeed, ripsnortntear |
 | Rayman 2: Revolution (USA) | runs, not played through yet: the menus, a cutscene and the start of the game at 60 fps; it was silent at first and has its full sound since a fix (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#256](https://github.com/exoteric33/ps2-native-recomp/issues/256)) | BleedWeed, ripsnortntear |
 | Gitaroo Man (USA) | plays well, not played through yet: a few levels at 60 fps with full sound; the 3D scenes behind them fell apart at first and are whole since the update of 2026-12-29 (Windows 11, a Ryzen 7 9800X3D and an RTX 5060 Ti, a game controller; [#342](https://github.com/exoteric33/ps2-native-recomp/issues/342)) | BleedWeed |
+| Ace Combat 04: Shattered Skies (USA) | plays well, not played through yet: 25 minutes at full speed with the new renderer, and it saves to its memory card; "works great" (Windows 11, a Ryzen 7 8840U with its Radeon 780M graphics, a game controller) | a player, from the app |
+| Call of Duty: World at War - Final Fronts (USA) | plays well, not played through yet: 42 minutes at full speed at 4x with the new renderer, and it saves to its memory card; "works great" (Windows 11, a Ryzen 7 8840U with its Radeon 780M graphics, a game controller) | a player, from the app |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

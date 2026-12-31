@@ -132,7 +132,8 @@ switch ($Part) {
         if ($build.Count -ne 1) { throw "$($build.Count) runtime folders in build" }
         $build = "build/$($build[0].Name)"
         $programs = 'ps2thbasetest', 'ps2sifcmdtest', 'ps2sifbindtest', 'ps2vifreadbacktest', 'ps2vuregtest', 'ps2gscopytest', 'ps2clutcpsmtest', 'ps2bilinearcuttest',
-            'ps2savetest', 'ps2discinputtest', 'ps2iopboundstest', 'ps2romdirtest', 'ps2cardfilestest', 'ps2rollbackstatetest'
+            'ps2savetest', 'ps2discinputtest', 'ps2iopboundstest', 'ps2romdirtest', 'ps2cardfilestest', 'ps2rollbackstatetest',
+            'ps2cdvdinittest', 'ps2cdvdreadytest', 'ps2cdvdcommandstest', 'ps2fileiolayoutstest', 'ps2discfoldertest'
         # ps2savelocktest is left out: its two stand-in compilers write to one log letter by letter, and here they start at the same moment, so
         # the letters mix and its check of that log fails. The saves themselves passed. The Linux and Mac jobs run it.
         Test-One 'compile the test programs' { & ninja -C $build -k 0 @programs chdunpack }

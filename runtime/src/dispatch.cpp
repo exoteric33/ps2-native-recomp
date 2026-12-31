@@ -116,6 +116,7 @@ private:
 // Every module there is: the ones the build was translated with and the ones translated while the game ran (ee_live.cpp, added by
 // add_modules). A deque, so that an Instance can point at a module while more are added.
 std::deque<ModuleInfo> g_modules;
+std::size_t g_build_modules = 0;   // the first ones of g_modules: those of the build (register_modules)
 // How good each module's code is, in step with g_modules: of two modules of the same content that both have an entry, the higher rank
 // runs (ee_live.cpp translates a window quickly first, with little optimisation, and again with more in the background).
 std::deque<int> g_ranks;
@@ -813,6 +814,7 @@ void watch_module(std::size_t k) {
 void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     code_watch::forget();
     g_modules.assign(modules, modules + count);
+    g_build_modules = count;
     g_ranks.assign(count, 0);
     g_soft.assign(count, SoftIndex{});
     g_kinds.assign(count, kModule);
@@ -830,6 +832,28 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
         g_relocatable = g_relocatable || !modules[k].fixed_base;
         watch_module(k);
     }
+}
+
+// Which addresses the build has code for: the program's units and the modules it was built with, not what live translation added. The same
+// code costs its cycles at other moments in the build's translation than in a live one or in the interpreter, so two
+// netplay games whose builds found other code can part. The order of the modules does not count.
+std::uint64_t build_code_hash() {
+    const auto add = [](std::uint64_t h, std::uint64_t v) { return (h ^ v) * 0x100000001B3ull; };
+    const auto add_unit = [&](std::uint64_t h, const UnitInfo &u) {
+        h = add(add(h, u.base), u.size);
+        for (std::uint32_t k = 0; k < u.size / 4; ++k) h = add(h, u.entries[k]);
+        return h;
+    };
+    std::uint64_t program = 0xCBF29CE484222325ull, modules = 0;
+    for (const UnitInfo &u : g_units) program = add_unit(program, u);
+    for (std::size_t k = 0; k < g_build_modules; ++k) {
+        const ModuleInfo &m = g_modules[k];
+        std::uint64_t h = add(add(0xCBF29CE484222325ull, m.fixed_base), m.size);
+        for (std::uint32_t n = 0; n < m.check_count * 2; ++n) h = add(h, m.checks[n]);
+        for (std::uint32_t n = 0; n < m.count; ++n) h = add_unit(h, m.units[n]);
+        modules += h ^ (h >> 29);
+    }
+    return add(program, modules);
 }
 
 void add_modules(const ModuleInfo *modules, std::uint32_t count) { (void)add_modules_ranked(modules, count, 0); }

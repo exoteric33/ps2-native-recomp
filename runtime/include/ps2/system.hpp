@@ -47,6 +47,13 @@ struct NetplayPad {
     bool connected = false;
 };
 
+// One part of what two games in a netplay session compare (docs/netplay.md): a setting, a part of the machine, the memory card.
+struct NetplayPart {
+    std::string name;        // 1 to 8 letters, as it goes over the network
+    std::uint64_t hash = 0;  // 0: not known here, which is never a difference
+    bool ends = true;        // a difference ends the session; false: the game cannot see it, so it is only a line in the log
+};
+
 struct Options {
     bool trace_syscalls = false;
     bool trace_io = false;
@@ -85,9 +92,9 @@ struct Options {
     std::function<bool(std::uint64_t frame, bool replay, NetplayPad &local, NetplayPad &remote, std::uint64_t &rollback_from)> netplay_frame;
     // Wait for every sample in [first,last]. Set rewind if any prediction differed.
     std::function<bool(std::uint64_t first, std::uint64_t last, bool &rewind)> netplay_confirm;
-    std::function<bool(std::uint64_t frame, std::uint64_t digest)> netplay_check;
+    std::function<bool(std::uint64_t frame, const std::vector<NetplayPart> &parts)> netplay_check;
     // Netplay with delayed buttons, instead of the three above: once a frame it gives the two pads that count in this frame (docs/netplay.md).
-    std::function<bool(std::uint64_t frame, std::uint64_t digest, NetplayPad &local, NetplayPad &remote)> netplay_turn;
+    std::function<bool(std::uint64_t frame, const std::vector<NetplayPart> &parts, NetplayPad &local, NetplayPad &remote)> netplay_turn;
     bool netplay_delayed = false;           // with netplay_enabled: this way, so any renderer may draw and the game keeps its threads
     bool netplaying() const { return netplay_frame || netplay_turn; }
     bool goes_back() const { return run_ahead || (netplay_enabled && !netplay_delayed); }  // frames are taken back: one thread, software renderer
@@ -185,6 +192,9 @@ bool save_state(const std::string &path);
 bool load_state(const std::string &path);
 bool load_state(const std::uint8_t *data, std::size_t size);
 bool capture_state(std::vector<std::uint8_t> &data);
+// What two games must have in common before a session starts, each with its hash: the settings that change the game, the memory card and the
+// machine by the sections of a save state. In the order in which a difference is worth telling. False: the machine cannot be read now.
+bool netplay_start_parts(std::vector<NetplayPart> &parts);
 bool halted();
 const std::string &halt_reason();
 std::uint64_t frame_count();

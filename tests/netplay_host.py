@@ -109,6 +109,12 @@ try:
     if a.frames:
         one, two = (open(d + "/ram.bin", "rb").read() for d in (hd, gd))
         check(one == two and len(one) > 0, "the same memory on both sides after %d frames" % a.frames)
+        # The lists of the start in both logs: the same names and hashes, and no difference found
+        starts = [re.findall(r"^\[netplay\] start (\w+) +([0-9a-f]{16})$", text(d), re.M) for d in (hd, gd)]
+        names = [name for name, _ in starts[0]]
+        check(starts[0] == starts[1] and {"build", "game", "renderer", "card", "memory", "gs", "sif"} <= set(names), "both logs have the same list of the start, %d parts" % len(names))
+        check("[netplay] different:" not in text(hd) + text(gd), "nothing differs at the start")
+        check("is different on the other PC" not in text(hd) + text(gd), "and nothing the game cannot see differs while it runs")
 finally:
     for q in running:
         if q.poll() is None: q.kill()

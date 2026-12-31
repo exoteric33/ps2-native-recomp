@@ -39,7 +39,11 @@ public:
         v = static_cast<std::size_t>(wide);
     }
 
+    // The part of the machine that begins here, told before its tag: for a stream that keeps the parts apart. The layout does not depend on it.
+    virtual void section(const char *) {}
+
     void tag(const char *name) {
+        section(name);
         char text[8] = {};
         std::strncpy(text, name, sizeof text);
         char got[8];

@@ -2028,7 +2028,11 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     // the ceiling go missing while the camera moves).
     const std::uint32_t spsm = static_cast<std::uint32_t>(key.buf >> 24) & 0x3Fu;
     const bool depth = spsm == PSMZ32 || spsm == PSMZ24 || spsm == PSMZ16 || spsm == PSMZ16S;
-    if (!depth) {
+    // In a netplay session every read waits for the picture as it is now: which copy the cache holds depends on how far the drawing thread
+    // has come, so on how fast this PC is, and the two games would get different bytes. Nothing is put into the cache
+    // then either, so no kDownloadAsync is ever posted.
+    const bool exact = depth || g_options.netplaying();
+    if (!exact) {
         std::lock_guard lock(g_cache_mutex);
         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
         const std::uint64_t age = it != g_download_cache.end() ? frames_run() - it->frame : 0;
@@ -2044,7 +2048,7 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(data);
     queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
     while (g_downloads.load() == seen) queue::wait(g_downloads, seen, queue::Wait::Download);
-    remember(key, data, bytes);
+    if (!g_options.netplaying()) remember(key, data, bytes);
 }
 
 void note_transfer(std::uint32_t reg, std::uint64_t value) {
@@ -2793,6 +2797,9 @@ void render_state(ps2::state::Stream &s) {
         s.pod(raster::g_probe);
         return;
     }
+    // The painter's own copy of the picture memory, as fine as its scale: for netplay a part of the picture, which may differ between two PCs
+    // (the colour table in it that a game's drawing depends on is in g_state).
+    s.section("picture");
     s.pod(scale);
     s.vec(vram);
     s.vec(clut);

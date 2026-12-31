@@ -17,6 +17,7 @@
 #include "ps2/os.hpp"
 #include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
+#include "ps2/system.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -146,6 +147,8 @@ void hc_reset_regs() {
 int pull_audio(std::int16_t *dst, int frames) {
     // Run-ahead plays a frame or two that it takes back again: the microphone's sound must wait for the real ones.
     if (snapshot::speculating()) return 0;
+    // Netplay: only this PC hears its microphones, so both games get silence. The host leaves out those of keys.ini, but PS2_MIC1 and PS2_MIC2 still open one.
+    if (g_options.netplaying()) return 0;
     if (g_capture) return g_capture(dst, frames);
     if (g_tone) {
         for (int i = 0; i < frames; ++i) {

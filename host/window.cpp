@@ -82,6 +82,7 @@
 #include "mic.hpp"
 #include "quickmenu.hpp"
 #include "lobby.hpp"
+#include "netplay_args.hpp"
 #include "slow_hint.hpp"
 #include "ps2/card_wait.hpp"
 #include "ps2/crash.hpp"
@@ -1722,13 +1723,13 @@ void menu_command(quickmenu::Command c, int step) {
     // Asked here, before the restart: the new process has no menu, and a player with only a controller could not answer a system message box.
     case Command::lobby_host:
         ask(std::string("Host this game?\n") + (g_lobby_browser.searches_dht() ? "It is on a public network (DHT). Others can see your IP address." : "It is shown in a public list. Whoever joins can see your IP address.") +
-                "\nThe game starts again from the beginning.", "Host", "Back", [](bool yes) { if (yes) netplay_restart(true, {}); });
+                "\n" + ps2::host::kNetplayHostCard + "\nThe game starts again from the beginning.", "Host", "Back", [](bool yes) { if (yes) netplay_restart(true, {}); });
         return;
     case Command::lobby_join: {
         const std::string address = g_menu.lobby_room();
         for (const auto &room : g_lobby_browser.rooms()) {
             if (room.address != address) continue;
-            ask("Join this game?\nThe host can see your IP address.\nThe game starts again from the beginning.", "Join", "Back",
+            ask(std::string("Join this game?\nThe host can see your IP address.\n") + ps2::host::kNetplayJoinCard + "\nThe game starts again from the beginning.", "Join", "Back",
                 [room](bool yes) { if (yes) netplay_restart(false, room); });
             return;
         }

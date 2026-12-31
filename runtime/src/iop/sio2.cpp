@@ -71,6 +71,9 @@ constexpr std::uint32_t kWriteAfter = 50, kWriteAfterFailure = 600;
 struct Card {
     bool present = false;
     bool looked = false;  // the card file was looked at (once per run: a game resets the IOP several times while it boots)
+    // Netplay, player 2: the card is the host's, for this session and in memory only. This player's own card file is never opened, and no way out of
+    // here (the timer, the end of the run, a crash, a copy for a report or a save state) may write the card to this PC. `file` and `crash_file` stay empty.
+    bool borrowed = false;
     std::string file;     // the file this run reads and writes: the one given with --memcard, or the fresh card beside it
     std::string crash_file;  // where the card goes after a crash (never over `file`)
     os::FileLock owner;      // "<--memcard file>.lock", held for the whole run: no second run uses the same card
@@ -588,7 +591,13 @@ bool take_finished(Card &c, CardFile got, std::vector<std::uint8_t> &data, bool 
 // own card over the other's saves.
 void load_card() {
     Card &c = g_card;
-    if (c.present || c.looked || g_options.memcard_path.empty()) return;
+    if (c.present || c.looked) return;
+    if (g_options.netplay_enabled && g_options.netplay_player == 2) {
+        c.looked = c.borrowed = true;
+        std::fprintf(stderr, "[mc] netplay: the card in slot 1 will be the host's, in memory only; this PC's own card file is not opened\n");
+        return;
+    }
+    if (g_options.memcard_path.empty()) return;
     std::lock_guard<std::mutex> hold(c.lock);
     c.looked = true;
     const std::string &named = g_options.memcard_path;
@@ -928,7 +937,7 @@ void test_hook(Card &c) {
 // the file is not written at all and keeps the last whole card.
 void write_card(bool hurry) {
     Card &c = g_card;
-    if (!c.present || !c.dirty || c.file.empty()) return;
+    if (c.borrowed || !c.present || !c.dirty || c.file.empty()) return;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
     if (!hurry) hold.lock();
     else
@@ -960,7 +969,7 @@ void flush_cards() {
     if (snapshot::speculating()) return;
     Card &c = g_card;
     test_hook(c);
-    if (!c.dirty || c.quiet.fetch_add(1) + 1 < c.wait) return;
+    if (c.borrowed || !c.dirty || c.quiet.fetch_add(1) + 1 < c.wait) return;
     write_card(false);
 }
 
@@ -970,7 +979,7 @@ void flush_cards_now(bool hurry) {
     if (snapshot::speculating()) return;
     write_card(hurry);
     Card &c = g_card;
-    if (!c.present || !c.dirty) {
+    if (c.borrowed || !c.present || !c.dirty) {
         c.told = false;
     } else if (!c.told) {  // this can be the last chance of the run (it is tried again if not): say where the newest saves are
         c.told = true;
@@ -997,7 +1006,7 @@ void flush_cards_now(bool hurry) {
 // the copy could not be written.
 int save_card_after_crash(const char **where) {
     Card &c = g_card;
-    if (!c.present || !c.dirty || c.crash_file.empty()) return 0;
+    if (c.borrowed || !c.present || !c.dirty || c.crash_file.empty()) return 0;
     std::unique_lock<std::mutex> hold(c.lock, std::defer_lock);
     for (int i = 0; i < 100 && !hold.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (!hold.owns_lock()) return 2;
@@ -1018,6 +1027,20 @@ bool card_image(std::vector<std::uint8_t> &out, bool wait, bool *dirty) {
     if (!hold.owns_lock()) return false;
     out = c.data;
     if (dirty) *dirty = c.dirty.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool card_is_borrowed() { return g_card.borrowed; }
+
+bool use_host_card(std::vector<std::uint8_t> image, bool present) {
+    Card &c = g_card;
+    std::lock_guard<std::mutex> hold(c.lock);
+    if (!c.borrowed || (present && image.size() != kCardBytes)) return false;
+    // Whatever is on it: the game's own card driver checks what it reads, as it does with a damaged card.
+    if (present) c.data = std::move(image);
+    else c.data.clear();
+    c.present = present;
+    c.dirty = false;
     return true;
 }
 
@@ -1159,7 +1182,8 @@ namespace ps2 {
 // (after the emulation returns, when the window is closed, on Ctrl+C or a crash with hurry set) so that a save is never lost.
 void flush_memory_card(bool hurry) { iop::sio2::flush_cards_now(hurry); }
 
-bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return iop::sio2::card_image(out, wait); }
+// Everything that keeps a copy of the card on this PC (reports, save states, recordings) asks here: there is none of a card that is the host's.
+bool memory_card_image(std::vector<std::uint8_t> &out, bool wait) { return !iop::sio2::card_is_borrowed() && iop::sio2::card_image(out, wait); }
 
 // The crash path of the host (host/main.cpp declares it; see save_card_after_crash above for what it does and returns).
 int save_memory_card_after_crash(const char **where) { return iop::sio2::save_card_after_crash(where); }

@@ -13,6 +13,7 @@
 #include "../runtime/src/gs/backend.hpp"
 #include "../runtime/src/gs/pcsx2/pcsx2_gs.hpp"
 #endif
+#include "../runtime/src/iop/sio2.hpp"  // the host's memory card for player 2
 #include "netplay.hpp"
 #include "netplay_args.hpp"
 #include "lobby.hpp"
@@ -1081,6 +1082,7 @@ int main(int argc, char **argv) {
         }
     }
     ps2::g_options.netplay_enabled = netplay_requested;
+    ps2::g_options.netplay_player = netplay_connect.empty() ? 1 : 2;  // known before the machine starts: player 2's own memory card is never opened
     ps2::g_options.netplay_delayed = netplay_requested && netplay_delay;
     ps2::g_options.netplay_rollback_frames = netplay_rollback;
     ps2::g_options.netplay_port = netplay_port;
@@ -1263,7 +1265,7 @@ int main(int argc, char **argv) {
     // A window run with no --memcard has no card in slot 1, so the game cannot save and says so in its own words. The line
     // port.sh prints at the end did not name a card, and a tester who started a game that way thought memory cards were
     // broken (issue #129). Say it once at the start, with the card the app uses for this game (games/<name>/<name>.ps2).
-    if (window && ps2::g_options.memcard_path.empty()) {
+    if (window && ps2::g_options.memcard_path.empty() && ps2::g_options.netplay_player != 2) {  // (player 2 gets the host's)
         if (game_dir.empty())
             std::fprintf(stderr, "[mc] no memory card in slot 1, so the game cannot save: start it with --memcard <file>.ps2 (a new file is made)\n");
         else
@@ -1373,9 +1375,9 @@ int main(int argc, char **argv) {
             ways.dht = netplay_dht || (search && !netplay_asked);                      // (asked for just below, or it is in the log)
 #ifdef PS2_WINDOW
             if (!netplay_asked && (netplay_lobby_advertise || netplay_connect.size() == 64) &&
-                !approve_netplay(netplay_host ? "Host this game?\nIt is shown in a public list. Whoever joins can see your IP address." :
-                                 search       ? "Look for this player?\nThis puts your IP address on a public network (DHT)\nand on your local one." :
-                                                "Join this game?\nThe host can see your IP address.")) {
+                !approve_netplay(netplay_host ? std::string("Host this game?\nIt is shown in a public list. Whoever joins can see your IP address.\n") + ps2::host::kNetplayHostCard :
+                                 search       ? std::string("Look for this player?\nThis puts your IP address on a public network (DHT)\nand on your local one.\n") + ps2::host::kNetplayJoinCard :
+                                                std::string("Join this game?\nThe host can see your IP address.\n") + ps2::host::kNetplayJoinCard)) {
                 std::fprintf(stderr, "[netplay] declined: the game ends\n");
                 return 1;
             }
@@ -1409,14 +1411,31 @@ int main(int argc, char **argv) {
             }
             ps2::g_options.rtc_epoch = netplay.rtc_epoch();
             ps2::g_options.netplay_player = netplay.local_player();
-            std::vector<std::uint8_t> initial_state;
-            if (!ps2::capture_state(initial_state)) {
+            // The host's memory card counts for both. The joining player's game gets it in memory, before anything is compared or runs.
+            {
+                std::vector<std::uint8_t> card;
+                bool present = false;
+                if (netplay_host) {
+                    present = ps2::memory_card_image(card, true);
+                    netplay.set_card(present, card);
+                } else if (!netplay.receive_card(present, card, why)) {
+                    ended(why);
+                    return 1;
+                } else if (!ps2::iop::sio2::use_host_card(std::move(card), present)) {
+                    ended("could not use the host's memory card");
+                    return 1;
+                }
+            }
+            // What both games must have in common, each part by itself, so that the message can name the one that differs. First the version
+            // the program was built from (one that does not know it says 0, which is never a difference).
+            std::uint64_t build = 0;
+            if (const std::string &version = ps2::host::g_lobby_start.build; version != ps2::host::kUnknownBuild) build = std::strtoull(version.c_str(), nullptr, 16);
+            std::vector<ps2::NetplayPart> parts{{"build", build}};
+            if (!ps2::netplay_start_parts(parts)) {
                 ended("could not capture the initial machine state");
                 return 1;
             }
-            std::uint64_t hash = 14695981039346656037ull;
-            for (const std::uint8_t byte : initial_state) { hash ^= byte; hash *= 1099511628211ull; }
-            if (!netplay.verify_initial_state(hash, why)) {  // the host stays in here until a player with the same start has come
+            if (!netplay.verify_initial_state(parts, why)) {  // the host stays in here until a player with the same start has come
                 ended(why);
                 return 1;
             }
@@ -1430,9 +1449,9 @@ int main(int argc, char **argv) {
                 return false;
             };
             if (netplay.delay()) {
-                ps2::g_options.netplay_turn = [&netplay, over](std::uint64_t frame, std::uint64_t digest, ps2::NetplayPad &local, ps2::NetplayPad &remote) {
+                ps2::g_options.netplay_turn = [&netplay, over](std::uint64_t frame, const std::vector<ps2::NetplayPart> &parts, ps2::NetplayPad &local, ps2::NetplayPad &remote) {
                     std::string error;
-                    return netplay.turn(frame, digest, local, remote, error) || over(error);
+                    return netplay.turn(frame, parts, local, remote, error) || over(error);
                 };
                 std::fprintf(stderr, "[netplay] you are player %d\n", ps2::g_options.netplay_player);
                 return 0;
@@ -1441,9 +1460,9 @@ int main(int argc, char **argv) {
                 std::string error;
                 return netplay.confirm(first, last, changed, error) || over(error);
             };
-            ps2::g_options.netplay_check = [&netplay, over](auto frame, auto digest) {
+            ps2::g_options.netplay_check = [&netplay, over](std::uint64_t frame, const std::vector<ps2::NetplayPart> &parts) {
                 std::string error;
-                return netplay.check(frame, digest, error) || over(error);
+                return netplay.check(frame, parts, error) || over(error);
             };
             ps2::g_options.netplay_frame = [&netplay, over](std::uint64_t frame, bool replay, ps2::NetplayPad &local,
                                                        ps2::NetplayPad &remote, std::uint64_t &rollback_from) {

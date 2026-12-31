@@ -8,6 +8,7 @@
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #ifdef PS2_GPU
+#include "gs/gpu/gpu.hpp"
 #include "gs/gpu/hwdraw.hpp"
 #endif
 #include "interp.hpp"
@@ -15,6 +16,7 @@
 #include "iop/sif.hpp"
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
+#include "iop/usb.hpp"
 #include "ipu/ipu.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
@@ -99,6 +101,7 @@ void pads_hook(PadSample (&pads)[kPads], unsigned &apply);
 // every frame: the checkpoints of a recording or a replay
 void frame_check();
 std::uint64_t mix(std::uint64_t h, std::uint64_t v);
+std::uint64_t hash_bytes(const void *data, std::size_t bytes);
 std::uint64_t frame_digest();
 bool vblank_tick();
 void service();
@@ -440,18 +443,50 @@ void start_vblank_interrupts() {
     kernel::on_vblank_start();
 }
 
-// Netplay with delayed buttons: both games take the same two pads in the same frame, so they stay the same. The digest is the one a
-// recording keeps, which holds across renderers and threads.
+#ifndef __EMSCRIPTEN__  // no netplay there
+std::uint64_t register_hash() {
+    std::uint64_t h = quick::hash_bytes(g_cpu.r, sizeof g_cpu.r);
+    h = quick::mix(h, quick::hash_bytes(&g_cpu.hi, sizeof g_cpu.hi));
+    h = quick::mix(h, quick::hash_bytes(&g_cpu.lo, sizeof g_cpu.lo));
+    h = quick::mix(h, quick::hash_bytes(g_cpu.f, sizeof g_cpu.f));
+    // Without g_cpu.pc: at a vblank inside translated code it holds an old address, which one depends on whether the code was translated,
+    // live-translated or interpreted, and the game never sees it.
+    return quick::mix(h, g_cpu.sa);
+}
+
+// The parts only this PC's log is interested in, because the game does not see them where they are: what it reads of the sound memory or of
+// the picture is copied into one of the two main memories first, and those are compared.
+void add_sound(std::vector<NetplayPart> &parts) { parts.push_back({"sound", quick::hash_bytes(iop::spu2::ram(), 2u << 20), false}); }
+#endif
+
+// Netplay with delayed buttons: both games take the same two pads in the same frame, so they stay the same. What is compared is what a
+// recording keeps too (registers, clock, scratchpad, a part of the main memory every frame), which holds across renderers and threads; here
+// each has a chain of its own, so that a difference has a name. The graphics memory is not among them: with a graphics card it lies there,
+// and its bytes depend on the card and the resolution. The second processor's memory and the sound memory are looked at about once a second,
+// for the log: a difference there that matters reaches the main memory.
 bool netplay_turn() {
-    static std::uint64_t chain = 0;
+    static std::vector<NetplayPart> parts;
     NetplayPad local = host_pad_sample(), remote;
-    if (!g_options.netplay_turn(g_frames, chain, local, remote)) {
+#ifndef __EMSCRIPTEN__
+    static std::uint64_t registers = 0, clock = 0, scratchpad = 0, memory = 0;
+    parts.clear();
+    if (g_frames % 50 == 0 || g_frames % 60 == 0) {  // the session asks for them every 50 PAL or 60 NTSC frames
+        parts = {{"memory", memory}, {"scratch", scratchpad}, {"regs", registers}, {"clock", clock}};
+        parts.push_back({"iopmem", quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize), false});
+        add_sound(parts);
+    }
+#endif
+    if (!g_options.netplay_turn(g_frames, parts, local, remote)) {
         halt("netplay has ended");
         return false;
     }
     apply_netplay_pads(local, remote);
-#ifndef __EMSCRIPTEN__  // no netplay there
-    chain = quick::mix(chain, quick::frame_digest());
+#ifndef __EMSCRIPTEN__
+    constexpr std::size_t kSlice = kRamSize / 64;  // the whole memory in 64 frames
+    memory = quick::mix(memory, quick::hash_bytes(g_ram + g_frames % 64 * kSlice, kSlice));
+    scratchpad = quick::mix(scratchpad, quick::hash_bytes(g_spr, kScratchpadSize));
+    registers = quick::mix(registers, register_hash());
+    clock = quick::mix(quick::mix(clock, now()), g_frames);
 #endif
     return true;
 }
@@ -972,12 +1007,74 @@ std::string quick_newest_state() { return {}; }
 
 std::uint64_t frame_count() { return g_frames; }
 
+#ifndef __EMSCRIPTEN__
+namespace {
+
+void netplay_settings(std::vector<NetplayPart> &parts);
+
+// Writes no state, only the hash of every section of one. The big memories have a name of their own.
+class PartHasher : public state::Stream {
+public:
+    explicit PartHasher(std::vector<NetplayPart> &parts) : Stream(true), parts_(parts) { section("state"); }
+    void section(const char *name) override { at_ = find(name); }
+    void bytes(void *data, std::size_t size) override { add(at_, data, size); }
+    void pages(void *data, std::size_t size) override {
+        const char *name = data == g_ram ? "memory" : data == g_spr ? "scratch" : data == iop::ram_ptr(0) ? "iopmem" : data == iop::spu2::ram() ? "sound" : nullptr;
+        if (data == gs::memory()) {
+            const std::size_t part = find("picture");
+            parts_[part].ends = false;  // what the renderer took back from the card, see netplay_turn
+            add(part, data, size);
+        } else {
+            add(name ? find(name) : at_, data, size);
+        }
+    }
+
+private:
+    std::size_t find(const char *name) {
+        for (std::size_t i = 0; i < parts_.size(); ++i)
+            if (parts_[i].name == name) return i;
+        parts_.push_back({name, 1});
+        return parts_.size() - 1;
+    }
+    void add(std::size_t part, const void *data, std::size_t size) {
+        std::uint64_t &h = parts_[part].hash;
+        h = quick::mix(h, quick::hash_bytes(data, size));
+        if (!h) h = 1;  // 0 says "not known"
+    }
+    std::vector<NetplayPart> &parts_;
+    std::size_t at_ = 0;
+};
+
+}
+
+bool netplay_start_parts(std::vector<NetplayPart> &parts) {
+    try {
+        std::vector<NetplayPart> machine;
+        PartHasher hasher(machine);
+        machine_state(hasher);     // first: after it the renderer in use is known for certain
+        netplay_settings(parts);
+        std::vector<std::uint8_t> card;
+        const bool has_card = iop::sio2::card_image(card, true);
+        parts.push_back({"card", quick::mix(has_card ? 2 : 1, quick::hash_bytes(card.data(), card.size())) | 1u});
+        parts.insert(parts.end(), machine.begin(), machine.end());
+        return true;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[netplay] cannot read the machine: %s\n", e.what());
+        return false;
+    }
+}
+#else
+bool netplay_start_parts(std::vector<NetplayPart> &) { return false; }
+#endif
+
 bool load_elf(const std::string &path, std::uint32_t &entry) {
     std::ifstream file(os::path(path), std::ios::binary);
     if (!file) return false;
     const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(file), {}};
     return load_elf(data, entry);
 }
+
+std::uint64_t build_code_hash();   // dispatch.cpp
 
 namespace {
 
@@ -998,6 +1095,61 @@ std::uint64_t fnv64(const std::uint8_t *p, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
     return h;
 }
+
+#ifndef __EMSCRIPTEN__
+// The switches (switches.txt) that change the console's timing or what a game reads, without a setting of their own below; each with the
+// value that means the same as leaving it out. The others only draw, log or choose a way that gives the same.
+std::string timing_switches() {
+    static constexpr const char *kSwitches[][2] = {{"PS2_TIMER_SIMPLE", ""}, {"PS2_VIF_DEFER", "1"}, {"PS2_VIF1_DEFER", "0"}, {"PS2_DMA_STALL", "1"}, {"PS2_CD_SEEK_MS", ""},
+                                                   {"PS2_IOP_HLE_CYCLES", "0"}, {"PS2_IPU_OUT_AT_ONCE", "0"}, {"PS2_SPU2_KON_LATE", ""}, {"PS2_SPU2_REVERB", "1"}, {"PS2_INTERP_RANGE", ""}};
+    std::string set;
+    for (const auto &[name, same] : kSwitches)
+        if (const std::string value = os::env(name); !value.empty() && value != same) set += std::string(set.empty() ? "" : " ") + name + "=" + value;
+    if (os::env("PS2_EE_TIER1") == "all") set += std::string(set.empty() ? "" : " ") + "PS2_EE_TIER1=all";
+    return set;
+}
+
+// The settings that change what the game does or sees, one part each, and a line for the log that says them in words.
+void netplay_settings(std::vector<NetplayPart> &parts) {
+    const auto add = [&parts](const char *name, std::uint64_t value, bool ends = true) { parts.push_back({name, quick::mix(0x4E45545041525453ull, value) | 1u, ends}); };
+    std::uint64_t patches = g_options.patches.size();
+    for (const std::vector<Patch> *list : {&g_options.patches, &g_options.wide_patches}) {
+        patches = quick::mix(patches, list->size());
+        for (const Patch &p : *list) patches = quick::mix(quick::mix(patches, std::uint64_t{p.place} << 40 | std::uint64_t{p.bytes} << 32 | p.address), p.value);
+    }
+    unsigned language = g_options.language & 31u;  // as kernel.cpp takes it
+    if (!language) language = static_cast<unsigned>(std::strtoul(os::env("PS2_LANGUAGE").c_str(), nullptr, 10)) & 31u;
+    std::string renderer = "software";
+#ifdef PS2_GPU
+    if (gs::gpu::mode() != gs::gpu::Mode::off) renderer = "classic";
+#endif
+    if (gs::backend_on()) renderer = gs::g_backend.load()->name;
+    if (g_options.goes_back()) renderer = "software";
+    const pace::Setting pace = kernel::pace_setting();
+    const bool multitap = iop::sio2::multitap_enabled(), microphones = iop::usb::enabled(), loaded = !g_options.load_state_path.empty();
+
+    parts.push_back({"game", g_boot_program.hash});
+    add("region", g_options.pal);
+    add("patches", patches);
+    add("wide", g_options.widescreen);
+    add("language", language);
+    add("renderer", quick::hash_bytes(renderer.data(), renderer.size()));
+    add("multitap", multitap);
+    add("mics", microphones);
+    add("speed", static_cast<std::uint64_t>(g_ee_speed));
+    add("pace", static_cast<std::uint64_t>(pace.every) << 8 | static_cast<std::uint64_t>(pace.sign) << 1 | pace.cap);
+    add("start", loaded ? 1 + g_frames : 0);
+    const std::string switches = timing_switches();
+    add("switches", quick::hash_bytes(switches.data(), switches.size()));
+    add("code", build_code_hash(), false);  // two builds of the same version can have found other code; whether that shows depends on the game
+    add("scale", video_scale(), false);
+    if (!switches.empty()) std::fprintf(stderr, "[netplay] this game's switches: %s\n", switches.c_str());
+    std::fprintf(stderr, "[netplay] this game: %s, widescreen %s, %zu patches, language %u, renderer %s at %ux, multitap %s, microphones %s, speed %lld %%, pace %d%s, %s\n",
+                 g_options.pal ? "PAL" : "NTSC", g_options.widescreen ? "on" : "off", g_options.patches.size() + g_options.wide_patches.size(), language, renderer.c_str(),
+                 video_scale(), multitap ? "on" : "off", microphones ? "on" : "off", static_cast<long long>(g_ee_speed), pace.every, pace.cap ? " (at most)" : "",
+                 loaded ? "from a save state" : "from the beginning");
+}
+#endif
 
 void note_boot_program(std::span<const std::uint8_t> data) {
     const auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, data.data() + o, 4); return v; };
@@ -1521,11 +1673,14 @@ bool run_window_checked() {
     if (g_halted) return false;
 #ifndef __EMSCRIPTEN__  // the web build has no netplay, and leaves these hashes out (quick_keys.inc)
     if (g_frames % rate == 0 && g_options.netplay_check) {
-        auto digest = quick::mix(quick::frame_digest(), quick::hash_bytes(g_ram, kRamSize));
-        digest = quick::mix(digest, quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize));
-        digest = quick::mix(digest, quick::hash_bytes(gs::memory(), gs::kMemorySize));
-        digest = quick::mix(digest, quick::hash_bytes(iop::spu2::ram(), 2u << 20));
-        if (!g_options.netplay_check(g_frames, digest)) return false;
+        std::vector<NetplayPart> parts = {{"memory", quick::hash_bytes(g_ram, kRamSize)},
+                                          {"scratch", quick::hash_bytes(g_spr, kScratchpadSize)},
+                                          {"regs", register_hash()},
+                                          {"clock", quick::mix(now(), g_frames)},
+                                          {"iopmem", quick::hash_bytes(iop::ram_ptr(0), iop::kRamSize)}};
+        add_sound(parts);
+        parts.push_back({"picture", quick::hash_bytes(gs::memory(), gs::kMemorySize), false});  // (rollback draws with the processor, so it is all here)
+        if (!g_options.netplay_check(g_frames, parts)) return false;
     }
 #endif
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");

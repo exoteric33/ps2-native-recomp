@@ -4,6 +4,10 @@
 
 namespace ps2::host {
 
+// What both players are told about the memory card before a session, behind the question whether to host or to join.
+inline constexpr const char *kNetplayHostCard = "Player 2 plays with your memory card and gets a copy of it.\nWhat you both save is kept on your PC only.";
+inline constexpr const char *kNetplayJoinCard = "You both play with the host's memory card.\nYour own card is not changed; nothing of this session is saved on your PC.";
+
 // _wexecv concatenates its arguments. Escape embedded quotes and double
 // backslashes immediately before a quote, including the closing delimiter.
 inline std::wstring quote_windows_arg(std::wstring_view arg) {

@@ -17,6 +17,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -27,17 +28,33 @@ constexpr char kProtocol[] = "ps2-native-recomp/netplay/2";  // 2: also delayed 
 constexpr char kNetplayChannel[] = "ps2-native-recomp/netplay-v1";
 constexpr char kLobbyChannel[] = "ps2-native-recomp/lobby-v1";
 constexpr std::array<std::uint8_t, 8> kMagic{'P', 'S', '2', 'R', 'N', 'P', '0', '2'};
-constexpr std::uint8_t kVersion = 4;  // 4: control messages say in byte 10 whether buttons are delayed or frames taken back
+// 4: control messages say in byte 10 whether buttons are delayed or frames taken back. 5: kReady, kStart and kDigest carry the hashes of the
+// machine's parts, kReject the name of the part that differs. A hello of every version has the same place for its kind and its version, so that
+// an older or newer player can be told why nobody answers (tell_other_version). 6: the host's memory card is sent before the comparison (kCard,
+// kCardPiece, kCardAck).
+constexpr std::uint8_t kVersion = 6;
 constexpr std::uint8_t kHello = 1, kWelcome = 2, kReady = 3, kStart = 4, kReject = 5, kInput = 6, kAck = 7, kDigest = 8,
-                       kPing = 9, kPong = 10, kLeave = 11;
+                       kPing = 9, kPong = 10, kLeave = 11, kCard = 12, kCardPiece = 13, kCardAck = 14;
 constexpr std::size_t kControlSize = 36, kInputHeaderSize = 16, kInputEntrySize = 17, kRedundancy = 8;
-constexpr std::size_t kMaxPacket = kInputHeaderSize + kRedundancy * kInputEntrySize;  // the longest message of this protocol
+constexpr std::size_t kPartName = 8, kPartSize = kPartName + 8, kMaxParts = 64;  // behind a control message: each part's name, filled up with 0, and hash
+constexpr std::size_t kMaxPacket = kControlSize + kMaxParts * kPartSize;          // the longest message of this protocol
+static_assert(kMaxPacket >= kInputHeaderSize + kRedundancy * kInputEntrySize);
+// The host's memory card. kCard (host) offers it: the packed size in place of the window, the hash of the image, status 1, or 0 for "no card".
+// kCardPiece: the header of kInput with the piece's number at byte 12, then its bytes. kCardAck (joining player): how many pieces are there
+// without a gap, in place of the window. No more than kCardWindow pieces are on their way at once.
+constexpr std::size_t kCardMap = kNetplayCardPages / 8, kPieceHeaderSize = 16, kPieceSize = 1024;
+constexpr std::uint32_t kCardWindow = 256;
+static_assert(kMaxPacket >= kPieceHeaderSize + kPieceSize);
 constexpr auto kHandshakeRetry = std::chrono::milliseconds(300);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(45);
 // The host compares its game with one player at a time and goes on to the next one when that fails. A game answers within a second or two; one
 // that says hello and then nothing holds the room for this long at most.
 constexpr auto kCompareTimeout = std::chrono::seconds(15);
-// So long the same player is refused after that. Nobody has ended the game, copied a memory card and joined again in half a minute, so whoever
+// The card has a time of its own: it may take as long as it needs while pieces arrive, but not longer than this altogether (a full card at
+// 240 kbit/s; a slower line cannot play either), so that nobody holds the room by taking one piece now and then.
+constexpr auto kCardTimeout = std::chrono::minutes(5);
+constexpr auto kCardAgain = std::chrono::seconds(3);  // without an answer for so long: the pieces after the last known one once more
+// So long the same player is refused after that. Nobody has ended the game, changed a setting and joined again in half a minute, so whoever
 // comes sooner brings the same game. A lost connection may be back at once: only a program that joins and leaves in a loop meets the 5 s.
 constexpr auto kRefuseSameGame = std::chrono::seconds(30), kRefuseLost = std::chrono::seconds(5);
 constexpr std::size_t kMaxRefused = 64;
@@ -116,6 +133,61 @@ std::array<std::uint8_t, kControlSize> control_packet(std::uint8_t type, bool pa
 bool valid_packet(const std::uint8_t *data, std::size_t size) {
     return data && size >= 10 && std::equal(kMagic.begin(), kMagic.end(), data) && data[9] == kVersion;
 }
+bool with_parts(std::uint8_t type) { return type == kReady || type == kStart || type == kDigest; }
+bool valid_control(const std::uint8_t *data, std::size_t size) {
+    if (size < kControlSize || !valid_packet(data, size)) return false;
+    return size == kControlSize || (with_parts(data[8]) && size <= kMaxPacket && (size - kControlSize) % kPartSize == 0);
+}
+void add_parts(std::vector<std::uint8_t> &packet, const std::vector<NetplayPart> &parts) {
+    for (std::size_t i = 0; i < std::min(parts.size(), kMaxParts); ++i) {
+        std::uint8_t entry[kPartSize] = {};
+        std::memcpy(entry, parts[i].name.data(), std::min(parts[i].name.size(), kPartName));
+        put_u64(entry + kPartName, parts[i].hash);
+        packet.insert(packet.end(), entry, entry + kPartSize);
+    }
+}
+// The name goes into the log and into a message: nothing but small letters and digits of what somebody else sent.
+std::string part_name(const std::uint8_t *in) {
+    std::string name;
+    for (std::size_t i = 0; i < kPartName && in[i]; ++i)
+        name += (in[i] >= 'a' && in[i] <= 'z') || (in[i] >= '0' && in[i] <= '9') ? static_cast<char>(in[i]) : '?';
+    return name;
+}
+std::vector<NetplayPart> get_parts(const std::vector<std::uint8_t> &packet) {
+    std::vector<NetplayPart> parts;
+    for (std::size_t at = kControlSize; at + kPartSize <= packet.size(); at += kPartSize) parts.push_back({part_name(packet.data() + at), get_u64(packet.data() + at + kPartName)});
+    return parts;
+}
+std::uint64_t pack_name(const std::string &name) {
+    std::uint8_t bytes[kPartName] = {};
+    std::memcpy(bytes, name.data(), std::min(name.size(), kPartName));
+    return get_u64(bytes);
+}
+const NetplayPart *first_that_ends(const std::vector<NetplayPart> &differences) {
+    const auto it = std::find_if(differences.begin(), differences.end(), [](const NetplayPart &part) { return part.ends; });
+    return it == differences.end() ? nullptr : &*it;
+}
+std::uint64_t hash_of(const std::vector<NetplayPart> &parts, const std::string &name) {
+    for (const NetplayPart &part : parts) if (part.name == name) return part.hash;
+    return 0;
+}
+// One line for each part, the same in both logs but for the side, so that two logs can be laid next to each other.
+void log_parts(const char *what, const std::vector<NetplayPart> &parts) {
+    for (const NetplayPart &part : parts) std::fprintf(stderr, "[netplay] %s %-8s %016llx\n", what, part.name.c_str(), static_cast<unsigned long long>(part.hash));
+}
+void log_differences(const std::vector<NetplayPart> &differences, const std::vector<NetplayPart> &own, const std::vector<NetplayPart> &other) {
+    for (const NetplayPart &part : differences)
+        std::fprintf(stderr, "[netplay] different: %-8s here %016llx, there %016llx%s\n", part.name.c_str(), static_cast<unsigned long long>(hash_of(own, part.name)),
+                     static_cast<unsigned long long>(hash_of(other, part.name)), part.ends ? "" : " (the game does not see it: no reason to stop)");
+}
+// The parts of a running game, in words
+std::string part_words(const std::string &name) {
+    static const std::map<std::string, std::string> words = {
+        {"memory", "the main memory"}, {"scratch", "the scratchpad memory"}, {"regs", "the main processor"}, {"clock", "the game's clock"},
+        {"iopmem", "the second processor's memory"}, {"sound", "the sound memory"}, {"picture", "the graphics memory"}};
+    const auto it = words.find(name);
+    return it == words.end() ? "\"" + name + "\"" : it->second;
+}
 bool valid_lobby_query(const std::uint8_t *data, std::size_t size, const std::string &game_id,
                        bool pal, std::uint8_t &query_version) {
     if (!data || size < 16 || !std::equal(kLobbyMagic.begin(), kLobbyMagic.end(), data) ||
@@ -162,20 +234,151 @@ std::vector<std::uint8_t> make_lobby_advert(const std::string &game_id, const st
 }
 
 constexpr const char *kOtherWay = "One of you plays with --netplay-delay and the other with --netplay-rollback. Both players need the same one.";
-// Shown in the window, so it names what a player can do about it. The memory card is the usual one: each player has saves of their own.
-constexpr const char *kDifferentStart = "The two games do not start the same. Both players need the same build of the game, the same settings and a copy of the same memory card file.";
+// Shown in the window, so it names what a player can do about it.
+constexpr const char *kDifferentStart = "The two games do not start the same. Both players need the same build of the game and the same settings.";
+constexpr const char *kCardBroken = "The host's memory card did not arrive whole. Please join again.";
 
-const char *refusal(std::uint32_t status) {
+std::string refusal(std::uint32_t status, std::uint64_t part = 0) {
     switch (status) {
         case kOtherRegion: return "the host uses a different video region (PAL/NTSC)";
         case kOtherWayToPlay: return kOtherWay;
-        case kOtherStart: return kDifferentStart;
+        case kOtherStart: {
+            std::uint8_t name[kPartName];
+            put_u64(name, part);
+            return netplay_start_message(part_name(name));
+        }
         case kNoAnswer: return "The host got no answer from your game. Please try again in half a minute.";
         default: return "the host selected a different PS2 game serial";
     }
 }
 
 }  // namespace
+
+std::uint64_t netplay_card_hash(const std::uint8_t *image, std::size_t size) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (std::size_t i = 0; i < size; ++i) { hash ^= image[i]; hash *= 1099511628211ull; }
+    return hash;
+}
+
+std::vector<std::uint8_t> netplay_pack_card(const std::vector<std::uint8_t> &image) {
+    std::vector<std::uint8_t> packed;
+    if (image.size() != kNetplayCardBytes) return packed;
+    std::array<std::uint8_t, kCardMap> map{};
+    for (std::size_t page = 0; page < kNetplayCardPages; ++page) {
+        const std::uint8_t *data = image.data() + page * kNetplayCardPage;
+        if (std::all_of(data, data + kNetplayCardPage, [](std::uint8_t b) { return b == 0xFF; })) continue;
+        map[page / 8] |= static_cast<std::uint8_t>(0x80u >> (page % 8));
+        packed.insert(packed.end(), data, data + kNetplayCardPage);
+    }
+    packed.insert(packed.end(), map.begin(), map.end());
+    return packed;
+}
+
+std::uint32_t netplay_card_pieces(std::size_t packed_size) { return static_cast<std::uint32_t>((packed_size + kPieceSize - 1) / kPieceSize); }
+
+std::vector<std::uint8_t> netplay_card_piece(const std::vector<std::uint8_t> &packed, std::uint32_t index) {
+    if (index >= netplay_card_pieces(packed.size())) return {};
+    const std::size_t from = index * kPieceSize, size = std::min(kPieceSize, packed.size() - from);
+    std::vector<std::uint8_t> message(kPieceHeaderSize + size);
+    std::copy(kMagic.begin(), kMagic.end(), message.begin());
+    message[8] = kCardPiece;
+    message[9] = kVersion;
+    put_u32(message.data() + 12, index);
+    std::memcpy(message.data() + kPieceHeaderSize, packed.data() + from, size);
+    return message;
+}
+
+bool NetplayCardIn::begin(std::uint32_t packed_size, std::uint64_t hash) {
+    *this = {};
+    if (packed_size < kCardMap || packed_size > kCardMap + kNetplayCardBytes || (packed_size - kCardMap) % kNetplayCardPage) return false;
+    data_.reserve(kCardMap + kNetplayCardBytes);  // finish() unpacks in place: there is never a second card in memory
+    data_.resize(packed_size);
+    pieces_ = netplay_card_pieces(packed_size);
+    here_.assign(pieces_, false);
+    hash_ = hash;
+    return true;
+}
+
+bool NetplayCardIn::take(const std::uint8_t *message, std::size_t size) {
+    if (size <= kPieceHeaderSize || !valid_packet(message, size) || message[8] != kCardPiece) return false;
+    const std::uint32_t index = get_u32(message + 12);
+    if (index >= pieces_ || here_[index]) return false;
+    const std::size_t from = index * kPieceSize;
+    if (size - kPieceHeaderSize != std::min(kPieceSize, data_.size() - from)) return false;
+    std::memcpy(data_.data() + from, message + kPieceHeaderSize, size - kPieceHeaderSize);
+    here_[index] = true;
+    while (have_ < pieces_ && here_[have_]) ++have_;
+    return true;
+}
+
+bool NetplayCardIn::finish(std::vector<std::uint8_t> &image) {
+    if (!complete()) return false;
+    std::array<std::uint8_t, kCardMap> map;
+    std::copy(data_.end() - kCardMap, data_.end(), map.begin());
+    std::size_t used = 0;
+    for (std::size_t page = 0; page < kNetplayCardPages; ++page) used += map[page / 8] >> (7 - page % 8) & 1;
+    const bool fits = used * kNetplayCardPage + kCardMap == data_.size();
+    if (fits) {
+        // From the last page down: a page in use never moves to a lower place, so none is written over before it was read.
+        data_.resize(kNetplayCardBytes);
+        for (std::size_t page = kNetplayCardPages; page-- > 0;) {
+            std::uint8_t *to = data_.data() + page * kNetplayCardPage;
+            if (map[page / 8] >> (7 - page % 8) & 1) std::memmove(to, data_.data() + --used * kNetplayCardPage, kNetplayCardPage);
+            else std::memset(to, 0xFF, kNetplayCardPage);
+        }
+    }
+    const bool good = fits && netplay_card_hash(data_.data(), data_.size()) == hash_;
+    if (good) image = std::move(data_);
+    *this = {};
+    return good;
+}
+
+std::vector<NetplayPart> netplay_differences(const std::vector<NetplayPart> &own, const std::vector<NetplayPart> &other) {
+    const auto find = [](const std::vector<NetplayPart> &parts, const std::string &name) {
+        return std::find_if(parts.begin(), parts.end(), [&](const NetplayPart &part) { return part.name == name; });
+    };
+    std::vector<NetplayPart> out;
+    for (const NetplayPart &part : own) {
+        const auto there = find(other, part.name);
+        if (there == other.end() || (part.hash && there->hash && part.hash != there->hash)) out.push_back(part);
+    }
+    for (const NetplayPart &part : other)
+        if (find(own, part.name) == own.end()) out.push_back(part);
+    return out;
+}
+
+std::string netplay_parted_message(std::uint64_t frame, const std::string &where, const std::set<std::string> &different_at_start) {
+    std::string message = "The two games are no longer the same (found at frame " + std::to_string(frame) + " in " + where + "). Please start again together.";
+    // The most helpful first
+    if (different_at_start.count("code"))
+        message += "\nPossible reason: the two builds of the game are not alike. On both PCs, delete entries.txt and the folders overlays and programs in "
+                   "the game's folder (under games), then build the game again with the same version (not \"Make it faster\"). Your saves stay.";
+    if (different_at_start.count("scale"))
+        message += "\nPossible reason: the two games run at different resolutions. Set the same one on both PCs, best 1x.";
+    return message;
+}
+
+std::string netplay_start_message(const std::string &part) {
+    static const std::map<std::string, const char *> words = {
+        {"build", "The two games were built from different versions of this project: update and build the game again on both PCs."},
+        {"game", "The two discs are different: both players need the same version of the game."},
+        {"region", "One game runs as PAL and the other as NTSC: both players need the same."},
+        {"patches", "The patches are different: choose the same patches on both PCs and build the game again."},
+        {"wide", "One game is set to widescreen and the other is not: choose the same on both PCs."},
+        {"language", "The console's language is different: choose the same language on both PCs."},
+        {"renderer", "The renderers are different: choose the same renderer in the quick menu on both PCs."},
+        {"multitap", "One game has a multitap and the other has none: choose the same on both PCs."},
+        {"mics", "One game has the USB microphones and the other has none: choose the same on both PCs."},
+        {"speed", "The speed of the console's processor (PS2_EE_SPEED) is different: choose the same on both PCs."},
+        {"pace", "The picture pace (\"pace\" in keys.ini) is different: choose the same on both PCs."},
+        {"switches", "A switch that changes the console's timing is set in one game only (switches.txt in the game's folder): use the same lines on both PCs."},
+        {"start", "The two games start from different places: start both from the beginning, or both from a copy of the same save state."},
+        {"card", "The host's memory card did not get into this game. Please join again, and report it with both logs if it happens again."},
+        {"memory", "The two games do not start the same: the program in memory is different. Use the same disc and the same patches on both PCs and build the game again."}};
+    if (const auto it = words.find(part); it != words.end()) return it->second;
+    if (part.empty()) return kDifferentStart;
+    return "The two games do not start the same (" + part + "). Build the game again from the same version on both PCs. If that does not help, please report it with both logs.";
+}
 
 struct NetplaySession::Impl {
     struct Inbound {
@@ -193,7 +396,7 @@ struct NetplaySession::Impl {
     std::deque<Inbound> inbox;
     std::optional<librats::PeerId> only;  // the other player, once there is one (guarded by inbox_mutex)
     std::atomic<bool> overflow{false};
-    std::map<std::uint64_t, std::uint64_t> digests;
+    std::map<std::uint64_t, std::vector<NetplayPart>> digests;
     std::function<void()> pump;
     std::function<bool()> running;
     std::vector<std::uint8_t> lobby_advert_legacy;
@@ -208,13 +411,19 @@ struct NetplaySession::Impl {
     std::uint32_t delay = 0;               // 0: rollback
     std::uint64_t first_turn = 0;
     unsigned unsent = 0;                   // packets in a row that could not be sent; each carries the last kRedundancy samples
-    std::map<std::uint64_t, std::uint64_t> own_digests;
+    std::map<std::uint64_t, std::vector<NetplayPart>> own_digests;
+    std::set<std::string> told;            // parts the game cannot see that differ: each once in the log
+    std::set<std::string> let_in;          // parts that were different at the start and did not end it, for the message if the games part
+    std::atomic<bool> told_version{false};
     std::atomic<bool> left{false};         // the other player closed the game
     std::atomic<bool> dropped{false};      // the connection to the other player is gone; only the start asks this
-    struct Refused { std::uint32_t status; std::chrono::steady_clock::time_point until; };
+    struct Refused { std::uint32_t status; std::chrono::steady_clock::time_point until; std::uint64_t part = 0; };
     std::map<librats::PeerId, Refused> refused;           // host: who was sent away a moment ago
     std::chrono::steady_clock::time_point wait_until{};   // host: counts from the start, not from the last player
     std::string last_refusal;                             // host: for the message when nobody else came
+    std::vector<std::uint8_t> card;                       // host: its memory card, packed; empty: it has none
+    std::uint64_t card_hash = 0;
+    bool card_received = false;                           // joining player: receive_card() has been through
     std::uint32_t own_window = 8, own_delay = 0;          // as asked for, before a player changed them
     unsigned player_lines = 0;
     std::string room_title;
@@ -238,8 +447,19 @@ struct NetplaySession::Impl {
         inbox.push_back({source, bytes.to_bytes()});
         arrived.notify_one();
     }
+    // A hello of another version of this protocol: the answer is one that version understands, "the games do not start the same, both need the
+    // same build". One answer for each hello, and nothing is kept of it.
+    void tell_other_version(const librats::Peer &source, librats::ByteView bytes) {
+        const std::uint8_t *data = bytes.data();
+        if (role != Role::Host || bytes.size() != kControlSize || !std::equal(kMagic.begin(), kMagic.end(), data) || data[8] != kHello || data[9] == kVersion) return;
+        auto answer = control_packet(kReject, pal, 0, 0, 0, kOtherStart);
+        answer[9] = data[9];
+        source.send(kNetplayChannel, librats::ByteView(answer.data(), answer.size()));
+        if (!told_version.exchange(true)) std::fprintf(stderr, "[netplay] somebody with another version of this project wants to join: both players have to update and build the game again\n");
+    }
     // What is answered at once, on the library's thread: the emulation looks at its messages only once a frame.
     bool quick(const librats::Peer &source, librats::ByteView bytes) {
+        tell_other_version(source, bytes);
         if (bytes.size() != kControlSize || !valid_packet(bytes.data(), bytes.size())) return false;
         const std::uint8_t type = bytes.data()[8];
         if (type != kPing && type != kPong && type != kLeave) return false;
@@ -286,6 +506,48 @@ struct NetplaySession::Impl {
     bool send_control(std::uint8_t type, std::uint64_t hash = 0, std::uint32_t status = 0) {
         return peer && send_control_to(*peer, type, hash, status);
     }
+    bool send_parts(std::uint8_t type, const std::vector<NetplayPart> &parts, std::uint32_t status = 0) {
+        const auto head = control_packet(type, pal, window, epoch, 0, status, delay != 0);
+        std::vector<std::uint8_t> packet(head.begin(), head.end());
+        add_parts(packet, parts);
+        return peer && send_to(*peer, packet.data(), packet.size());
+    }
+    bool send_digest(std::uint64_t frame, const std::vector<NetplayPart> &parts) {
+        const auto head = control_packet(kDigest, pal, window, frame, 0);
+        std::vector<std::uint8_t> packet(head.begin(), head.end());
+        add_parts(packet, parts);
+        return peer && send_to(*peer, packet.data(), packet.size());
+    }
+    // Are both machines the same in this frame, as far as the game can see? If not, `error` says where they differ.
+    bool same_machine(std::uint64_t frame, const std::vector<NetplayPart> &own, const std::vector<NetplayPart> &other, std::string &error) {
+        const auto differences = netplay_differences(own, other);
+        if (const NetplayPart *first = first_that_ends(differences)) {
+            std::string where;
+            for (const NetplayPart &part : differences) if (part.ends) where += (where.empty() ? "" : ", ") + part_words(part.name);
+            std::fprintf(stderr, "[netplay] frame %llu: the two games are no longer the same, first %s\n", static_cast<unsigned long long>(frame), first->name.c_str());
+            log_parts("frame", own);
+            log_differences(differences, own, other);
+            error = netplay_parted_message(frame, where, let_in);
+            failed = true;
+            return false;
+        }
+        for (const NetplayPart &part : differences)
+            if (told.insert(part.name).second)
+                std::fprintf(stderr, "[netplay] frame %llu: %s is different on the other PC. The game does not see it there, so the session goes on\n",
+                             static_cast<unsigned long long>(frame), part_words(part.name).c_str());
+        return true;
+    }
+    // With delayed buttons: every frame both sides have told about
+    bool same_so_far(std::string &error) {
+        for (auto it = own_digests.begin(); it != own_digests.end();) {
+            const auto other = digests.find(it->first);
+            if (other == digests.end()) { ++it; continue; }
+            if (!same_machine(it->first, it->second, other->second, error)) return false;
+            digests.erase(other);
+            it = own_digests.erase(it);
+        }
+        return true;
+    }
     void advertise(bool in_progress) {
         if (!advertise_lobby.load(std::memory_order_acquire)) return;
         const std::string &name = room_title.empty() ? game_id : room_title;
@@ -304,6 +566,8 @@ struct NetplaySession::Impl {
             left = dropped = overflow = false;
         }
         peer.reset();
+        card_received = false;
+        let_in.clear();
         {
             std::lock_guard<std::mutex> lock(ping_mutex);
             round_trips.clear();
@@ -313,6 +577,7 @@ struct NetplaySession::Impl {
         delay = own_delay;
         digests.clear();
         own_digests.clear();
+        told.clear();
         local_inputs.clear();
         remote_inputs.clear();
         used_remote.clear();
@@ -321,7 +586,7 @@ struct NetplaySession::Impl {
         sequence = unsent = 0;
     }
     // The host's player 2 does not become one. The other side has been told already, or cannot be told.
-    void send_away(std::uint32_t status, const std::string &why, std::chrono::seconds refuse) {
+    void send_away(std::uint32_t status, const std::string &why, std::chrono::seconds refuse, std::uint64_t part = 0) {
         const auto now = std::chrono::steady_clock::now();
         if (++player_lines <= kMaxPlayerLines)
             std::fprintf(stderr, "[netplay] player 2 (%s) did not get in: %s Waiting for the next one%s\n", peer->short_hex().c_str(),
@@ -330,9 +595,20 @@ struct NetplaySession::Impl {
         std::erase_if(refused, [&](const auto &entry) { return entry.second.until <= now; });
         if (refused.size() >= kMaxRefused)
             refused.erase(std::min_element(refused.begin(), refused.end(), [](const auto &a, const auto &b) { return a.second.until < b.second.until; }));
-        refused[*peer] = {status, now + refuse};
+        refused[*peer] = {status, now + refuse, part};
         forget_player();
         advertise(false);
+        if (player_lines <= kMaxPlayerLines && ways.say) ways.say("Waiting for player 2");
+    }
+    // What the window shows while player 2 gets in; the host's log does not grow with every player who comes
+    void say(const std::string &text) const {
+        if (player_lines < kMaxPlayerLines && ways.say) ways.say(text);
+    }
+    void say_card(const char *what, std::uint32_t have, std::uint32_t all, int &shown) const {
+        const int tens = all ? static_cast<int>(std::uint64_t{have} * 10 / all) : 10;
+        if (tens == 10 || tens == shown) return;
+        shown = tens;
+        say(std::string(what) + ": " + std::to_string(tens * 10) + "%");
     }
     void lost_player() {
         const std::string why = gone();
@@ -347,12 +623,16 @@ struct NetplaySession::Impl {
             for (const auto &message : take_inbox()) {  // only hellos, one of each player (queue)
                 const std::uint8_t *packet = message.bytes.data();
                 std::uint32_t status = 0;
+                std::uint64_t part = 0;
                 if ((packet[11] != 0) != pal) status = kOtherRegion;
                 else if (get_u64(packet + 24) != game_id_hash(game_id)) status = kOtherGame;
                 else if ((packet[10] != 0) != (delay != 0)) status = kOtherWayToPlay;
-                else if (const auto it = refused.find(message.peer); it != refused.end() && std::chrono::steady_clock::now() < it->second.until) status = it->second.status;
+                else if (const auto it = refused.find(message.peer); it != refused.end() && std::chrono::steady_clock::now() < it->second.until) {
+                    status = it->second.status;
+                    part = it->second.part;
+                }
                 if (status) {
-                    send_control_to(message.peer, kReject, 0, status);
+                    send_control_to(message.peer, kReject, part, status);
                     continue;
                 }
                 play_with(message.peer);
@@ -376,8 +656,67 @@ struct NetplaySession::Impl {
                      role == Role::Host ? "player 1" : "player 2", peer ? peer->short_hex().c_str() : "unknown",
                      window, static_cast<unsigned long long>(epoch));
     }
+    void no_answer() {
+        send_control(kReject, 0, kNoAnswer);
+        send_control(kLeave);  // for one who has begun already, because only the last answer did not come
+        send_away(kNoAnswer, overflow ? "It sent too much." : "It did not answer in time.", kRefuseSameGame);
+    }
+    // Host: the memory card goes to the player who has just come. False: that player is forgotten, or `error` says why the session is over.
+    bool send_card(std::string &error) {
+        using Clock = std::chrono::steady_clock;
+        const auto began = Clock::now();
+        auto progress = began, last_try = began, next_offer = began;
+        const std::uint32_t pieces = netplay_card_pieces(card.size());
+        std::uint32_t next = 0, most = 0, there = 0;  // pieces: the next to send, the end of those sent so far, those the player has
+        bool known = false;                           // the player has answered the offer
+        int shown = -1;
+        if (player_lines < kMaxPlayerLines)
+            std::fprintf(stderr, "[netplay] the memory card for player 2: %s\n",
+                         card.empty() ? "none, this game has no card" : (std::to_string((card.size() - kCardMap) / kNetplayCardPage) + " pages in use, " + std::to_string(card.size() / 1024) + " KB to send").c_str());
+        for (;;) {
+            if (pump) pump();
+            if (running && !running()) { error = "netplay host wait was cancelled"; return false; }
+            const bool lost = left || dropped;
+            for (const auto &message : take_inbox()) {
+                const auto &packet = message.bytes;
+                if (!valid_control(packet.data(), packet.size())) continue;
+                if (packet[8] == kHello) send_control(kWelcome);
+                else if (packet[8] == kReady) return true;  // it has the card and goes on (and says so again)
+                else if (packet[8] == kCardAck) {
+                    const std::uint32_t count = get_u32(packet.data() + 12);
+                    if (count > most) continue;  // was never sent
+                    if (!known || count > there) progress = Clock::now();
+                    known = true;
+                    there = std::max(there, count);
+                }
+            }
+            if (known && there == pieces) return true;
+            if (lost) { lost_player(); return false; }
+            const auto now = Clock::now();
+            if (overflow || now - progress >= kCompareTimeout || now - began >= kCardTimeout) { no_answer(); return false; }
+            if (!known) {
+                if (now >= next_offer) {
+                    const auto offer = control_packet(kCard, pal, static_cast<std::uint32_t>(card.size()), epoch, card_hash, card.empty() ? 0 : 1, delay != 0);
+                    send_to(*peer, offer.data(), offer.size());
+                    next_offer = now + kHandshakeRetry;
+                }
+            } else {
+                if (now - std::max(progress, last_try) >= kCardAgain) { next = there; last_try = now; }
+                next = std::max(next, there);
+                while (next < pieces && next < there + kCardWindow) {
+                    const auto piece = netplay_card_piece(card, next++);
+                    if (!send_to(*peer, piece.data(), piece.size())) break;  // (it is on its way all the same, but the queue is full for now)
+                }
+                most = std::max(most, next);
+                say_card("Sending your memory card to player 2", there, pieces, shown);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     // Host: is the player's machine the same as this one? False: that player is forgotten, or `error` says why the session is over.
-    bool compare_with_player(std::uint64_t state_hash, std::string &error) {
+    bool compare_with_player(const std::vector<NetplayPart> &parts, std::string &error) {
+        if (!send_card(error)) return false;
+        say("Comparing the two games");
         const auto deadline = std::chrono::steady_clock::now() + kCompareTimeout;
         auto next_send = std::chrono::steady_clock::time_point{};
         bool started = false;
@@ -386,7 +725,8 @@ struct NetplaySession::Impl {
             if (running && !running()) { error = "netplay host wait was cancelled"; return false; }
             const bool lost = left || dropped;  // asked before the messages are taken: what came before the end still counts
             if (std::chrono::steady_clock::now() >= next_send) {
-                send_control(started ? kStart : kWelcome, started ? state_hash : 0);
+                if (started) send_parts(kStart, parts);
+                else send_control(kWelcome);
                 next_send = std::chrono::steady_clock::now() + kHandshakeRetry;
             }
             for (const auto &message : take_inbox()) {
@@ -396,28 +736,27 @@ struct NetplaySession::Impl {
                     queue(message.peer, librats::ByteView(packet));
                     continue;
                 }
-                if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
+                if (!valid_control(packet.data(), packet.size())) continue;
                 if (packet[8] == kHello) {
                     send_control(kWelcome);
                 } else if (packet[8] == kReady) {
-                    if (get_u64(packet.data() + 24) != state_hash) {
-                        send_control(kStart, state_hash, 2);
-                        send_away(kOtherStart, kDifferentStart, kRefuseSameGame);
+                    const auto theirs = get_parts(packet);
+                    const auto differences = netplay_differences(parts, theirs);
+                    if (!started && player_lines < kMaxPlayerLines) log_differences(differences, parts, theirs);
+                    if (const NetplayPart *first = first_that_ends(differences)) {
+                        send_parts(kStart, parts, 2);
+                        send_away(kOtherStart, netplay_start_message(first->name), kRefuseSameGame, pack_name(first->name));
                         return false;
                     }
                     started = true;
-                    send_control(kStart, state_hash);
+                    for (const NetplayPart &part : differences) let_in.insert(part.name);
+                    send_parts(kStart, parts);
                 } else if (packet[8] == kAck && started) {
                     return true;
                 }
             }
             if (lost) { lost_player(); return false; }
-            if (overflow || std::chrono::steady_clock::now() >= deadline) {
-                send_control(kReject, 0, kNoAnswer);
-                send_control(kLeave);  // for one who has begun already, because only the last answer did not come
-                send_away(kNoAnswer, overflow ? "It sent too much." : "It did not answer in time.", kRefuseSameGame);
-                return false;
-            }
+            if (overflow || std::chrono::steady_clock::now() >= deadline) { no_answer(); return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
@@ -482,14 +821,14 @@ struct NetplaySession::Impl {
             if (!peer || message.peer != *peer) continue;
             const auto &buffer = message.bytes;
             const std::size_t size = buffer.size();
-            if (size == kControlSize && valid_packet(buffer.data(), size) && buffer[8] == kDigest) {
+            if (valid_control(buffer.data(), size) && buffer[8] == kDigest) {
                 const auto at = get_u64(buffer.data() + 16);
                 if (delay) {  // compared when both are there; the other one is at most two delays ahead or behind
                     if (at > current_frame + 4 * kMaxDelay || digests.size() > 16) failed = true;
-                    else digests.emplace(at, get_u64(buffer.data() + 24));
+                    else digests.emplace(at, get_parts(buffer));
                     continue;
                 }
-                if (at < current_frame || at - current_frame > window || !digests.emplace(at, get_u64(buffer.data() + 24)).second)
+                if (at < current_frame || at - current_frame > window || !digests.emplace(at, get_parts(buffer)).second)
                     failed = true;
                 continue;
             }
@@ -715,7 +1054,7 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
             const auto &packet = message.bytes;
             if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
             if (packet[8] == kReject) {
-                error = refusal(get_u32(packet.data() + 32));
+                error = refusal(get_u32(packet.data() + 32), get_u64(packet.data() + 24));
                 p.reset();
                 return false;
             }
@@ -739,7 +1078,8 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
         if (!connected) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (!connected) {
-        error = "could not discover/connect to the selected peer";
+        error = p.peer ? "The host's game does not answer. Both players need the same version: update and build the game again on both PCs."
+                       : "could not discover/connect to the selected peer";
         p.reset();
         return false;
     }
@@ -750,16 +1090,91 @@ bool NetplaySession::open(Role role, const std::string &address, std::uint16_t p
     return true;
 }
 
-bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string &error) {
+void NetplaySession::set_card(bool present, const std::vector<std::uint8_t> &image) {
+    impl_->card = present ? netplay_pack_card(image) : std::vector<std::uint8_t>();
+    impl_->card_hash = impl_->card.empty() ? 0 : netplay_card_hash(image.data(), image.size());
+}
+
+bool NetplaySession::receive_card(bool &present, std::vector<std::uint8_t> &image, std::string &error) {
+    using Clock = std::chrono::steady_clock;
+    Impl &p = *impl_;
+    present = false;
+    image.clear();
+    error.clear();
+    if (!p.opened || !p.peer || !p.node || p.role != Role::Client) { error = "librats netplay session is not open"; return false; }
+    NetplayCardIn in;
+    const auto began = Clock::now();
+    auto progress = began;
+    bool offered = false;
+    int shown = -1;
+    for (;;) {
+        if (p.pump) p.pump();
+        const bool lost = p.left || p.dropped;  // asked before the messages are taken: the host's reason comes before its end
+        bool answer = false;
+        for (const auto &message : p.take_inbox()) {  // (only the host's: Impl::queue keeps nothing from anybody else)
+            const auto &packet = message.bytes;
+            if (valid_control(packet.data(), packet.size())) {
+                if (packet[8] == kReject) {
+                    error = refusal(get_u32(packet.data() + 32), get_u64(packet.data() + 24));
+                } else if (packet[8] == kCard) {
+                    if (!offered) {
+                        offered = true;
+                        progress = Clock::now();
+                        present = get_u32(packet.data() + 32) != 0;
+                        if (present && !in.begin(get_u32(packet.data() + 12), get_u64(packet.data() + 24))) error = kCardBroken;
+                    }
+                    answer = true;
+                }
+            } else if (offered && packet.size() > kPieceHeaderSize && packet[8] == kCardPiece) {
+                if (in.take(packet.data(), packet.size())) progress = Clock::now();
+                answer = true;
+            }
+            if (!error.empty()) break;
+        }
+        if (error.empty() && answer) {
+            const auto ack = control_packet(kCardAck, p.pal, in.have(), p.epoch, 0);
+            p.send_to(*p.peer, ack.data(), ack.size());
+        }
+        const bool all = offered && (!present || in.complete());
+        if (error.empty() && all && present && !in.finish(image)) error = kCardBroken;
+        const auto now = Clock::now();
+        if (!error.empty() || all) {}
+        else if (p.running && !p.running()) error = "netplay connection was cancelled";
+        else if (lost) error = p.gone();
+        else if (p.overflow) error = "The host sent too much.";
+        else if (now - progress >= (offered ? std::chrono::seconds(kCompareTimeout) : std::chrono::seconds(kHandshakeTimeout)) || now - began >= kCardTimeout)
+            error = "The host's memory card does not arrive. Please join again.";
+        if (!error.empty()) {
+            present = false;
+            p.reset();
+            return false;
+        }
+        if (all) break;
+        if (offered) p.say_card("Getting the host's memory card", in.have(), in.pieces(), shown);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    p.card_received = true;
+    std::fprintf(stderr, "[netplay] %s\n", present ? "the host's memory card is here; this game uses it in memory only" : "the host has no memory card, so this game has none either");
+    p.say("Comparing the two games");
+    return true;
+}
+
+bool NetplaySession::verify_initial_state(const std::vector<NetplayPart> &parts, std::string &error) {
     Impl &p = *impl_;
     if (!p.opened || !p.peer || !p.node) { error = "librats netplay session is not open"; return false; }
+    if (p.role == Role::Client && !p.card_received) {
+        bool present = false;
+        std::vector<std::uint8_t> image;
+        if (!receive_card(present, image, error)) return false;
+    }
+    log_parts("start", parts);
 
     double way = 0;
     if (p.role == Role::Host) {
         // The machine does not run while it waits, so the hash holds for every player who comes.
         error.clear();
         for (;;) {
-            if (p.compare_with_player(state_hash, error)) {
+            if (p.compare_with_player(parts, error)) {
                 if (p.delay) way = p.measure_delay();
                 if (!p.left && !p.dropped) break;
                 p.lost_player();
@@ -780,7 +1195,7 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
             else if (std::chrono::steady_clock::now() >= deadline) error = "timed out waiting for the host to start netplay";
             else error.clear();
             if (error.empty() && !lost && std::chrono::steady_clock::now() >= next_send) {
-                p.send_control(kReady, state_hash);  // (one that cannot be sent: the next one, or the connection is lost)
+                p.send_parts(kReady, parts);  // (one that cannot be sent: the next one, or the connection is lost)
                 next_send = std::chrono::steady_clock::now() + kHandshakeRetry;
             }
             for (const auto &message : p.take_inbox()) {
@@ -790,13 +1205,20 @@ bool NetplaySession::verify_initial_state(std::uint64_t state_hash, std::string 
                     p.queue(message.peer, librats::ByteView(packet));
                     continue;
                 }
-                if (packet.size() != kControlSize || !valid_packet(packet.data(), packet.size())) continue;
+                if (!valid_control(packet.data(), packet.size())) continue;
                 if (packet[8] == kReject) {
-                    error = refusal(get_u32(packet.data() + 32));
-                } else if (packet[8] == kStart) {
-                    if (get_u32(packet.data() + 32) != 0 || get_u64(packet.data() + 24) != state_hash) error = kDifferentStart;
+                    error = refusal(get_u32(packet.data() + 32), get_u64(packet.data() + 24));
+                } else if (packet[8] == kStart && !started) {
+                    const auto theirs = get_parts(packet);
+                    const auto differences = netplay_differences(parts, theirs);
+                    const NetplayPart *first = first_that_ends(differences);
+                    log_differences(differences, parts, theirs);
+                    if (first || get_u32(packet.data() + 32) != 0) error = netplay_start_message(first ? first->name : std::string());
                     else if (!p.send_control(kAck)) error = "could not acknowledge the host's initial-state message";
-                    else started = true;
+                    else {
+                        for (const NetplayPart &part : differences) p.let_in.insert(part.name);
+                        started = true;
+                    }
                 }
             }
             if (error.empty() && !started && lost) error = p.gone();
@@ -871,26 +1293,20 @@ bool NetplaySession::confirm(std::uint64_t first, std::uint64_t last, bool &chan
     return true;
 }
 
-bool NetplaySession::check(std::uint64_t frame, std::uint64_t digest, std::string &error) {
+bool NetplaySession::check(std::uint64_t frame, const std::vector<NetplayPart> &parts, std::string &error) {
     auto &p = *impl_;
-    const auto packet = control_packet(kDigest, p.pal, p.window, frame, digest);
-    if (!p.verified || !p.peer || !p.send_to(*p.peer, packet.data(), packet.size())) {
+    if (!p.verified || !p.send_digest(frame, parts)) {
         error = p.gone();
         return false;
     }
     if (!p.wait_for([&] { return p.digests.count(frame); }, error)) return false;
-    if (p.digests.extract(frame).mapped() != digest) {
-        error = "desync at confirmed frame " + std::to_string(frame) + ": machine hashes differ";
-        p.failed = true;
-        return false;
-    }
-    return true;
+    return p.same_machine(frame, parts, p.digests.extract(frame).mapped(), error);
 }
 
 void NetplaySession::set_delay(std::uint32_t frames) { impl_->delay = impl_->own_delay = frames == kAuto ? kAuto : std::min(frames, kMaxDelay); }
 std::uint32_t NetplaySession::delay() const { return impl_->delay; }
 
-bool NetplaySession::turn(std::uint64_t frame_number, std::uint64_t digest, NetplayPad &local, NetplayPad &remote, std::string &error) {
+bool NetplaySession::turn(std::uint64_t frame_number, const std::vector<NetplayPart> &parts, NetplayPad &local, NetplayPad &remote, std::string &error) {
     Impl &p = *impl_;
     if (!p.verified || p.failed || !p.peer || !p.node || !p.delay) {
         error = "the librats netplay connection is no longer usable";
@@ -908,24 +1324,14 @@ bool NetplaySession::turn(std::uint64_t frame_number, std::uint64_t digest, Netp
     const auto rate = p.pal ? 50u : 60u;
     p.unsent = p.send_inputs(p.current_frame) ? 0 : p.unsent + 1;
     if (!p.unsent && frame_number % rate == 0) {
-        p.own_digests[frame_number] = digest;
-        const auto packet = control_packet(kDigest, p.pal, p.window, frame_number, digest);
-        p.send_to(*p.peer, packet.data(), packet.size());
+        p.own_digests[frame_number] = parts;
+        p.send_digest(frame_number, parts);
     }
     // (a player who has left: this game still plays the frames it has the buttons for)
     if (p.unsent >= kRedundancy && !p.left) { error = p.gone(); p.failed = true; return false; }
-    if (!p.wait_for([&] { return p.remote_inputs.count(frame_number) != 0; }, error)) return false;
-    for (auto it = p.own_digests.begin(); it != p.own_digests.end();) {
-        const auto other = p.digests.find(it->first);
-        if (other == p.digests.end()) { ++it; continue; }
-        if (other->second != it->second) {
-            error = "The two games are no longer the same (found at frame " + std::to_string(it->first) + "). Please start again together.";
-            p.failed = true;
-            return false;
-        }
-        p.digests.erase(other);
-        it = p.own_digests.erase(it);
-    }
+    const bool there = p.wait_for([&] { return p.remote_inputs.count(frame_number) != 0; }, error);
+    // (compared even when nothing more comes: the other game has found the difference first and ended, and that is the reason to tell)
+    if (!p.same_so_far(error) || !there) return false;
     const auto old = frame_number > 10 * rate ? frame_number - 10 * rate : 0;  // one whose counterpart never came
     p.digests.erase(p.digests.begin(), p.digests.lower_bound(old));
     p.own_digests.erase(p.own_digests.begin(), p.own_digests.lower_bound(old));

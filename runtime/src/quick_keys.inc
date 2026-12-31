@@ -879,7 +879,7 @@ std::string report_info(bool emergency, const fs::path &dir, bool has_state, boo
     add("runner built:", std::string(__DATE__) + " " + __TIME__);
     add("program:", g_options.program_path);
     add("command line:", g_options.command_line);
-    add("memory card:", g_options.memcard_path.empty() ? "none" : g_options.memcard_path);
+    add("memory card:", iop::sio2::card_is_borrowed() ? "the host's of a netplay session, in memory only" : g_options.memcard_path.empty() ? "none" : g_options.memcard_path);
     add("report folder:", os::utf8(dir));
     t += "\nfiles:\n";
     t += has_state ? "    report.state       the machine at that moment (ps2run <program> --load-state report.state)\n" : "    (no save state)\n";

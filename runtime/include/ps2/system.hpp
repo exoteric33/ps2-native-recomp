@@ -215,6 +215,9 @@ bool attach_window(const WindowTarget &target);
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present_frame();
 void init_graphics();
+// The window thread, after every look at its events: is the game's window the one in front? Windows gives the busy threads a higher
+// priority for as long as it is (system.cpp, ps2/busy_threads.hpp).
+void window_in_front(bool in_front);
 void start_render_thread();
 void start_vu_thread();
 // The emulation thread is about to read or write the memory of VU1 itself: wait until the vector unit thread has done what was posted

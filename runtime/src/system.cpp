@@ -18,6 +18,7 @@
 #include "iop/spu2.hpp"
 #include "iop/usb.hpp"
 #include "ipu/ipu.hpp"
+#include "ps2/busy_threads.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -46,6 +47,7 @@
 #include <pthread.h>
 #endif
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -65,6 +67,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #endif
 
@@ -1525,7 +1528,9 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
 //   PS2_QOS=1          the runner opts out of Windows' power throttling (EcoQoS) for the process and for each of its three threads
 //   PS2_IDEAL=a,b,c    ideal logical processor of the emulation, vector-unit and window threads ('-' leaves one alone)
 //   PS2_AFFINITY=a,b,c hex masks of the logical processors each of the same three threads may use ('-' leaves one alone)
-//   PS2_PRIO=a,b,c     thread priority (-2 to 2) of the same three
+//   PS2_PRIO=a,b,c     thread priority (-2 to 2) of the same three, from their start to the end and in every kind of run ('-' leaves one
+//                      alone). Without it a game in a window raises the three by 2 while its window is in front and the PC has enough
+//                      processors (window_in_front below, the rule is in ps2/busy_threads.hpp). PS2_PRIO=0,0,0 turns that off
 //   PS2_CORES=1        every 3 s: on which logical processors each thread was, from samples taken once per frame or work item
 #ifdef _WIN32
 extern "C" {
@@ -1537,6 +1542,9 @@ int __stdcall SetThreadPriority(void *, int);
 int __stdcall SetThreadInformation(void *, int, void *, unsigned long);
 int __stdcall SetProcessInformation(void *, int, void *, unsigned long);
 unsigned long __stdcall GetCurrentProcessorNumber(void);
+int __stdcall DuplicateHandle(void *, void *, void *, void **, unsigned long, int, unsigned long);
+int __stdcall CloseHandle(void *);
+int __stdcall GetProcessAffinityMask(void *, unsigned long long *, unsigned long long *);
 }
 #endif
 
@@ -1562,6 +1570,33 @@ std::string tune_item(const char *name, int index) {
 }
 #endif
 
+#ifdef _WIN32
+// The three threads and the priority they have now. The window thread changes it for all of them, whatever they are doing.
+struct BusyThreads {
+    std::mutex lock;
+    void *handle[3] = {};
+    bool raised = false;
+};
+BusyThreads g_busy;
+
+// The logical processors the game may use: a player can have limited it to some of them (Task Manager, start /affinity).
+unsigned usable_processors() {
+    unsigned long long mine = 0, all = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) && mine) return static_cast<unsigned>(std::popcount(mine));
+    return std::thread::hardware_concurrency();  // threads in several processor groups: no mask, and more than 64 processors
+}
+
+void join_busy_threads(Who who) {
+    void *self = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, 0, 2 /* DUPLICATE_SAME_ACCESS */)) return;
+    const std::lock_guard guard(g_busy.lock);
+    void *&slot = g_busy.handle[static_cast<int>(who)];
+    if (slot) CloseHandle(slot);
+    slot = self;
+    if (g_busy.raised) SetThreadPriority(self, busy::kRaised);
+}
+#endif
+
 void thread_tune(Who who) {
 #ifdef _WIN32
     static const bool cores = !os::env("PS2_CORES").empty();
@@ -1581,6 +1616,7 @@ void thread_tune(Who who) {
     if (!mask.empty() && mask != "-") SetThreadAffinityMask(GetCurrentThread(), std::strtoull(mask.c_str(), nullptr, 16));
     const std::string prio = tune_item("PS2_PRIO", static_cast<int>(who));
     if (!prio.empty() && prio != "-") SetThreadPriority(GetCurrentThread(), std::atoi(prio.c_str()));
+    if (os::env("PS2_PRIO").empty()) join_busy_threads(who);
 #else
     (void)who;
 #endif
@@ -1613,6 +1649,37 @@ void core_sample(Who who) {
     (void)who;
 #endif
 }
+
+} // namespace
+
+// The window thread says after every look at its events whether the game's window is the one in front. Cheap when nothing changed.
+void window_in_front(bool in_front) {
+#ifdef _WIN32
+    static int last = -1;  // this thread only
+    if (last == static_cast<int>(in_front)) return;
+    last = in_front;
+    const unsigned processors = usable_processors();
+    const busy::Choice choice = busy::choose({.windows = true, .by_hand = !os::env("PS2_PRIO").empty(), .window = true, .in_front = in_front, .processors = processors});
+    if (choice == busy::Choice::leave) return;
+    {
+        const std::lock_guard guard(g_busy.lock);
+        const bool raise = choice == busy::Choice::raised;
+        if (g_busy.raised != raise)
+            for (void *thread : g_busy.handle)
+                if (thread) SetThreadPriority(thread, raise ? busy::kRaised : 0);
+        g_busy.raised = raise;
+    }
+    static bool said_on = false, said_few = false;
+    if (choice == busy::Choice::raised && !std::exchange(said_on, true))
+        std::fprintf(stderr, "[priority] the game's three busy threads go before other programs while its window is in front (PS2_PRIO=0,0,0 turns that off)\n");
+    if (choice == busy::Choice::too_few && !std::exchange(said_few, true))
+        std::fprintf(stderr, "[priority] the game's threads keep the normal priority: it may use %u logical processors, and raising them needs %u\n", processors, busy::kMinProcessors);
+#else
+    (void)in_front;
+#endif
+}
+
+namespace {
 
 // One scheduler turn. Both timelines run the same EE, interrupts and IOP.
 void step(Cpu &c) {

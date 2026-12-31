@@ -550,6 +550,9 @@ if(NOT EMSCRIPTEN)
     # the picture pace's hold (runtime/include/ps2/pace.hpp) with made-up games, no game and no runtime needed: ninja ps2pacetest
     add_executable(ps2pacetest EXCLUDE_FROM_ALL tests/pace.cpp)
     target_include_directories(ps2pacetest PRIVATE runtime/include)
+    # when the game's busy threads go before other programs (runtime/include/ps2/busy_threads.hpp), made-up PCs: ninja ps2busythreadstest
+    add_executable(ps2busythreadstest EXCLUDE_FROM_ALL tests/busy_threads.cpp)
+    target_include_directories(ps2busythreadstest PRIVATE runtime/include)
     # the pace's second sign of a new picture, for games that copy into one shown buffer (FRAME at the shown base): ninja ps2pacecopytest
     add_executable(ps2pacecopytest EXCLUDE_FROM_ALL tests/pace_copy.cpp)
     target_include_directories(ps2pacecopytest PRIVATE runtime/include)

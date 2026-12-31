@@ -2293,6 +2293,14 @@ bool timed_poll_event(SDL_Event &e) {
     return got;
 }
 
+// The runtime gives the game's busy threads a higher priority while the player looks at this window (ps2/busy_threads.hpp). A window
+// that was minimized can keep the keyboard until another one takes it, so that is asked too.
+void tell_in_front() {
+    if (!g_window) return;
+    const Uint32 flags = SDL_GetWindowFlags(g_window);
+    ps2::window_in_front((flags & SDL_WINDOW_INPUT_FOCUS) && !(flags & SDL_WINDOW_MINIMIZED));
+}
+
 struct EventTimer {
     Uint32 type;
     ps2::hitch::Clock::time_point t0 = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
@@ -2383,6 +2391,7 @@ void poll() {
             menu_paint(true);
         }
     }
+    tell_in_front();
     window_stage("reading the controllers");
     const auto after_events = ps2::hitch::on() ? ps2::hitch::Clock::now() : ps2::hitch::Clock::time_point{};
     for (int port = 0; port < ps2::pad_count(); ++port) poll_port(port);
@@ -2943,6 +2952,7 @@ void while_window_answers(const std::function<void()> &work) {
     });
     while (!finished.load()) {
         SDL_PumpEvents();
+        tell_in_front();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     helper.join();

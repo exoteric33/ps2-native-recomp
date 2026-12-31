@@ -1705,7 +1705,7 @@ $U.choose = Add-Button $card 'ChooseImage' 'Choose disc image...' 16 54 250 50 '
 $U.fileName = Add-Label $card 'fileName' 'No disc image chosen yet.' 284 52 420 26 (New-Font 12.5 $true) $C.Muted
 $U.filePath = Add-Label $card 'filePath' 'An .iso from a PS2 disc you own (or .bin + .cue, or .chd), or a .zip or .7z file that holds one.' 284 80 420 24 (New-Font 9.5) $C.Muted
 $U.filePath.AutoEllipsis = $true
-$U.imageError = Add-Label $card 'imageError' '' 16 110 688 38 (New-Font 11 $true) $C.Danger
+$U.imageError = Add-Label $card 'imageError' '' 16 110 688 40 (New-Font 11 $true) $C.Danger
 [void](Add-Label $card 'nameLabel' 'Name of the game' 16 150 300 22 (New-Font 11 $true) $C.Ink)
 $U.nameField = New-Object Ps2Ui.Field
 $U.nameField.Name = 'GameNameFrame'
@@ -2451,7 +2451,7 @@ function Update-Welcome {
         $gameName = $g.name
         $row = New-Glass $U.gamesContent "Game-$gameName" 0 $y 720 60 1
         $row.Strong = $false
-        $title = Add-Label $row "GameTitle-$gameName" $gameName 64 5 262 26 (New-Font 13 $true) $C.Ink
+        $title = Add-Label $row "GameTitle-$gameName" $gameName 64 5 236 26 (New-Font 13 $true) $C.Ink
         $title.AutoEllipsis = $true
         $U.gameTitles[$gameName] = $title
         $built = Format-Built $g.built
@@ -2483,7 +2483,7 @@ function Update-Welcome {
             $only = Add-Label $row "ClassicOnly-$gameName" "Classic`nrenderer" 302 4 90 52 (New-Font 9.5) $C.Muted 'MiddleCenter'
             $Tip.SetToolTip($only, 'This game was built without the new renderer. Build it again (Customize...) to get it.')
         }
-        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 396 8 108 44 'secondary' 10
+        $o = Add-Button $row "OneFile-$gameName" 'Make one file' 392 8 114 44 'secondary' 10
         $o.AccessibleName = "Make one file of $gameName"
         $Tip.SetToolTip($o, $PackHint)
         $o.Add_Click({ Start-PackAsk $gameName }.GetNewClosure())
@@ -2496,7 +2496,7 @@ function Update-Welcome {
         $b.Add_Click({ if (Start-Game $gameName) { } }.GetNewClosure())
         $focusables += @($o, $e, $b)
         # Next to the title, only while vector programs were recorded since the build: same action as on the Done screen.
-        $f = Add-Button $row "Faster-$gameName" 'Make it faster' 176 3 152 30 'secondary' 9.5
+        $f = Add-Button $row "Faster-$gameName" 'Make it faster' 164 3 138 30 'secondary' 9.5
         $f.Visible = $false
         $f.Add_Click({ Start-Faster $gameName }.GetNewClosure())
         $U.fasterButtons[$gameName] = $f
@@ -2576,7 +2576,7 @@ function Update-FasterOffers {
             $button = $U.fasterButtons[$gameName]
             $count = Get-RecordedCount $gameName
             $button.Visible = $count -gt 0
-            $U.gameTitles[$gameName].Width = S $(if ($count -gt 0) { 112 } else { 262 })   # the button stands next to the name
+            $U.gameTitles[$gameName].Width = S $(if ($count -gt 0) { 100 } else { 236 })   # the button stands next to the name
             if ($count -gt 0) {
                 $button.Text = "Make it faster ($count)"
                 $button.AccessibleName = $button.Text
@@ -2630,7 +2630,19 @@ function Set-Image([string]$path) {
     Update-ChooseState
 }
 
+# Empties the choose screen.
+function Clear-Choice {
+    Reset-Patches; $State.Image = ''
+    $U.fileName.Text = 'No disc image chosen yet.'; $U.fileName.ForeColor = $C.Muted
+    $U.filePath.Text = 'An .iso from a PS2 disc you own (or .bin + .cue, or .chd), or a .zip or .7z file that holds one.'
+    $U.imageError.Text = ''; $U.name.Text = ''
+    $U.chooseSub.Text = 'Pick your disc, choose extras if you like, then press Build.'
+}
+
 $U.start.Add_Click({
+    # A built game that is still filled in (its extras were looked at, or it was just built) goes; an image the player picked and has not built yet stays.
+    $filled = $U.name.Text.Trim()
+    if ((Test-GameName $filled) -and ($game = Read-Game $filled) -and $game.built) { Clear-Choice }
     $State.CustomizeGame = ''
     Clear-TexPackChoice
     Show-Screen 'choose'
@@ -2663,7 +2675,7 @@ function Set-GameToBuild([string]$name) {
     $U.name.Text = $name
     Reset-Patches
     Restore-Patches $name $image
-    $U.chooseSub.Text = "Changing the extras of ${name}: choose them, then press Build. The game is built again with them."
+    $U.chooseSub.Text = "Changing ${name}: choose its extras, then press Build."
     $true
 }
 
@@ -4614,13 +4626,9 @@ $U.shortcut.Add_Click({
     }
 })
 $U.another.Add_Click({
-    Reset-Patches; $State.Image = ''
+    Clear-Choice
     $State.CustomizeGame = ''
     Clear-TexPackChoice
-    $U.fileName.Text = 'No disc image chosen yet.'; $U.fileName.ForeColor = $C.Muted
-    $U.filePath.Text = 'An .iso from a PS2 disc you own (or .bin + .cue, or .chd), or a .zip or .7z file that holds one.'
-    $U.imageError.Text = ''; $U.name.Text = ''
-    $U.chooseSub.Text = 'Pick your disc, choose extras if you like, then press Build.'
     Show-Screen 'choose'
 })
 # My games goes back to the list of games on the first screen (the window's own X still closes the app).

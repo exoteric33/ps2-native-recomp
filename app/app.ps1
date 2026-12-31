@@ -1735,7 +1735,7 @@ $card = New-Glass $w 'DiscCard' 40 108 720 238
 [void](Add-Label $card 'cardTitle1' 'Your disc image' 56 16 400 26 (New-Font 13 $true) $C.Ink)
 $U.choose = Add-Button $card 'ChooseImage' 'Choose disc image...' 16 54 250 50 'primary' 14
 $U.fileName = Add-Label $card 'fileName' 'No disc image chosen yet.' 284 52 420 26 (New-Font 12.5 $true) $C.Muted
-$U.filePath = Add-Label $card 'filePath' 'An .iso from a PS2 disc you own (or .bin + .cue, or .chd), or a .zip or .7z file that holds one.' 284 80 420 24 (New-Font 9.5) $C.Muted
+$U.filePath = Add-Label $card 'filePath' 'An .iso from a PS2 disc you own (or .bin + .cue, .chd, .zip, .7z).' 284 80 420 24 (New-Font 9.5) $C.Muted
 $U.filePath.AutoEllipsis = $true
 $U.imageError = Add-Label $card 'imageError' '' 16 110 688 40 (New-Font 11 $true) $C.Danger
 [void](Add-Label $card 'nameLabel' 'Name of the game' 16 150 300 22 (New-Font 11 $true) $C.Ink)
@@ -2610,7 +2610,7 @@ function Update-FasterOffers {
             $button.Visible = $count -gt 0
             $U.gameTitles[$gameName].Width = S $(if ($count -gt 0) { 100 } else { 236 })   # the button stands next to the name
             if ($count -gt 0) {
-                $button.Text = "Make it faster ($count)"
+                $button.Text = "Make faster ($count)"   # "Make it faster (100)" does not fit
                 $button.AccessibleName = $button.Text
                 $Tip.SetToolTip($button, ((Format-RecordedText $count) + ' The game may be slow in places you saw for the first time. Making it faster takes a few minutes at most.'))
             }
@@ -2666,7 +2666,7 @@ function Set-Image([string]$path) {
 function Clear-Choice {
     Reset-Patches; $State.Image = ''
     $U.fileName.Text = 'No disc image chosen yet.'; $U.fileName.ForeColor = $C.Muted
-    $U.filePath.Text = 'An .iso from a PS2 disc you own (or .bin + .cue, or .chd), or a .zip or .7z file that holds one.'
+    $U.filePath.Text = 'An .iso from a PS2 disc you own (or .bin + .cue, .chd, .zip, .7z).'
     $U.imageError.Text = ''; $U.name.Text = ''
     $U.chooseSub.Text = 'Pick your disc, choose extras if you like, then press Build.'
 }

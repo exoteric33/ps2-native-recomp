@@ -242,6 +242,14 @@ function Test-DriveFit($in, [string]$where) {
             # Windows leaves out a last line that lacks a single pixel, but always draws the first one.
             if ($size.Height -gt $control.Height -and $size.Height -gt 1.5 * $control.Font.Height) { Write-DriveFail "${what}: the text needs $($size.Height) pixels in height and has $($control.Height): $short" "$($control.Name) $short" }
         }
+        # Two texts the check above cannot see: the file formats under "No disc image chosen yet" shorten themselves when too long, and the
+        # button in a game's row carries a count that grows with play.
+        if ($control.Name -eq 'filePath' -and $text.StartsWith('An .iso') -and ($wide = Get-DriveWide $text $control.Font) -gt $control.Width - (S 8)) {
+            Write-DriveFail "${what}: the file formats need $wide pixels in one line and have $($control.Width - (S 8))" 'filePath formats'
+        }
+        if ($control.Name -like 'Faster-*' -and ($wide = Get-DriveWide 'Make faster (9999)' $control.Font) -gt $have) {
+            Write-DriveFail "${what}: 'Make faster (9999)' needs $wide pixels and the button has $have" 'Faster count'
+        }
         if ($need -gt $have) { Write-DriveFail "${what}: the text needs $need pixels in width and has ${have}: $short" "$($control.Name) $short" }
         $scrolls = $in -is [Ps2Ui.ScrollView] -or $in -is [Ps2Ui.Clear] -or ($in -is [Windows.Forms.ScrollableControl] -and $in.AutoScroll)
         if (-not $scrolls -and ($control.Left -lt -1 -or $control.Top -lt -1 -or $control.Right -gt $in.ClientSize.Width + 1 -or $control.Bottom -gt $in.ClientSize.Height + 1)) {

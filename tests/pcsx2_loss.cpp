@@ -99,7 +99,7 @@ bool frame(int number) {
     if (gs::queue::active()) gs::flush_and_wait();
     if (!gs::backend_is_lost()) return false;
     std::string why;
-    const bool changed = gs::leave_lost_backend(why);
+    const bool changed = gs::leave_lost_backend(why) == gs::Loss::classic_draws;
     check("the classic renderer takes over", changed, why);
     return changed;
 }

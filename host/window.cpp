@@ -94,6 +94,7 @@
 #include "../runtime/src/gs/backend.hpp"
 namespace ps2::gs {
 bool backend_automatic();  // gs.cpp: PCSX2's renderer was chosen at the start because the classic one has no real graphics chip here
+bool backend_is_lost();    // gs.cpp: the renderer that draws lost the graphics device; the emulation thread changes to the other one
 bool backend_failed();     // gs.cpp: PCSX2's renderer was chosen at the start and did not open; true once, the classic one draws
 }
 #ifdef PS2_GS_PCSX2
@@ -2181,6 +2182,27 @@ bool menu_event(const SDL_Event &e) {
     }
 }
 
+// The renderer changes only while the game runs, and an open menu holds the game: the menu closes when the graphics device is lost, and opens again
+// when the other renderer draws (show_notice), so that the game does not run on without the player.
+bool g_menu_again = false;
+
+void menu_after_loss() {
+    if (!g_menu.is_open() || !ps2::gs::backend_is_lost()) return;
+    g_menu_again = true;
+    close_menu("the graphics driver lost the device");
+}
+
+// The run ended because no renderer is left. After the emulation has stopped, on the window's thread.
+void say_graphics_gone() {
+    std::string text;
+    if (!ps2::graphics_gone(text)) return;
+    std::fprintf(stderr, "[window] %s\n", text.c_str());
+    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_HIDDEN) return;  // a test
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SDL_ShowCursor(SDL_ENABLE);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "The game has to close", text.c_str(), g_window);
+}
+
 void show_notice() {
     ps2::QuickNotice n;
     if (ps2::quick_notice(n)) {
@@ -2204,6 +2226,11 @@ void show_notice() {
         if (n.kind == 2) g_slow_watch.reset();
         if (n.kind == 2 && g_pipe) g_pipe->flush();  // the sound from before the load (the tone comes on top of the game's sound, so it stays)
         if (g_beep_on && n.kind > 0 && n.kind < 5) g_beep_request = n.kind;
+        if (n.kind == 6) {
+            g_slow_text = n.text;  // over the picture for ten seconds, once no menu is open
+            for (std::size_t at = 0; (at = g_slow_text.find(". ", at)) != std::string::npos;) g_slow_text.replace(at, 2, ".\n");  // a sentence a line
+            if (std::exchange(g_menu_again, false)) open_menu("the other renderer draws now");
+        }
         refresh_title();
     } else if (!g_notice_text.empty() && static_cast<Sint32>(SDL_GetTicks() - g_notice_until) >= 0) {
         g_notice_text.clear();
@@ -2316,6 +2343,7 @@ void poll() {
     if (!g_script.empty()) play_pad_script();
     ps2::quick_watchdog();
     take_key_card_answer();
+    menu_after_loss();
     SDL_Event e;
     while (timed_poll_event(e)) {
         window_stage("handling a window event");
@@ -3285,6 +3313,7 @@ int run_window(const std::function<int()> &emulate, const std::function<int()> &
         ps2::g_options.keep_alive = [] { poll(); };
         int result = first ? first() : 0;
         if (!result) result = emulate();
+        say_graphics_gone();
         if (last) last();
         ps2::gs::close_backend();  // before its window and the libraries under it go, as in the branch with threads below
         finish_audio();
@@ -3385,6 +3414,7 @@ int run_window(const std::function<int()> &emulate, const std::function<int()> &
         if (idle) waits().idle.store(waits().idle.load() + WaitLog::ms(t1));
     }
     emulation.join();
+    say_graphics_gone();
     if (last) last();
     ps2::gs::close_backend();
     ps2::flush_memory_card();

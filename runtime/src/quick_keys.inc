@@ -591,6 +591,11 @@ std::string card_note(const fs::path &state_file) {
 }
 
 void save() {
+    if (gs::memory_doubtful()) {  // F8 loads the newest quick save: one with old pictures in it must not take the place of a good one
+        g_tries[0] = 0;
+        notice(4, "Not saved (F5): parts of the picture are missing since the graphics driver stopped. Save inside the game, or load a quick save (F8).");
+        return;
+    }
     const fs::path dir = states_dir();
     std::error_code error;
     fs::create_directories(dir, error);
@@ -1049,16 +1054,39 @@ bool vblank_tick() {
     return g_requests.load(std::memory_order_relaxed) != 0 || gs::backend_is_lost();
 }
 
-// PCSX2's renderer lost the graphics device: the same change, not asked for by the player, so keys.ini keeps the choice
-void leave_lost_renderer() {
+std::mutex g_gone_lock;
+std::string g_gone;  // graphics_gone
+
+// The renderer that draws lost the graphics device: the same change, not asked for by the player, so keys.ini keeps the choice.
+// True: there is no renderer left, and the run ends.
+bool leave_lost_renderer() {
     sync_vu_thread();
-    const bool was_on = gs::backend_on();
     std::string why;
-    if (!gs::leave_lost_backend(why)) notice(4, "The graphics driver lost the device, and the classic renderer could not start: " + why);
-    else if (was_on) {
+    switch (gs::leave_lost_backend(why)) {
+    case gs::Loss::over: break;
+    case gs::Loss::classic_draws:
         std::fprintf(stderr, "[keys] the graphics driver lost the device: the classic renderer draws now\n");
-        notice(4, "The graphics driver lost the device: the classic renderer draws now. F1 = menu");
+        notice(6, "The graphics driver lost the device: the classic renderer draws now. F1 = menu");
+        break;
+    case gs::Loss::pcsx2_draws:
+        std::fprintf(stderr, "[keys] the graphics driver lost the device: PCSX2's renderer draws now\n");
+        notice(6, "The graphics driver stopped: the new renderer draws now. Parts of the picture can be missing until the game loads them again. F1 = menu");
+        break;
+    case gs::Loss::stays: notice(4, "The graphics driver lost the device, and the classic renderer could not start: " + why); break;
+    case gs::Loss::none_left: {
+        std::fprintf(stderr, "[keys] the graphics driver lost the device and no other renderer can go on: %s\n", why.c_str());
+        flush_memory_card();
+        const bool card = !g_options.memcard_path.empty();
+        {
+            std::lock_guard<std::mutex> hold(g_gone_lock);
+            g_gone = std::string("The graphics driver stopped, so the game has to close.") + (card ? " Your memory card is saved." : "") +
+                     "\n\nStart the game again. If it happens again, choose a lower resolution or the other renderer in the F1 menu.";
+        }
+        halt("the graphics driver stopped");
+        return true;
     }
+    }
+    return false;
 }
 
 // the game goes on with the other renderer
@@ -1077,7 +1105,7 @@ void service() {
     if (!want && !lost) return;
     const auto start = Clock::now();
     if (lost) {  // before a save reads the renderer's state
-        leave_lost_renderer();
+        if (leave_lost_renderer()) return;
         want &= ~kRenderer;  // a player who pressed it as well wanted to leave, too
     }
     if (want & kReport) report(false);
@@ -1178,6 +1206,12 @@ void quick_request(QuickKey key) {
     }
     if (quick::g_requests.fetch_or(bit) == 0) quick::g_asked_at.store(quick::now_ms());
     quick::notice(0, text);
+}
+
+bool graphics_gone(std::string &text) {
+    std::lock_guard<std::mutex> hold(quick::g_gone_lock);
+    text = quick::g_gone;
+    return !text.empty();
 }
 
 bool quick_notice(QuickNotice &out) {

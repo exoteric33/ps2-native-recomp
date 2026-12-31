@@ -402,11 +402,28 @@ void transfer_pixel(std::uint32_t value) {
 std::uint8_t g_carry[4];
 std::size_t g_carried = 0;
 
+#ifdef PS2_GPU
+// The first upload after the classic renderer lost its device may have begun before: the graphics chip's side knows how far it came.
+void keep_upload() {
+    static bool asked = false;
+    if (asked) return;
+    asked = true;
+    std::uint32_t part = 0;
+    if ((g_state.trxdir & 3u) != 0 || !g_transfer.active) return;
+    g_transfer.active = gpu::image_progress(g_transfer.x, g_transfer.y, g_carry, part);
+    g_carried = g_transfer.active ? part : 0;
+}
+#endif
+
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
 #ifdef PS2_GPU
-    if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
+    if (gpu::lost() && !cpu_raster()) {  // uploads since the loss are kept for the renderer that takes over
+        keep_upload();
+    } else {
+        if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
+        if (!cpu_raster()) return;
+    }
 #endif
-    if (!cpu_raster()) return;
     if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
     const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
     const std::uint32_t bits = bits_per_pixel(psm);
@@ -666,13 +683,50 @@ static void backend_lost(const char *why, void (*stays)(const char *why)) {
     g_backend_lost.store(true);
 }
 
-bool backend_is_lost() { return g_backend_lost.load(std::memory_order_relaxed); }
+// The other direction: the classic renderer lost its device (gpu/gpu_loss.hpp). It draws nothing any more until PCSX2's renderer has taken over, and
+// it does not come back in this run. After one loss of either there is no second change: the run ends (leave_lost_renderer in quick_keys.inc).
+static bool g_loss_answered = false;              // emulation thread: a renderer was left because of a loss already
+static std::string g_api_after_loss;              // the graphics API for PCSX2's renderer after a loss of the classic one
+static std::atomic<bool> g_memory_doubtful{false};
 
-bool leave_lost_backend(std::string &why) {
-    if (!g_backend_lost.exchange(false) || !backend_on()) return true;  // the player changed it in the meantime
-    if (use_backend(false, why)) return true;
-    if (void (*stays)(const char *) = g_backend_stays.load()) stays(("The graphics device is lost and the classic renderer could not take over: " + why).c_str());
+static bool painter_is_lost() {
+#ifdef PS2_GPU
+    return gpu_on() && gpu::lost() && !backend_on();
+#else
     return false;
+#endif
+}
+
+bool backend_is_lost() { return g_backend_lost.load(std::memory_order_relaxed) || painter_is_lost(); }
+bool memory_doubtful() { return g_memory_doubtful.load(std::memory_order_relaxed); }
+
+Loss leave_lost_backend(std::string &why) {
+    if (painter_is_lost()) {
+        g_backend_lost.store(false);
+        if (g_loss_answered) why = "the other renderer lost it before";
+        else if (!g_offered) why = g_refused ? g_refused : "this program has no other renderer";
+        else if (use_backend(true, why)) {
+            g_loss_answered = true;
+            return Loss::pcsx2_draws;
+        }
+        return Loss::none_left;
+    }
+    if (!g_backend_lost.exchange(false) || !backend_on()) return Loss::over;  // the player changed it in the meantime
+#ifdef PS2_GPU
+    if (gpu::lost()) {  // before, or together with this one: Windows takes every device of a graphics chip away at once
+        why = "the classic renderer lost it, too";
+        return Loss::none_left;
+    }
+#endif
+    if (use_backend(false, why)) {
+        g_loss_answered = true;
+        return Loss::classic_draws;
+    }
+#ifdef PS2_GPU
+    if (gpu::lost()) return Loss::none_left;  // it was, and only now somebody asked it
+#endif
+    if (void (*stays)(const char *) = g_backend_stays.load()) stays(("The graphics device is lost and the classic renderer could not take over: " + why).c_str());
+    return Loss::stays;
 }
 
 static bool backend_stats() {
@@ -685,6 +739,7 @@ static bool open_offered(std::uint32_t scale) {
     const Backend *b = g_offered;
     BackendOptions options;
     options.api = os::env("PS2_GS_API");
+    if (!g_api_after_loss.empty() && (options.api.empty() || options.api == "auto" || options.api == "d3d12")) options.api = g_api_after_loss;
     if (options.api.empty()) options.api = g_automatic_api.empty() ? "auto" : g_automatic_api;
     options.cache_folder = os::env("PS2_GS_CACHE");
     if (options.cache_folder.empty()) options.cache_folder = quick_folder("gs-cache");
@@ -2627,6 +2682,9 @@ static void fetch_memory() {
 }
 
 void close_backend() {
+#ifdef PS2_GPU
+    gpu::test_close();
+#endif
     if (!g_backend_open) return;
     g_backend.load()->close();
     g_backend_open = false;
@@ -2699,7 +2757,8 @@ void reread_clut() {
 // What the painter has besides g_state, for a state or another renderer; its picture memory is in g_memory already.
 void painter_extras(Extras &e) {
 #ifdef PS2_GPU
-    if (gpu_on() && !cpu_raster() && (g_state.trxdir & 3u) == 0 && g_transfer.active) {  // the graphics chip's side knows where an upload is
+    if (gpu::lost() && gpu_on()) keep_upload();
+    else if (gpu_on() && !cpu_raster() && (g_state.trxdir & 3u) == 0 && g_transfer.active) {  // the graphics chip's side knows where an upload is
         g_transfer.active = gpu::image_progress(g_transfer.x, g_transfer.y, g_carry, e.part_bytes);
         g_carried = g_transfer.active ? e.part_bytes : 0;
         if (!g_transfer.active) g_transfer.x = g_transfer.y = 0;
@@ -2752,6 +2811,7 @@ void render_state(ps2::state::Stream &s) {
             if (gpu_on()) {
                 gpu::download(g_memory);
                 gpu::read_state(vram, scale, clut);
+                if (gpu::lost()) throw std::runtime_error("the graphics driver has just stopped, and the picture memory went with it");
                 if (!cpu_raster()) std::copy_n(clut.begin(), std::min<std::size_t>(clut.size(), 512), g_state.clut);
             }
 #endif
@@ -2813,6 +2873,7 @@ void render_state(ps2::state::Stream &s) {
     s.vec(vram);
     s.vec(clut);
     if (s.loading()) {
+        g_memory_doubtful.store(false);  // the whole picture memory comes from the state
         const bool marked = (g_transfer.mark & 0xFFFF0000u) == kMarked;
         const auto any = [](std::uint32_t word) { return word != 0; };
         if (clut.size() >= 512) std::copy_n(clut.begin(), 512, g_state.clut);
@@ -2906,11 +2967,19 @@ bool change_renderer(bool other, std::string &why) {
         if (gpu_on()) {
             gpu::download(g_memory);
             gpu::read_state(vram, at_scale, clut);
-            std::copy_n(clut.begin(), std::min<std::size_t>(clut.size(), 512), g_state.clut);
+            if (!gpu::lost()) std::copy_n(clut.begin(), std::min<std::size_t>(clut.size(), 512), g_state.clut);
             vram = {};
         }
 #endif
         painter_extras(extras);
+#ifdef PS2_GPU
+        if (gpu_on() && gpu::lost()) {
+            // Its picture memory is gone. g_memory has what was read back last, for a state or by the game, and the uploads since the loss.
+            reread_clut();
+            g_memory_doubtful.store(true);
+            if (gpu::lost_d3d12()) g_api_after_loss = "d3d11";  // Windows hands the dead Direct3D 12 device out again
+        }
+#endif
 #ifdef PS2_GPU
         if (gpu_on()) gpu::detach_surface();
 #endif
@@ -2918,6 +2987,9 @@ bool change_renderer(bool other, std::string &why) {
         if (!open_for_window(g_scale_beyond && now_at == 4 ? g_scale_beyond : now_at)) {
             why = std::string(g_offered->name) + "'s renderer could not start";
             set_video_scale(now_at);
+#ifdef PS2_GPU
+            if (gpu::lost()) return false;
+#endif
             if (!window_to_painter()) std::fprintf(stderr, "[gs] the painter did not get the window back: no picture until the next start\n");
             return false;
         }
@@ -2940,6 +3012,10 @@ bool change_renderer(bool other, std::string &why) {
         g_scale_beyond = asked > 4 ? asked : 0;
         const std::uint32_t scale = std::min(asked, 4u);
 #ifdef PS2_GPU
+        if (gpu::lost()) {
+            why = "it lost the graphics device before; start the game again for it";
+            return false;
+        }
         bool ready = false;
         while_busy([&] { ready = gpu::suspended() ? gpu::resume(scale) : gpu::init(gpu::Mode::primary, scale); });
         if (!ready) {

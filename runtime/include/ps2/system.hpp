@@ -272,13 +272,15 @@ int save_memory_card_after_crash(const char **where);
 enum class QuickKey { save, load, report, renderer };  // renderer: the game goes on with the other renderer, where the program has two (gs/backend.hpp)
 // Asks for it; any thread may call this. The emulation does the work at the next frame boundary.
 void quick_request(QuickKey key);
-// What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble, 5 another renderer draws. Returns the newest message
-// that was not taken yet.
+// What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble, 5 another renderer draws, 6 another
+// one had to take over (the graphics device was lost): shown over the picture. Returns the newest message that was not taken yet.
 struct QuickNotice {
     std::string text;
     int kind = 0;
 };
 bool quick_notice(QuickNotice &notice);
+// The run ended because the graphics driver stopped and no renderer was left: the text for the player. The memory card is written already.
+bool graphics_gone(std::string &text);
 // The window thread calls this in its loop: a request the emulation does not answer (the game hangs inside the runner) is given up
 // after a few seconds, and an F9 is then answered from the window thread, without a save state.
 void quick_watchdog();

@@ -137,10 +137,14 @@ std::uint32_t present_frame();  // the emulation frame the picture that is being
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms);
 double gpu_busy_ms();
 std::uint64_t primitives_drawn();
-// Another renderer (backend.hpp) lost its graphics device. For the emulation thread: is it lost, and the change to the
-// classic one, at a place where a state could be saved, with the vector-unit thread idle (as use_backend). False: it stays, `why` says it.
+// The renderer that draws lost its graphics device. For the emulation thread: is it lost, and the change to the other one, at a
+// place where a state could be saved, with the vector-unit thread idle (as use_backend). `why`: why no other one draws, or why it stays.
+enum class Loss { over, classic_draws, pcsx2_draws, stays, none_left };  // over: nothing to do any more; none_left: the run has to end
 bool backend_is_lost();
-bool leave_lost_backend(std::string &why);
+Loss leave_lost_backend(std::string &why);
+// The classic renderer took the picture memory with it: parts of it are old until the game has loaded them again, so it must go into no save state.
+// False again once a state was loaded.
+bool memory_doubtful();
 void stats();
 
 }

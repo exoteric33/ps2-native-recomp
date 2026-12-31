@@ -38,6 +38,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #ifdef __linux__
 #include <pthread.h>
 #endif
@@ -47,6 +48,8 @@
 #include "xxh3.hpp"
 #include "hwcache.hpp"
 #include "hwstat.hpp"
+#include "gpu_loss.hpp"
+#include "wgpu_guard.hpp"  // after every header that names a wgpu function
 #include "mip_span.hpp"
 #include "../lod.hpp"
 
@@ -4457,6 +4460,7 @@ void flush_all() {
 }
 
 void on_error(WGPUDevice const *, WGPUErrorType type, WGPUStringView message, void *, void *) {
+    if (loss::dead()) return;  // follows from the lost device
     std::fprintf(stderr, "[gpu] error %d: %.*s\n", static_cast<int>(type), static_cast<int>(message.length == WGPU_STRLEN ? std::strlen(message.data) : message.length), message.data);
 }
 
@@ -4472,8 +4476,36 @@ void pump() {
 }
 
 void wait_until(const bool &flag) {
-    while (!flag) pump();
+    while (!flag && !loss::dead()) pump();
 }
+
+// What a callback of wgpu sets and wait_until waits for. After a lost device the callback can still come much later: its flag is then left to it.
+struct Done {
+    bool *flag = new bool(false);
+    Done() = default;
+    Done(const Done &) = delete;
+    ~Done() {
+        if (*flag) delete flag;
+    }
+};
+
+#ifndef __EMSCRIPTEN__
+void on_device_lost(WGPUDevice const *, WGPUDeviceLostReason reason, WGPUStringView message, void *, void *) {
+    char where[64];
+    std::snprintf(where, sizeof where, "reported by wgpu, reason %d", static_cast<int>(reason));
+    loss::lost(where, message.data ? message.data : "", !message.data ? 0 : message.length == WGPU_STRLEN ? std::strlen(message.data) : message.length);
+}
+
+// For tests only (gpu_loss.hpp, PS2_GPU_LOSE).
+void test_loss(loss::At place) {
+    if (!loss::test_due(place) || !g_device) return;
+    if (loss::test_removes() && loss::remove_device()) return;
+    wgpuDeviceDestroy(g_device);
+}
+#define PS2_TEST_LOSS(place) test_loss(loss::At::place)
+#else
+#define PS2_TEST_LOSS(place) (void)0
+#endif
 
 void query_mapped(WGPUMapAsyncStatus status, WGPUStringView, void *, void *) {
     if (status == WGPUMapAsyncStatus_Success) g_query_ready = true;
@@ -4708,13 +4740,13 @@ void blit_check() {
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
-    bool done = false;
+    Done done;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
     cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
-    cb.userdata1 = &done;
+    cb.userdata1 = done.flag;
     wgpuBufferMapAsync(read, WGPUMapMode_Read, 0, static_cast<std::uint64_t>(row) * h * 2, cb);
-    wait_until(done);
+    wait_until(*done.flag);
     if (const auto *b = static_cast<const std::uint8_t *>(wgpuBufferGetConstMappedRange(read, 0, static_cast<std::size_t>(row) * h * 2))) {
         std::uint64_t differ = 0, hash = 1469598103934665603ull;
         int most = 0;
@@ -4793,13 +4825,13 @@ void profile_submit(WGPUTextureView present_view) {
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
     if (timed) {
-        bool done = false;
+        Done done;
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowProcessEvents;
         cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
-        cb.userdata1 = &done;
+        cb.userdata1 = done.flag;
         wgpuBufferMapAsync(g_profile_read, WGPUMapMode_Read, 0, timed * 16, cb);
-        wait_until(done);
+        wait_until(*done.flag);
         const auto *t = static_cast<const std::uint64_t *>(wgpuBufferGetConstMappedRange(g_profile_read, 0, timed * 16));
         std::size_t info = 0;
         for (std::uint32_t i = 0; t && i < n; ++i) {
@@ -4839,7 +4871,31 @@ void bench_capture() {
 }
 
 // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
+// The work handed to the chip last, for the log lines of a lost device (loss::describe).
+struct LastWork {
+    std::uint64_t frame = 0;
+    std::uint32_t commands = 0, bytes = 0;
+    std::uint64_t groups = 0;  // workgroups of all commands together
+    Pipeline kind = kPipelines;
+    std::uint32_t x = 0, y = 0;
+};
+LastWork g_last_works[8];  // the last hand-overs with commands in them, in a ring
+unsigned g_last_work = 0;
+bool g_no_checks = false;  // the draw program runs without wgpu's run-time checks (PS2_GPU_TRUSTED)
+
 void submit(WGPUTextureView present_view = nullptr) {
+    if (loss::dead()) {  // nobody draws it: the batch in the making is dropped
+        post::drain();
+        if (tiles::owner()) finish_tiles(true);
+        g_commands.clear();
+        g_command_info.clear();
+        g_param_records.clear();
+        g_arena.clear();
+        g_shapes.restart();
+        g_decoded_used = 0;
+        g_clut_loads = 0;
+        return;
+    }
     const auto write_blit = [] {  // present()'s parameters, when this submit does not hand them to the job
         if (!post::g_blit_pending) return;
         post::drain();
@@ -4863,6 +4919,12 @@ void submit(WGPUTextureView present_view = nullptr) {
         return;
     }
     ensure_capacity();
+    if (!g_commands.empty()) {
+        LastWork &w = g_last_works[++g_last_work % std::size(g_last_works)];
+        w = {frame_count(), static_cast<std::uint32_t>(g_commands.size()), static_cast<std::uint32_t>((g_arena.size() + g_shapes.begin) * 4)};
+        for (const Command &c : g_commands) w.groups += static_cast<std::uint64_t>(c.x) * c.y;
+        w.kind = g_commands.back().pipeline, w.x = g_commands.back().x, w.y = g_commands.back().y;
+    }
     const bool card_work = g_live && hw::live_pending();
     if (card_work) hw::live_prepare();
     if (ps2::hitch::on()) {
@@ -5070,7 +5132,7 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
-    bool done = false;
+    Done done;
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
     cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *flag, void *) {
@@ -5078,10 +5140,12 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
         *static_cast<bool *>(flag) = true;
     };
     const auto submitted = diagnose ? std::chrono::steady_clock::now() : started;
-    cb.userdata1 = &done;
+    cb.userdata1 = done.flag;
     wt::Scope s(wt::kWait);
+    PS2_TEST_LOSS(read);
     wgpuBufferMapAsync(g_readback, WGPUMapMode_Read, 0, bytes, cb);
-    wait_until(done);
+    wait_until(*done.flag);
+    if (loss::check()) return;
     const auto ready = diagnose ? std::chrono::steady_clock::now() : started;
     const void *mapped = wgpuBufferGetConstMappedRange(g_readback, 0, bytes);
     if (mapped) std::memcpy(out, mapped, bytes);
@@ -5095,13 +5159,13 @@ void read_back(WGPUBuffer source, std::uint64_t bytes, void *out, std::uint64_t 
 
 void wait_gpu() {
     post::drain();
-    bool done = false;
+    Done done;
     WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
     cb.callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
-    cb.userdata1 = &done;
+    cb.userdata1 = done.flag;
     wgpuQueueOnSubmittedWorkDone(g_queue, cb);
-    wait_until(done);
+    wait_until(*done.flag);
 }
 
 void bench_start() {
@@ -6082,6 +6146,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
         return give_up();
     }
     bool selected_dx12 = false;
+    loss::Device opened;
     g_vendor_id = 0;
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
@@ -6094,6 +6159,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
                           : info.backendType == WGPUBackendType_OpenGLES    ? "OpenGL ES"
                           : info.backendType == WGPUBackendType_Metal       ? "Metal"
                                                                              : "other";
+        opened = {api, selected_dx12, info.vendorID, info.deviceID};
         const bool software = info.adapterType == WGPUAdapterType_CPU;
         if (software && !software_ok)
             std::fprintf(stderr, "[gpu] %s has only a software adapter (%.*s): looking for a real graphics chip on another API first\n", name, static_cast<int>(info.device.length), info.device.data);
@@ -6128,6 +6194,10 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     if (hw::enabled() && wgpuAdapterHasFeature(adapter, WGPUFeatureName_DualSourceBlending)) features[dd.requiredFeatureCount++] = WGPUFeatureName_DualSourceBlending;  // stored alpha in one draw; asked for only when the card path is on and the adapter offers it
     dd.requiredFeatures = features;
     dd.uncapturedErrorCallbackInfo.callback = on_error;
+#ifndef __EMSCRIPTEN__
+    dd.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    dd.deviceLostCallbackInfo.callback = on_device_lost;
+#endif
     bool device_done = false;
     WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dcb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -6145,6 +6215,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
         return give_up();
     }
     g_adapter = adapter;
+    loss::watch(opened);
     // The requested backend mask may include DX12 even when wgpu selects Metal or Vulkan.
     g_dx12_compiler = selected_dx12 ? (dxc_dll.empty() ? "FXC" : "DXC") : nullptr;
     return true;
@@ -6404,6 +6475,7 @@ static bool compile_pipelines() {
     const bool trusted = !g_gl && (shader_text.empty() || os::env("PS2_GS_SHADER_TRUSTED") == "1") &&
                          trusted_shader(g_vendor_id, is_windows, os::env("PS2_GPU_TRUSTED"), &trusted_why,
                                         g_dx12_compiler != nullptr);
+    g_no_checks = trusted;
     if (trusted) std::fprintf(stderr, "[gpu] draw program without wgpu's run-time checks (%s)\n", trusted_why);
     WGPUShaderModule module = trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
 #endif
@@ -7341,6 +7413,8 @@ void flush() {
     if (g_mode == Mode::off) return;
     flush_all();
     submit();
+    PS2_TEST_LOSS(frame);
+    loss::check();
     ++g_frame_no;
     g_pack_wait_frame.clear();   // the files that did not fit wait for one frame only
     g_pack_read_bytes = 0;       // the budgets are per frame
@@ -7386,13 +7460,13 @@ void wait_idle(bool submit_pending) {
         submit();
     }
     post::drain();
-    bool done = false;
+    Done done;
     WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowProcessEvents;
     cb.callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
-    cb.userdata1 = &done;
+    cb.userdata1 = done.flag;
     wgpuQueueOnSubmittedWorkDone(g_queue, cb);
-    wait_until(done);
+    wait_until(*done.flag);
 }
 
 // Downloads started ahead (download_async) whose bytes land in the emulation's copy of graphics memory later. Several can wait at once: a game
@@ -7423,7 +7497,7 @@ PendingDownload *oldest_pending() {
 void collect_download() {
     while (PendingDownload *p = oldest_pending()) {
         if (!p->ready) return;
-        const void *mapped = wgpuBufferGetConstMappedRange(p->buffer, 0, p->bytes);
+        const void *mapped = loss::check() ? nullptr : wgpuBufferGetConstMappedRange(p->buffer, 0, p->bytes);
         if (mapped) std::memcpy(p->memory + p->offset, mapped, p->bytes);
         wgpuBufferUnmap(p->buffer);
         p->busy = p->ready = false;
@@ -7431,6 +7505,7 @@ void collect_download() {
 }
 
 bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes, std::uint32_t serial) {
+    if (loss::dead()) return false;
     collect_download();
     PendingDownload *slot = nullptr;
     for (PendingDownload &p : g_pending)
@@ -7489,11 +7564,11 @@ bool finish_download(std::uint32_t serial) {
             if (p.busy && !p.ready && p.order <= target->order) return true;
         return false;
     };
-    while (waiting()) pump();
+    while (waiting() && !loss::dead()) pump();
     if (diagnose && log_slow_readback(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count())) std::fprintf(stderr, "[readback] async frame %llu serial %u bytes %u: wait %.3f ms\n",
         static_cast<unsigned long long>(frame_count()), serial, target->bytes,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
-    const bool done = target->busy && target->ready;
+    const bool done = target->busy && target->ready && !loss::dead();
     collect_download();
     return done;
 }
@@ -7505,7 +7580,9 @@ void finish_downloads() {
     }
 }
 
+// With a lost device `memory` keeps what it has (so do the others that read something back).
 void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
+    if (loss::dead()) return;
     flush_all();
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
     if (g_scale == 1) {
@@ -7540,7 +7617,7 @@ void copy_buffer(WGPUBuffer from, std::uint64_t from_offset, WGPUBuffer to, std:
 }
 }
 
-bool trip_supported() { return g_mode == Mode::primary && g_device && !g_live && !hwcache::g_on; }
+bool trip_supported() { return !loss::dead() && g_mode == Mode::primary && g_device && !g_live && !hwcache::g_on; }
 
 void trip_save(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes) {
     TripCopy &t = g_trip[slot % kTripSlots];
@@ -7558,7 +7635,7 @@ bool trip_restore(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes)
     TripCopy &t = g_trip[slot % kTripSlots];
     Image &im = g_image;
     const std::uint64_t size = static_cast<std::uint64_t>(bytes) * g_scale * g_scale;
-    if (!t.buffer || t.scale != g_scale || t.capacity < size || !im.active || im.done || im.lead_bits || !im.pending.empty()) return false;
+    if (loss::dead() || !t.buffer || t.scale != g_scale || t.capacity < size || !im.active || im.done || im.lead_bits || !im.pending.empty()) return false;
     im.active = false;  // the upload this stands for is done, all of it
     copy_buffer(t.buffer, 0, g_vram, static_cast<std::uint64_t>(offset) * g_scale * g_scale, size);
     // the caches as after a write: at 1x as after the upload (its samples are all one), scaled as after a local copy (they may differ)
@@ -7574,7 +7651,7 @@ void trip_read(std::uint32_t slot, std::uint32_t bytes, std::uint8_t *out) {
     TripCopy &t = g_trip[slot % kTripSlots];
     const std::uint32_t samples = t.scale * t.scale;
     std::vector<std::uint32_t> all(static_cast<std::size_t>(bytes / 4) * samples);
-    if (!t.buffer || t.capacity < all.size() * 4) {
+    if (loss::dead() || !t.buffer || t.capacity < all.size() * 4) {
         std::memset(out, 0, bytes);
         return;
     }
@@ -7585,6 +7662,7 @@ void trip_read(std::uint32_t slot, std::uint32_t bytes, std::uint8_t *out) {
 }
 
 void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vector<std::uint32_t> &clut) {
+    PS2_TEST_LOSS(save);
     flush_all();
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(0, kMemorySize);  // states are the judge: everything the card holds goes back first
     submit();
@@ -7649,6 +7727,7 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
 void stats() {
     if (g_mode == Mode::off) return;
     if (g_live) hw::live_stats();
+    if (loss::dead()) return;
     if (tiles::owner()) finish_tiles(true);  // the lists of the batches that were flushed but not submitted yet count in the fingerprint below; not from the emulation thread,
                                              // which calls this at the end of a run while the window thread may still be placing jobs (a crash at the end, 2026-11-11)
     tiles::report();
@@ -7701,7 +7780,7 @@ const char *present_mode_name(WGPUPresentMode mode) {
 }
 
 bool attach_surface(const SurfaceTarget &target) {
-    if (g_mode != Mode::primary || !g_device) return false;
+    if (g_mode != Mode::primary || !g_device || loss::dead()) return false;
     post::drain();
     WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
 #ifdef __EMSCRIPTEN__
@@ -7866,7 +7945,7 @@ bool attach_surface(const SurfaceTarget &target) {
 }
 
 void resize_surface(std::uint32_t width, std::uint32_t height) {
-    if (!g_surface || (width == g_surface_width && height == g_surface_height)) return;
+    if (!g_surface || loss::dead() || (width == g_surface_width && height == g_surface_height)) return;
     g_surface_width = width;
     g_surface_height = height;
     configure_surface();
@@ -7879,7 +7958,47 @@ template <typename T> static void release(T &handle, void (*drop)(T)) {
     handle = nullptr;
 }
 
+#ifndef __EMSCRIPTEN__
+// Work on what is left of a lost device. On a thread of its own: Rust still counts a call that was left (gpu_loss.cpp) as a failing one on its
+// thread, and releases nothing there. Two seconds at most, should wgpu or the driver hang: the thread is then left behind.
+static void away_from_here(void (*work)(void *), void *arg, const char *what) {
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    std::thread([work, arg, finished] {
+        loss::protect(work, arg);
+        finished->store(true);
+    }).detach();
+    const auto from = std::chrono::steady_clock::now();
+    while (!finished->load() && std::chrono::steady_clock::now() - from < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!finished->load()) std::fprintf(stderr, "[gpu] %s of the lost device does not end: left behind\n", what);
+}
+
+// The window and the big blocks of memory of a lost device are given back, so that another renderer finds both free. Everything else stays with the
+// dead device. (Without wgpuSurfaceUnconfigure: a call that was left may still hold what it locks.)
+// A screen picture that was in our hands at that moment stays, too: Windows then refuses a swap chain of the newer kind for this window, and PCSX2's
+// renderer takes the older one by itself.
+static void let_go() {
+    post::drain();
+    const auto work = [] {
+        if (g_surface) away_from_here([](void *s) { (wgpuSurfaceRelease)(static_cast<WGPUSurface>(s)); }, const_cast<void *>(static_cast<const void *>(std::exchange(g_surface, nullptr))), "the window");
+        away_from_here([](void *) {
+            for (WGPUBindGroup *g : {&g_group, &g_blit_group})  // they hold the buffers
+                if (WGPUBindGroup gone = std::exchange(*g, nullptr)) (wgpuBindGroupRelease)(gone);
+            for (WGPUBuffer *b : {&g_scratch, &g_cache, &g_decoded, &g_vram, &g_readback})
+                if (WGPUBuffer gone = std::exchange(*b, nullptr)) (wgpuBufferRelease)(gone);
+            (wgpuDevicePoll)(g_device, false, nullptr);
+        }, nullptr, "the memory");
+    };
+    if (g_options.while_busy) g_options.while_busy(work);  // the window's messages are taken meanwhile: Windows may send some while the swap chain goes
+    else work();
+    g_have_previous = false;
+    ++g_picture_epoch;
+}
+#else
+static void let_go() {}
+#endif
+
 void detach_surface() {
+    if (loss::dead()) return let_go();
     if (!g_surface) return;
     wait_idle();
     release(g_blit_group, wgpuBindGroupRelease);
@@ -7888,6 +8007,7 @@ void detach_surface() {
     wgpuSurfaceUnconfigure(g_surface);
     release(g_surface, wgpuSurfaceRelease);
 #ifndef __EMSCRIPTEN__
+    if (loss::dead()) return let_go();
     wgpuDevicePoll(g_device, true, nullptr);  // the swap chain goes now: a window takes only one
 #endif
     g_have_previous = false;
@@ -8023,6 +8143,7 @@ std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at)
 std::uint32_t scale() { return g_scale; }
 
 void set_scale(std::uint32_t new_scale) {
+    if (loss::dead()) return;
     new_scale = std::clamp<std::uint32_t>(new_scale, 1u, 4u);
     if (new_scale == g_scale || g_mode == Mode::off || !g_device) {
         ps2::set_video_scale(g_scale);
@@ -8043,6 +8164,7 @@ void set_scale(std::uint32_t new_scale) {
     drop_stream();
     // the depth round trip's copies stay: each knows its scale, so a read still gives the game its bytes and a put-back at the new scale is refused
 
+    if (loss::dead()) return;  // lost while its memory was read: gs.cpp knows what to do
     g_scale = new_scale;
     ps2::set_video_scale(g_scale);
     g_copy_words = (1u << 20) * g_scale * g_scale;
@@ -8093,12 +8215,12 @@ void set_scale(std::uint32_t new_scale) {
         submit();
         wait_idle();
     }
-    std::fprintf(stderr, "[gpu] resolution scale switched to %ux\n", g_scale);
+    if (!loss::dead()) std::fprintf(stderr, "[gpu] resolution scale switched to %ux\n", g_scale);
 }
 
 void apply_pending_scale() {
     const std::uint32_t wanted = std::clamp<std::uint32_t>(ps2::video_scale(), 1u, 4u);
-    if (wanted == g_scale) return;
+    if (wanted == g_scale || loss::dead()) return;
     // the calling thread (the window's) waits for it either way; with while_busy it takes the window's messages meanwhile (system.hpp)
     if (g_options.while_busy) g_options.while_busy([wanted] { set_scale(wanted); });
     else set_scale(wanted);
@@ -8136,6 +8258,7 @@ void picture_key(const DisplaySource &src, std::uint32_t (&key)[30]) {
 
 bool present(const DisplaySource &src) {
     if (!g_surface) return false;
+    if (loss::dead()) return true;  // the window keeps its last picture until the other renderer draws
     g_last_src = src;
     apply_pending_scale();
     static PresentLog log;
@@ -8219,6 +8342,7 @@ bool present(const DisplaySource &src) {
         if (reconfigure) configure_surface();
         return true;
     }
+    PS2_TEST_LOSS(show);
     WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
     const auto submit_from = PresentLog::Clock::now();
     ps2::hitch::enter_present_stage("submitting the picture (submit)");
@@ -8340,6 +8464,7 @@ bool make_overlay_pipeline() {
 }  // namespace
 
 void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height, std::uint32_t x, std::uint32_t y) {
+    if (loss::dead()) return;
     post::drain();
     if (!rgba || !width || !height || !g_surface) {
         g_overlay.on = false;
@@ -8379,7 +8504,8 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
 }
 
 bool present_again() {
-    if (!g_surface) return false;
+    PS2_TEST_LOSS(again);
+    if (!g_surface || loss::dead()) return false;
     post::drain();
     apply_pending_scale();
     if (!g_have_previous) {  // no picture yet: the panel alone, over what the memory holds (black at power-on). Netplay waits for player 2 before the game starts.
@@ -8399,6 +8525,7 @@ bool present_again() {
         if (st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated || st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) configure_surface();
         return false;
     }
+    PS2_TEST_LOSS(held);
     WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
     submit(target);
 #ifndef __EMSCRIPTEN__
@@ -8424,6 +8551,7 @@ Copy g_copies[3];
 std::uint64_t g_copy_order = 0;
 
 bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    if (loss::dead()) return false;
     post::drain();
     g_last_src = src;
     apply_pending_scale();
@@ -8489,6 +8617,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
 }
 
 bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    if (loss::dead()) return false;
     g_last_src = src;
     apply_pending_scale();
     flush_all();
@@ -8499,15 +8628,50 @@ bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::ui
     height = src.height * g_scale;
     rgba.resize(static_cast<std::size_t>(width) * height);
     read_back(g_scratch, rgba.size() * 4, rgba.data());
-    return true;
+    return !loss::dead();
 }
 
 static bool g_suspended = false;
 
 bool suspended() { return g_suspended; }
 
+bool lost() { return loss::dead(); }
+bool lost_d3d12() { return loss::dead() && loss::on_d3d12(); }
+
+void test_close() { PS2_TEST_LOSS(close); }
+
+namespace loss {
+void describe(char *text, std::size_t size) {
+    const LastWork &w = g_last_works[g_last_work % std::size(g_last_works)];
+    const LastWork &most = *std::max_element(std::begin(g_last_works), std::end(g_last_works), [](const LastWork &a, const LastWork &b) { return a.groups < b.groups; });
+    char card[256] = "";
+#ifndef __EMSCRIPTEN__
+    const auto ms = [now = guard::now_ns()](std::int64_t then) { return static_cast<double>(now - then) / 1e6; };
+    const guard::Progress &p = guard::g_progress;
+    int n = 0;
+    if (!p.finished) n = std::snprintf(card, sizeof card, "the card had finished nothing yet");
+    else if (p.waits) n = std::snprintf(card, sizeof card, "the card had finished nothing for %.0f ms, its oldest work is %.0f ms old", ms(p.finished), ms(p.handed_over));
+    else n = std::snprintf(card, sizeof card, "the card had finished its work %.0f ms ago", ms(p.finished));
+    std::snprintf(card + n, sizeof card - static_cast<std::size_t>(n), " (last asked %.0f ms ago; slowest call since then %s, %.0f ms)", ms(p.asked), p.slowest_name.load(),
+                  static_cast<double>(p.slowest) / 1e6);
+#endif
+    std::snprintf(text, size, "refresh %llu, resolution %ux, %s, draw program %s wgpu's checks; %s; last work handed over: refresh %llu, %u commands, %llu groups, %u KB, the last one %s %u x %u; the largest of the last 8: refresh %llu, %u commands, %llu groups",
+                  static_cast<unsigned long long>(frame_count()), g_scale, g_suspended ? "not drawing" : g_surface ? "in a window" : "no window", g_no_checks ? "without" : "with", card,
+                  static_cast<unsigned long long>(w.frame), w.commands, static_cast<unsigned long long>(w.groups), w.bytes / 1024, w.kind < kPipelines ? kEntryPoints[w.kind] : "none", w.x, w.y,
+                  static_cast<unsigned long long>(most.frame), most.commands, static_cast<unsigned long long>(most.groups));
+}
+}
+
+// The lost device draws no more; there is no way back to this renderer in this run (resume).
+static void suspend_lost() {
+    let_go();
+    g_mode = g_current_mode = Mode::off;
+    g_suspended = true;
+}
+
 void suspend() {
     if (g_mode == Mode::off) return;
+    if (loss::dead()) return suspend_lost();
     detach_surface();
     finish_downloads();
     wait_idle();
@@ -8516,6 +8680,7 @@ void suspend() {
     for (bool waiting = true; waiting;) {  // pictures on their way to display_async
         waiting = false;
         for (Copy &c : g_copies) waiting = waiting || (c.busy && !c.ready);
+        if (loss::dead()) return suspend_lost();
         if (waiting) pump();
     }
     for (Copy &c : g_copies) {
@@ -8537,7 +8702,7 @@ void suspend() {
     g_overlay.capacity = 0;
     g_overlay.on = false;
     release(g_group, wgpuBindGroupRelease);
-    while (g_query_pending && !g_query_ready) pump();  // its map callback sets one of the two
+    while (g_query_pending && !g_query_ready && !loss::dead()) pump();  // its map callback sets one of the two
     if (g_query_ready) wgpuBufferUnmap(g_query_read);
     g_query_ready = g_query_pending = false;
     // Every buffer goes, small ones too: wgpu puts them into shared blocks of 64 to 256 MB, and 16 bytes keep a whole block. It always keeps the
@@ -8561,7 +8726,7 @@ void suspend() {
 }
 
 bool resume(std::uint32_t wanted_scale) {
-    if (!g_suspended) return false;
+    if (!g_suspended || loss::dead()) return false;
     wanted_scale = std::clamp<std::uint32_t>(wanted_scale, 1u, 4u);
     const bool other_scale = wanted_scale != g_scale;
     g_scale = wanted_scale;
@@ -8574,6 +8739,7 @@ bool resume(std::uint32_t wanted_scale) {
     if (!g_vram || !g_scratch || !g_decoded || !g_readback) return false;
     dec_reset();
     ensure_capacity();
+    if (loss::dead()) return false;  // it was lost while another renderer drew, and nothing had asked it since
     ps2::set_video_scale(g_scale);
     ps2::set_tex_pack_loaded(!g_tex_pack.empty());  // the other renderer may have found no file it can read
     g_mode = g_current_mode = Mode::primary;

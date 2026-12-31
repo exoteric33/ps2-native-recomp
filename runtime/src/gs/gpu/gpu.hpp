@@ -73,6 +73,11 @@ void detach_surface();  // gives the window back, so that another renderer can d
 bool can_suspend();
 void suspend();
 bool suspended();
+// The graphics driver took the device away (gpu_loss.hpp): nothing is drawn, shown or read back any more, and resume does not bring it back in this run.
+// suspend then frees the window and the memory for the renderer that takes over.
+bool lost();
+bool lost_d3d12();  // and it was a Direct3D 12 device
+void test_close();  // PS2_GPU_LOSE=<refresh>:<way>:close, for tests only
 bool resume(std::uint32_t scale);
 bool present(const DisplaySource &src);
 std::uint32_t scale();

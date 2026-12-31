@@ -62,6 +62,9 @@ void set_cache_folder(std::string folder)
 	EmuFolders::Cache = std::move(folder);
 }
 
+static const char* g_why_not_open = "";
+const char* why_not_open() { return g_why_not_open; }
+
 static int g_log_level = LOGLEVEL_INFO;
 
 void set_log_level(int level) { g_log_level = level; }
@@ -262,6 +265,7 @@ static bool open_renderer(GSRendererType type, std::uint8_t* registers)
 extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 {
 	g_registers = registers;
+	g_why_not_open = "";
 	Log::SetHostOutputLevel(static_cast<LOGLEVEL>(g_log_level), log_line);
 	GSRendererType type = GSRendererType::Auto;
 	if (!std::strcmp(renderer, "null"))
@@ -279,6 +283,7 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 #ifdef _WIN32
 	if (!placeholder_memory())
 	{
+		g_why_not_open = "The new renderer needs Windows 10 version 1803 or newer.";
 		std::fprintf(stderr, "[gs] PCSX2's renderer needs Windows 10 version 1803 or newer\n");
 		return false;
 	}
@@ -291,6 +296,7 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 	{
 		std::fprintf(stderr, "[gs] PCSX2's renderer needs the shaderc library, which is not on this system: install the package shaderc (Debian and Ubuntu: libshaderc1, "
 							 "Fedora: libshaderc)\n");
+		g_why_not_open = "The new renderer needs the package shaderc (Debian and Ubuntu: libshaderc1, Fedora: libshaderc).";
 		return false;
 	}
 	// PS2_GS_FETCH=0: shaders read the picture they draw on behind barriers, not with the driver's framebuffer fetch. NVIDIA's and AMD's drivers do

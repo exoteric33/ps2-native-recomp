@@ -20,6 +20,9 @@ enum class Window { none, win32, x11, wayland, macos };
 // The window the next open draws into. Window::none: no window and no swap chain, the picture is only read back.
 void set_window(Window type, void* display, void* handle, std::uint32_t width, std::uint32_t height, float scale = 1.0f, float refresh_rate = 0.0f);
 
+// Why the last open failed, as a whole sentence for the player, when it is something this side knows; else "".
+const char* why_not_open();
+
 // Where compiled shaders are kept between runs; "" (the default) keeps none.
 void set_cache_folder(std::string folder);
 

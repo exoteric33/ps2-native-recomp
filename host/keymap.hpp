@@ -148,7 +148,11 @@ Config defaults();
 void parse(const std::string &text, Config &config, std::vector<std::string> &problems);
 
 std::string input_name(int input);              // "Left Shift", "Left Mouse"
-std::string default_file_text();                // keys.ini as written on the first start
+std::string default_file_text();                // keys.ini with the defaults, no renderer chosen
+// Who draws while there is no keys.ini (Config::renderer). At the game's first start: PCSX2's renderer where the program has it and the processor
+// can run it (`offered`). A file that goes missing while the game runs (`now`: what it said) comes back with the same choice.
+int renderer_without_file(bool first_start, bool offered, int now);
+std::string new_file_text(int renderer);        // keys.ini as it is written when it is missing: the defaults, and the renderer's line unless it is -1
 std::string card_text(const Config &config);    // the lines of the key card
 // the program's own keys cannot be given to the game: F1, F2, F5, F8, F9, F11
 bool is_reserved(int input);

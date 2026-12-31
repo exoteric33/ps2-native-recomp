@@ -712,11 +712,20 @@ static bool open_offered(std::uint32_t scale) {
     return false;
 }
 
+// The renderer chosen at the start did not open, and the classic one took its place. True once: host/window.cpp says it over the picture.
+static std::atomic<bool> g_backend_failed{false};
+bool backend_failed() { return g_backend_failed.load(std::memory_order_relaxed) && g_backend_failed.exchange(false); }
+
 const Backend *open_backend() {
     if (open_offered(static_cast<std::uint32_t>(std::max(std::atoi(os::env("PS2_SCALE").c_str()), 1)))) return g_offered;
     g_backend.store(nullptr);
+    g_backend_failed.store(true);
 #ifdef PS2_GPU
-    if (!gpu::init(gpu::Mode::primary)) std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
+    bool ready = false;
+    const auto start = [&ready] { ready = gpu::init(gpu::Mode::primary); };
+    if (g_options.while_busy) g_options.while_busy(start);  // it compiles its shaders, seconds or more: the window answers meanwhile
+    else start();
+    if (!ready) std::fprintf(stderr, "[gs] WebGPU unavailable, using the software renderer\n");
 #endif
     return nullptr;
 }

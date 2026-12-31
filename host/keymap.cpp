@@ -694,6 +694,10 @@ std::string list(const Config &c, int action) {
 
 }  // namespace
 
+int renderer_without_file(bool first_start, bool offered, int now) { return !first_start ? now : offered ? 1 : -1; }
+
+std::string new_file_text(int renderer) { return renderer < 0 ? default_file_text() : with_renderer(default_file_text(), renderer); }
+
 std::string default_file_text() {
     const Config c = defaults();
     std::string t =
@@ -742,8 +746,9 @@ std::string default_file_text() {
         "\n# The inner resolution: 1, 2, 3 or 4 times the console's (sharper, and more work for the graphics chip), up to 8 with the pcsx2\n"
         "# renderer. Used when the game starts; the quick menu (F1) writes it here. PS2_SCALE, when it is set, wins over this line.\n"
         "# scale = 1\n"
-        "\n# Who draws the picture: classic (our own, the default) or pcsx2 (PCSX2's, in programs built with it). Used when the game starts;\n"
-        "# the quick menu (F1) changes it while the game runs and writes it here. PS2_GS, when it is set, wins over this line.\n"
+        "\n# Who draws the picture: pcsx2 (PCSX2's renderer, in programs built with it) or classic (our own). A new game starts with pcsx2 and gets\n"
+        "# its line at the end of this file; a file without the line means classic. Used when the game starts; the quick menu (F1) changes it\n"
+        "# while the game runs and writes it here. PS2_GS, when it is set, wins over this line.\n"
         "# renderer = classic\n"
         "\n# Text, icons and menus drawn at the console's own size, when the inner resolution is above 1: soft (plain bilinear, as\n"
         "# before), sharp (the default: each texel keeps its colour, its edges stay smooth) or sharpest. Used when the game starts;\n"

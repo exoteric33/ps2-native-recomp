@@ -884,7 +884,7 @@ function Get-PlayCommand([string]$name) {
 $KeysMark = '# written by the app before the first start'   # host\keymap.hpp knows these words: the game then writes the full file around the choice
 $Latin1 = [Text.Encoding]::GetEncoding(28591)   # every byte of the player's file comes back as it was
 $RendererNew = 'New renderer'
-$RendererHint = 'The new renderer is much faster and stays fast at higher resolutions, but it is fresh: if something looks wrong, switch it off. The choice counts from the next start. In the game: F1, Renderer.'
+$RendererHint = 'The new renderer is recommended: much faster, at higher resolutions too. If something looks wrong, switch it off. The choice counts from the next start. In the game: F1, Renderer.'
 
 function Test-NewGraphics([string]$name) {
     try { (Get-Content -LiteralPath (Join-Path $Root "build\native-$name\.port-config") -Raw -ErrorAction Stop) -match ' pcsx2-renderer' } catch { $false }
@@ -904,9 +904,10 @@ function Get-NewGraphics([string]$name) {
     ($at -ge 0) -and ($lines[$at] -match '^\s*renderer\s*=\s*pcsx2\s*$')
 }
 
+# A game without a keys.ini starts with the new renderer (host\window.cpp), so 'classic' is written down then, too.
 function Set-NewGraphics([string]$name, [bool]$on) {
-    if ((Get-NewGraphics $name) -eq $on) { return }
     $file = Get-GameFile $name 'keys.ini'
+    if ((Get-NewGraphics $name) -eq $on -and (Test-Path -LiteralPath $file)) { return }
     $line = 'renderer = ' + $(if ($on) { 'pcsx2' } else { 'classic' })
     if (Test-Path -LiteralPath $file) {
         $lines = [IO.File]::ReadAllText($file, $Latin1) -split "`n"
@@ -917,8 +918,8 @@ function Set-NewGraphics([string]$name, [bool]$on) {
     [IO.File]::WriteAllText($file, $text, $Latin1)
 }
 
-# The renderer for all games: what the player picked last, kept next to the app's other notes (an update leaves that folder alone). A game
-# built later starts with it. Nothing picked yet: classic.
+# The renderer for all games: what the player picked last, kept next to the app's other notes (an update leaves that folder alone). Until the
+# player picks one it is what Initialize-RendererChoice wrote there. '': no note.
 function Get-RendererChoice {
     try { $t = (Get-Content -LiteralPath (Join-Path $UpdateDir 'renderer.txt') -Raw -ErrorAction Stop).Trim(); if ($t -eq 'new' -or $t -eq 'classic') { return $t } } catch { }
     ''
@@ -938,6 +939,27 @@ function Get-RendererState($names) {
     $used[0]
 }
 
+# A game the app built that has its program or was started before. One whose last build was cancelled or failed is not in the list of games
+# (Get-AllBuiltNames), but it is no new game either.
+function Test-KnownGame([string]$name) {
+    (Test-Path -LiteralPath (Get-GameFile $name 'app.json')) -and
+        ((Test-Path -LiteralPath (Join-Path $Root "build\native-$name\ps2run.exe")) -or (Test-Path -LiteralPath (Get-GameFile $name 'keys.ini')))
+}
+
+function Get-KnownNames {
+    if (-not (Test-Path -LiteralPath $GamesDir)) { return }
+    foreach ($dir in Get-ChildItem -LiteralPath $GamesDir -Directory) { if (Test-KnownGame $dir.Name) { $dir.Name } }
+}
+
+# Once, when the app opens and there is no note yet: a player without a game (Get-KnownNames) starts with the new renderer; whoever has games
+# keeps the classic one, unless all of them draw with the new one already. The note stays, so later games and updates change nothing about it.
+function Initialize-RendererChoice($names) {
+    if (Get-RendererChoice) { return }
+    $new = $true
+    foreach ($n in @($names | Where-Object { $_ })) { if (-not (Test-NewGraphics $n) -or -not (Get-NewGraphics $n)) { $new = $false } }
+    Set-RendererChoice $(if ($new) { 'new' } else { 'classic' })
+}
+
 # One choice for every game that has both renderers, and for the games built later. A file that cannot be written does not stop the others.
 function Set-RendererForAll($names, [bool]$on) {
     Set-RendererChoice $(if ($on) { 'new' } else { 'classic' })
@@ -953,12 +975,22 @@ function Set-RendererForGame([string]$name, [bool]$on, $names) {
     if ($renderer -eq 'new' -or $renderer -eq 'classic') { Set-RendererChoice $renderer }
 }
 
-# After a build: a game for which nobody chose yet (no 'renderer' line in its keys.ini) gets the player's last choice; any other keeps its own.
-function Use-RendererChoice([string]$name) {
-    if ((Get-RendererChoice) -ne 'new' -or -not (Test-NewGraphics $name)) { return }
+# After a build. A game with a 'renderer' line in its keys.ini keeps it. A new game gets what the player's other games use (what the tiles on the
+# first screen show), and when they differ or there are none, the choice for all games. $again: it was built before, so it is not a new one, and
+# neither is one that was started before (it has a keys.ini): they get the new renderer only when that is the choice for all games.
+function Use-RendererChoice([string]$name, [bool]$again, $names) {
+    if (-not (Test-NewGraphics $name)) { return }
     $file = Get-GameFile $name 'keys.ini'
-    if ((Test-Path -LiteralPath $file) -and (Find-RendererLine ([IO.File]::ReadAllText($file, $Latin1) -split "`n")) -ge 0) { return }
-    Set-NewGraphics $name $true
+    $started = Test-Path -LiteralPath $file
+    if ($started -and (Find-RendererLine ([IO.File]::ReadAllText($file, $Latin1) -split "`n")) -ge 0) { return }
+    $others = @(@($names) | Where-Object { $_ -and $_ -ne $name })
+    $choice = Get-RendererChoice
+    if (-not $choice) { $choice = if ($again -or $started -or $others.Count -gt 0) { 'classic' } else { 'new' } }   # the note could not be written
+    if (-not $again -and -not $started) {
+        $shown = Get-RendererState $others
+        if ($shown -eq 'new' -or $shown -eq 'classic') { $choice = $shown }
+    }
+    Set-NewGraphics $name ($choice -eq 'new')
 }
 
 # How many vector programs (VU1 microprograms) were recorded since the last build. ps2run writes every vector program it has to
@@ -1618,11 +1650,11 @@ function Add-Tile([string]$name, [string]$title, [string]$big, [string]$small, [
     $U.rendererCard.Controls.Add($tile)
     $tile
 }
-$U.tileNew = Add-Tile 'TileNew' $RendererNew 'Much faster, sharp up to 8x' "PCSX2's graphics code, built in" 'NEW in v0.1.0' 8 1
+$U.tileNew = Add-Tile 'TileNew' $RendererNew 'Much faster, sharp up to 8x' "PCSX2's graphics code, built in" 'Recommended' 8 1
 $U.tileClassic = Add-Tile 'TileClassic' 'Classic renderer' 'My own renderer' 'Texture packs and picture looks (F2)' '' 364 2
 $U.tileNew.Add_Click({ Select-Renderer $true })
 $U.tileClassic.Add_Click({ Select-Renderer $false })
-[void](Add-Label $U.rendererCard 'rendererNote' 'The new renderer is fresh: tested on Intel and NVIDIA graphics so far. If something looks wrong, switch back here or in the game with F1.' 14 110 692 38 (New-Font 10) $C.Ink)
+[void](Add-Label $U.rendererCard 'rendererNote' 'The new renderer is recommended. If something looks wrong with it, switch to the classic one here or in the game with F1.' 14 110 692 38 (New-Font 10) $C.Ink)
 [void](Add-Label $U.rendererCard 'rendererTruth' "Either way, the game's main code is recompiled into a real PC program." 14 152 692 20 (New-Font 10) $C.Muted)
 $U.rendererMixed = New-Object Ps2Ui.Chip
 $U.rendererMixed.Name = 'RendererMixed'
@@ -2018,7 +2050,7 @@ $U.graphics.Location = New-Point 72 174
 $U.graphics.Size = New-Size 200 38
 $U.graphics.Add_CheckedChanged({ param($sender, $e) Switch-Graphics $State.Game $sender })
 $U.doneCard.Controls.Add($U.graphics)
-$U.graphicsNote = Add-Label $U.doneCard 'RendererNote' 'Much faster, but fresh: tested on Intel and NVIDIA graphics so far. If something looks wrong, switch back here or in the game with F1.' 276 174 432 38 (New-Font 10) $C.Muted 'MiddleLeft'
+$U.graphicsNote = Add-Label $U.doneCard 'RendererNote' 'Recommended: much faster. If something looks wrong, switch to the classic renderer here or in the game with F1.' 276 174 432 38 (New-Font 10) $C.Muted 'MiddleLeft'
 $U.play = Add-Button $w 'Play' 'Play' 220 266 360 52 'primary' 22
 $U.shortcut = Add-Button $w 'MakeShortcut' 'Make desktop shortcut' 130 322 260 38 'secondary' 13
 $U.onefile = Add-Button $w 'MakeOneFile' 'Make one file...' 410 322 260 38 'secondary' 13
@@ -2543,7 +2575,7 @@ function Update-Renderers {
     $U.subtitle.Text = if ($tiles -and $renderer -eq 'mixed') { 'Pick one renderer for all, or switch each game below.' } elseif ($tiles) { 'Pick the renderer for all your games.' } else { 'Turn your own PlayStation 2 game into a program for this PC.' }
     $U.newsChip.Visible = -not $tiles -and -not $InstallProblem
     $U.news.Visible = $U.newsChip.Visible
-    $how = if ($renderer) { 'Switch it on per game.' } elseif ($names.Count -gt 0) { 'Build again to get it.' } else { 'Build a game to pick it.' }
+    $how = if ($renderer) { 'Switch it on per game.' } elseif ($names.Count -gt 0) { 'Build again to get it.' } else { 'Your games start with it.' }
     $U.news.Text = "New renderer (PCSX2's graphics code): much faster, sharp up to 8x. $how"
 }
 
@@ -3337,7 +3369,7 @@ function Start-Build([string]$name, [string]$image, [bool]$faster = $false, $pat
     if (-not $faster) { $patch = Get-BuildPatches }
     $b = @{ Name = $name; Image = $image; Plan = @(); Index = -1; Pending = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew()
             LogFile = (Get-GameFile $name 'build.log'); Child = $null; Bar = 0.0; Tail = New-Object 'Collections.Generic.List[string]'; Error = ''; Failed = $false; Step = 0
-            Patch = $patch; Wide = $false; Faster = $faster; Batch = $batch; Pack = $null }
+            Patch = $patch; Wide = $false; Faster = $faster; Batch = $batch; Pack = $null; Again = (Test-KnownGame $name) }
     if (-not $faster -and $State.TexPackTouched) { $b.TexPack = [string]$State.TexPack }   # picked for this game; without a pick the game keeps what it has
     New-Item -ItemType Directory -Force -Path (Join-Path $GamesDir $name) | Out-Null
     [IO.File]::WriteAllText($b.LogFile, '', (New-Object Text.UTF8Encoding($false)))
@@ -3825,7 +3857,7 @@ function Complete-Build($b) {
                   pnach = (Get-RootRelative $b.Patch.File); sections = @($b.Patch.Chosen); patches = (Get-RootRelative $patchList); widescreen = $(if ($b.Wide) { '1' } else { '' }); tex_pack = (Get-SavedTexPack $name) }
     if (-not (Save-BuildTexPack $b)) { Write-AppLog "The texture pack of $name was not saved: $(Get-TexturePackErrorText)" }
     if ($b.ContainsKey('TexPack')) { Clear-TexPackChoice }
-    try { Use-RendererChoice $name } catch { Write-AppLog $_.Exception.ToString() }
+    try { Use-RendererChoice $name $b.Again (Get-AllBuiltNames) } catch { Write-AppLog $_.Exception.ToString() }
     if ($b.Batch) { Complete-Rebuild $b 'done' ''; return }
     $State.Game = $name
     try { [Media.SystemSounds]::Asterisk.Play() } catch { }
@@ -4665,6 +4697,7 @@ $form.Add_Activated({ try { Update-FasterOffers; Update-Graphics } catch { Write
 # Leftovers of an update that was stopped half way (nothing of them is used), then the quiet look for a newer version.
 foreach ($leftover in 'new', 'old') { try { Remove-Item -LiteralPath (Join-Path $UpdateDir $leftover) -Recurse -Force -ErrorAction Stop } catch { } }
 try { Get-ChildItem -LiteralPath $UpdateDir -File -ErrorAction Stop | Where-Object { $_.Name -like 'download*' } | Remove-Item -Force } catch { }
+try { Initialize-RendererChoice (Get-KnownNames) } catch { Write-AppLog $_.Exception.ToString() }
 Start-UpdateCheck
 Show-Screen 'welcome'
 [void]$form.ShowDialog()

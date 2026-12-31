@@ -11,9 +11,10 @@ presses no keys of the real keyboard. Checked:
   2. simulated: the automatic line, PCSX2's renderer on Direct3D 11, the same cycles as 1;
   3. simulated, Direct3D 11 as software too: the classic renderer on the software adapter, as before this change;
   4. simulated with PS2_GS=classic: the classic renderer on the software adapter, no automatic choice;
-  5. simulated in a hidden window: the title note, keys.ini gets no renderer line;
+  5. simulated in a hidden window, a game from before (a keys.ini without a renderer line): the title note, still no renderer line;
   6. the same with a quick save and a quick load, then the quick menu's change to the classic renderer: all three work.
      (A state loaded into the classic renderer on the software adapter took over 15 minutes for one frame here.)
+  7. simulated in a hidden window, a new game: PCSX2's renderer by its own line in keys.ini, on an API that this PC has.
 """
 
 import argparse
@@ -101,14 +102,18 @@ def main():
     if not only or 5 in only:
         mc, folder = card("5")
         keys = os.path.join(folder, "keys.ini")
+        with open(keys, "w") as f:
+            f.write("cross = K\n")
         code, text, _ = run("5-window", base + mc + ["--window", "--frames", "300"], dict(sim, PS2_KEYS=keys), out)
         check(code == 0, "5: ends with code 0")
         check("presented by PCSX2's renderer" in text, "5: PCSX2's renderer has the window")
         written = open(keys, encoding="utf-8").read() if os.path.exists(keys) else ""
-        check(written != "" and not re.search(r"(?m)^\s*renderer\s*=", written), "5: keys.ini was written with no renderer line")
+        check(written != "" and not re.search(r"(?m)^\s*renderer\s*=", written), "5: keys.ini has no renderer line")
     if not only or 6 in only:
         mc, folder = card("6")
         keys = os.path.join(folder, "keys.ini")
+        with open(keys, "w") as f:
+            f.write("cross = K\n")
         code, text, _ = run("6-state-and-change", base + mc + ["--window", "--frames", "330"],
                             dict(sim, PS2_KEYS=keys, PS2_TEST_KEYS="200:save,250:load,300:renderer"), out)
         check(code == 0, "6: ends with code 0")
@@ -117,6 +122,15 @@ def main():
         check("the painter draws from here on" in text, "6: the quick menu's change to the classic renderer (on the software adapter: slow)")
         written = open(keys, encoding="utf-8").read() if os.path.exists(keys) else ""
         check(re.search(r"(?m)^\s*renderer\s*=\s*classic", written) is not None, "6: the player's change is written to keys.ini, as always")
+    if not only or 7 in only:
+        mc, folder = card("7")
+        keys = os.path.join(folder, "keys.ini")
+        if os.path.exists(keys):
+            os.remove(keys)
+        code, text, _ = run("7-new-game", base + mc + ["--window", "--frames", "300"], dict(sim, PS2_KEYS=keys), out)
+        check(code == 0, "7: ends with code 0")
+        check("presented by PCSX2's renderer" in text and AUTO not in text, "7: PCSX2's renderer because keys.ini says so")
+        check(re.search(r"(?m)^renderer = pcsx2", open(keys, encoding="utf-8").read()) is not None, "7: the new keys.ini has the line")
     print(f"{len(FAILED)} failed")
     return 1 if FAILED else 0
 

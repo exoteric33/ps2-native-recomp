@@ -94,7 +94,11 @@
 #include "../runtime/src/gs/backend.hpp"
 namespace ps2::gs {
 bool backend_automatic();  // gs.cpp: PCSX2's renderer was chosen at the start because the classic one has no real graphics chip here
+bool backend_failed();     // gs.cpp: PCSX2's renderer was chosen at the start and did not open; true once, the classic one draws
 }
+#ifdef PS2_GS_PCSX2
+#include "../runtime/src/gs/pcsx2/pcsx2_gs.hpp"
+#endif
 #ifdef PS2_GPU
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
 #endif
@@ -721,8 +725,11 @@ void remember_keys_time() {
 
 void sound_settings_changed();
 
-// Reads keys.ini; writes it with the defaults when it is missing. A line that cannot be read is logged and ignored.
-void load_keys() {
+// Reads keys.ini; writes it with the defaults when it is missing. A line that cannot be read is logged and ignored. True: the game's first
+// start, there was no file yet.
+bool load_keys() {
+    static bool loaded = false;
+    const int without_file = keymap::renderer_without_file(!loaded, ps2::gs::offered_backend() != nullptr, g_keys.renderer);
     std::string text;
     bool have = false;
     if (std::FILE *f = ps2::os::open(g_keys_path, "rb")) {
@@ -732,7 +739,7 @@ void load_keys() {
         std::fclose(f);
         have = true;
     } else if (std::FILE *out = ps2::os::open(g_keys_path, "w")) {
-        const std::string defaults = keymap::default_file_text();
+        const std::string defaults = keymap::new_file_text(without_file);
         std::fwrite(defaults.data(), 1, defaults.size(), out);
         std::fclose(out);
         std::fprintf(stderr, "[keys] wrote %s with the default keys\n", g_keys_path.c_str());
@@ -742,6 +749,7 @@ void load_keys() {
     keymap::Config config = keymap::defaults();
     std::vector<std::string> problems;
     if (have) keymap::parse(text, config, problems);
+    else config.renderer = without_file;
     // The app may write its choice of the renderer before the game's first start: then the file becomes the full one with that choice.
     if (have && text.starts_with(keymap::kAppMark)) {
         if (std::FILE *out = ps2::os::open(g_keys_path, "w")) {
@@ -762,6 +770,9 @@ void load_keys() {
                  problems.size() == 1 ? "" : "s", g_keys.mouse_stick == 0 ? "off" : g_keys.mouse_stick == 1 ? "left" : "right");
     apply_mouse_mode();
     sound_settings_changed();
+    const bool first_start = !loaded && !have;
+    loaded = true;
+    return first_start;
 }
 
 // when the window gets the focus back, and when the key card opens: pick up changes the player made to keys.ini
@@ -1133,7 +1144,7 @@ void rewrite_keys_file(const std::function<std::string(const std::string &)> &ch
         while ((n = std::fread(buffer, 1, sizeof buffer, f)) > 0) text.append(buffer, n);
         std::fclose(f);
     } else {
-        text = keymap::default_file_text();
+        text = keymap::new_file_text(g_keys.renderer);
     }
     text = change(text);
     if (std::FILE *out = ps2::os::open(g_keys_path, "wb")) {
@@ -2202,6 +2213,14 @@ void show_notice() {
         g_note_text.clear();
         if (!g_menu.is_open()) menu_paint(false);
     }
+    if (ps2::gs::backend_failed()) {
+        std::string why = "The new renderer could not start on this PC.";
+#ifdef PS2_GS_PCSX2
+        if (const char *known = ps2::gs::pcsx2::why_not_open(); *known) why = known;
+#endif
+        g_slow_text = why + " The classic renderer draws.";
+        std::fprintf(stderr, "[video] %s\n", g_slow_text.c_str());
+    }
     if (!g_slow_text.empty() && g_note_text.empty() && !g_menu.is_open()) {
         g_note_text = std::move(g_slow_text);
         g_slow_text.clear();
@@ -2956,7 +2975,7 @@ bool open_window(bool fullscreen) {
             if (word == keymap::look_word(i) || word == std::to_string(i)) g_look = i, g_look_forced = true;
         if (!g_look_forced) std::fprintf(stderr, "[video] PS2_LOOK=%s is not crisp, crisp_edges, soft, soft_edges, sharp, sharp_edges or 0 to 5, ignored\n", word.c_str());
     }
-    load_keys();
+    const bool first_start = load_keys();
     // Widescreen: the 'widescreen' line of keys.ini (the quick menu writes it) wins over --widescreen, so the player's last choice stays.
     if (g_keys.widescreen >= 0 && ps2::g_options.widescreen_built) {
         std::fprintf(stderr, "[video] widescreen = %s in %s is ignored: this game's 16:9 patch is built in\n", g_keys.widescreen ? "on" : "off", g_keys_path.c_str());
@@ -2971,14 +2990,15 @@ bool open_window(bool fullscreen) {
         ps2::os::set_env("PS2_SCALE", std::to_string(g_keys.scale));
         std::fprintf(stderr, "[video] resolution %dx from %s (scale = %d)\n", g_keys.scale, g_keys_path.c_str(), g_keys.scale);
     }
-    // Who draws, the same way: PS2_GS when it is set, else the 'renderer' line of keys.ini, else the painter.
+    // Who draws, the same way: PS2_GS when it is set, else the 'renderer' line of keys.ini, else the painter. A new keys.ini has the line
+    // (load_keys); where the processor cannot run PCSX2's renderer it has none, and the first start says why the classic one draws.
     g_renderer_locked = !ps2::os::env("PS2_GS").empty();
-    if (!g_renderer_locked && g_keys.renderer == 1) {
+    if (!g_renderer_locked && (g_keys.renderer == 1 || (first_start && ps2::gs::refused_backend()))) {
         if (const char *name = ps2::gs::offered_backend()) {
             ps2::os::set_env("PS2_GS", name);
             std::fprintf(stderr, "[video] renderer %s from %s\n", name, g_keys_path.c_str());
         } else if (const char *why = ps2::gs::refused_backend()) {
-            std::fprintf(stderr, "[video] %s asks for the pcsx2 renderer. %s The classic one draws\n", g_keys_path.c_str(), why);
+            std::fprintf(stderr, "[video] %s The classic renderer draws\n", why);
             g_slow_text = std::string(why) + " The classic renderer draws.";
         } else {
             std::fprintf(stderr, "[video] %s asks for the pcsx2 renderer, which is not in this program: the classic one draws\n", g_keys_path.c_str());

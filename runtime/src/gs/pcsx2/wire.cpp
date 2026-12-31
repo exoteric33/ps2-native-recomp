@@ -532,6 +532,9 @@ bool open(const BackendOptions& options)
 	EmuConfig.GS.UpscaleMultiplier = options.scale;
 	EmuConfig.GS.AspectRatio = options.widescreen ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 	EmuConfig.CurrentAspectRatio = EmuConfig.GS.AspectRatio; // the one the present reads
+	// PS2_GS_ADAPTER=<name>, for tests: that graphics chip instead of the first one, "Microsoft Basic Render Driver" for Windows' software one
+	if (const char* adapter = std::getenv("PS2_GS_ADAPTER"))
+		EmuConfig.GS.Adapter = adapter;
 	EmuConfig.GS.FXAA = false;
 	// PS2_NO_DEINTERLACE (as for the other renderers): each field as it is, without the half-height field's offset of one line on
 	// alternate fields. A game patched to draw every field at the same place (a progressive or 60 fps patch) would otherwise jump by a

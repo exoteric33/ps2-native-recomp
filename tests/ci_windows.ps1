@@ -44,7 +44,7 @@ if ($Part -eq 'tools') {
 }
 
 # (it sets a $root of its own)
-. "$checkout\tools\portable\env.ps1" -Quiet -Keep GITHUB_TOKEN
+. "$checkout\tools\portable\env.ps1" -Quiet -Keep GITHUB_TOKEN, CI
 $env:SDL_AUDIODRIVER = 'dummy'
 $env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'   # the build machine gives the short form (C:\Users\RUNNER~1\...)
 foreach ($name in 'clang++', 'cmake', 'ninja', 'python', 'bash', 'git') {
@@ -133,12 +133,15 @@ switch ($Part) {
         $build = "build/$($build[0].Name)"
         $programs = 'ps2thbasetest', 'ps2sifcmdtest', 'ps2sifbindtest', 'ps2vifreadbacktest', 'ps2vuregtest', 'ps2gscopytest', 'ps2clutcpsmtest', 'ps2bilinearcuttest',
             'ps2savetest', 'ps2discinputtest', 'ps2iopboundstest', 'ps2romdirtest', 'ps2cardfilestest', 'ps2rollbackstatetest',
-            'ps2cdvdinittest', 'ps2cdvdreadytest', 'ps2cdvdcommandstest', 'ps2fileiolayoutstest', 'ps2discfoldertest'
+            'ps2cdvdinittest', 'ps2cdvdreadytest', 'ps2cdvdcommandstest', 'ps2fileiolayoutstest', 'ps2discfoldertest',
+            'ps2spu2sametest', 'ps2iopthreadlisttest'
         # ps2savelocktest is left out: its two stand-in compilers write to one log letter by letter, and here they start at the same moment, so
         # the letters mix and its check of that log fails. The saves themselves passed. The Linux and Mac jobs run it.
         Test-One 'compile the test programs' { & ninja -C $build -k 0 @programs chdunpack }
         foreach ($name in $programs) {
             $more = @(if ($name -eq 'ps2savetest') { "$env:TEMP\savetest" })
+            # 20 random set-ups of the sound chip instead of 400
+            if ($name -eq 'ps2spu2sametest') { $more = @('20') }
             if ($name -in 'ps2gscopytest', 'ps2clutcpsmtest') { $env:PS2_GS = 'cpu' }
             Test-One $name { & "$build/$name.exe" @more }
             $env:PS2_GS = $null
@@ -166,6 +169,8 @@ switch ($Part) {
         Test-One 'tests/card_files.py' { Invoke-Python tests/card_files.py --cardtest "$build/ps2cardfilestest.exe" }
     }
     'app' {
+        # app-screens.ps1 opens the app's windows, also as big as on a 150 % screen; the build machine's own screen is 1024 x 768.
+        if ($env:CI) { Set-DisplayResolution -Width 1920 -Height 1080 -Force }
         # The tests start powershell.exe by its name, as Windows' own PATH allows.
         $env:Path += ";$system32\WindowsPowerShell\v1.0"
         # app-report-send.ps1 can write into the live report inbox; app-update-check.ps1 needs a folder and the network.

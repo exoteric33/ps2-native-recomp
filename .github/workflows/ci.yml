@@ -83,6 +83,7 @@ jobs:
           . scripts/cxx.sh
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}"
           ninja -C build/ci ps2runtime vujit_dump ps2thbasetest ps2sifcmdtest ps2sifbindtest ps2savetest ps2savelocktest ps2discinputtest ps2iopboundstest ps2romdirtest ps2cardfilestest ps2rollbackstatetest ps2cdvdinittest ps2cdvdreadytest ps2cdvdcommandstest ps2fileiolayoutstest ps2discfoldertest ps2idctexacttest chdunpack
+          ninja -C build/ci ps2spu2sametest ps2iopthreadlisttest
           ninja -C build/ci ps2vifreadbacktest ps2vuregtest ps2gscopytest ps2clutcpsmtest ps2bilinearcuttest
           ccache -s | head -n 5 || true
           echo "CXX_BIN=$cxx_bin" >> "$GITHUB_ENV"
@@ -128,6 +129,8 @@ jobs:
           build/ci/ps2fileiolayoutstest
           build/ci/ps2discfoldertest
           build/ci/ps2idctexacttest
+          build/ci/ps2spu2sametest 20
+          build/ci/ps2iopthreadlisttest
           "$CXX_BIN" -std=c++20 -O2 tests/stretch_test.cpp host/stretch.cpp -o build/ci/stretchtest
           build/ci/stretchtest
           "$CXX_BIN" -std=c++20 -O2 tests/switch_file_test.cpp host/switch_file.cpp -o build/ci/switchfiletest
@@ -318,6 +321,7 @@ jobs:
           name: logs-windows-x86_64
           path: |
             games/_autotests*/
+            build/app-screens/
             build/*.log
             build/*/*.log
           if-no-files-found: ignore

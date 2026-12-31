@@ -29,6 +29,8 @@ alignas(16) std::uint8_t g_iop_memory[2u << 20];
 namespace ps2::iop {
 alignas(16) std::uint8_t g_ram[(2u << 20) + 16];
 void bad_span(const char *, std::uint32_t, std::uint64_t, const char *) {}
+// the chip says where it wrote into the memory; no code is decoded here that would have to notice
+void ram_written(std::uint32_t, std::size_t) {}
 namespace kernel {
 std::uint64_t now() { return g_now; }
 void register_job(std::uint32_t kind, JobHandler handler) { g_handlers[kind] = handler; }

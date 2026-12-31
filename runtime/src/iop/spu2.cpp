@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -26,6 +27,11 @@ namespace ps2::iop {
 // libs.cpp: a guest address that reaches past the end of memory is said there (rate-limited).
 void bad_span(const char *what, std::uint32_t address, std::uint64_t size, const char *outcome);
 }
+
+// tests/spu2_same.cpp counts here which of the mixer's ways were taken
+#ifndef SPU2_PATH
+#define SPU2_PATH(name) void()
+#endif
 
 namespace ps2::iop::spu2 {
 
@@ -228,9 +234,11 @@ private:
 // queue in between and it is the same chip output, written here.
 WavFile g_chip_wav, g_out_wav;
 
-void check_irq(std::uint32_t address, std::uint32_t words) {
+inline bool waits_for_irq(const Core &k) { return (k.attr & 0x40u) && !k.irq; }
+
+void irq_reached(std::uint32_t address, std::uint32_t words) {
     for (Core &k : g_cores) {
-        if (!(k.attr & 0x40u) || k.irq) continue;
+        if (!waits_for_irq(k)) continue;
         if (((k.irqa - address) & kRamMask) >= words) continue;
         k.irq = true;
         static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
@@ -239,36 +247,69 @@ void check_irq(std::uint32_t address, std::uint32_t words) {
         hw::raise_interrupt(kSpuLine);
     }
 }
+// Asked for every block and every ring, and mostly no core waits for anything.
+inline void check_irq(std::uint32_t address, std::uint32_t words) {
+    if (waits_for_irq(g_cores[0]) || waits_for_irq(g_cores[1])) [[unlikely]] irq_reached(address, words);
+}
+
+// A sample outside 16 bits is rare in real sound data, so this is a jump that is hardly ever taken: with a minimum and a maximum instead, each
+// sample would wait for them, and the next sample waits for this one.
+inline std::int32_t saturated(std::int32_t v) {
+    if (static_cast<std::uint32_t>(v + 32768) > 65535u) [[unlikely]] return v < 0 ? -32768 : 32767;
+    return v;
+}
+
+// The 28 samples of a block. The 4-bit steps are taken apart eight at a time; then each sample needs the two before it.
+void decode_samples(Voice &v, std::uint32_t at, std::uint16_t header, std::int16_t *out) {
+    static const int kFilter[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
+    using Eight = std::uint16_t __attribute__((vector_size(16)));
+    using Signed = std::int16_t __attribute__((vector_size(16)));
+    const std::uint16_t *const ram = g_ram.data();
+    alignas(16) std::uint16_t words[8] = {};
+    if (at + 8 <= kRamWords) std::memcpy(words, ram + at + 1, 14);
+    else
+        for (std::uint32_t j = 0; j < 7; ++j) words[j] = ram[(at + 1 + j) & kRamMask];
+    const Signed shift = Signed{} + static_cast<std::int16_t>(header & 0xF);
+    alignas(16) std::int16_t steps[32];
+    for (unsigned j = 0; j < 4; ++j) {
+        const std::uint16_t a = words[j * 2], b = words[j * 2 + 1];
+        const Eight top = Eight{a, a, a, a, b, b, b, b} * Eight{0x1000, 0x100, 0x10, 1, 0x1000, 0x100, 0x10, 1} & 0xF000;  // each step in the upper four bits
+        const Signed step = reinterpret_cast<Signed>(top) >> shift;
+        std::memcpy(steps + j * 8, &step, sizeof step);
+    }
+    const int filter = std::min((header >> 4) & 0xF, 4), f0 = kFilter[filter][0], f1 = kFilter[filter][1];
+    if (!filter) {
+        SPU2_PATH("block without a filter");
+        std::memcpy(out, steps, 28 * sizeof *out);
+        v.s1 = out[27];
+        v.s2 = out[26];
+        return;
+    }
+    SPU2_PATH("block with a filter");
+    // sample = step + ((s1 * f0 + s2 * f1 + 32) >> 6). The step goes in under the shift, which is the same sum, and all of it that does not need s1 is
+    // ready one sample ahead (`rest`): only a product, a sum and a shift lie between one sample and the next.
+    std::int32_t add[29];
+    for (unsigned n = 0; n < 28; ++n) add[n] = steps[n] * 64 + 32;
+    add[28] = 0;
+    std::int32_t s1 = v.s1, rest = v.s2 * f1 + add[0];
+    for (unsigned n = 0; n < 28; ++n) {
+        const std::int32_t sample = saturated((s1 * f0 + rest) >> 6);
+        rest = s1 * f1 + add[n + 1];
+        s1 = sample;
+        out[n] = static_cast<std::int16_t>(sample);
+    }
+    v.s1 = out[27];
+    v.s2 = out[26];
+}
 
 // samples = false reads only the block's header (its flags and where the next block is), for a voice whose envelope has stopped:
 // its samples are never heard, and a key on decodes the voice afresh.
-void decode_block(Voice &v, std::int16_t *out, bool samples = true) {
-    static const int kFilter[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
-    const std::uint16_t *const ram = g_ram.data();
+inline void decode_block(Voice &v, std::int16_t *out, bool samples = true) {
     const std::uint32_t at = v.next & kRamMask;
-    const std::uint16_t header = ram[at];
-    const int shift = header & 0xF, filter = std::min((header >> 4) & 0xF, 4);
-    const unsigned flags = header >> 8;
-    if (samples) {
-        // the history in locals, so the 28 dependent steps do not go through memory
-        const int f0 = kFilter[filter][0], f1 = kFilter[filter][1];
-        std::int32_t s1 = v.s1, s2 = v.s2;
-        for (int j = 0; j < 7; ++j) {
-            const std::uint16_t word = ram[(at + 1 + j) & kRamMask];
-            for (int q = 0; q < 4; ++q) {
-                std::int32_t sample = static_cast<std::int16_t>(((word >> (q * 4)) & 0xF) << 12) >> shift;
-                sample += (s1 * f0 + s2 * f1 + 32) >> 6;
-                sample = std::clamp(sample, -32768, 32767);
-                s2 = s1;
-                s1 = sample;
-                out[j * 4 + q] = static_cast<std::int16_t>(sample);
-            }
-        }
-        v.s1 = s1;
-        v.s2 = s2;
-    }
+    const std::uint16_t header = g_ram[at];
+    if (samples) decode_samples(v, at, header, out);
     v.block[out == v.buffer ? 0 : 1] = at;
-    block_end(v)[out == v.buffer ? 0 : 1] = (flags & 1u) != 0;
+    block_end(v)[out == v.buffer ? 0 : 1] = (header >> 8) & 1u;
     v.next = (at + 8) & kRamMask;  // enter_block() turns it to the loop address behind a last block
 }
 
@@ -375,7 +416,7 @@ unsigned run_envelope(Voice &v, std::int32_t *level) {
         do {
             const int count = count_at(rate, e.level);
             if (e.counter + count < kStepAt && next_phase(phase, e.level, v.adsr1) == phase) {  // samples that only count
-                const unsigned idle = count ? static_cast<unsigned>((kStepAt - 1 - e.counter) / count) : kBatch, run = std::min(idle, kBatch - n);
+                const unsigned idle = count ? static_cast<unsigned>((kStepAt - 1 - e.counter) >> std::countr_zero(static_cast<unsigned>(count))) : kBatch, run = std::min(idle, kBatch - n);
                 for (unsigned i = 0; i < run; ++i) level[n + i] = e.level;
                 n += run;
                 e.counter += static_cast<int>(run) * count;
@@ -383,6 +424,20 @@ unsigned run_envelope(Voice &v, std::int32_t *level) {
             }
             step_envelope(phase, e, v.adsr1, rate);
             level[n++] = e.level;
+            // The fastest rates step at every sample, and the counter stays at 0. Downwards by a part of the level, which never goes under 0, on to the level the phase ends at.
+            if (rate.scaled && rate.count >= kStepAt && !e.counter && phase == was) {
+                const std::int32_t end = phase == kDecay ? ((v.adsr1 & 0xF) + 1) * 0x800 : phase == kRelease ? 0 : -1;
+                std::int32_t now = e.level;
+                while (n < kBatch && now > 0) {
+                    now += (rate.delta * now) >> 15;
+                    level[n++] = now;
+                    if (now <= end) break;
+                }
+                e.level = now;
+                phase = next_phase(phase, now, v.adsr1);
+                if (phase == was)
+                    for (; n < kBatch; ++n) level[n] = now;  // a sustained voice at 0: it plays on, unheard
+            }
         } while (n < kBatch && phase == was);
     }
     v.phase = phase;
@@ -449,20 +504,27 @@ Routing routing(const Core &k) {
 // GTA Vice City's sound driver times the chip at start-up by watching a quiet noise voice change the core's output ring (issue 100).
 // Its state lives in two unused words of the core's register array (0x3D0, 0x3D2/0x3D4), so a saved state needs nothing new.
 constexpr std::uint32_t kNoiseLevel = 0x3D0, kNoiseTimer = 0x3D2;
-void run_noise(Core &k, std::int16_t *out) {
+void run_noise(Core &k, std::int16_t *out) {  // out: null when no voice plays it, the register runs all the same
     const unsigned clock = (k.attr >> 8) & 0x3Fu, step = 4 + (clock & 3u), reload = 0x20000u >> (clock >> 2);
     std::uint16_t level = k.regs[kNoiseLevel >> 1];
     std::int32_t timer = static_cast<std::int32_t>(static_cast<std::uint32_t>(k.regs[kNoiseTimer >> 1]) | static_cast<std::uint32_t>(k.regs[(kNoiseTimer + 2) >> 1]) << 16);
     if (timer > static_cast<std::int32_t>(reload)) timer = static_cast<std::int32_t>(reload);  // the rate was just made faster
-    for (unsigned n = 0; n < kBatch; ++n) {
-        timer -= static_cast<std::int32_t>(step);
-        if (timer < 0) {
-            const unsigned parity = ((level >> 15) ^ (level >> 12) ^ (level >> 11) ^ (level >> 10) ^ 1u) & 1u;
-            level = static_cast<std::uint16_t>(level << 1 | parity);
-            timer += static_cast<std::int32_t>(reload);
-            if (timer < 0) timer += static_cast<std::int32_t>(reload);
+    if (timer >= static_cast<std::int32_t>(kBatch * step)) {  // no new bit in this batch
+        SPU2_PATH("noise stands still");
+        timer -= static_cast<std::int32_t>(kBatch * step);
+        if (out) std::fill_n(out, kBatch, static_cast<std::int16_t>(level));
+    } else {
+        SPU2_PATH("noise moves");
+        for (unsigned n = 0; n < kBatch; ++n) {
+            timer -= static_cast<std::int32_t>(step);
+            if (timer < 0) {
+                const unsigned parity = ((level >> 15) ^ (level >> 12) ^ (level >> 11) ^ (level >> 10) ^ 1u) & 1u;
+                level = static_cast<std::uint16_t>(level << 1 | parity);
+                timer += static_cast<std::int32_t>(reload);
+                if (timer < 0) timer += static_cast<std::int32_t>(reload);
+            }
+            if (out) out[n] = static_cast<std::int16_t>(level);
         }
-        out[n] = static_cast<std::int16_t>(level);
     }
     k.regs[kNoiseLevel >> 1] = level;
     k.regs[kNoiseTimer >> 1] = static_cast<std::uint16_t>(timer);
@@ -496,9 +558,10 @@ using Side = std::int32_t[kBatch];  // one side's samples of a batch
 // keeps moving NAX, setting ENDX and reaching the IRQ address after the envelope stops (psx-spx, "SPU Interrupt": every voice keeps
 // reading sound memory, even after its release has finished). Returns how many samples play: fewer when the sound itself ends (a last block
 // without the repeat flag), with the voice off from there.
+// Without `sample` nobody hears the voice: it reads on just the same, only the samples between the samples are not made.
 // `bend`: the voice before this one bends its pitch (PMON): its samples, each of which changes how far this voice's reader moves.
+constexpr std::uint32_t kBlock = 28u << 12;
 unsigned run_reader(Voice &v, unsigned playing, std::int32_t *sample, const std::int16_t *noise, const Side *bend) {
-    constexpr std::uint32_t kBlock = 28u << 12;
     std::uint32_t step = std::min<std::uint32_t>(v.pitch, 0x3FFFu);
     std::uint32_t position = v.position;
     for (unsigned n = 0; n < kBatch;) {
@@ -508,10 +571,10 @@ unsigned run_reader(Voice &v, unsigned playing, std::int32_t *sample, const std:
         if (bend) {
             step = static_cast<std::uint32_t>(std::clamp(static_cast<std::int32_t>(static_cast<std::int16_t>(v.pitch)) * (0x8000 + (*bend)[n]) >> 15, 0, 0x3FFF));
             run = 1;
-        } else if (step) run = std::min(run, (kBlock - position + step - 1) / step);
+        } else if ((run - 1) * step >= kBlock - position) run = (kBlock - position + step - 1) / step;
         if (!silent) {
-            if (noise) for (unsigned i = 0; i < run; ++i) sample[n + i] = noise[n + i];
-            else interpolate(v.buffer, position, step, sample + n, run);
+            if (noise && sample) for (unsigned i = 0; i < run; ++i) sample[n + i] = noise[n + i];
+            else if (sample) interpolate(v.buffer, position, step, sample + n, run);
         }
         n += run;
         position += run * step;
@@ -537,41 +600,91 @@ unsigned run_reader(Voice &v, unsigned playing, std::int32_t *sample, const std:
     return playing;
 }
 
-inline void add(Side &sum, const Side &part) {
-    for (unsigned n = 0; n < kBatch; ++n) sum[n] += part[n];
+// Voices that are off go on reading, and most of them go round one block that leads to itself: the silent block at 0x2800 the chip and libsd leave them in, or
+// the last block of a sound with the loop mark. Nothing of such a voice changes in a batch but its position, however often it comes round.
+bool rest_in_place(Voice &v) {
+    const std::uint32_t at = v.block[0];
+    const bool *const end = block_end(v);
+    if (v.block[1] != at || !end[0] || !end[1] || v.position >= kBlock) return false;
+    const unsigned flags = g_ram[at & kRamMask] >> 8;
+    if (!(flags & 1u) || !(((flags & 4u) && !v.lsax_written) || v.lsax == at)) return false;
+    const std::uint32_t position = v.position + kBatch * std::min<std::uint32_t>(v.pitch, 0x3FFFu);
+    v.position = position % kBlock;
+    if (position < kBlock) return true;
+    v.end = true;
+    v.lsax = at;
+    v.next = (at + 8) & kRamMask;
+    check_irq(at, 8);
+    return true;
 }
 
-// One voice's 32 samples: the envelope, the reader, then the volumes and the four sends, each as a pass of its own over the batch.
-// `made` is what it plays before its volumes, for the next voice's pitch.
-void render_voice(Voice &v, unsigned voice, const Routing &route, Side (&dry)[2], Side (&wet)[2], Side &made, const Side *bend, std::int16_t *raw, const std::int16_t *noise) {
+// The same for a silent voice that goes from block to block: only the headers count, and the batch is one step.
+void read_on(Voice &v) {
+    std::uint32_t position = v.position + kBatch * std::min<std::uint32_t>(v.pitch, 0x3FFFu);
+    while (position >= kBlock) {
+        position -= kBlock;
+        if (block_end(v)[0]) v.end = true;
+        v.block[0] = v.block[1];
+        block_end(v)[0] = block_end(v)[1];
+        check_irq(v.block[0], 8);
+        enter_block(v, false);
+    }
+    v.position = position;
+}
+
+// What the voices of a core add up to, by where they go: [1] only dry, [2] only into the reverb, [3] both.
+struct Sums {
+    Side to[4][2] = {};
+};
+
+// One voice's 32 samples: the envelope, the reader, then the volumes and the sends, each as a pass of its own over the batch.
+// `made` is what it plays before its volumes, for the next voice's pitch if that one listens (`bends`).
+void render_voice(Voice &v, unsigned voice, const Routing &route, Sums &sums, Side &made, bool bends, const Side *bend, std::int16_t *raw, const std::int16_t *noise) {
     if (v.key_on) key_on(v);
-    const std::uint32_t bit = 1u << voice;
     Side level, volume[2];
     alignas(32) std::int32_t sample[kBatch + 4];
     const std::uint16_t reg[2] = {v.voll, v.volr};
     for (unsigned side = 0; side < 2; ++side)
         if (reg[side] & 0x8000u) run_sweep(reg[side], v.vol[side], volume[side]);  // moves whether the voice plays or not
-    const unsigned playing = run_reader(v, run_envelope(v, level), sample, noise, bend);
-    if (!playing) {
-        std::memset(made, 0, sizeof made);
+    if (v.phase == kOff && !bend) {
+        if (rest_in_place(v)) SPU2_PATH("silent voice in one block");
+        else {
+            SPU2_PATH("silent voice from block to block");
+            read_on(v);
+        }
+        if (bends) std::memset(made, 0, sizeof made);
         return;
     }
+    const unsigned steps = run_envelope(v, level);
+    unsigned to[2] = {};
+    for (unsigned side = 0; side < 2; ++side)
+        if (reg[side]) to[side] = (route.dry[side] >> voice & 1u) | (route.wet[side] >> voice & 1u) << 1;
+    bool heard = bends || raw || to[0] || to[1];
+    if (heard) {
+        std::int32_t any = 0;
+        for (unsigned n = 0; n < steps; ++n) any |= level[n];
+        heard = any != 0;
+    }
+    const unsigned playing = run_reader(v, steps, heard ? sample : nullptr, noise, bend);
+    if (!playing || !heard) {
+        SPU2_PATH(!playing ? "silent voice" : "voice nobody hears");
+        if (bends) std::memset(made, 0, sizeof made);
+        return;
+    }
+    SPU2_PATH("voice");
     for (unsigned n = playing; n < kBatch; ++n) sample[n] = level[n] = 0;
     for (unsigned n = 0; n < kBatch; ++n) made[n] = sample[n] * level[n] >> 15;
     if (raw)
         for (unsigned n = 0; n < kBatch; ++n) raw[n] = static_cast<std::int16_t>(made[n]);
     for (unsigned side = 0; side < 2; ++side) {
-        const bool to_dry = route.dry[side] & bit, to_wet = route.wet[side] & bit;
-        if (!to_dry && !to_wet) continue;
-        Side out;
+        if (!to[side]) continue;
+        Side &sum = sums.to[to[side]][side];
         if (reg[side] & 0x8000u) {
-            for (unsigned n = 0; n < kBatch; ++n) out[n] = made[n] * volume[side][n] >> 15;
+            for (unsigned n = 0; n < kBatch; ++n) sum[n] += made[n] * volume[side][n] >> 15;
         } else {
             const std::int32_t fixed = static_cast<std::int16_t>(reg[side] << 1);
-            for (unsigned n = 0; n < kBatch; ++n) out[n] = made[n] * fixed >> 15;
+            for (unsigned n = 0; n < kBatch; ++n) sum[n] += made[n] * fixed >> 15;
         }
-        if (to_dry) add(dry[side], out);
-        if (to_wet) add(wet[side], out);
     }
 }
 
@@ -637,6 +750,27 @@ void feed_input(int core) {
 void render_input(int core, Side (&in)[2], std::int16_t *raw_l, std::int16_t *raw_r) {
     Core &k = g_cores[core];
     const std::int32_t volume[2] = {static_cast<std::int16_t>(k.bvol[0]), static_cast<std::int16_t>(k.bvol[1])};
+    if (!k.input_count) {
+        std::memset(in, 0, sizeof in);
+        return;
+    }
+    if (k.input_count >= kBatch && k.input_read <= kInputFrames - kBatch) {
+        SPU2_PATH("stream");
+        const std::int16_t(*const from)[2] = k.input + k.input_read;
+        for (unsigned n = 0; n < kBatch; ++n) {
+            in[0][n] = from[n][0] * volume[0] >> 15;
+            in[1][n] = from[n][1] * volume[1] >> 15;
+        }
+        if (raw_l)
+            for (unsigned n = 0; n < kBatch; ++n) {
+                raw_l[n] = from[n][0];
+                raw_r[n] = from[n][1];
+            }
+        k.input_read = (k.input_read + kBatch) % kInputFrames;
+        k.input_count -= kBatch;
+        return;
+    }
+    SPU2_PATH("stream, piece by piece");
     for (unsigned n = 0; n < kBatch; ++n) {
         if (!k.input_count) {
             in[0][n] = in[1][n] = 0;
@@ -692,23 +826,45 @@ enum { kApf1Size, kApf2Size, kSameLDst, kSameRDst, kComb1L, kComb1R, kComb2L, kC
        kComb4L, kComb4R, kDiffLSrc, kDiffRSrc, kApf1LDst, kApf1RDst, kApf2LDst, kApf2RDst };
 enum { kVolIir, kVolComb1, kVolComb2, kVolComb3, kVolComb4, kVolWall, kVolApf1, kVolApf2, kVolInL, kVolInR };
 
-std::int32_t mul15(std::int32_t sample, std::uint16_t volume) { return sample * static_cast<std::int16_t>(volume) >> 15; }
+inline std::int32_t mul15(std::int32_t sample, std::uint16_t volume) {  // the product's lower 32 bits, also when a sum of samples makes it larger
+    return static_cast<std::int32_t>(static_cast<std::uint32_t>(sample) * static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(volume)))) >> 15;
+}
 
 // The reverb works at half the chip's rate, the left side in the even samples and the right side in the odd ones. A filter of 39 weights
 // (psx-spx, "Reverb Buffer Resampling"; PCSX2, ReverbResample.cpp) takes the sound down to that rate and brings the result up again. Every
 // second weight is 0 but the middle one, so a step costs 10 products (the weights are the same from both ends) and the middle.
-constexpr std::int32_t kTaps[10] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246}, kMiddle = 16384;
+constexpr std::int16_t kTaps[20] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246, 10246, -2960, 1332, -616, 266, -103, 35, -10, 2, -1};
+constexpr std::int32_t kMiddle = 16384;
 constexpr unsigned kSteps = kBatch / 2;
-void filter(const std::int32_t *in, std::int32_t (&sum)[kSteps]) {  // in: 19 values more than steps
-    std::memset(sum, 0, sizeof sum);
-    for (unsigned j = 0; j < 10; ++j)
-        for (unsigned t = 0; t < kSteps; ++t) sum[t] += kTaps[j] * (in[t + j] + in[t + 19 - j]);
+using Steps = std::int16_t[kSteps];
+
+// Eight sums of two products each, a[0] * b[0] + a[1] * b[1] and so on: one instruction on most processors, written so that the compiler finds it.
+using Halves = std::int16_t __attribute__((vector_size(32)));
+using Eights = std::int32_t __attribute__((vector_size(32)));
+inline Eights pair_products(const Halves &a, const Halves &b) {
+    return __builtin_convertvector(__builtin_shufflevector(a, a, 0, 2, 4, 6, 8, 10, 12, 14), Eights) * __builtin_convertvector(__builtin_shufflevector(b, b, 0, 2, 4, 6, 8, 10, 12, 14), Eights) +
+           __builtin_convertvector(__builtin_shufflevector(a, a, 1, 3, 5, 7, 9, 11, 13, 15), Eights) * __builtin_convertvector(__builtin_shufflevector(b, b, 1, 3, 5, 7, 9, 11, 13, 15), Eights);
+}
+void filter(const std::int16_t (&in)[19 + kSteps + 1], std::int32_t (&sum)[kSteps]) {  // sum[t]: in[t] to in[t + 19] times the weights; the last value of `in` is only read
+    Eights even = {}, odd = {};
+    for (unsigned j = 0; j < 20; j += 2) {
+        const std::int16_t a = kTaps[j], b = kTaps[j + 1];
+        const Halves weights = {a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b};
+        Halves from_even, from_odd;
+        std::memcpy(&from_even, in + j, sizeof from_even);
+        std::memcpy(&from_odd, in + j + 1, sizeof from_odd);
+        even += pair_products(from_even, weights);
+        odd += pair_products(from_odd, weights);
+    }
+    const Eights low = __builtin_shufflevector(even, odd, 0, 8, 1, 9, 2, 10, 3, 11), high = __builtin_shufflevector(even, odd, 4, 12, 5, 13, 6, 14, 7, 15);
+    std::memcpy(sum, &low, sizeof low);
+    std::memcpy(sum + 8, &high, sizeof high);
 }
 
 // Does a core wait for the reverb to touch its IRQ address? Every cell the reverb uses moves on by one word a step.
 void check_reverb_irq(std::uint32_t start, std::uint32_t size, std::uint32_t at, const std::uint32_t *cells, unsigned count) {
     for (const Core &k : g_cores) {
-        if (!(k.attr & 0x40u) || k.irq || k.irqa - start >= size) continue;
+        if (!waits_for_irq(k) || k.irqa - start >= size) continue;
         for (unsigned i = 0; i < count; ++i) {
             const std::uint32_t first = (at + cells[i]) % size, ahead = (k.irqa - start + size - first) % size;
             if (ahead >= kSteps) continue;
@@ -718,18 +874,37 @@ void check_reverb_irq(std::uint32_t start, std::uint32_t size, std::uint32_t at,
     }
 }
 
-// The 'out' of 32 samples for the 32 samples of the wet side 'in'. step_base counts the reverb steps from the start of the run.
-void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&out)[2], ReverbHistory &history) {
+// Where one side's cells of the ring are, counted from the place of the step; 'cross' is the other side's, for the reflection from there.
+struct Cells {
+    std::uint32_t same_src, same_dst, same_prev, cross_src, cross_dst, cross_prev, comb[4], apf1_src, apf1_dst, apf2_src, apf2_dst;
+};
+static_assert(sizeof(Cells) == 14 * sizeof(std::uint32_t));
+
+// What follows from a core's reverb registers alone (ESA, the 22 addresses, EEA: the words from 0x2E0 to 0x33C), worked out again only when one of them changes.
+struct ReverbPlan {
+    std::uint16_t words[(0x33E - 0x2E0) / 2] = {};
+    bool known = false;
+    std::uint32_t start = 0, size = 0;  // size 0: no ring
+    Cells cells[2] = {};
+    bool apart = false;  // no step of a batch reads what an earlier one writes, but for the two damping filters: the steps can be made side by side
+};
+ReverbPlan g_reverb_plans[2];
+
+const ReverbPlan &reverb_plan(const Core &k) {
+    ReverbPlan &plan = g_reverb_plans[&k == &g_cores[1]];
+    const std::uint16_t *const words = &k.regs[0x2E0 >> 1];
+    if (plan.known && !std::memcmp(plan.words, words, sizeof plan.words)) return plan;
+    std::memcpy(plan.words, words, sizeof plan.words);
+    plan.known = true;
+    plan.apart = false;
     const auto reg32 = [&k](std::uint32_t off) { return static_cast<std::uint32_t>(k.regs[off >> 1]) << 16 | k.regs[(off + 2) >> 1]; };
     const std::uint32_t start = reg32(0x2E0) & kRamMask, end = ((static_cast<std::uint32_t>(k.regs[0x33C >> 1]) << 16) | 0xFFFFu) & kRamMask;
     const std::uint64_t size = end >= start ? end - start + 1u : 0u;
-    if (size < 64) {
-        std::memset(out, 0, sizeof out);
-        return;
-    }
+    plan.start = start;
+    plan.size = size < 64 ? 0 : static_cast<std::uint32_t>(size);  // at most kRamWords
+    if (!plan.size) return plan;
     std::uint32_t address[22];
     for (unsigned i = 0; i < 22; ++i) address[i] = reg32(kRevAddress + i * 4);
-    const std::uint16_t *vol = &k.regs[kRevVolume >> 1];
     // A cell of the ring is (at + offset + size + adjust) % size. Every offset is the same for the whole batch, so it is taken modulo the
     // ring's size once here, and a step only adds and subtracts the size (at < size and offset < size): the same cell, without a 64-bit
     // division for each of the 28 cells a step touches. The all-pass filters' "offset - back" is first cut to 32 bits as before.
@@ -740,35 +915,32 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
     };
     const std::uint32_t back_l[2] = {back_off(kApf1LDst, kApf1Size), back_off(kApf2LDst, kApf2Size)};
     const std::uint32_t back_r[2] = {back_off(kApf1RDst, kApf1Size), back_off(kApf2RDst, kApf2Size)};
-    const auto n32 = static_cast<std::uint32_t>(size);  // at most kRamWords
-    std::uint32_t at = static_cast<std::uint32_t>(step_base % size);
+    const std::uint32_t n32 = plan.size;
     const auto before = [n32](std::uint32_t offset) { return offset ? offset - 1 : n32 - 1; };
-    struct Cells {  // one side's cells; 'cross' is the other side's, for the reflection from there
-        std::uint32_t same_src, same_dst, same_prev, cross_src, cross_dst, cross_prev, comb[4], apf1_src, apf1_dst, apf2_src, apf2_dst;
-    };
-    const Cells cells[2] = {
-        {off[kSameLSrc], off[kSameLDst], before(off[kSameLDst]), off[kDiffRSrc], off[kDiffLDst], before(off[kDiffLDst]),
-         {off[kComb1L], off[kComb2L], off[kComb3L], off[kComb4L]}, back_l[0], off[kApf1LDst], back_l[1], off[kApf2LDst]},
-        {off[kSameRSrc], off[kSameRDst], before(off[kSameRDst]), off[kDiffLSrc], off[kDiffRDst], before(off[kDiffRDst]),
-         {off[kComb1R], off[kComb2R], off[kComb3R], off[kComb4R]}, back_r[0], off[kApf1RDst], back_r[1], off[kApf2RDst]}};
-    static_assert(sizeof(Cells) == 14 * sizeof(std::uint32_t));
-    if ((g_cores[0].attr | g_cores[1].attr) & 0x40u) [[unlikely]] check_reverb_irq(start, n32, at, &cells[0].same_src, 28);
-    // Down to half the rate: at sample n the filter sees the 39 samples before n. Left steps are at even n, right ones at odd n.
-    std::int32_t input[2][kSteps];
-    for (unsigned side = 0; side < 2; ++side) {
-        std::int16_t x[39 + kBatch];
-        std::memcpy(x, history.in[side], sizeof history.in[side]);
-        for (unsigned n = 0; n < kBatch; ++n) x[39 + n] = clamp16(in[side][n]);
-        std::memcpy(history.in[side], x + kBatch, sizeof history.in[side]);
-        std::int32_t outer[19 + kSteps], sum[kSteps];
-        for (unsigned i = 0; i < 19 + kSteps; ++i) outer[i] = x[side + i * 2];
-        filter(outer, sum);
-        for (unsigned t = 0; t < kSteps; ++t) input[side][t] = mul15(clamp16((sum[t] + x[side + t * 2 + 19] * kMiddle) >> 15), vol[side ? kVolInR : kVolInL]);
+    plan.cells[0] = {off[kSameLSrc], off[kSameLDst], before(off[kSameLDst]), off[kDiffRSrc], off[kDiffLDst], before(off[kDiffLDst]),
+                     {off[kComb1L], off[kComb2L], off[kComb3L], off[kComb4L]}, back_l[0], off[kApf1LDst], back_l[1], off[kApf2LDst]};
+    plan.cells[1] = {off[kSameRSrc], off[kSameRDst], before(off[kSameRDst]), off[kDiffLSrc], off[kDiffRDst], before(off[kDiffRDst]),
+                     {off[kComb1R], off[kComb2R], off[kComb3R], off[kComb4R]}, back_r[0], off[kApf1RDst], back_r[1], off[kApf2RDst]};
+    // Every cell moves on by one word a step, so a step meets what another cell wrote up to 15 steps before (or in the same step) when the writer is that
+    // many words ahead of it. A damping filter reads what it wrote itself one step before; run_reverb() keeps that at hand.
+    const auto ahead = [n32](std::uint32_t writer, std::uint32_t other) { return (writer >= other ? writer - other : writer + n32 - other) < kSteps; };
+    const Cells &l = plan.cells[0], &r = plan.cells[1];
+    const std::uint32_t written[8] = {l.same_dst, l.cross_dst, r.same_dst, r.cross_dst, l.apf1_dst, l.apf2_dst, r.apf1_dst, r.apf2_dst};
+    const std::uint32_t filters[4] = {l.same_prev, l.cross_prev, r.same_prev, r.cross_prev};
+    bool meet = false;
+    for (unsigned w = 0; w < 8; ++w) {
+        for (unsigned o = 0; o < 8; ++o) meet |= o != w && ahead(written[w], written[o]);
+        for (unsigned o = 0; o < 4; ++o) meet |= o != w && ahead(written[w], filters[o]);
+        for (const Cells &c : plan.cells)
+            for (const std::uint32_t read : {c.same_src, c.cross_src, c.comb[0], c.comb[1], c.comb[2], c.comb[3], c.apf1_src, c.apf2_src}) meet |= ahead(written[w], read);
     }
-    std::int32_t made[2][19 + kSteps];
-    for (unsigned side = 0; side < 2; ++side)
-        for (unsigned i = 0; i < 19; ++i) made[side][i] = history.made[side][i];
-    std::uint16_t *const ring = g_ram.data() + start;
+    plan.apart = !meet;
+    return plan;
+}
+
+// The 16 steps of a batch one after the other, for a ring whose cells meet.
+void reverb_steps(std::uint16_t *ring, const ReverbPlan &plan, std::uint32_t at, const std::uint16_t *vol, const std::int32_t (&input)[2][kSteps], std::int16_t (&made)[2][19 + kSteps + 1]) {
+    const std::uint32_t n32 = plan.size;
     for (unsigned t = 0; t < kSteps; ++t, at = at + 1 == n32 ? 0 : at + 1)
         for (unsigned side = 0; side < 2; ++side) {
             // a cell of the ring, 'offset' words away from where this step is (a step further on, the same cell is one nearer to the writer)
@@ -776,7 +948,7 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
             const auto cell = [&](std::uint32_t offset) { return static_cast<std::int32_t>(static_cast<std::int16_t>(ring[place(offset)])); };
             const auto store = [&](std::uint32_t offset, std::int32_t value) { ring[place(offset)] = static_cast<std::uint16_t>(clamp16(value)); };
             // everything is read before anything is written, and only what goes into the memory or out is cut to 16 bits
-            const Cells &c = cells[side];
+            const Cells &c = plan.cells[side];
             const std::int32_t same_prev = cell(c.same_prev), cross_prev = cell(c.cross_prev), d1 = cell(c.apf1_src), d2 = cell(c.apf2_src);
             const std::int32_t same = mul15(input[side][t] + mul15(cell(c.same_src), vol[kVolWall]) - same_prev, vol[kVolIir]) + same_prev;
             const std::int32_t cross = mul15(input[side][t] + mul15(cell(c.cross_src), vol[kVolWall]) - cross_prev, vol[kVolIir]) + cross_prev;
@@ -789,15 +961,107 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
             store(c.apf2_dst, apf2);
             made[side][19 + t] = clamp16(d2 + mul15(apf2, vol[kVolApf2]));
         }
+}
+
+// The same for a ring whose cells keep apart (ReverbPlan::apart), which every room of a real game is: each cell's 16 words at once.
+void reverb_steps_at_once(std::uint16_t *ring, const ReverbPlan &plan, std::uint32_t at, const std::uint16_t *vol, const std::int32_t (&input)[2][kSteps], std::int16_t (&made)[2][19 + kSteps + 1]) {
+    const std::uint32_t n32 = plan.size;
+    const auto place = [=](std::uint32_t offset) { return at + offset < n32 ? at + offset : at + offset - n32; };
+    const auto load = [=](std::uint32_t offset, Steps &to) {
+        const std::uint32_t first = place(offset);
+        if (first + kSteps <= n32) [[likely]] std::memcpy(to, ring + first, sizeof to);
+        else
+            for (unsigned t = 0; t < kSteps; ++t) to[t] = static_cast<std::int16_t>(ring[first + t < n32 ? first + t : first + t - n32]);
+    };
+    const auto store = [=](std::uint32_t offset, const Steps &from) {
+        const std::uint32_t first = place(offset);
+        if (first + kSteps <= n32) [[likely]] std::memcpy(ring + first, from, sizeof from);
+        else
+            for (unsigned t = 0; t < kSteps; ++t) ring[first + t < n32 ? first + t : first + t - n32] = static_cast<std::uint16_t>(from[t]);
+    };
+    // The four damping filters, in which each step needs the one before it, side by side: the processor works on all four while each waits for itself.
+    Steps damped[4], first_out[2], second_out[2];
+    std::int32_t goal[4][kSteps], last[4];
+    for (unsigned f = 0; f < 4; ++f) {
+        const Cells &c = plan.cells[f >> 1];
+        Steps wall;
+        load(f & 1u ? c.cross_src : c.same_src, wall);
+        for (unsigned t = 0; t < kSteps; ++t) goal[f][t] = input[f >> 1][t] + mul15(wall[t], vol[kVolWall]);
+        last[f] = static_cast<std::int16_t>(ring[place(f & 1u ? c.cross_prev : c.same_prev)]);
+    }
+    const std::uint16_t iir = vol[kVolIir];
+    const auto damp = [&](unsigned f, unsigned t) { damped[f][t] = static_cast<std::int16_t>(last[f] = saturated(mul15(goal[f][t] - last[f], iir) + last[f])); };
+    for (unsigned t = 0; t < kSteps; ++t) damp(0, t), damp(1, t), damp(2, t), damp(3, t);
+    for (unsigned side = 0; side < 2; ++side) {
+        const Cells &c = plan.cells[side];
+        Steps d1, d2, comb[4];
+        for (unsigned i = 0; i < 4; ++i) load(c.comb[i], comb[i]);
+        load(c.apf1_src, d1);
+        load(c.apf2_src, d2);
+        for (unsigned t = 0; t < kSteps; ++t) {
+            const std::int32_t combs = mul15(comb[0][t], vol[kVolComb1]) + mul15(comb[1][t], vol[kVolComb2]) + mul15(comb[2][t], vol[kVolComb3]) + mul15(comb[3][t], vol[kVolComb4]);
+            const std::int32_t apf1 = combs - mul15(d1[t], vol[kVolApf1]), apf2 = d1[t] + mul15(apf1, vol[kVolApf1]) - mul15(d2[t], vol[kVolApf2]);
+            first_out[side][t] = clamp16(apf1);
+            second_out[side][t] = clamp16(apf2);
+            made[side][19 + t] = clamp16(d2[t] + mul15(apf2, vol[kVolApf2]));
+        }
+    }
+    for (unsigned side = 0; side < 2; ++side) {
+        const Cells &c = plan.cells[side];
+        store(c.same_dst, damped[side * 2]);
+        store(c.cross_dst, damped[side * 2 + 1]);
+        store(c.apf1_dst, first_out[side]);
+        store(c.apf2_dst, second_out[side]);
+    }
+}
+
+// The 'out' of 32 samples for the 32 samples of the wet side 'in'. step_base counts the reverb steps from the start of the run.
+void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&out)[2], ReverbHistory &history) {
+    const ReverbPlan &plan = reverb_plan(k);
+    if (!plan.size) {
+        std::memset(out, 0, sizeof out);
+        return;
+    }
+    const std::uint16_t *vol = &k.regs[kRevVolume >> 1];
+    const auto at = static_cast<std::uint32_t>(step_base % plan.size);
+    if (waits_for_irq(g_cores[0]) || waits_for_irq(g_cores[1])) [[unlikely]] check_reverb_irq(plan.start, plan.size, at, &plan.cells[0].same_src, 28);
+    // Down to half the rate: at sample n the filter sees the 39 samples before n. Left steps are at even n, right ones at odd n.
+    std::int32_t input[2][kSteps];
+    for (unsigned side = 0; side < 2; ++side) {
+        std::int16_t x[39 + kBatch + 1];
+        std::memcpy(x, history.in[side], sizeof history.in[side]);
+        for (unsigned n = 0; n < kBatch; ++n) x[39 + n] = clamp16(in[side][n]);
+        x[39 + kBatch] = 0;
+        std::memcpy(history.in[side], x + kBatch, sizeof history.in[side]);
+        std::int16_t outer[19 + kSteps + 1], middle[kSteps];
+        for (unsigned i = 0; i < 19 + kSteps + 1; ++i) outer[i] = x[side + i * 2];
+        for (unsigned t = 0; t < kSteps; ++t) middle[t] = x[side + t * 2 + 19];
+        std::int32_t sum[kSteps];
+        filter(outer, sum);
+        for (unsigned t = 0; t < kSteps; ++t) input[side][t] = mul15(clamp16((sum[t] + middle[t] * kMiddle) >> 15), vol[side ? kVolInR : kVolInL]);
+    }
+    std::int16_t made[2][19 + kSteps + 1];
+    for (unsigned side = 0; side < 2; ++side) {
+        std::memcpy(made[side], history.made[side], sizeof history.made[side]);
+        made[side][19 + kSteps] = 0;
+    }
+    std::uint16_t *const ring = g_ram.data() + plan.start;
+    if (plan.apart) {
+        SPU2_PATH("reverb, steps at once");
+        reverb_steps_at_once(ring, plan, at, vol, input, made);
+    } else {
+        SPU2_PATH("reverb, step by step");
+        reverb_steps(ring, plan, at, vol, input, made);
+    }
     // Up again: the weights are twice as large (the middle one is cut to 0x7FFF). In the samples between two of a side's steps only the middle counts.
     for (unsigned side = 0; side < 2; ++side) {
+        std::memcpy(history.made[side], made[side] + kSteps, sizeof history.made[side]);
         std::int32_t sum[kSteps];
         filter(made[side], sum);
         for (unsigned t = 0; t < kSteps; ++t) {
             out[side][t * 2 + side] = clamp16((sum[t] * 2) >> 15);
             out[side][t * 2 + 1 - side] = made[side][10 - side + t] * 0x7FFF >> 15;
         }
-        for (unsigned i = 0; i < 19; ++i) history.made[side][i] = static_cast<std::int16_t>(made[side][kSteps + i]);
     }
 }
 
@@ -807,11 +1071,13 @@ void run_reverb(Core &k, std::uint64_t step_base, const Side (&in)[2], Side (&ou
 // place all the time, whether a stream plays or not, and that reaches the address too. One range check per ring per batch keeps it cheap.
 void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
     const auto pos = static_cast<std::uint32_t>(g_next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
+    const bool watched = waits_for_irq(g_cores[0]) || waits_for_irq(g_cores[1]);
     for (std::uint32_t r = 0; r < 8; ++r) {
         const std::uint32_t at = (r < 4 ? 0u : 0x1000u) + core * 0x800u + (r & 3u) * kRingWords + pos;
-        for (unsigned n = 0; n < kBatch; ++n) g_ram[at + n] = static_cast<std::uint16_t>(rings[r][n]);
-        check_irq(at, kBatch);
+        std::memcpy(&g_ram[at], rings[r], sizeof rings[r]);
+        if (watched) check_irq(at, kBatch);
     }
+    if (!watched) return;
     for (std::uint32_t side = 0; side < 2; ++side) check_irq(kInputBase[core] + side * kRingWords + pos, kBatch);
 }
 
@@ -820,7 +1086,7 @@ void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
 // header are only reached when the voice gets there (key_on() and run_reader() look at the whole block at once).
 void check_voice_blocks() {
     for (const Core &waiting : g_cores) {
-        if (!(waiting.attr & 0x40u) || waiting.irq) continue;
+        if (!waits_for_irq(waiting)) continue;
         for (const Core &k : g_cores)
             for (const Voice &v : k.voices)
                 if (v.block[0] == waiting.irqa) check_irq(waiting.irqa, 1);
@@ -887,32 +1153,39 @@ void tick() {
     const bool output = !snapshot::speculating();
     const bool count = count_enabled && output;
     static std::uint64_t ticks = 0, active = 0, phases[5] = {};
-    if ((g_cores[0].attr | g_cores[1].attr) & 0x40u) check_voice_blocks();
+    check_voice_blocks();
     for (int c = 0; c < 2; ++c) {
         Core &k = g_cores[c];
         const Routing route = routing(k);
-        Side dry[2] = {}, wet[2] = {}, in[2], mix[2];
+        Sums sums;
+        Side wet[2], in[2], mix[2];
         std::int16_t noise[kBatch];
-        run_noise(g_cores[c], noise);
         // The digital output passes a finished AC3 or DTS stream on ("bypass" with a bitstream): core 0's sound is that stream then, noise to a
         // loudspeaker, and does not go into core 1 (PCSX2, PlayMode 4). The game sends its normal sound through core 1 beside it.
         const std::int32_t heard = c == 0 && (g_spdif_out & 0x100u) && !(g_spdif_mode & 0x2u) ? 0 : -1;
         const std::uint32_t non = g_cores[c].regs[0x184 >> 1] | static_cast<std::uint32_t>(g_cores[c].regs[0x186 >> 1] & 0xFFu) << 16;
+        run_noise(g_cores[c], non ? noise : nullptr);
         // PMON (0x180/0x182): the pitch of these voices follows the sound of the voice before them, sample by sample (vibrato, sirens, engines)
         const std::uint32_t pmon = (k.regs[0x180 >> 1] | static_cast<std::uint32_t>(k.regs[0x182 >> 1] & 0xFFu) << 16) & ~1u;
+        constexpr int kAhead = 5;
         Side made[2] = {};  // the voice before this one and this one, in turn
         for (int i = 0; i < 24; ++i) {
             Voice &v = g_cores[c].voices[i];
+            if (i + kAhead < 24) {  // the blocks lie all over the chip's 2 MB: ask for the next one of a voice that gets there in this batch, some voices early
+                const Voice &later = g_cores[c].voices[i + kAhead];
+                if (later.position + kBatch * later.pitch >= kBlock) __builtin_prefetch(&g_ram[later.next & kRamMask]);
+            }
             const bool active_voice = v.key_on || v.phase != kOff;
+            const bool bends = pmon >> 1 >> i & 1u;
             if (!active_voice && v.pitch == 0 && !((v.voll | v.volr) & 0x8000u)) {
-                if (pmon >> 1 >> i & 1u) std::memset(made[i & 1], 0, sizeof made[0]);
+                if (bends) std::memset(made[i & 1], 0, sizeof made[0]);
                 continue;
             }
             if (count && active_voice) {
                 ++active;
                 ++phases[v.phase];
             }
-            render_voice(v, static_cast<unsigned>(i), route, dry, wet, made[i & 1], pmon >> i & 1u ? &made[~i & 1] : nullptr, i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : nullptr,
+            render_voice(v, static_cast<unsigned>(i), route, sums, made[i & 1], bends, pmon >> i & 1u ? &made[~i & 1] : nullptr, i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : nullptr,
                          (non >> i) & 1u ? noise : nullptr);
         }
         // The core's mixer. The voices' sums are saturated to 16 bits (that is also what goes into the chip's memory), then the voices,
@@ -925,7 +1198,7 @@ void tick() {
         for (unsigned side = 0; side < 2; ++side) {
             const std::int32_t from_core0 = static_cast<std::int16_t>(k.avol[side]);
             for (unsigned n = 0; n < kBatch; ++n) {
-                const std::int32_t d = clamp16(dry[side][n]), w = clamp16(wet[side][n]), e = core0[side][n] * from_core0 >> 15;
+                const std::int32_t d = clamp16(sums.to[1][side][n] + sums.to[3][side][n]), w = clamp16(sums.to[2][side][n] + sums.to[3][side][n]), e = core0[side][n] * from_core0 >> 15;
                 rings[c][4 + side][n] = static_cast<std::int16_t>(d);
                 rings[c][6 + side][n] = static_cast<std::int16_t>(w);
                 mix[side][n] = (d & route.voices_dry[side]) + (in[side][n] & route.input_dry[side]) + (e & route.core0_dry[side]);

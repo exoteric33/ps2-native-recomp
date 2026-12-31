@@ -53,11 +53,11 @@ struct HleEntry {
     bool charged = false;  // PS2_IOP_HLE_CYCLES counts for it (g_hle_cycles)
 };
 
+// Plain data, so that the queue can move it about cheaply: what a job without a kind is to do lies in g_actions under its number.
 struct Event {
     std::uint64_t at;
     std::uint64_t seq;
     Job job;
-    std::function<void()> action;
     bool operator>(const Event &o) const { return at != o.at ? at > o.at : seq > o.seq; }
 };
 
@@ -77,6 +77,7 @@ struct RecentCall {
     std::uint64_t at = 0, count = 0;
 };
 RecentCall g_recent_calls[8];
+std::uint8_t g_recent_place[64] = {};  // where a function was found there last time, only to look there first
 
 std::map<std::pair<std::string, std::uint32_t>, std::uint32_t> g_hle_ids;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_hle_stubs;
@@ -100,6 +101,7 @@ std::uint32_t g_kernel_top = kKernelBase;
 std::set<std::uint32_t> g_load_blocks;  // the blocks of g_used that came from modload's AllocLoadMemory: modules are placed inside them
 
 std::priority_queue<Event, std::vector<Event>, std::greater<Event>> g_events;
+std::map<std::uint64_t, std::function<void()>> g_actions;
 std::uint64_t g_event_seq = 0;
 std::uint64_t g_now = 0;
 std::uint64_t g_target = 0;
@@ -141,17 +143,42 @@ void before_registry_write() {
         g_saved_registry.emplace(g_hle, g_hle_ids, g_hle_stubs, g_hle_versions, g_hle_modules);
 }
 
+// The threads of g_threads once more: in the same order, to go through without walking the map's tree, and the ones asked for lately by their id.
+// Whoever puts a thread into the map, takes one out or exchanges the map calls threads_changed().
+std::vector<Thread *> g_thread_list;
+bool g_thread_list_known = false;
+Thread *g_thread_seen[64] = {};
+void threads_changed() {
+    g_thread_list_known = false;
+    std::fill(std::begin(g_thread_seen), std::end(g_thread_seen), nullptr);
+}
+const std::vector<Thread *> &thread_list() {
+    if (!g_thread_list_known) [[unlikely]] {
+        g_thread_list.clear();
+        for (auto &[id, t] : g_threads) g_thread_list.push_back(&t);
+        g_thread_list_known = true;
+    }
+    return g_thread_list;
+}
+Thread *find_thread(int id) {
+    Thread *&seen = g_thread_seen[static_cast<unsigned>(id) % std::size(g_thread_seen)];
+    if (seen && seen->id == id) return seen;
+    const auto it = g_threads.find(id);
+    if (it == g_threads.end()) return nullptr;
+    if (it->second.id == id) seen = &it->second;  // a damaged state can say otherwise
+    return &it->second;
+}
+
 void set_current(int id) {
     g_current = id;
-    const auto it = g_threads.find(id);
-    g_current_thread = it == g_threads.end() ? nullptr : &it->second;
+    g_current_thread = find_thread(id);
 }
 
 Thread *best_ready() {
     Thread *best = nullptr;
-    for (auto &[id, t] : g_threads) {
-        if (t.status != kReady && t.status != kRun) continue;
-        if (!best || t.priority < best->priority || (t.priority == best->priority && t.order < best->order)) best = &t;
+    for (Thread *t : thread_list()) {
+        if (t->status != kReady && t->status != kRun) continue;
+        if (!best || t->priority < best->priority || (t->priority == best->priority && t->order < best->order)) best = t;
     }
     return best;
 }
@@ -407,7 +434,8 @@ std::uint64_t clock_now() {
 std::uint64_t usec_to_cycles(std::uint64_t usec) { return usec * 36864u / 1000u; }
 
 void schedule(std::uint64_t at, std::function<void()> action) {
-    g_events.push(Event{at, ++g_event_seq, Job{}, std::move(action)});
+    g_events.push(Event{at, ++g_event_seq, Job{}});
+    g_actions[g_event_seq] = std::move(action);
 }
 
 namespace {
@@ -417,14 +445,14 @@ JobHandler g_jobs[kJobCount] = {};
 void register_job(std::uint32_t kind, JobHandler handler) { g_jobs[kind] = handler; }
 
 void schedule(std::uint64_t at, const Job &job) {
-    g_events.push(Event{at, ++g_event_seq, job, nullptr});
+    g_events.push(Event{at, ++g_event_seq, job});
 }
 
 void cancel(std::uint32_t kind, std::uint32_t a) {
     std::vector<Event> keep;
     for (; !g_events.empty(); g_events.pop())
         if (g_events.top().job.kind != kind || g_events.top().job.a != a) keep.push_back(g_events.top());
-    for (Event &e : keep) g_events.push(std::move(e));
+    for (const Event &e : keep) g_events.push(e);
 }
 
 bool cancel(const Job &job) {
@@ -435,16 +463,14 @@ bool cancel(const Job &job) {
         if (same(g_events.top().job)) found = true;
         else keep.push_back(g_events.top());
     }
-    for (Event &e : keep) g_events.push(std::move(e));
+    for (const Event &e : keep) g_events.push(e);
     return found;
 }
 
 Thread *current() { return g_current_thread; }
 
 Thread *thread(int id) {
-    if (id == 0) return current();
-    auto it = g_threads.find(id);
-    return it == g_threads.end() ? nullptr : &it->second;
+    return id == 0 ? current() : find_thread(id);
 }
 
 std::vector<int> thread_ids() {
@@ -473,6 +499,7 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.attr = attr;
     t.option = option;
     g_threads[t.id] = t;
+    threads_changed();
     // A loaded current ID can name a thread that has not been created yet.
     if (t.id == g_current) set_current(g_current);
     if (g_trace_modules) std::fprintf(stderr, "[iop] thread %d entry 0x%08X prio %d\n", t.id, entry, priority);
@@ -485,6 +512,7 @@ bool delete_thread(int id) {
     if (it == g_threads.end() || it->second.status != kDormant || id == g_current) return false;
     if (it->second.stack) free(it->second.stack);
     g_threads.erase(it);
+    threads_changed();
     return true;
 }
 
@@ -523,9 +551,9 @@ void to_back(Thread &t) { t.order = ++g_order; }
 
 Thread *first_ready(int priority) {
     Thread *first = nullptr;
-    for (auto &[id, t] : g_threads) {
-        if (t.status != kReady || (priority && t.priority != priority)) continue;
-        if (!first || t.priority < first->priority || (t.priority == first->priority && t.order < first->order)) first = &t;
+    for (Thread *t : thread_list()) {
+        if (t->status != kReady || (priority && t->priority != priority)) continue;
+        if (!first || t->priority < first->priority || (t->priority == first->priority && t->order < first->order)) first = t;
     }
     return first;
 }
@@ -854,9 +882,11 @@ void boot() {
     g_module_paths.clear();
     g_load_blocks.clear();
     g_threads.clear();
+    threads_changed();
     set_current(0);
     g_used.clear();
     while (!g_events.empty()) g_events.pop();
+    g_actions.clear();
     g_next_thread = g_next_module = 1;
     g_kernel_top = kKernelBase;
     g_now = g_target = 0;
@@ -910,12 +940,18 @@ void call_hle(Cpu &c, std::uint32_t id) {
     {
         using namespace kernel;
         const int thread = g_nesting ? 0 : g_current;  // 0: an interrupt handler
-        RecentCall *slot = g_recent_calls;
-        for (RecentCall &r : g_recent_calls) {
-            if (r.id == id && r.ra == c.r[31] && r.thread == thread && r.count) { slot = &r; break; }
-            if (r.at < slot->at) slot = &r;
+        const auto is_this = [&](const RecentCall &r) { return r.id == id && r.ra == c.r[31] && r.thread == thread; };
+        std::uint8_t &place = g_recent_place[id % std::size(g_recent_place)];
+        RecentCall *slot = &g_recent_calls[place];
+        if (!is_this(*slot) || !slot->count) {
+            slot = g_recent_calls;
+            for (RecentCall &r : g_recent_calls) {
+                if (is_this(r) && r.count) { slot = &r; break; }
+                if (r.at < slot->at) slot = &r;
+            }
+            if (!is_this(*slot)) *slot = RecentCall{id, c.r[31], thread};
+            place = static_cast<std::uint8_t>(slot - g_recent_calls);
         }
-        if (slot->id != id || slot->ra != c.r[31] || slot->thread != thread) *slot = RecentCall{id, c.r[31], thread};
         slot->at = g_now;
         ++slot->count;
     }
@@ -988,9 +1024,9 @@ std::uint64_t run_impl(std::uint64_t ee_cycles, bool stop_on_ee_interrupt) {
             g_events.pop();
             const cost::Timer job_time(cost::kIopJobs);
             if (due.job.kind) g_jobs[due.job.kind](due.job);
-            else due.action();
+            else if (auto action = g_actions.extract(due.seq); !action.empty()) action.mapped()();
         }
-        for (Event &e : deferred) g_events.push(std::move(e));
+        for (const Event &e : deferred) g_events.push(e);
         if (deliverable) {
             deliver_interrupts();
             if (g_switch) do_switch();
@@ -1394,6 +1430,7 @@ static void disk_objects(ps2::state::Stream &s) {
         // Loading clears and rebuilds the map in place. If it stops halfway, look up
         // the old ID in the part still present, just as on a successful map read.
         g_current_thread = nullptr;
+        threads_changed();
         try {
             s.map(g_threads, thread_fields);
         } catch (...) {
@@ -1446,6 +1483,7 @@ static void disk_objects(ps2::state::Stream &s) {
     });
     if (s.loading()) {
         while (!g_events.empty()) g_events.pop();
+        g_actions.clear();
         for (const Event &e : events) g_events.push(e);
     }
 }
@@ -1456,6 +1494,7 @@ void state(ps2::state::Stream &s) {
     if (s.transient()) {
         // Keep on_exit and scheduled actions alive, even mid-module-start.
         checkpoint_object<g_threads>(s);
+        if (s.loading()) threads_changed();
         checkpoint_object<g_modules>(s);
         checkpoint_object<g_module_paths>(s);
         checkpoint_object<g_libraries>(s);
@@ -1463,6 +1502,7 @@ void state(ps2::state::Stream &s) {
         checkpoint_object<g_load_blocks>(s);
         checkpoint_object<g_interrupts>(s);
         checkpoint_object<g_events>(s);
+        checkpoint_object<g_actions>(s);
         s.pod(g_recent_calls);
         s.pod(g_switch_count);
         s.pod(g_jobs);

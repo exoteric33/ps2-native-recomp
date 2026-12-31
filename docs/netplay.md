@@ -15,7 +15,7 @@ There are two ways to deal with the time this takes. Both players need the same 
 
 Configure the native runner with `-DPS2_NETPLAY=ON`. The default build does not fetch librats.
 To use an existing checkout, also set `-DFETCHCONTENT_SOURCE_DIR_LIBRATS=/path/to/librats` at
-commit `a1c29143a8cd82bb43a3b3067410121cfea207b1` (3.0.8). Use matching builds on both ends.
+commit `a1c29143a8cd82bb43a3b3067410121cfea207b1` (3.0.8). Compatible protocol versions are needed on both ends.
 
 ## Rollback
 
@@ -38,7 +38,7 @@ local network in one list, each once. Everything on it works with a controller a
 
 **Who learns an address:** looking at the list shows yours to nobody but that server, and the list itself holds none. Whoever joins a game and its host get
 each other's at that moment. Host and Join ask before the game starts again. A hosted game has a new PeerId every time, so nobody can follow a player through the
-list; the joining player keeps the stored one, because the host refuses a player whose game differs for half a minute (*Who gets in*) and has to know them again.
+list; the joining player keeps the stored one, so the host can recognize a player who was recently sent away (*Who gets in*).
 
 Each row has the game's name, PAL or NTSC, how long it has waited, and what can be done:
 
@@ -147,7 +147,7 @@ The initial-state comparison includes the memory-card image. Rollback checkpoint
   reached 57 frames a second at a ping of 60 ms, 43 at 120 ms and 33 at 200 ms (8-frame window, without a game: with one the drawing is what limits it, see above).
 - Delayed buttons: the same two sessions held 59.5 frames a second at a ping of 200 ms. A connection slower than 8 frames (about 230 ms ping)
   makes both games wait.
-- Both players need the same renderer (`PS2_GS`): the check at the start refuses two different ones.
+- Different renderers (`PS2_GS`) may lead to a desync.
 - Delayed buttons with a graphics card: a game that reads its own picture back can get other bytes on another graphics card. The two games then
   part, and netplay ends with a message.
 - Two copies of God of War II on one PC, 1,200 frames of a fight with both controllers in use: full speed with 0, 30 and 80 ms put in one way

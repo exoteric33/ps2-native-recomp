@@ -131,6 +131,57 @@ forget_moved_builds() {
 }
 forget_moved_builds
 
+# Git Bash gives 126 ("Permission denied") when Windows does not let a program start. The programs made on this PC are new to Windows,
+# and Smart App Control on Windows 11 blocks such programs; say so, the message of the shell does not.
+blocked() {  # blocked <exit code> <program>
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) return 0 ;; esac
+  [ "$1" = 126 ] || return 0
+  echo "Windows blocked $2 from starting. Is Smart App Control on? See Windows Security > App & browser control." >&2
+}
+
+# A virus scanner can take a header or a library out of the compiler after the first build, and every build then stops at the same place
+# (setup.sh, which fetches it again, only runs while the translator tools are missing). So when a step that compiles fails on Windows with
+# our own compiler, the compiler is asked to build the small program of scripts/cxx.sh: when it cannot, scripts/portable.ps1 fetches it
+# again and the step runs once more, one time per run. Exit 0: fetched again, run the step again. Exit 1: nothing to repair, report the
+# error as before (Linux and Mac, another compiler, a compiler that passes or that Windows blocks). Exit of the script: still broken.
+compiler_repaired=0
+on_windows=$windows  # "windows" is used again below, for the code windows a game rewrites
+own_clang="$ROOT/tools/portable/llvm-mingw/bin/clang++.exe"
+own_compiler() {
+  local found
+  [ "$on_windows" = 1 ] && [ -z "${CXX:-}" ] && [ -d "$ROOT/tools/portable/llvm-mingw" ] || return 1
+  found=$(command -v clang++) || return 0  # no clang++ at all: ours is the one that is gone
+  [ "$found" -ef "$own_clang" ]
+}
+compiler_works() { (cxx_tools=1; cxx_reprobe=1; . "$here/cxx.sh"); }
+compiler_lost() {
+  # "ERROR:" is the line the app shows on its error screen
+  echo "ERROR: The compiler on this PC is broken and could not be repaired. Let a virus scanner leave this folder alone (it may have removed a part), check the internet connection, then build again." >&2
+  exit 1
+}
+repair_compiler() {
+  local said code=0 powershell
+  own_compiler || return 1
+  said=$(compiler_works 2>&1) && return 1
+  # Windows blocking the compiler is not a damaged compiler: the download would be blocked the same way
+  [ ! -f "$own_clang" ] || "$own_clang" --version > /dev/null 2>&1 || code=$?
+  if [ "$code" = 126 ] || [[ "$said" == *"Application Control policy has blocked"* ]]; then blocked 126 "the compiler"; return 1; fi
+  [ "$compiler_repaired" = 0 ] || compiler_lost
+  compiler_repaired=1
+  echo "[port] the compiler cannot build a program any more (a virus scanner may have removed a part of it): downloading it again"
+  # The app's PATH (tools/portable/env.ps1) has System32 but not the folder below it that PowerShell is in.
+  powershell=powershell.exe
+  command -v "$powershell" > /dev/null || powershell="${SYSTEMROOT:-C:/Windows}/System32/WindowsPowerShell/v1.0/powershell.exe"
+  "$powershell" -NoProfile -ExecutionPolicy Bypass -File "$ROOT/scripts/portable.ps1" || compiler_lost
+  compiler_works > /dev/null 2>&1 || compiler_lost
+  # The file fetched again has another date, which is part of the names of the shared runtime and renderer folders (scripts/runtime.sh):
+  # read the compiler again, and take both from it, so that everything from here on names the folders that are built.
+  . "$here/cxx.sh"
+  runtime_ready=0
+  renderer_ready=0
+  echo "[port] the compiler works again, building once more"
+}
+
 setup=()
 [ "$web" = 1 ] || setup=(--native-only)
 need_sdl=0
@@ -143,7 +194,8 @@ portable_tools
 # An update can bring a newer translator (the app replaces recomp/ but keeps build/): ninja compiles the tools again when their
 # sources changed, about a second when nothing did. Without this, games built after an update would still use the old translator.
 if [ -f "$tools/build.ninja" ]; then
-  ninja -C "$tools" eerecomp vurecomp > "$tools/ninja-port.log" 2>&1 || { tail -n 30 "$tools/ninja-port.log" >&2; echo "building the translator tools failed" >&2; exit 1; }
+  tools_ninja() { ninja -C "$tools" eerecomp vurecomp > "$tools/ninja-port.log" 2>&1; }
+  tools_ninja || { repair_compiler && tools_ninja; } || { tail -n 30 "$tools/ninja-port.log" >&2; echo "building the translator tools failed" >&2; exit 1; }
 fi
 mkdir -p "$game/disc" "$game/vu1" "$game/vu0" "$game/shots" "$generated"
 
@@ -163,7 +215,8 @@ else
       # is there and does the same alone, about ten times slower, when it is not (a build that failed, a tools folder from before it existed)
       if [ -f "$tools/build.ninja" ] && [ ! -x "$tools/chdunpack" ]; then
         echo "Building the disc image unpacker"
-        ninja -C "$tools" chdunpack > "$tools/ninja-chdunpack.log" 2>&1 || echo "the unpacker could not be built (see $tools/ninja-chdunpack.log): using the slower Python code"
+        unpacker_ninja() { ninja -C "$tools" chdunpack > "$tools/ninja-chdunpack.log" 2>&1; }
+        unpacker_ninja || { repair_compiler && unpacker_ninja; } || echo "the unpacker could not be built (see $tools/ninja-chdunpack.log): using the slower Python code"
       fi
       if [ -x "$tools/chdunpack" ]; then
         echo "Unpacking the .chd disc image into a normal disc image (the game keeps it): this takes a few minutes"
@@ -278,7 +331,7 @@ count_programs() { if [ -d "$game/programs" ]; then find "$game/programs" -type 
 translate() {
   local programs=()
   [ ! -d "$game/programs" ] || programs=(--programs "$game/programs")
-  "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
+  "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1 || { local code=$?; blocked "$code" build/tools/eerecomp; return "$code"; }
 }
 
 # The version this game is built from, in the words of the app's report (Get-ReportVersion in app/report.ps1; tests/build_stamp.py holds
@@ -343,10 +396,37 @@ fi
 # PCSX2's renderer is built into the runner beside the classic one, which draws until the player picks the other (F1 menu, keys.ini). It is
 # compiled once for all games (scripts/runtime.sh); PS2_GS_PCSX2=0 leaves it out.
 build_native() {
+  # without clang++ cxx.sh ends the script, so this is asked first (no probe while the compiler file is unchanged)
+  if own_compiler && ! (. "$here/cxx.sh") > /dev/null 2>&1; then repair_compiler || true; fi
   . "$here/cxx.sh"
+  build_runtime
+  build_renderer
+  [ "$runtime_ready" = 1 ] || build_runtime  # the compiler was fetched again for the renderer
+  if ! build_runner; then
+    if repair_compiler; then build_native; return; fi
+    renderer_drop "$native" && build_runner || exit 1
+  fi
+}
+
+# shared_runtime ends the script when the library does not build, so with our own compiler it is tried in a subshell first, and then again
+# here for runtime_lib (ninja finds nothing to do).
+build_runtime() {
+  local status=0
+  if [ "$runtime_ready" != 1 ] && own_compiler; then
+    ( shared_runtime ) || status=$?
+    [ "$status" = 0 ] || repair_compiler || exit "$status"
+  fi
   shared_runtime
+}
+
+# shared_renderer goes on without the new graphics when they do not build; a lost compiler would leave a game without them for no reason.
+build_renderer() {
+  if [ "$renderer_ready" = 1 ] || ! own_compiler; then shared_renderer; return; fi
+  rm -f "$ROOT"/build/renderer-native-*/failed.log
   shared_renderer
-  build_runner || { renderer_drop "$native" && build_runner; } || exit 1
+  compgen -G "$ROOT/build/renderer-native-*/failed.log" > /dev/null || return 0
+  repair_compiler || return 0
+  shared_renderer
 }
 
 build_runner() {
@@ -367,7 +447,7 @@ build_runner() {
 # The recorded vector programs (and those the executable holds) as C++ in $generated. Only files whose text changes are written, files of
 # programs that are gone are removed. The last line it prints is the summary.
 translate_vu() {
-  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1
+  "$tools/vurecomp" "$game/vu1" "$generated" --vu0-dir "$game/vu0" --elf "$elf" | tail -1 || { local code=$?; blocked "$code" build/tools/vurecomp; return "$code"; }
 }
 
 echo "== [4/6] exploring"
@@ -387,6 +467,9 @@ if [ "$explore" = 1 ]; then
     PS2_DUMP="$game/explore_ram.bin" PS2_VU0_RECORD="$game/vu0" PS2_VU_RECORD="$game/vu1" "$native/ps2run" "$elf" --disc "$iso" --misses "$game/misses.txt" --memcard "$game/explore.ps2" \
       "${wide[@]}" "${patches[@]}" --frames "$frames" "${presses[@]}" --frames-dir "$game/shots" --frame-every 300 > "$game/explore.log" 2>&1 || code=$?
     [ "$code" = 0 ] || echo "[port] ps2run exited with code $code" | tee -a "$game/explore.log"
+    if [ "$code" = 126 ]; then
+      case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) blocked "$code" "build/native-$name/ps2run"; exit "$code" ;; esac
+    fi
     captured=0
     if [ ${#overlays[@]} -gt 0 ] && [ -f "$game/explore_ram.bin" ]; then
       captured=$("${py[@]}" -I "$here/windows.py" capture "$elf" "$game/explore_ram.bin" "$game/overlays" "$game/misses.txt" | grep -c '^captured' || true)

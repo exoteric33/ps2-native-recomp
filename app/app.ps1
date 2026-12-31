@@ -228,7 +228,7 @@ function Get-TexturePackFileKey([string]$file) {
         if ($ext -ne '.dds' -and $ext -ne '.png') { return '' }
         $parts = $file.Substring(0, $dot).Split('-')
         if ($parts.Length -lt 2 -or $parts.Length -gt 4) { return '' }
-        foreach ($p in $parts) { if (-not $p) { return '' } }
+        foreach ($pat in $parts) { if (-not $pat) { return '' } }
         if ($parts[0] -notmatch '^[0-9a-fA-F]{1,16}$') { return '' }
         if ($parts[$parts.Length - 1] -notmatch '^[0-9a-fA-F]{8}$') { return '' }
         $texKey = [Convert]::ToUInt64($parts[0], 16).ToString('x')
@@ -289,7 +289,7 @@ function Get-TexturePackErrorText {
 function Read-TexturePackSwitchState([string]$name) {
     $file = Get-SwitchFilePath $name
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ State = 'absent'; Value = '' } }
-    $state = 'absent'
+    $switchState = 'absent'
     $found = ''
     $maxBytes = 65536
     try {
@@ -316,7 +316,7 @@ function Read-TexturePackSwitchState([string]$name) {
                         $val = $inner.Substring($eq + 1).Trim()
                         if ($val.Length -ge 2 -and $val.StartsWith('"') -and $val.EndsWith('"')) { $val = $val.Substring(1, $val.Length - 2).Trim() }
                         if (-not $val) { continue }
-                        if ($val -eq '0') { $state = 'disabled'; $found = '' } else { $state = 'path'; $found = $val }
+                        if ($val -eq '0') { $switchState = 'disabled'; $found = '' } else { $switchState = 'path'; $found = $val }
                     }
                 } finally {
                     $sr.Dispose()
@@ -332,7 +332,7 @@ function Read-TexturePackSwitchState([string]$name) {
         if (Get-Command Write-AppLog -ErrorAction SilentlyContinue) { Write-AppLog "switches.txt read failed for '$name': $($_.Exception.Message)" }
         return @{ State = 'error'; Value = ''; Error = $_.Exception.Message }
     }
-    @{ State = $state; Value = $found }
+    @{ State = $switchState; Value = $found }
 }
 
 function Read-TexturePackSwitch([string]$name) {
@@ -785,8 +785,8 @@ function Get-ChdInfo([string]$path) {
     $version = ([int]$buf[12] -shl 24) + ([int]$buf[13] -shl 16) + ([int]$buf[14] -shl 8) + [int]$buf[15]
     if ($version -ne 5) { return @{ Size = 0; Error = "This .chd file is an old version ($version). Only version 5 files work: make a new one with a current chdman, or choose an .iso." } }
     for ($i = 104; $i -lt 124; $i++) { if ($buf[$i] -ne 0) { return @{ Size = 0; Error = 'This .chd file needs a second (parent) .chd file, which the app cannot use. Choose an .iso instead.' } } }
-    for ($c = 0; $c -lt 4; $c++) {
-        $tag = [Text.Encoding]::ASCII.GetString($buf, 16 + 4 * $c, 4)
+    for ($k = 0; $k -lt 4; $k++) {
+        $tag = [Text.Encoding]::ASCII.GetString($buf, 16 + 4 * $k, 4)
         if ($tag -ne ([string][char]0 * 4) -and $ChdCodecs -notcontains $tag) { return @{ Size = 0; Error = "This .chd file uses a compression ($tag) that the app cannot read. Make a new one with chdman createdvd or createcd, or choose an .iso." } }
     }
     $size = [uint64]0
@@ -949,8 +949,8 @@ function Set-RendererForAll($names, [bool]$on) {
 # One choice for one game. $names: every built game; when they all agree now, that is the choice for the games built later, too.
 function Set-RendererForGame([string]$name, [bool]$on, $names) {
     Set-NewGraphics $name $on
-    $state = Get-RendererState $names
-    if ($state -eq 'new' -or $state -eq 'classic') { Set-RendererChoice $state }
+    $renderer = Get-RendererState $names
+    if ($renderer -eq 'new' -or $renderer -eq 'classic') { Set-RendererChoice $renderer }
 }
 
 # After a build: a game for which nobody chose yet (no 'renderer' line in its keys.ini) gets the player's last choice; any other keeps its own.
@@ -1785,6 +1785,7 @@ $U.custRebuild.Add_Click({
             return
         }
     }
+    if (-not (Confirm-SmartAppControl)) { return }
     $State.CustomizeGame = ''; $State.CustomizeExtras = $false
     $State.Name = $gn
     Start-Build $gn $State.Image
@@ -2241,7 +2242,16 @@ function Start-Game([string]$name) {
         $psi.EnvironmentVariables['PS2_TEX_PACK'] = $packPath
     }
     $State.PlayStarted = Get-Date
-    $State.Playing = [Diagnostics.Process]::Start($psi)
+    try { $State.Playing = [Diagnostics.Process]::Start($psi) }
+    catch {
+        $cause = $_.Exception
+        while ($cause.InnerException) { $cause = $cause.InnerException }
+        if (-not ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 4551)) { throw }
+        Write-AppLog "Windows did not let the game '$name' start: $($cause.Message)"
+        if ((Get-SmartAppControlState) -eq 1) { Show-SmartAppControlBlocked 'game' }
+        else { [void][Windows.Forms.MessageBox]::Show("Windows did not let the game '$name' start (an application control rule). On a work or school PC, ask the people who look after it.", $AppTitle, 'OK', 'Information') }
+        return $false
+    }
     $State.PlayingName = $name
     $playTimer.Start()
     $true
@@ -2269,6 +2279,7 @@ function Get-ExitCodeText([int]$code) {
         'C0000005' { 'the program used a wrong memory address' }
         'C000001D' { 'this PC''s processor cannot run an instruction of the program' }
         'C00000FD' { 'the program ran out of stack memory' }
+        'C0E90002' { 'Windows blocked a file of the game program (Smart App Control or a similar rule)' }
         'C0000409' { 'the program stopped itself after a failed check' }
         '00000003' { 'the program stopped itself after a failed check' }
         # STATUS_APPLICATION_HANG: the window did not answer Windows for some seconds and was closed ("not responding"); nothing crashed
@@ -2282,6 +2293,96 @@ function Get-ExitCodeText([int]$code) {
 # the PC that builds has it). Newer builds check that themselves (host\cpu_check.cpp) and end with the same code as the crash of older ones.
 function Test-WrongProcessor([int]$code, [bool]$hasAvx2) {
     ('{0:X8}' -f [BitConverter]::ToUInt32([BitConverter]::GetBytes($code), 0)) -eq 'C000001D' -and -not $hasAvx2
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Smart App Control (Windows 11) lets no program start that Windows does not know, and everything this app builds on a PC is new: the
+# translators and the game itself. It has no exception for one app (docs\app.md). The app only reads whether it is on.
+
+# 0 off, 1 on, 2 evaluation (it blocks nothing then). Windows without it has no such value: 0.
+function Get-SmartAppControlState {
+    try { [int](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction Stop).VerifiedAndReputablePolicyState }
+    catch { 0 }
+}
+
+# The words of the explanation. $when: 'build' (before a build starts), 'failed' (a build was stopped by it), 'game' (the finished game was).
+function Get-SmartAppControlText([string]$when) {
+    $why = 'Smart App Control blocks programs Windows does not know'
+    $made = 'and this app makes new ones on your PC: its tools and the game itself.'
+    $lead = switch ($when) {
+        'build' { "Smart App Control is on. It blocks programs Windows does not know, $made So the build or the finished game can be blocked." }
+        'game' { "Windows did not let the game start. $why, and this game was made on your PC." }
+        default { "Windows stopped the build. $why, $made" }
+    }
+    @($lead
+      'It has no exception for a single app. To turn it off: Windows Security > App & browser control > Smart App Control settings > Off.'
+      'That counts for the whole PC: Windows then no longer blocks unknown programs this way. If Windows is up to date you can turn it on again later, but then it can block your games again.') -join "`n`n"
+}
+
+# The dialog. Returns 'open' (open Windows Security), 'anyway' (only before a build) or 'cancel'.
+function Show-SmartAppControl([string]$when) {
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = $AppTitle
+    $dlg.AutoScaleMode = 'None'
+    $dlg.ClientSize = New-Size 640 326
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.BackColor = $C.Page
+    $dlg.Font = New-Font 11
+    try { $dlg.Icon = $form.Icon } catch { }
+    $page = New-Object Ps2Ui.Page
+    $page.Dock = 'Fill'
+    $dlg.Controls.Add($page)
+    $title = if ($when -eq 'build') { 'Windows may block this' } else { 'Windows blocked it' }
+    [void](Add-Label $page 'sacTitle' $title 26 14 590 40 (New-Font 20 $false $TitleFont) $C.Ink)
+    [void](Add-Label $page 'sacText' (Get-SmartAppControlText $when) 28 62 584 192 (New-Font 10.5) $C.Ink)
+    $open = Add-Button $page 'sacOpen' 'Open Windows Security' 28 264 250 44 'primary' 11.5
+    $open.DialogResult = 'Yes'
+    if ($when -eq 'build') {
+        $anyway = Add-Button $page 'sacAnyway' 'Build anyway' 290 264 180 44 'secondary' 11.5
+        $anyway.DialogResult = 'Ignore'
+    }
+    $cancelText = if ($when -eq 'build') { 'Cancel' } else { 'Close' }
+    $cancel = Add-Button $page 'sacCancel' $cancelText 482 264 130 44 'secondary' 11.5
+    $cancel.DialogResult = 'Cancel'
+    $dlg.AcceptButton = $open
+    $dlg.CancelButton = $cancel
+    $answer = $dlg.ShowDialog($form)
+    $dlg.Dispose()
+    switch ([string]$answer) { 'Yes' { 'open' } 'Ignore' { 'anyway' } default { 'cancel' } }
+}
+
+# Windows Security at its Smart App Control page. Nothing is changed: the player does that there.
+function Open-SmartAppControlSettings {
+    try { Start-Process 'windowsdefender://smartapp/' } catch { Write-AppLog $_.Exception.ToString() }
+}
+
+function Show-SmartAppControlBlocked([string]$when) {
+    if ((Show-SmartAppControl $when) -eq 'open') { Open-SmartAppControlSettings }
+}
+
+# Asked when the player starts a build. $true: go on.
+function Confirm-SmartAppControl([int]$sac = (Get-SmartAppControlState)) {
+    if ($sac -ne 1) { return $true }
+    $answer = Show-SmartAppControl 'build'
+    if ($answer -eq 'open') { Open-SmartAppControlSettings }
+    $answer -eq 'anyway'
+}
+
+# Whether a build failed because Windows did not let a program start. $text is the end of the build's output. The message of Windows
+# error 4551 is in this PC's language; "Permission denied" and the like only count while Smart App Control is on.
+function Test-BlockedByWindows([string]$text, [int]$sac) {
+    $message = [regex]::Escape((New-Object ComponentModel.Win32Exception 4551).Message.TrimEnd('.'))
+    if ($text -match "Windows blocked .+ from starting|Application Control policy has blocked|WinError 4551|$message") { return $true }
+    $sac -eq 1 -and $text -match 'Permission denied|CreateProcess|unable to execute command'
+}
+
+# The red headline of a build that Windows blocked, or '' when it failed for another reason.
+function Get-BlockedMessage($b, [int]$sac) {
+    if (-not (Test-BlockedByWindows ($b.Tail -join "`n") $sac)) { return '' }
+    if ($sac -eq 1) { return 'Windows blocked a program built on this PC (Smart App Control). The build works only with it off, which removes that protection for the whole PC.' }
+    'Windows blocked a program this build needs (an application control rule). On a work or school PC, ask the people who look after it.'
 }
 
 # While a game that this app started is open: when it ends, look again whether it recorded vector programs (Make it faster). A game
@@ -2299,6 +2400,7 @@ $playTimer.Add_Tick({
                 $meaning = Get-ExitCodeText $code
                 $log = Find-GameLog $State.PlayingName $State.PlayStarted
                 Write-AppLog "the game '$($State.PlayingName)' ended with $meaning; log: $(if ($log) { $log.FullName } else { 'none was written' })"
+                if (('{0:X8}' -f $code) -eq 'C0E90002' -and (Get-SmartAppControlState) -eq 1) { Show-SmartAppControlBlocked 'game'; return }
                 if (Test-WrongProcessor $code ([Ps2Ui.Cpu]::HasAvx2)) {
                     Write-AppLog "the game '$($State.PlayingName)' was built for a processor with AVX2 and this one has none: it has to be built again here"
                     $sentence = "The game '$($State.PlayingName)' was built on a PC with a newer processor, so it cannot run on this one. Build it again here, then it runs."
@@ -2429,19 +2531,19 @@ function Select-Renderer([bool]$new) {
 # The top of the welcome screen: a notice goes first, then the renderer tiles when a game has both renderers, else the three steps.
 function Update-Renderers {
     $names = @(Get-AllBuiltNames)
-    $state = Get-RendererState $names
+    $renderer = Get-RendererState $names
     $note = [bool]$U.noteMode
-    $tiles = $state -and -not $note -and -not $InstallProblem
+    $tiles = $renderer -and -not $note -and -not $InstallProblem
     $U.rendererCard.Visible = $tiles
     foreach ($card in $U.stepCards) { $card.Visible = -not $tiles -and -not $note }
-    $U.tileNew.Chosen = $state -eq 'new'
-    $U.tileClassic.Chosen = $state -eq 'classic'
+    $U.tileNew.Chosen = $renderer -eq 'new'
+    $U.tileClassic.Chosen = $renderer -eq 'classic'
     foreach ($tile in $U.tileNew, $U.tileClassic) { $tile.AccessibleName = "$($tile.Text) for all games$(if ($tile.Chosen) { ', selected' }). $($tile.Big). $($tile.Small)." }
-    $U.rendererMixed.Visible = $tiles -and $state -eq 'mixed'
-    $U.subtitle.Text = if ($tiles -and $state -eq 'mixed') { 'Pick one renderer for all, or switch each game below.' } elseif ($tiles) { 'Pick the renderer for all your games.' } else { 'Turn your own PlayStation 2 game into a program for this PC.' }
+    $U.rendererMixed.Visible = $tiles -and $renderer -eq 'mixed'
+    $U.subtitle.Text = if ($tiles -and $renderer -eq 'mixed') { 'Pick one renderer for all, or switch each game below.' } elseif ($tiles) { 'Pick the renderer for all your games.' } else { 'Turn your own PlayStation 2 game into a program for this PC.' }
     $U.newsChip.Visible = -not $tiles -and -not $InstallProblem
     $U.news.Visible = $U.newsChip.Visible
-    $how = if ($state) { 'Switch it on per game.' } elseif ($names.Count -gt 0) { 'Build again to get it.' } else { 'Build a game to pick it.' }
+    $how = if ($renderer) { 'Switch it on per game.' } elseif ($names.Count -gt 0) { 'Build again to get it.' } else { 'Build a game to pick it.' }
     $U.news.Text = "New renderer (PCSX2's graphics code): much faster, sharp up to 8x. $how"
 }
 
@@ -2578,9 +2680,9 @@ function Open-ExtrasFor([string]$name) {
 # docs\pnach.md and docs\app.md
 
 function Get-ChosenKeys {
-    $p = $State.Patch
-    if ($p.Items.Count -eq 0) { return @($p.Chosen) }   # remembered from the last build, the file has not been read yet
-    @($p.Items | Where-Object { $p.Chosen.Contains($_.Key) } | ForEach-Object { $_.Key })
+    $pat = $State.Patch
+    if ($pat.Items.Count -eq 0) { return @($pat.Chosen) }   # remembered from the last build, the file has not been read yet
+    @($pat.Items | Where-Object { $pat.Chosen.Contains($_.Key) } | ForEach-Object { $_.Key })
 }
 
 # What the next build gets: the patch file and the ticked sections (Chosen also keeps the "whole file" box, Sections does not).
@@ -2617,10 +2719,10 @@ function Restore-Patches([string]$name, [string]$image) {
     if (-not $game -or $game.source -ine $image -or -not $game.pnach -or $game.sections.Count -eq 0) { return }
     $file = Resolve-AppPath $game.pnach
     if (-not (Test-Path -LiteralPath $file)) { return }
-    $p = $State.Patch
-    $p.File = $file
-    $p.Remembered = $true
-    foreach ($section in $game.sections) { $p.Chosen.Add($section) }
+    $pat = $State.Patch
+    $pat.File = $file
+    $pat.Remembered = $true
+    foreach ($section in $game.sections) { $pat.Chosen.Add($section) }
 }
 
 # The disc image the lookup reads. pnach.py needs a plain .iso; from an archive the game's own copy is used once a build made it.
@@ -2635,34 +2737,34 @@ function Get-PatchImage {
 }
 
 function Set-PatchError([string]$message, [string]$detail) {
-    $p = $State.Patch
-    $p.Status = 'error'
-    $p.Message = $message
-    $p.Detail = $detail
+    $pat = $State.Patch
+    $pat.Status = 'error'
+    $pat.Message = $message
+    $pat.Detail = $detail
 }
 
 function Start-PatchRun([string]$mode, [string]$then = '', [string]$file = '') {
-    $p = $State.Patch
+    $pat = $State.Patch
     $image = Get-PatchImage
     $script = Join-Path $Root 'scripts\pnach.py'
     $python = Join-Path $ToolsDir 'python\python.exe'
-    $targetFile = if ($file) { $file } else { $p.File }
+    $targetFile = if ($file) { $file } else { $pat.File }
     try {
         switch ($mode) {
             'python' {
                 $helper = Join-Path $Root 'app\get-python.ps1'
                 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
                 $child = Start-Child $powershell "-NoProfile -ExecutionPolicy Bypass -File `"$helper`"" $false
-                $p.Message = 'Downloading a small helper program (Python, 11 MB) ...'
+                $pat.Message = 'Downloading a small helper program (Python, 11 MB) ...'
             }
             'fetch' {
                 $child = Start-Child $python ('-I -X utf8 "{0}" fetch --json "{1}"' -f $script, $image) $false
-                $p.Message = 'Asking the patch collection about this game ...'
+                $pat.Message = 'Asking the patch collection about this game ...'
             }
             'sections' {
                 $secArgs = if ($image) { '-I -X utf8 "{0}" sections --json "{1}" "{2}"' -f $script, $targetFile, $image } else { '-I -X utf8 "{0}" sections --json "{1}"' -f $script, $targetFile }
                 $child = Start-Child $python $secArgs $false
-                $p.Message = 'Reading the patch file ...'
+                $pat.Message = 'Reading the patch file ...'
             }
         }
     }
@@ -2672,26 +2774,26 @@ function Start-PatchRun([string]$mode, [string]$then = '', [string]$file = '') {
         Show-PatchState
         return
     }
-    $p.Status = 'working'
-    $p.Detail = ''
-    $p.Run = @{ Mode = $mode; Then = $then; File = $targetFile; Local = [bool]$file; Child = $child; Lines = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew(); ExitSeen = $null; Error = '' }
+    $pat.Status = 'working'
+    $pat.Detail = ''
+    $pat.Run = @{ Mode = $mode; Then = $then; File = $targetFile; Local = [bool]$file; Child = $child; Lines = (New-Object 'Collections.Generic.List[string]'); Clock = [Diagnostics.Stopwatch]::StartNew(); ExitSeen = $null; Error = '' }
     Show-PatchState
     $patchTimer.Start()
 }
 
 function Stop-PatchRun {
     $patchTimer.Stop()
-    $p = $State.Patch
-    if ($p.Run) {
-        Stop-Child $p.Run.Child
-        $p.Run = $null
-        if ($p.Status -eq 'working') { $p.Status = if ($p.Items.Count -gt 0) { 'found' } else { 'idle' }; $p.Message = '' }
+    $pat = $State.Patch
+    if ($pat.Run) {
+        Stop-Child $pat.Run.Child
+        $pat.Run = $null
+        if ($pat.Status -eq 'working') { $pat.Status = if ($pat.Items.Count -gt 0) { 'found' } else { 'idle' }; $pat.Message = '' }
     }
 }
 
 function Start-PatchLookup {
-    $p = $State.Patch
-    if ($p.Run) { return }
+    $pat = $State.Patch
+    if ($pat.Run) { return }
     if (-not (Get-PatchImage)) {
         Set-PatchError 'This disc image is not a plain .iso file.' 'Looking for patches needs a plain .iso file. Unpack or convert the image to an .iso, or choose a local .pnach file instead.'
         Show-PatchState
@@ -2721,8 +2823,8 @@ function Copy-LocalPatchFile([string]$path) {
 }
 
 function Start-PatchFile([string]$path) {
-    $p = $State.Patch
-    if ($p.Run) { return }
+    $pat = $State.Patch
+    if ($pat.Run) { return }
     if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
         Set-PatchError 'The patch file could not be found.' $path
         Show-PatchState
@@ -2757,15 +2859,15 @@ function Select-LocalPatchFile {
 }
 
 function Update-PatchRun {
-    $p = $State.Patch
-    $run = $p.Run
+    $pat = $State.Patch
+    $run = $pat.Run
     if ($null -eq $run) { $patchTimer.Stop(); return }
     $lines = Read-ChildOutput $run.Child
-    $before = $p.Message
+    $before = $pat.Message
     foreach ($line in $lines) {
         if ($run.Mode -eq 'python') {
-            if ($line -match '^@app download (\d+) (\d+)$') { $p.Message = 'Downloading a small helper program (Python): {0:0} of {1:0} MB' -f ([double]$Matches[1] / 1MB), ([double]$Matches[2] / 1MB) }
-            elseif ($line -match '^  (checksum ok|unpacking)') { $p.Message = 'Unpacking the helper program ...' }
+            if ($line -match '^@app download (\d+) (\d+)$') { $pat.Message = 'Downloading a small helper program (Python): {0:0} of {1:0} MB' -f ([double]$Matches[1] / 1MB), ([double]$Matches[2] / 1MB) }
+            elseif ($line -match '^  (checksum ok|unpacking)') { $pat.Message = 'Unpacking the helper program ...' }
             elseif ($line -match '^ERROR: (.*)$') { $run.Error = $Matches[1] }
         }
         $run.Lines.Add($line)
@@ -2780,15 +2882,15 @@ function Update-PatchRun {
         Show-PatchState
         return
     }
-    if ($p.Message -ne $before) { Show-PatchState }
+    if ($pat.Message -ne $before) { Show-PatchState }
 }
 
 function Complete-PatchRun {
-    $p = $State.Patch
-    $run = $p.Run
+    $pat = $State.Patch
+    $run = $pat.Run
     $code = $run.Child.Process.ExitCode
     Stop-Child $run.Child
-    $p.Run = $null
+    $pat.Run = $null
     $patchTimer.Stop()
     if ($run.Mode -eq 'python') {
         if ($code -ne 0 -or -not (Test-AppPython)) {
@@ -2809,18 +2911,18 @@ function Complete-PatchRun {
         Set-PatchError 'The lookup did not work.' "The log of the lookup says: $last"
     }
     elseif ($answer.status -eq 'ok') {
-        if ($run.Mode -eq 'fetch') { $p.Remembered = $false; $p.Local = $false }   # a fresh answer from the collection, not the choice kept from the last build
-        elseif ($run.Local) { $p.Remembered = $false; $p.Local = $true }
+        if ($run.Mode -eq 'fetch') { $pat.Remembered = $false; $pat.Local = $false }   # a fresh answer from the collection, not the choice kept from the last build
+        elseif ($run.Local) { $pat.Remembered = $false; $pat.Local = $true }
         Set-PatchInfo $answer
     }
     elseif ($answer.status -eq 'none') {
-        $p.Status = 'none'
+        $pat.Status = 'none'
         if ([string]$answer.message -like 'PCSX2 has patches for*') {
-            $p.Message = 'No patches for this version of the game.'
-            $p.Detail = [string]$answer.message
+            $pat.Message = 'No patches for this version of the game.'
+            $pat.Detail = [string]$answer.message
         } else {
-            $p.Message = 'No patches for this game.'
-            $p.Detail = 'PCSX2''s collection has no patch file for this disc. That is normal: not every game has one. Press Done and build the game as it is.'
+            $pat.Message = 'No patches for this game.'
+            $pat.Detail = 'PCSX2''s collection has no patch file for this disc. That is normal: not every game has one. Press Done and build the game as it is.'
         }
     }
     else {
@@ -2837,26 +2939,26 @@ function Complete-PatchRun {
 
 # pnach.py said ok: show the sections of the file as tick boxes. Ticks of an earlier choice stay when the section still exists.
 function Set-PatchInfo($answer) {
-    $p = $State.Patch
+    $pat = $State.Patch
     $newFile = [string]$answer.file
-    $changedFile = ($p.File -and $newFile -and ($p.File -ine $newFile))
-    $p.File = $newFile
-    $p.Title = ''
+    $changedFile = ($pat.File -and $newFile -and ($pat.File -ine $newFile))
+    $pat.File = $newFile
+    $pat.Title = ''
     $titleProp = $answer.PSObject.Properties['title']
-    if ($titleProp -and $titleProp.Value) { $p.Title = ([string]$titleProp.Value) -replace '\s+\S+_[0-9A-Fa-f]{8}$', '' }
-    $p.Warning = [string](Get-Prop $answer 'warning' '')
+    if ($titleProp -and $titleProp.Value) { $pat.Title = ([string]$titleProp.Value) -replace '\s+\S+_[0-9A-Fa-f]{8}$', '' }
+    $pat.Warning = [string](Get-Prop $answer 'warning' '')
     $items = @()
     foreach ($section in @($answer.sections)) { $items += [pscustomobject]@{ Key = [string]$section.name; S = $section } }
-    $p.Always = $null
+    $pat.Always = $null
     if ($items.Count -eq 0 -and $answer.always) { $items += [pscustomobject]@{ Key = $WholeFile; S = $answer.always } }
-    elseif ($answer.always) { $p.Always = $answer.always }
-    $p.Items = $items
-    if ($changedFile -and -not $p.Remembered) { $p.Chosen.Clear() }
+    elseif ($answer.always) { $pat.Always = $answer.always }
+    $pat.Items = $items
+    if ($changedFile -and -not $pat.Remembered) { $pat.Chosen.Clear() }
     $keys = @($items | ForEach-Object { $_.Key })
-    foreach ($old in @($p.Chosen)) { if ($keys -notcontains $old) { [void]$p.Chosen.Remove($old) } }
-    $p.Status = 'found'
-    $p.Message = ''
-    $p.Detail = ''
+    foreach ($old in @($pat.Chosen)) { if ($keys -notcontains $old) { [void]$pat.Chosen.Remove($old) } }
+    $pat.Status = 'found'
+    $pat.Message = ''
+    $pat.Detail = ''
     Build-PatchList
 }
 
@@ -2957,8 +3059,8 @@ function Add-WrappedLabel($parent, [string]$name, [string]$text, [int]$x, [int]$
 # patch has in PCSX2's collection.
 function Build-PatchList {
     Clear-PatchList
-    $p = $State.Patch
-    if ($p.Items.Count -eq 0) { return }
+    $pat = $State.Patch
+    if ($pat.Items.Count -eq 0) { return }
     $panel = $U.patchList
     $panel.SuspendLayout()
     $outer = $panel.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth
@@ -2968,7 +3070,7 @@ function Build-PatchList {
     $textW = $cardW - $textX - (S 16)
     $y = S 6
     $index = 0
-    foreach ($item in $p.Items) {
+    foreach ($item in $pat.Items) {
         $index++
         $section = $item.S
         $kind = Get-ExtraKind $item.Key ([string](Get-Prop $section 'description' '')) ([bool](Get-Prop $section 'widescreen' $false))
@@ -2991,7 +3093,7 @@ function Build-PatchList {
         $box.Font = New-Font 12 $true
         $box.Location = New-Object Drawing.Point((S 14), (S 8))
         $box.Size = New-Object Drawing.Size(($cardW - (S 28) - $chip.Width - (S 8)), (S 34))
-        $box.Checked = $p.Chosen.Contains($item.Key)
+        $box.Checked = $pat.Chosen.Contains($item.Key)
         $box.Add_CheckedChanged({ param($sender, $e) Set-PatchTicked ([string]$sender.Tag) $sender.Checked })
         $card.Controls.Add($box)
         $card.Controls.Add($chip)
@@ -3028,15 +3130,15 @@ function Build-PatchList {
 function Update-PatchScreen {
     $U.patchGame.Text = 'For "{0}". This step is optional: you can skip it.' -f $U.name.Text.Trim()
     Show-PatchState
-    $p = $State.Patch
-    if ($p.Remembered -and $p.Items.Count -eq 0 -and -not $p.Run -and (Test-AppPython)) { Start-PatchRun 'sections' }
+    $pat = $State.Patch
+    if ($pat.Remembered -and $pat.Items.Count -eq 0 -and -not $pat.Run -and (Test-AppPython)) { Start-PatchRun 'sections' }
 }
 
 # The line under the list and the label of the big button: what is switched on right now.
 function Update-PatchFooter {
-    $p = $State.Patch
+    $pat = $State.Patch
     $keys = @(Get-ChosenKeys)
-    if ($p.Status -eq 'working') {
+    if ($pat.Status -eq 'working') {
         $U.patchNote.Text = ''
         $U.patchesDone.Text = 'Stop and go back'
         return
@@ -3054,52 +3156,52 @@ function Update-PatchFooter {
 }
 
 function Show-PatchState {
-    $p = $State.Patch
-    $working = ($p.Status -eq 'working')
-    $found = ($p.Status -eq 'found' -and $p.Items.Count -gt 0)
+    $pat = $State.Patch
+    $working = ($pat.Status -eq 'working')
+    $found = ($pat.Status -eq 'found' -and $pat.Items.Count -gt 0)
     Set-ButtonEnabled $U.lookup (-not $working)
     Set-ButtonEnabled $U.browsePatch (-not $working)
-    $U.patchStatus.ForeColor = if ($p.Status -eq 'error') { $C.Danger } else { $C.Ink }
+    $U.patchStatus.ForeColor = if ($pat.Status -eq 'error') { $C.Danger } else { $C.Ink }
     $intro = "Extras are small patches from the PCSX2 community or your own local .pnach files. They change how a game looks or plays, for example:`r`n    Widescreen: a 16:9 picture for a wide monitor.`r`n    60 fps: smoother movement (some games then run too fast).`r`n    Skipping videos, camera and picture fixes, cheats.`r`n`r`nHow it works: look for patches online or choose a local .pnach file, switch on the extras you want, then press Build. Extras are built into the game, so changing them later means building it again.`r`n`r`nThe online button asks PCSX2's free patch collection on GitHub whether it has a file for your game. Only the game's ID number is sent; the game itself never leaves this PC. Nothing is sent before you press it."
     if (-not (Test-AppPython)) { $intro += ' The first time, a small helper program (Python, 11 MB) is downloaded too.' }
     $status = ''
     $detail = ''
-    switch ($p.Status) {
-        'working' { $status = $p.Message }
+    switch ($pat.Status) {
+        'working' { $status = $pat.Message }
         'found' {
-            if ($p.Items.Count -eq 0) {
+            if ($pat.Items.Count -eq 0) {
                 $status = 'The patch file has nothing to switch on.'
-                $intro = if ($p.Local) { 'The chosen .pnach file has no parts that can be switched on.' } else { 'The patch collection has a file for this game, but it has no parts that can be switched on.' }
+                $intro = if ($pat.Local) { 'The chosen .pnach file has no parts that can be switched on.' } else { 'The patch collection has a file for this game, but it has no parts that can be switched on.' }
             }
             else {
-                $count = $p.Items.Count
+                $count = $pat.Items.Count
                 $what = if ($count -eq 1) { '1 extra' } else { "$count extras" }
-                $for = if ($p.Title) { " for $($p.Title)" } else { ' for this game' }
-                $leaf = if ($p.File) { [IO.Path]::GetFileName($p.File) } else { '' }
-                if ($p.Remembered) { $status = "Your $what from last time$for." }
-                elseif ($p.Local -and $leaf) { $status = "Loaded $what from $leaf." }
+                $for = if ($pat.Title) { " for $($pat.Title)" } else { ' for this game' }
+                $leaf = if ($pat.File) { [IO.Path]::GetFileName($pat.File) } else { '' }
+                if ($pat.Remembered) { $status = "Your $what from last time$for." }
+                elseif ($pat.Local -and $leaf) { $status = "Loaded $what from $leaf." }
                 else { $status = "Found $what$for." }
                 $detailParts = @()
-                if ($p.Warning) { $detailParts += ($p.Warning -replace '^warning:\s*', 'Warning: ') + '.' }
-                if ($p.Local) {
+                if ($pat.Warning) { $detailParts += ($pat.Warning -replace '^warning:\s*', 'Warning: ') + '.' }
+                if ($pat.Local) {
                     $detailParts += 'Switch on what you want. If the game acts up, build it again without them.'
                     if (-not (Get-PatchImage)) { $detailParts += 'How well they fit this game shows in the build log.' }
                 } else {
                     $detailParts += 'Switch on what you want. They come from the PCSX2 community: most work here, none is guaranteed. If the game acts up, build it again without them.'
                 }
-                if ($p.Always) {
-                    $count = [int]$p.Always.lines
+                if ($pat.Always) {
+                    $count = [int]$pat.Always.lines
                     $detailParts += $(if ($count -eq 1) { 'The file also has 1 change that always applies when you use any of its extras.' } else { "The file also has $count changes that always apply when you use any of its extras." })
                 }
                 $detail = ($detailParts -join ' ')
             }
         }
-        'none' { $status = $p.Message; $intro = $p.Detail }
-        'error' { $status = $p.Message; $intro = $p.Detail }
+        'none' { $status = $pat.Message; $intro = $pat.Detail }
+        'error' { $status = $pat.Message; $intro = $pat.Detail }
     }
     $U.patchStatus.Text = $status
     $U.patchDetail.Text = $detail
-    $U.patchDetail.ForeColor = if ($p.Warning) { $C.Warn } else { $C.Muted }
+    $U.patchDetail.ForeColor = if ($pat.Warning) { $C.Warn } else { $C.Muted }
     $U.patchIntro.Text = $intro
     if ($found) {
         if ($U.patchMode -ne 'list') {
@@ -3288,7 +3390,7 @@ function Start-Stage([int]$index) {
     $stage = $b.Plan[$index]
     $b.Stage = $stage
     $b.StageClock = [Diagnostics.Stopwatch]::StartNew()
-    $b.Chd = $false; $b.ChdPct = 0; $b.Step = 0; $b.Round = 0; $b.Testing = 0; $b.TestMax = 8; $b.TestSeen = $false; $b.TestClock = [Diagnostics.Stopwatch]::StartNew(); $b.LastLine = [DateTime]::Now; $b.F = 0.0; $b.ExitSeen = $null; $b.Error = ''; $b.Phase = 0; $b.Ninja = $null; $b.NinjaAt = [DateTime]::MinValue; $b.Copied = 0.0; $b.CopySizes = @{}
+    $b.Chd = $false; $b.ChdPct = 0; $b.Repair = $false; $b.Step = 0; $b.Round = 0; $b.Testing = 0; $b.TestMax = 8; $b.TestSeen = $false; $b.TestClock = [Diagnostics.Stopwatch]::StartNew(); $b.LastLine = [DateTime]::Now; $b.F = 0.0; $b.ExitSeen = $null; $b.Error = ''; $b.Phase = 0; $b.Ninja = $null; $b.NinjaAt = [DateTime]::MinValue; $b.Copied = 0.0; $b.CopySizes = @{}
     $bash = Join-Path $ToolsDir 'mingit\usr\bin\bash.exe'
     switch ($stage.Id) {
         'tools' {
@@ -3396,6 +3498,8 @@ function Read-BuildLine($b, [string]$raw) {
                 Set-Status 'Unpacking the disc image' ('The .chd file is turned into a normal disc image: {0} % done. A big disc takes several minutes.' -f $b.ChdPct)
             }
             elseif ($line -match '^Unpacking the \.chd disc image') { $b.Chd = $true; Set-Status 'Unpacking the disc image' 'The .chd file is turned into a normal disc image. A big disc takes several minutes.' }
+            elseif ($line -match '^\[port\] the compiler cannot build') { $b.Repair = $true; Set-Status 'Downloading the compiler again' 'A part of it is missing (a virus scanner may have removed it). About 180 MB, then the build goes on.' }
+            elseif ($line -match '^\[port\] the compiler works again') { $b.Repair = $false; if ($b.Step -ge 1) { $text = Get-StepText $b $b.Step; Set-Status $text[0] $text[1] } }
             elseif ($line -match '^round (\d+):') { $b.Round = [int]$Matches[1]; $b.Testing = 0 }
             elseif ($line -match '^\[port\] testing round (\d+) of at most (\d+)') {
                 $b.Testing = [int]$Matches[1]; $b.TestMax = [Math]::Max(1, [int]$Matches[2]); $b.TestSeen = $true; $b.TestClock = [Diagnostics.Stopwatch]::StartNew()
@@ -3508,7 +3612,7 @@ function Update-Progress($b) {
                 $g = 1 - [Math]::Exp(-$stepSeconds / $r[2])
                 if ($b.Chd -and $b.Step -eq 1) { $g = [Math]::Min(0.97, $b.ChdPct / 100.0) }
                 if ($b.Step -eq 4) { $g = Get-ExploreFraction $b $g }
-                if ($b.Step -eq 4 -or $b.Step -eq 6) {
+                if (($b.Step -eq 4 -or $b.Step -eq 6) -and -not $b.Repair) {
                     if (([DateTime]::Now - $b.NinjaAt).TotalSeconds -ge 1) {
                         $b.NinjaAt = [DateTime]::Now
                         $game = Get-NinjaProgress (Join-Path $Root "build\native-$($b.Name)\ninja.log")
@@ -3568,7 +3672,10 @@ function Complete-Stage($b) {
     if ($code -ne 0) {
         Add-LogLine $b "[the step ended with exit code $code]"
         Flush-Log $b
-        Set-BuildFailed $b (Get-FailureMessage $b)
+        $sac = Get-SmartAppControlState
+        $message = Get-BlockedMessage $b $sac
+        if ($message) { $b.Blocked = $sac -eq 1 } else { $message = Get-FailureMessage $b }
+        Set-BuildFailed $b $message
         return
     }
     if ($b.Index + 1 -lt $b.Plan.Count) { Start-Stage ($b.Index + 1); return }
@@ -3591,6 +3698,9 @@ function Get-FailureMessage($b) {
             'packextract' { return 'The files could not be copied off the disc image. Is there enough free disk space, and is the image still where it was?' }
             default { return 'The one file could not be written. Is there enough free space in the folder you chose?' }
         }
+    }
+    if ($tail -match 'The compiler on this PC is broken') {
+        return 'The compiler is broken and could not be repaired. Let a virus scanner leave the app''s folder alone, check your internet connection, restart the PC and press Try again.'
     }
     # scripts\portable.ps1 says this, started by the app ('tools') or by setup.sh ('setup'); only the log's last lines have it in both cases
     if ($tail -match 'just unpacked but cannot build a program') {
@@ -3657,6 +3767,7 @@ function Set-BuildFailed($b, [string]$message) {
     $U.buildReport.Visible = -not $b.Pack
     Flush-Log $b
     Show-Screen 'build'
+    if ($b.ContainsKey('Blocked') -and $b.Blocked) { Show-SmartAppControlBlocked 'failed' }
 }
 
 function Complete-Build($b) {
@@ -3745,6 +3856,7 @@ $U.build.Add_Click({
             Update-ChooseState
             return
         }
+        if (-not (Confirm-SmartAppControl)) { return }
         $State.Name = $name
         Start-Build $name $State.Image
     }
@@ -3797,7 +3909,7 @@ $U.retry.Add_Click({
     if ($State.Build -and $State.Build.Pack) { Start-PackRun $State.Build.Pack.Name $State.Build.Pack.Folder }
     elseif ($State.Build -and $State.Build.Batch) { Start-RebuildAll }
     elseif ($State.Build -and $State.Build.Faster) { Start-Faster $State.Build.Name }
-    elseif ($State.Name -and $State.Image) { Start-Build $State.Name $State.Image }
+    elseif ($State.Name -and $State.Image -and (Confirm-SmartAppControl)) { Start-Build $State.Name $State.Image }
 })
 $U.buildBack.Add_Click({
     $b = $State.Build
@@ -3986,6 +4098,7 @@ function Start-Faster([string]$name) {
         [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information')
         return
     }
+    if (-not (Confirm-SmartAppControl)) { return }
     Start-Build $name $plan.Image $true $plan.Patch
 }
 
@@ -4047,6 +4160,7 @@ function Start-PackAsk([string]$name) {
     }
     $plan = Get-PackPlan $name
     if ($plan.ContainsKey('Error')) { [void][Windows.Forms.MessageBox]::Show($plan.Error, $AppTitle, 'OK', 'Information'); return }
+    if (-not (Confirm-SmartAppControl)) { return }
     $size = Format-Size ($plan.Size + 70MB)
     $text = "Make one file of '$name'?`n`nThis puts the game into one file you can copy to another PC. The disc is packed smaller on the way, so the file is a little smaller than the disc (at most about $size). Only for your own copy."
     if ($plan.Size -ge $PackLimit) {
@@ -4416,6 +4530,7 @@ function Start-RebuildAll {
         [void][Windows.Forms.MessageBox]::Show("A game is still open: $($open -join ', ').`nClose its window first, then press the button again.", $AppTitle, 'OK', 'Information')
         return
     }
+    if (-not (Confirm-SmartAppControl)) { return }
     $State.Batch = @{ Queue = (New-Object 'Collections.Generic.List[string]'); Total = $names.Count; Count = 0; First = $true; Results = (New-Object 'Collections.Generic.List[object]') }
     foreach ($n in $names) { $State.Batch.Queue.Add($n) }
     Start-NextRebuild

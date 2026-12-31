@@ -200,18 +200,12 @@ PageSize main_page_size(int window_width, int window_height, int rows) {
     return page_size(window_width, window_height, {26 + kMainPageChars * 6, 273, 14, rows, 0, 0, 0, 3, kRoomForRows});
 }
 
-bool of_the_picture(Command c) { return c == Command::look || c == Command::sharp_2d || c == Command::overscan; }
-bool classic_only(Command c) { return c == Command::deinterlace || c == Command::bilinear; }
+bool classic_only(Command c) { return c == Command::sharp_2d || c == Command::deinterlace || c == Command::bilinear; }
 
 std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
     if (kCommands[i] == Command::renderer)
         return usable ? "Renderer:  < " + v.renderer + " >" : "Renderer: " + (v.renderer_why.empty() ? std::string("only one in this program") : v.renderer_why);
-    if (!usable) {
-        // the sharp looks enlarge the picture without the filter; the other three are greyed because of the renderer
-        if (kCommands[i] == Command::bilinear) return "Bilinear filter: for Soft and Crisp looks";
-        const char *name = kCommands[i] == Command::look ? "Picture look" : kCommands[i] == Command::sharp_2d ? "Text and menus" : "Overscan crop";
-        return std::string(name) + ": not with this renderer";
-    }
+    if (!usable) return "Bilinear filter: for Soft and Crisp looks";  // the sharp looks enlarge the picture without the filter
     switch (kCommands[i]) {
     case Command::resume: return "Resume";
     case Command::save: return "Quick save";
@@ -317,7 +311,7 @@ bool Menu::visible(int entry) const {
 bool Menu::usable(int entry) const {
     if (!visible(entry)) return false;
     if (kCommands[entry] == Command::bilinear) return bilinear_entry_;
-    return kCommands[entry] == Command::renderer ? renderer_entry_ : picture_entries_ || !of_the_picture(kCommands[entry]);
+    return kCommands[entry] == Command::renderer ? renderer_entry_ : true;
 }
 
 int Menu::count() const {

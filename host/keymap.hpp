@@ -82,6 +82,13 @@ struct Config {
 constexpr int kLookCount = 6;
 constexpr int kDefaultLook = 5;
 const char *look_name(int look);           // "Soft + smooth edges", for the title and the key card
+// PCSX2's renderer has three looks of its own (kNewLook... in gs/backend.hpp): 0 Soft (its picture as it always was), 1 Crisp, 2 Sharp. They share the
+// 'look' line with the classic renderer's six, so that a choice counts for both and an older program still reads it. sharp_edges stands in every new
+// keys.ini, chosen or not, so it means PCSX2's own picture: Soft.
+constexpr int kNewLookCount = 3;
+int new_look(int look);                    // the one that goes with one of the six
+const char *new_look_name(int new_look);   // "Soft", "Crisp", "Sharp"
+int look_for_new(int new_look, int before);  // the one of the six to keep for it: `before` when that goes with it already, else the one of the same name
 const char *look_word(int look);           // the word written in keys.ini
 // keys.ini text with its 'look' line set to `look` (other lines untouched; the line is added at the end when missing)
 std::string with_look(const std::string &file_text, int look);
@@ -153,7 +160,7 @@ std::string default_file_text();                // keys.ini with the defaults, n
 // can run it (`offered`). A file that goes missing while the game runs (`now`: what it said) comes back with the same choice.
 int renderer_without_file(bool first_start, bool offered, int now);
 std::string new_file_text(int renderer);        // keys.ini as it is written when it is missing: the defaults, and the renderer's line unless it is -1
-std::string card_text(const Config &config);    // the lines of the key card
+std::string card_text(const Config &config, bool new_renderer = false);  // the lines of the key card; new_renderer: PCSX2's draws
 // the program's own keys cannot be given to the game: F1, F2, F5, F8, F9, F11
 bool is_reserved(int input);
 

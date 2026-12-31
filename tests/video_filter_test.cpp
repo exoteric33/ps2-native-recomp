@@ -67,6 +67,35 @@ void test_runtime_deinterlace_clamping() {
     ps2::set_deinterlace_mode(0);
 }
 
+// The three looks of PCSX2's renderer behind the six words of keys.ini.
+void test_new_looks() {
+    const auto look_in = [](const std::string &text) {
+        auto c = keymap::defaults();
+        std::vector<std::string> problems;
+        keymap::parse(text, c, problems);
+        check(problems.empty(), "the look line is read");
+        return c.look;
+    };
+    const auto named = [&](const std::string &text) { return std::string(keymap::new_look_name(keymap::new_look(look_in(text)))); };
+    check(named("") == "Soft", "no look line: PCSX2's own picture");
+    check(named(keymap::default_file_text()) == "Soft", "a new keys.ini: PCSX2's own picture");
+    check(named("look = sharp\n") == "Sharp" && named("look = crisp\n") == "Crisp" && named("look = crisp_edges\n") == "Crisp" && named("look = soft\n") == "Soft" &&
+              named("look = soft_edges\n") == "Soft",
+          "a chosen look gets the one of the same name");
+    for (int before = 0; before < keymap::kLookCount; ++before) {
+        for (int n = 0; n < keymap::kNewLookCount; ++n) {
+            const int kept = keymap::look_for_new(n, before);
+            check(keymap::new_look(kept) == n, "the look that is kept goes with the one chosen");
+            check(look_in(keymap::with_look("# mine\n", kept)) == kept, "it is written with a word the older programs read");
+        }
+        check(keymap::look_for_new(keymap::new_look(before), before) == before, "round with F2 and back: the classic renderer's look is the one of before");
+    }
+    auto c = keymap::defaults();
+    c.look = 4;
+    check(keymap::card_text(c, true).find("now: Sharp (soft, crisp, sharp)") != std::string::npos, "the key card names PCSX2's looks");
+    check(keymap::card_text(c).find("now: Sharp (sharp + smooth edges, ") != std::string::npos, "the key card names the classic looks");
+}
+
 void test_quickmenu_rows() {
     // Classic renderer: Deinterlace and Bilinear are visible and usable.
     quickmenu::Menu m;
@@ -132,9 +161,20 @@ void test_quickmenu_rows() {
     }
     check(!saw_deinterlace_hw, "PCSX2 renderer: Command::deinterlace is hidden");
     check(!saw_bilinear_hw, "PCSX2 renderer: Command::bilinear is hidden");
-    check(m.row_text(quickmenu::Command::look, v) == "Picture look: not with this renderer", "dim look row");
-    check(m.row_text(quickmenu::Command::sharp_2d, v) == "Text and menus: not with this renderer", "dim text row");
-    check(m.row_text(quickmenu::Command::overscan, v) == "Overscan crop: not with this renderer", "dim overscan row");
+    v.look = keymap::new_look_name(2);
+    v.overscan = 2;
+    check(m.row_text(quickmenu::Command::look, v) == "Picture look:  < Sharp >", "PCSX2 renderer: the look row works");
+    check(m.row_text(quickmenu::Command::overscan, v) == "Overscan crop:  < 5% >", "PCSX2 renderer: the overscan row works");
+    check(m.row_text(quickmenu::Command::sharp_2d, v).empty(), "PCSX2 renderer: no text and menus line");
+    m.open();
+    bool saw_look = false, saw_overscan = false, saw_text = false;
+    for (int i = 0; i < 20; ++i, m.move(1)) {
+        const auto c = m.side();
+        saw_look = saw_look || c == quickmenu::Command::look;
+        saw_overscan = saw_overscan || c == quickmenu::Command::overscan;
+        saw_text = saw_text || c == quickmenu::Command::sharp_2d;
+    }
+    check(saw_look && saw_overscan && !saw_text, "PCSX2 renderer: look and overscan can be chosen, text and menus is passed over");
     check(m.row_text(quickmenu::Command::bilinear, v).empty(), "PCSX2 renderer: no bilinear line");
 
     quickmenu::Picture pic_hw;
@@ -148,6 +188,7 @@ void test_quickmenu_rows() {
 int main(int, char **) {
     test_keymap_deinterlace_and_bilinear();
     test_runtime_deinterlace_clamping();
+    test_new_looks();
     test_quickmenu_rows();
     std::printf("video filter test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

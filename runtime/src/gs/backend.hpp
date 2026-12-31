@@ -57,6 +57,13 @@ struct BackendStats {
     std::uint64_t draws = 0, reads = 0;  // since the start: draw calls, downloads
 };
 
+// The look with PCSX2's renderer, which has its own three: bits 16 and 17 of ps2::video_options(). The overscan crop is in bits 8 to 10 for both
+// renderers (0 off, 1 3 %, 2 5 %, 3 7 %, 4 10 % of the picture at every edge); the other bits are the classic renderer's.
+constexpr std::uint32_t kNewLookShift = 16;
+constexpr std::uint32_t kNewLookSoft = 0;   // PCSX2's own smooth enlargement, the default
+constexpr std::uint32_t kNewLookCrisp = 1;  // hard pixels, only their borders blend
+constexpr std::uint32_t kNewLookSharp = 2;  // enlarged and sharpened by contrast (AMD's CAS)
+
 // Every call comes on the thread that draws (the window's thread, or the one thread there is).
 struct Backend {
     const char *name;
@@ -92,6 +99,7 @@ struct Backend {
     void (*load_paths)(const PathState (&paths)[4]);
     BackendStats (*stats)();
     double (*busy_ms)();  // the chip's time since the start, with a window or BackendOptions::stats; else 0
+    bool (*sharpens)();  // the graphics chip can draw kNewLookSharp; the window asks after the open
     void (*close)();
 };
 

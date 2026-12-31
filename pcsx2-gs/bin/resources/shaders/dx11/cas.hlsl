@@ -34,7 +34,10 @@ RWTexture2D<float4> OutputTexture : register(u0);
 
 AF3 CasLoad(ASU2 p)
 {
-  return InputTexture.Load(int3(srcOffset, 0) + int3(p, 0)).rgb;
+  // ps2-native-recomp: beside the picture its last pixel counts, not black
+  int2 size;
+  InputTexture.GetDimensions(size.x, size.y);
+  return InputTexture.Load(int3(clamp(srcOffset + int2(p), int2(0, 0), size - 1), 0)).rgb;
 }
 
 // Lets you transform input from the load into a linear color space between 0 and 1. See ffx_cas.h

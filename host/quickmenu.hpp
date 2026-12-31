@@ -120,8 +120,7 @@ public:
     bool select_at(int x, int y);
     // --- the controls/keys page (Change keys): input mode, controller selector, 2-column table, 3s capture, defaults popup ---
     bool on_keys_page() const { return page_ == Page::keys; }
-    // the renderer that draws does not know the picture look, the 2D filter and the overscan crop (PCSX2's): they are dim and passed over.
-    // Deinterlace and Bilinear are Classic-renderer-only and are hidden completely when PCSX2's renderer is active.
+    // Text and menus, Deinterlace and Bilinear filter are the classic renderer's only: `usable` false (PCSX2's renderer draws) hides them.
     void set_picture_entries(bool usable);
     void set_bilinear_entry(bool usable);  // the look uses the filter (soft and crisp; the sharp looks enlarge in another way); else the entry is dim
     void set_renderer_entry(bool usable) { renderer_entry_ = usable; }  // the program has two renderers; else the entry is dim

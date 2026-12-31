@@ -32,6 +32,7 @@
 
 #ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see BeginPresentFrame
 #include "ps2_loss.h"
+#include "ps2_look.h"
 #include "common/Console.h"
 #endif
 
@@ -754,6 +755,9 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 					cas_log_once = true;
 				}
 			}
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the player's picture look and overscan crop
+			ps2_gs_look(current, src_uv, draw_rect);
+#endif
 		}
 
 		if (BeginPresentFrame(false))
@@ -1026,16 +1030,33 @@ void GSRenderer::StopGSDump()
 
 void GSRenderer::PresentCurrentFrame()
 {
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the picture look as in VSync; it draws, so it comes before the present's render pass
+	GSTexture* current = g_gs_device->GetCurrent();
+	GSVector4 src_uv, draw_rect;
+	if (current)
+	{
+		const GSVector4i src_rect(CalculateDrawSrcRect(current, m_real_size));
+		src_uv = GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy();
+		draw_rect = CalculateDrawDstRect(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight(),
+			src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
+			GetVideoMode() == GSVideoMode::SDTV_480P);
+		ps2_gs_look(current, src_uv, draw_rect);
+	}
+#endif
 	if (BeginPresentFrame(false))
 	{
+#ifndef PCSX2_GS_LIBRARY
 		GSTexture* current = g_gs_device->GetCurrent();
+#endif
 		if (current)
 		{
+#ifndef PCSX2_GS_LIBRARY
 			const GSVector4i src_rect(CalculateDrawSrcRect(current, m_real_size));
 			const GSVector4 src_uv(GSVector4(src_rect) / GSVector4(current->GetSize()).xyxy());
 			const GSVector4 draw_rect(CalculateDrawDstRect(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight(),
 				src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
 				GetVideoMode() == GSVideoMode::SDTV_480P));
+#endif
 			s_last_draw_rect = draw_rect;
 
 			const u64 current_time = Common::Timer::GetCurrentValue();

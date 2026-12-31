@@ -127,6 +127,21 @@ const char *look_name(int look) {
     return names[look < 0 || look >= kLookCount ? 0 : look];
 }
 
+int new_look(int look) {
+    static constexpr int looks[kLookCount] = {1, 1, 0, 0, 2, 0};
+    return looks[look < 0 || look >= kLookCount ? kDefaultLook : look];
+}
+
+const char *new_look_name(int new_look) {
+    static const char *const names[kNewLookCount] = {"Soft", "Crisp", "Sharp"};
+    return names[new_look < 0 || new_look >= kNewLookCount ? 0 : new_look];
+}
+
+int look_for_new(int look, int before) {
+    if (new_look(before) == look) return before;
+    return look == 1 ? 0 : look == 2 ? 4 : 2;  // crisp, sharp, soft
+}
+
 const char *look_word(int look) {
     static const char *const words[kLookCount] = {"crisp", "crisp_edges", "soft", "soft_edges", "sharp", "sharp_edges"};
     return words[look < 0 || look >= kLookCount ? 0 : look];
@@ -737,6 +752,8 @@ std::string default_file_text() {
         "#   crisp_edges   crisp, and the jagged stairs along edges are smoothed\n"
         "#   soft          a smooth blend, like an old TV\n"
         "#   soft_edges    soft, and the jagged stairs along edges are smoothed\n"
+        "# These are the classic renderer's. The pcsx2 renderer has three: soft (its default, also when sharp_edges stands here), crisp and\n"
+        "# sharp; it cannot smooth edges by itself, a higher resolution (F1) does that.\n"
         "look = " + std::string(look_word(kDefaultLook)) + "\n"
         "\n# Two more switches for the classic renderer's picture; the quick menu (F1) writes them here. deinterlace: auto (the two\n"
         "# halves of an interlaced picture are blended), off, or blend (also blends neighbouring lines, against combs in films).\n"
@@ -789,7 +806,7 @@ std::string default_file_text() {
     return t;
 }
 
-std::string card_text(const Config &c) {
+std::string card_text(const Config &c, bool new_renderer) {
     std::string t = "The game window must be in front.\n\n";
     const auto line = [&](const std::string &label, const std::string &keys) { t += label + ":  " + keys + "\n"; };
     line("Walk (up, left, down, right)", list(c, LeftUp) + ", " + list(c, LeftLeft) + ", " + list(c, LeftDown) + ", " + list(c, LeftRight));
@@ -814,7 +831,8 @@ std::string card_text(const Config &c) {
     if (!c.inputs[Menu].empty()) t += "; also " + list(c, Menu);
     t += "\nOn a controller: hold Select, then press Start (or press the Guide button)\n";
     t += "F5 quick save   F8 quick load   F9 something is wrong   F11 full screen\n";
-    t += "F2 picture look, now: " + std::string(look_name(c.look < 0 ? kDefaultLook : c.look)) + " (sharp + smooth edges, sharp, crisp, crisp + smooth edges, soft, soft + smooth edges)\n";
+    if (new_renderer) t += "F2 picture look, now: " + std::string(new_look_name(new_look(c.look))) + " (soft, crisp, sharp)\n";
+    else t += "F2 picture look, now: " + std::string(look_name(c.look < 0 ? kDefaultLook : c.look)) + " (sharp + smooth edges, sharp, crisp, crisp + smooth edges, soft, soft + smooth edges)\n";
     t += "On some laptops the F keys need the Fn key held down: Fn + F1 opens the quick menu. The buttons below work without Fn.\n";
     if (!c.inputs[Help].empty()) t += "This card at once: " + list(c, Help) + "\n";
     return t;

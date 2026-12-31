@@ -1651,7 +1651,7 @@ function Add-Tile([string]$name, [string]$title, [string]$big, [string]$small, [
     $tile
 }
 $U.tileNew = Add-Tile 'TileNew' $RendererNew 'Much faster, sharp up to 8x' "PCSX2's graphics code, built in" 'Recommended' 8 1
-$U.tileClassic = Add-Tile 'TileClassic' 'Classic renderer' 'My own renderer' 'Texture packs and picture looks (F2)' '' 364 2
+$U.tileClassic = Add-Tile 'TileClassic' 'Classic renderer' 'My own renderer' 'Texture packs and smooth edges (F2)' '' 364 2
 $U.tileNew.Add_Click({ Select-Renderer $true })
 $U.tileClassic.Add_Click({ Select-Renderer $false })
 [void](Add-Label $U.rendererCard 'rendererNote' 'The new renderer is recommended. If something looks wrong with it, switch to the classic one here or in the game with F1.' 14 110 692 38 (New-Font 10) $C.Ink)

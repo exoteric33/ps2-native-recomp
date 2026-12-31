@@ -440,6 +440,7 @@ struct PS2GSStateAccess
 };
 
 #include "gs/pcsx2/strips.hpp"
+#include "gs/pcsx2/look.hpp"
 
 namespace ps2::gs::pcsx2 {
 
@@ -720,6 +721,7 @@ TripCopy g_trips[4];
 
 void on_closing()
 {
+	look_free();
 	for (TripCopy& c : g_trips)
 		PS2GSStateAccess::trip_free(c);
 	if (g_texture_cache)
@@ -1173,7 +1175,7 @@ extern const bool kNeedsSse41 = false;
 const Backend& backend()
 {
 	static const Backend b = {"pcsx2", open, transfer, end_packet, gif_reset, reset, vsync, read_image, trip_save, trip_restore, trip_read, transfer_registers, picture, attach, resize_window,
-		present_again, set_panel, kMaxScale, set_scale, set_widescreen, wait_idle, load, save, load_paths, stats, busy_ms, close};
+		present_again, set_panel, kMaxScale, set_scale, set_widescreen, wait_idle, load, save, load_paths, stats, busy_ms, look_sharpens, close};
 	return b;
 }
 

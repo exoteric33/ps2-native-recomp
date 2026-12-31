@@ -112,6 +112,12 @@ Packets that come in pieces. PCSX2's core hands its renderer whole tags only; ou
   pcsx2/GS/GSLocalMemoryMultiISA.cpp
                                     WriteImageX: the last pixel of a 24-bit upload read one byte behind the data
 
+The player's picture look and overscan crop
+  pcsx2/GS/Renderers/Common/GSRenderer.cpp
+                                    VSync and PresentCurrentFrame ask ps2_gs_look (runtime/src/gs/pcsx2/look.hpp) for the picture they show
+  bin/resources/shaders/dx11/cas.hlsl, vulkan/cas.glsl
+                                    the sharpening read beside the picture: black on Direct3D (a dark rim), undefined on Vulkan
+
 Memory the original loses each time the renderer is opened and closed (changing the renderer while a game runs does that)
   pcsx2/GS/GS.cpp                   GSFreeWrappedMemory (Windows) closes the mapping's handle and gives the address space back: 4 MB
   pcsx2/GS/GSState.cpp, GSState.h   ResetDrawBuffers frees the buffers it is about to make anew: 2.3 MB

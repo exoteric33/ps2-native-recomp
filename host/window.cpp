@@ -166,8 +166,21 @@ int g_overscan = 0;
 // the Bilinear filter works on the soft and crisp looks only: the sharp ones (bit 2) enlarge with their own cubic
 bool look_filters() { return !(g_look & 4); }
 
+// PCSX2's renderer has three looks (keymap::new_look); Sharp needs a graphics chip with compute shaders, without them the picture is Soft.
+int g_classic_look = keymap::kDefaultLook;  // the look the classic renderer had last: going round with F2 in the other one comes back to it
+int new_look_count() {
+    const ps2::gs::Backend *b = ps2::gs::backend_on() && ps2::gs::g_backend_open ? ps2::gs::g_backend.load() : nullptr;
+    return b && !b->sharpens() ? keymap::kNewLookCount - 1 : keymap::kNewLookCount;
+}
+int new_look_now() {
+    const int look = keymap::new_look(g_look);
+    return look < new_look_count() ? look : 0;
+}
+const char *shown_look_name() { return ps2::gs::backend_on() ? keymap::new_look_name(new_look_now()) : keymap::look_name(g_look); }
+
 void apply_video_options() {
     ps2::set_video_options(static_cast<std::uint32_t>(g_look) |
+                           (static_cast<std::uint32_t>(keymap::new_look(g_look)) << ps2::gs::kNewLookShift) |
                            (static_cast<std::uint32_t>(g_overscan) << 8) |
                            (static_cast<std::uint32_t>(look_filters() ? g_keys.bilinear + 1 : 0) << 12));
 }
@@ -764,6 +777,7 @@ bool load_keys() {
     g_fast_speed.store(config.fast_speed);
     ps2::set_deinterlace_mode(config.deinterlace);
     if (!g_look_forced && config.look >= 0) g_look = config.look;
+    g_classic_look = g_look;
     g_keys.look = g_look;
     apply_video_options();
     remember_keys_time();
@@ -854,7 +868,7 @@ void show_key_card(const char *why) {
     if (g_card.state.load(std::memory_order_acquire) != 0) return;  // one box at a time
 #endif
     reload_keys_if_changed();
-    g_card.text = keymap::card_text(g_keys);
+    g_card.text = keymap::card_text(g_keys, ps2::gs::backend_on());
     if (!g_keys_path.empty())
         g_card.text += "\nTo change keys: \"Change keys\" in the quick menu, or edit this file (the game reads it again when you come back):\n" + g_keys_path + "\n";
     if (g_notice_text == kStartNotice) {
@@ -1160,20 +1174,19 @@ void rewrite_keys_file(const std::function<std::string(const std::string &)> &ch
 // F2: the next look (step -1: the one before, from the quick menu). The title says which one, and the choice goes into keys.ini (the
 // other lines of the file stay as they are).
 void cycle_look(int step = 1) {
-    if (ps2::gs::backend_on()) {  // PCSX2's renderer has no such looks
-        g_notice_text = "Picture look (F2): not with this renderer";
-        g_notice_until = SDL_GetTicks() + 4000;
-        refresh_title();
-        return;
+    if (ps2::gs::backend_on()) {
+        g_look = keymap::look_for_new((new_look_now() + step + new_look_count()) % new_look_count(), g_classic_look);
+    } else {
+        g_look = (g_look + step + keymap::kLookCount) % keymap::kLookCount;
+        g_classic_look = g_look;
     }
-    g_look = (g_look + step + keymap::kLookCount) % keymap::kLookCount;
     g_keys.look = g_look;
     apply_video_options();
     g_menu.set_bilinear_entry(look_filters());
-    g_notice_text = std::string("Picture look (F2): ") + keymap::look_name(g_look);
+    g_notice_text = std::string("Picture look (F2): ") + shown_look_name();
     g_notice_until = SDL_GetTicks() + 4000;
     refresh_title();
-    std::fprintf(stderr, "[video] picture look %d: %s\n", g_look, keymap::look_name(g_look));
+    std::fprintf(stderr, "[video] picture look %d: %s\n", g_look, shown_look_name());
     if (g_look_forced) return;
     rewrite_keys_file([](const std::string &t) { return keymap::with_look(t, g_look); }, "look");
 }
@@ -1248,7 +1261,7 @@ void menu_paint(bool show_again = true) {
     } else if (g_menu.is_open()) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
-        v.look = keymap::look_name(g_look);
+        v.look = shown_look_name();
         v.renderer = ps2::gs::backend_on() ? "new (PCSX2)" : "classic";
         if (ps2::gs::refused_backend()) v.renderer_why = "classic (the new one needs SSE4.1)";
         v.scale_now = g_scale_now;

@@ -37,7 +37,8 @@ layout(constant_id=0) const int sharpenOnly = 0;
 
 AF3 CasLoad(ASU2 p)
 {
-    return texelFetch(imgSrc, srcOffset + ivec2(p), 0).rgb;
+    // ps2-native-recomp: beside the picture its last pixel counts; reading there is undefined in Vulkan
+    return texelFetch(imgSrc, clamp(srcOffset + ivec2(p), ivec2(0), textureSize(imgSrc, 0) - 1), 0).rgb;
 }
 
 // Lets you transform input from the load into a linear color space between 0 and 1. See ffx_cas.h

@@ -1590,7 +1590,8 @@ if (bad)
 	// Color write back
 #if PS_RETURN_COLOR
 	output.c0 = o_col0;
-	#if !PS_NO_COLOR1
+	// The primitive ID pass (PS_DATE 1 or 2) has no second color; Direct3D 11 compiles it with PS_NO_COLOR1 0 too.
+	#if !PS_NO_COLOR1 && PS_DATE != 1 && PS_DATE != 2
 		output.c1 = o_col1;
 	#endif
 #elif PS_RETURN_COLOR_ROV

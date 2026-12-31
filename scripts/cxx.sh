@@ -98,8 +98,9 @@ fi
 # makes the vector-unit thread about 5 % cheaper. -ffp-contract=off goes with it and is essential: without it the
 # compiler may fuse multiply and add (FMA), which rounds once instead of twice and changes the vector units' results.
 # The result runs only on processors with AVX2, which is why it is chosen by asking the compiler on the building PC
-# (the game is built on the PC that plays it). PS2_AVX2=0 switches it off, PS2_AVX2=1 forces it. A user's own
-# -march=... or -mfma in $CXXFLAGS is kept, with -ffp-contract=off added behind it for the same reason.
+# (the game is built on the PC that plays it). PS2_AVX2=0 switches it off, PS2_AVX2=1 forces it.
+# -ffp-contract=off is also passed without AVX2: on an Arm processor (a Mac) the compiler may fuse without any switch, and
+# two PCs in a netplay game must round alike. A user's own -ffp-contract=... in $CXXFLAGS is kept when AVX2 is off.
 cxx_extra=
 if [ "${cxx_tools:-0}" != 1 ]; then
   case "${PS2_AVX2:-auto}" in
@@ -117,7 +118,7 @@ if [ "${cxx_tools:-0}" != 1 ]; then
   esac
   case " ${CXXFLAGS:-} " in
     *" -ffp-contract"*) ;;
-    *" -march="*|*" -mfma"*|*" -mcpu="*) [ -n "$cxx_extra" ] || cxx_extra="-ffp-contract=off" ;;
+    *) [ -n "$cxx_extra" ] || cxx_extra="-ffp-contract=off" ;;
   esac
   if [ "${cxx_avx2_said:-}" != 1 ]; then echo "$cxx_avx2_msg"; cxx_avx2_said=1; fi
 fi

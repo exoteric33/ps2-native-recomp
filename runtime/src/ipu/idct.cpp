@@ -7,6 +7,11 @@
 #include <immintrin.h>
 #endif
 
+// A film's pixels go into the game's memory, so every processor has to give the same ones: a multiplication and then an addition, each rounded.
+// Without this the compiler makes one fused instruction of the two where the processor always has one (a Mac, other Arm PCs), which rounds
+// once; a sum next to a half then falls to the other side. The x86 builds have none here with or without it.
+#pragma STDC FP_CONTRACT OFF
+
 namespace ps2::ipu {
 
 namespace {

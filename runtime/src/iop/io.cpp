@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <tuple>
@@ -29,6 +30,14 @@ struct File {
     std::vector<std::uint8_t> memory;
     bool in_memory = false;
 };
+
+// An open folder is a File too, in the fields older states already have: `memory` holds its entries (kDirentSize bytes each), `position` is
+// the next one's number, and `sector` (the folder's own) tells it from a file of the ROM, whose sector is 0. `size` stays 0.
+bool is_folder(const File &f) { return f.in_memory && f.sector != 0; }
+
+// The mode bits of the older ioman (FIO_SO_IFDIR, FIO_SO_IFREG). FILEIO's newer packet layout turns them into the newer ones when the game's
+// IOP image has a disc module that answers those (sif.cpp, fileio_mode); ioman and the older layout always get these.
+std::uint32_t mode_of(bool directory) { return directory ? 0x0027u : 0x0017u; }
 
 std::map<int, File> g_files;
 
@@ -126,7 +135,7 @@ int close(int fd) { return g_files.erase(fd) ? 0 : kBadFd; }
 
 int read(int fd, std::uint8_t *out, std::uint32_t size) {
     auto it = g_files.find(fd);
-    if (it == g_files.end()) return kBadFd;
+    if (it == g_files.end() || is_folder(it->second)) return kBadFd;
     File &f = it->second;
     if (f.position >= f.size) return 0;
     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, f.size - f.position));
@@ -151,7 +160,7 @@ int write(int fd, const std::uint8_t *, std::uint32_t size) {
 
 std::int64_t seek(int fd, std::int64_t offset, int whence) {
     auto it = g_files.find(fd);
-    if (it == g_files.end()) return kBadFd;
+    if (it == g_files.end() || is_folder(it->second)) return kBadFd;
     File &f = it->second;
     std::int64_t base = whence == 1 ? static_cast<std::int64_t>(f.position) : whence == 2 ? f.size : 0;
     const std::int64_t target = std::clamp<std::int64_t>(base + offset, 0, f.size);
@@ -163,10 +172,73 @@ bool stat(const std::string &path, std::uint32_t &mode, std::uint32_t &size) {
     if (device_of(path) != "cdrom") return false;
     const auto entry = disc::find(path);
     if (!entry) return false;
-    mode = entry->directory ? 0x0027u : 0x0017u;
+    mode = mode_of(entry->directory);
     size = entry->size;
     return true;
 }
+
+// As cdvdman's cdrom_dopen, cdrom_dread and cdrom_close do it (ps2sdk cdvdman.c, AFL-2.0; which names it takes and what it lists: disc.cpp,
+// list_folder). A folder takes one of the 16 handles the disc's open files use too (none left: -24), a third drive or a folder that is not
+// there is -2. Behind the last entry dread returns 0 and an entry with an empty name, size 0 and the mode of a file.
+int dopen(const char *who, const std::string &path) {
+    constexpr int kUnsupported = -1;
+    constexpr std::ptrdiff_t kDiscHandles = 16;
+    int result = kUnsupported;
+    std::size_t count = 0;
+    if (is_disc_device(path)) {
+        const auto colon = path.find(':');
+        auto digit = colon;
+        while (digit > 0 && std::isdigit(static_cast<unsigned char>(path[digit - 1]))) --digit;
+        const std::string unit = path.substr(digit, colon - digit);
+        const auto handles = std::count_if(g_files.begin(), g_files.end(), [](const auto &f) { return !f.second.in_memory || is_folder(f.second); });
+        if (handles >= kDiscHandles) {
+            result = kTooMany;
+        } else if (const auto folder = unit.size() > 1 ? std::nullopt : disc::list_folder(path.substr(colon + 1), unit.empty() ? 0 : unit[0] - '0'); !folder) {
+            result = kNoEntry;
+        } else if ((result = allocate()) >= 0) {
+            count = folder->entries.size();
+            File f;
+            f.sector = folder->sector;
+            f.in_memory = true;
+            f.memory.resize(count * kDirentSize);
+            std::uint8_t *at = f.memory.data();
+            for (const auto &entry : folder->entries) {
+                const std::uint32_t mode = mode_of(entry.directory);
+                std::memcpy(at, &mode, 4);
+                std::memcpy(at + 8, &entry.size, 4);
+                for (int time = 0; time < 3; ++time) std::memcpy(at + 12 + 8 * time, entry.date, 8);
+                std::memcpy(at + kDirentName, entry.name.data(), std::min<std::size_t>(entry.name.size(), 255));
+                at += kDirentSize;
+            }
+            g_files[result] = std::move(f);
+        }
+    }
+    static int lines = 0;  // a game that asks again and again must not fill the log
+    if (!snapshot::speculating() && lines < 200) {
+        ++lines;
+        std::fprintf(stderr, "[io] %s dopen(%s) -> %d", who, path.c_str(), result);
+        if (result >= 0) std::fprintf(stderr, " (%zu entries)\n", count);
+        else std::fprintf(stderr, " (%s)\n", result == kTooMany ? "no free handle" : result == kNoEntry ? "no such folder" : "only the disc's folders can be listed");
+    }
+    return result;
+}
+
+int dread(int fd, std::uint8_t (&out)[kDirentSize]) {
+    const auto it = g_files.find(fd);
+    if (it == g_files.end() || !is_folder(it->second)) return kBadFd;
+    File &f = it->second;
+    std::memset(out, 0, kDirentSize);
+    if (f.position >= f.memory.size() / kDirentSize) {
+        const std::uint32_t mode = mode_of(false);
+        std::memcpy(out, &mode, 4);
+        return 0;
+    }
+    std::memcpy(out, f.memory.data() + f.position * kDirentSize, kDirentSize);
+    ++f.position;
+    return static_cast<int>(std::strlen(reinterpret_cast<const char *>(out + kDirentName)));
+}
+
+int dclose(int fd) { return close(fd); }
 
 void reset() {
     g_files.clear();
@@ -308,6 +380,14 @@ void install_io() {
     def("ioman", 8, "lseek", [](Cpu &c) {
         c.r[2] = static_cast<std::uint32_t>(io::seek(static_cast<int>(arg(c, 0)), static_cast<std::int32_t>(arg(c, 1)), static_cast<int>(arg(c, 2))));
     });
+    def("ioman", 13, "dopen", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::dopen("ioman", ram_string(arg(c, 0)))); });
+    def("ioman", 14, "dclose", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::dclose(static_cast<int>(arg(c, 0)))); });
+    def("ioman", 15, "dread", [](Cpu &c) {
+        std::uint8_t entry[io::kDirentSize];
+        const int n = io::dread(static_cast<int>(arg(c, 0)), entry);
+        if (n >= 0) for (std::uint32_t i = 0; i < io::kDirentSize; ++i) write8(arg(c, 1) + i, entry[i]);
+        c.r[2] = static_cast<std::uint32_t>(n);
+    });
     def("ioman", 16, "getstat", [](Cpu &c) {
         std::uint32_t mode = 0, size = 0;
         if (!io::stat(ram_string(arg(c, 0)), mode, size)) { c.r[2] = static_cast<std::uint32_t>(-2); return; }
@@ -347,8 +427,7 @@ void install_io() {
         bool path; // the first argument is a path or a name (else a file or directory descriptor)
     };
     static const Missing kMissing[] = {{9, "ioctl", false},  {10, "remove", true}, {11, "mkdir", true}, {12, "rmdir", true},
-                                       {13, "dopen", true},  {14, "dclose", false}, {15, "dread", false}, {17, "chstat", true},
-                                       {25, "rename", true}, {27, "sync", true}};
+                                       {17, "chstat", true}, {25, "rename", true}, {27, "sync", true}};
     for (const Missing &m : kMissing)
         def("ioman", m.index, m.name, [&m](Cpu &c) {
             static bool said[64] = {};

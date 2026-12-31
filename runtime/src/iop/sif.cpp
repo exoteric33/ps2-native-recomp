@@ -201,6 +201,9 @@ std::map<std::uint32_t, std::uint64_t> g_ee_commands;
 std::map<std::uint32_t, std::uint64_t> g_unhandled_commands;
 std::map<std::uint32_t, std::uint64_t> g_ee_binds;
 std::map<std::uint32_t, std::uint64_t> g_ee_calls;  // RPC calls by server id (the server of an endpoint the EE called)
+// The calls of the disc library's servers (0x80000592 to 0x8000059C) by server and function, so that a log names the disc command a game
+// repeats. sceCdInit (0x80000592) and sceCdDiskReady (0x8000059A, 0x8000059C) have no function number: they count by their mode.
+std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> g_disc_calls;
 // The calls the EE has sent and the IOP has not answered yet, by call packet address, for the F9 report's thread list:
 // which server, which function, which EE semaphore the caller waits on (-1: none), and when it was sent. Only read for the report; not in
 // save states (a state loaded in the middle of a call starts with none), cleared with the rest of the SIF state.
@@ -528,6 +531,13 @@ bool hle_thread_busy(std::uint32_t thread) {
     return false;
 }
 
+void count_disc_call(std::uint32_t sid, std::uint32_t function, std::uint32_t send_size) {
+    const bool by_mode = sid == 0x80000592u || sid == 0x8000059Au || sid == 0x8000059Cu;
+    const std::uint32_t key = !by_mode ? function : send_size >= 4 ? ee_read<std::uint32_t>(g_data_addr) : 0u;
+    // A mode is a small number; anything else (a library that sends something of its own) must not grow the list
+    ++g_disc_calls[{sid, std::min(key, 0xFFu)}];
+}
+
 // An HLE server's function takes the call: answered at once (the answer goes out after kHleReplyUsec), or held in g_held_calls until
 // the job it started ends (complete_call).
 void run_hle_call(const Server &server, const Call &c, std::uint32_t data) {
@@ -589,6 +599,7 @@ void call(const std::uint8_t *packet) {
             return;
         }
         ++g_ee_calls[sid];
+        if (sid >= 0x80000592u && sid <= 0x8000059Cu) count_disc_call(sid, c.rpc_number, c.send_size);
         // The IOP runs behind the EE by up to a slice; catch it up so the reply
         // latency counts from the moment of the call.
         sync_iop();
@@ -1287,6 +1298,16 @@ void fileio_reply(std::uint32_t args, std::uint32_t command, const std::vector<s
     send(packet, 16);
 }
 
+// The mode bits of a dread's entry and of a stat in the newer layout. The disc module of the game's IOP image fills them in, and it changed:
+// 0x116D for a folder and 0x2124 for a file (ps2sdk iox_stat.h, AFL-2.0: FIO_S_IFDIR and FIO_S_IFREG with the read and search bits) stand in the
+// cdvdman of the images 2.24, 2.34, 2.42, 2.53, 2.70, 2.71, 2.80 and 3.00, not in that of 2.00 (looked at on 17 discs; nothing between 2.00
+// and 2.24 was there to look at, so those keep the older bits). The version is the one call 255 answers with: an image's FILEIO and LOADFILE
+// have the same.
+std::uint32_t fileio_mode(std::uint32_t mode) {
+    if (!mode || std::memcmp(g_loadfile_version, "2240", 4) < 0) return mode;
+    return mode & 0x20 ? 0x116Du : 0x2124u;  // 0x20: a folder in the older bits
+}
+
 bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t) {
     const auto word = [args](std::uint32_t offset) { return ee_read<std::uint32_t>(args + offset); };
     const auto text = [args](std::uint32_t offset) { return ee_text(args + offset); };
@@ -1324,13 +1345,36 @@ bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::
         fileio_reply(args, 4, {static_cast<std::uint32_t>(pos), 0, 0, 0});
         return true;
     }
+    // The folder calls. The packets are laid out as the EE library of FILEIO 2.x sends them and reads the answers (checked in a game's library):
+    // dopen has the name at +12 (the packet is its length plus 13 bytes), dclose the handle at +12 (20 bytes), dread the handle at +12 and the
+    // game's buffer at +16 (32 bytes). For dread the library itself copies 324 bytes to the address in the answer's second word, whatever
+    // the result: an iox_dirent_t (ps2sdk iox_stat.h, AFL-2.0), which is the older entry with 24 more bytes between the stat and the name.
+    case 9:
+        fileio_reply(args, 9, {static_cast<std::uint32_t>(iop::io::dopen("the EE's", text(12))), 0, 0, 0});
+        return true;
+    case 10:
+        fileio_reply(args, 10, {static_cast<std::uint32_t>(iop::io::dclose(static_cast<int>(word(12)))), 0, 0, 0});
+        return true;
+    case 11: {
+        constexpr std::uint32_t kNewSize = 324, kNewName = 64;
+        std::uint8_t entry[iop::io::kDirentSize] = {};
+        std::vector<std::uint32_t> body(2 + kNewSize / 4, 0);
+        body[0] = static_cast<std::uint32_t>(iop::io::dread(static_cast<int>(word(12)), entry));
+        body[1] = word(16);
+        std::uint8_t *const out = reinterpret_cast<std::uint8_t *>(&body[2]);
+        std::memcpy(out, entry, iop::io::kDirentName);
+        body[2] = fileio_mode(body[2]);
+        std::memcpy(out + kNewName, entry + iop::io::kDirentName, iop::io::kDirentSize - iop::io::kDirentName);
+        fileio_reply(args, 11, body);
+        return true;
+    }
     case 12: {
         std::uint32_t mode = 0, fsize = 0;
         const bool found = iop::io::stat(text(16), mode, fsize);
         std::vector<std::uint32_t> body(2 + 10, 0);
         body[0] = found ? 0u : static_cast<std::uint32_t>(-2);
         body[1] = word(12);
-        body[2] = mode;
+        body[2] = fileio_mode(mode);
         body[4] = fsize;
         fileio_reply(args, 12, body);
         return true;
@@ -1396,8 +1440,11 @@ bool fileio_old_layout(std::uint32_t method, std::uint32_t args, std::uint32_t s
     switch (method) {
     case 0: return (ee_device_path(args + 4) || ee_device_path(args + 8)) && !ee_device_path(args + 20);
     case 12: return ee_device_path(args + 4) && !ee_device_path(args + 16);
-    case 1: return descriptor && size < 16;
+    case 9: return ee_device_path(args) && !ee_device_path(args + 12);  // dopen: only the name, or the name behind the header
+    case 1:
+    case 10: return descriptor && size < 16;
     case 2:
+    case 11:  // dread: 16 bytes in ps2sdk's library, 32 in the newer one
     case 4: return descriptor && size < 24;
     case 3: return descriptor && size <= 28;
     default: return false;
@@ -1619,6 +1666,18 @@ void install_servers() {
             result = static_cast<std::int32_t>(word(2));
             break;
         case 4: result = static_cast<std::int32_t>(iop::io::seek(static_cast<int>(word(0)), static_cast<std::int32_t>(word(1)), static_cast<int>(word(2)))); break;
+        case 9: result = iop::io::dopen("the EE's", text(0)); break;
+        case 10: result = iop::io::dclose(static_cast<int>(word(0))); break;
+        case 11: {  // the handle and the EE's buffer, which gets the 300 bytes of an io_dirent_t unless the call fails (ps2sdk's iop/fs/fileio)
+            std::uint8_t entry[iop::io::kDirentSize];
+            result = iop::io::dread(static_cast<int>(word(0)), entry);
+            if (result >= 0) {
+                const std::uint32_t n = fit_ee("fileio dread", word(1), iop::io::kDirentSize);
+                std::memcpy(g_ram + (word(1) & (kRamSize - 1)), entry, n);
+                watch_span(word(1), n, "sif:dread");
+            }
+            break;
+        }
         case 12: {
             std::uint32_t mode = 0, size = 0;
             if (iop::io::stat(text(1), mode, size)) {
@@ -1894,6 +1953,13 @@ void dump() {
     counts("EE calls by server id", g_ee_calls);
     std::string line;
     char item[64];
+    for (const auto &[key, n] : g_disc_calls) {
+        const bool by_mode = key.first == 0x80000592u || key.first == 0x8000059Au || key.first == 0x8000059Cu;
+        std::snprintf(item, sizeof item, " 0x%08X %s %u x%llu", key.first, by_mode ? "mode" : "fn", key.second, static_cast<unsigned long long>(n));
+        line += item;
+    }
+    if (!line.empty()) std::fprintf(stderr, "[sif] disc calls of the EE:%s\n", line.c_str());
+    line.clear();
     for (const auto &[cid, h] : g_cmd_handlers) {
         std::snprintf(item, sizeof item, " 0x%08X at 0x%08X", cid, h.handler);
         line += item;

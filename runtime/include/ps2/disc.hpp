@@ -30,6 +30,18 @@ bool ready(std::uint32_t sector, std::uint32_t count);
 std::uint64_t sectors_read();
 std::optional<Entry> find(const std::string &path);  // layer 0's file system first, as cdvdman's sceCdSearchFile
 std::optional<Entry> find(const std::string &path, int layer);  // sceCdLayerSearchFile: layer 1's entry when it has one
+// The contents of one folder as the console's cdvdman lists them (disc.cpp says by which rules). `name` is what stands behind "cdrom0:".
+struct FolderEntry {
+    std::string name;
+    std::uint32_t size;
+    bool directory;
+    std::uint8_t date[8];  // 0, second, minute, hour, day, month, year (16 bits, little endian)
+};
+struct Folder {
+    std::uint32_t sector;
+    std::vector<FolderEntry> entries;
+};
+std::optional<Folder> list_folder(const std::string &name, int layer);
 std::uint32_t layer1_start();
 std::uint64_t sector_count();
 

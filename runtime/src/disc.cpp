@@ -277,6 +277,83 @@ std::optional<Entry> find(const std::string &raw, int layer) {
 
 namespace {
 
+// One directory record at `off` of a directory's sectors; false where the list ends (a length of 0) or a record cannot be right.
+struct Record {
+    std::size_t length;
+    std::uint32_t extent, size;
+    const std::uint8_t *date;
+    bool directory;
+    std::string name;
+};
+bool record_at(const std::uint8_t *data, std::size_t end, std::size_t off, Record &r) {
+    if (off >= end || data[off] < 34 || off + data[off] > end || 33u + data[off + 32] > data[off]) return false;
+    const std::uint8_t *p = data + off;
+    r = Record{p[0], u32(p + 2), u32(p + 10), p + 18, (p[25] & 2) != 0, std::string(reinterpret_cast<const char *>(p + 33), p[32])};
+    return true;
+}
+
+// The folder `name` directly inside the directory at `lba`, compared exactly. The console finds it in the disc's path table, which names
+// every folder, so all sectors of the parent count here.
+std::optional<std::uint32_t> find_subfolder(std::uint32_t base, std::uint32_t lba, const std::string &name) {
+    std::vector<std::uint8_t> data(kSector);
+    Record r;
+    if (!read(base + lba, 1, data.data()) || !record_at(data.data(), kSector, 0, r) || r.size > kMaxDirectory) return std::nullopt;
+    data.resize(std::max<std::size_t>(1, (std::size_t{r.size} + kSector - 1) / kSector) * kSector);  // the first record is the folder itself
+    if (!read(base + lba, static_cast<std::uint32_t>(data.size() / kSector), data.data())) return std::nullopt;
+    for (std::size_t start = 0; start < data.size(); start += kSector)
+        for (std::size_t off = start; record_at(data.data(), start + kSector, off, r); off += r.length)
+            if (r.directory && r.name == name) return r.extent;
+    return std::nullopt;
+}
+
+}
+
+// Follows cdvdman (ps2sdk cdvdman.c, AFL-2.0: cdrom_dopen, CdSearchFileInner, CD_newmedia, CD_cachefile):
+// - "\." is put behind the name unless it ends that way ("." alone becomes "\."), and the result must start with a backslash. So "",
+//   ".", "\" and "\." are the root and "\FOLDER" and "\FOLDER\." a folder; "FOLDER" without the backslash (unless empty), "/FOLDER",
+//   "\FOLDER\" and "\FOLDER;1" are not found, nor is a file's name. Folder names are compared exactly, small and capital letters too, and a name has at
+//   most seven backslashes.
+// - Only the folder's first sector is read, and at most 64 entries of it: the console never lists more.
+// - The first two records are listed as "." and "..", then the rest in the disc's order with the name as it stands there, so a file
+//   keeps its ";1" and a folder has none.
+// - The date is the record's own (its time zone is left out).
+std::optional<Folder> list_folder(const std::string &name, int layer) {
+    constexpr std::size_t kNameBuffer = 128, kLevels = 8, kEntries = 64;
+    if (!g_reader || layer < 0 || layer > 1 || (layer == 1 && !g_layer1)) return std::nullopt;
+    std::string path = name == "." ? "\\." : name;
+    if (path.size() < 2 || path.compare(path.size() - 2, 2, "\\.") != 0) path += "\\.";
+    if (path.size() >= kNameBuffer || path.front() != '\\') return std::nullopt;
+    if (static_cast<std::size_t>(std::count(path.begin(), path.end(), '\\')) >= kLevels) return std::nullopt;
+
+    const std::uint32_t base = layer ? g_layer1 : 0;
+    std::vector<std::uint8_t> data(kSector);
+    if (!read(base + 16, 1, data.data()) || std::memcmp(data.data(), "\x01" "CD001", 6) != 0) return std::nullopt;
+    const std::uint32_t root = u32(data.data() + 158);
+    std::uint32_t lba = root;
+    for (std::size_t at = 1, slash; (slash = path.find('\\', at)) != std::string::npos; at = slash + 1) {
+        const std::string part = path.substr(at, slash - at);
+        if (part.empty() && lba == root) continue;  // the root is its own parent and has an empty name
+        const auto next = find_subfolder(base, lba, part);
+        if (!next) return std::nullopt;
+        lba = *next;
+    }
+
+    if (!read(base + lba, 1, data.data())) return std::nullopt;
+    Folder folder{base + lba, {}};
+    Record r;
+    for (std::size_t off = 0; folder.entries.size() < kEntries && record_at(data.data(), kSector, off, r); off += r.length) {
+        const std::size_t i = folder.entries.size();
+        const std::uint32_t year = r.date[0] + 1900u;
+        folder.entries.push_back(FolderEntry{i == 0 ? "." : i == 1 ? ".." : r.name, r.size, r.directory,
+                                             {0, r.date[5], r.date[4], r.date[3], r.date[2], r.date[1], static_cast<std::uint8_t>(year),
+                                              static_cast<std::uint8_t>(year >> 8)}});
+    }
+    if (folder.entries.empty()) return std::nullopt;
+    return folder;
+}
+
+namespace {
+
 bool read_boot_file(const std::string &path, std::size_t limit, std::vector<std::uint8_t> &out, std::string &why) {
     const auto entry = find(path);
     if (!entry || entry->directory) {

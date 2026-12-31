@@ -71,6 +71,16 @@ std::uint32_t stream_full() {
     return (g_stream_banks - 1) * (g_stream_buffer / g_stream_banks);
 }
 
+constexpr std::uint32_t kInitServer = 0x80000592u, kNcmdServer = 0x80000595u, kReadyServer = 0x8000059Au, kReadyServer2 = 0x8000059Cu;
+
+// An N command of the EE has ended: its answer goes out, and a sceCdInit or sceCdDiskReady that waited for the drive gets its own a
+// moment later.
+void end_ncmd() {
+    sif::complete_call(kNcmdServer);
+    for (const std::uint32_t server : {kInitServer, kReadyServer, kReadyServer2})
+        if (sif::held_method(server)) schedule(now() + usec_to_cycles(50), Job{kJobFsvComplete, server});
+}
+
 std::uint64_t delay(std::uint32_t sectors) { return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(200); }
 
 void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
@@ -134,7 +144,7 @@ void run_chain(const Job &j) {
     if (j.a == kChainEntry) {
         if (cd_ee_read_broken()) {
             for (const std::uint32_t rest : {kChainEntry, kChainPosition, kChainEnd}) cancel(kJobFsvChain, rest);
-            sif::complete_call(0x80000595u);
+            end_ncmd();
             return;
         }
         // Only the web page's disc can be late (disc::ready): the read then waits for it, and the entries stay in their order.
@@ -144,7 +154,7 @@ void run_chain(const Job &j) {
         set_ee32(j.b, j.c);
     } else {
         cd_ee_read_broken();  // a break in the very moment of the end came too late, and must not end the next read
-        sif::complete_call(0x80000595u);
+        end_ncmd();
     }
 }
 
@@ -178,25 +188,33 @@ void install_cdvdfsv() {
             return;
         }
         if (!cd_ee_read_broken()) read_to_ee(j.a, j.b, j.c);
-        sif::complete_call(0x80000595u);
+        end_ncmd();
     });
-    register_job(kJobFsvComplete, [](const Job &) { sif::complete_call(0x80000595u); });
+    register_job(kJobFsvComplete, [](const Job &j) {
+        if (j.a) sif::complete_call(j.a);  // a server whose call waited for the drive (end_ncmd)
+        else end_ncmd();
+    });
     register_job(kJobFsvIopRead, [](const Job &j) {
         if (!disc::ready(j.a, j.b)) {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
         if (!cd_ee_read_broken()) read_to_iop(j.a, j.b, j.c);
-        sif::complete_call(0x80000595u);
+        end_ncmd();
     });
     register_job(kJobFsvChain, run_chain);
     // cdvdfsv's RPC threads (ps2sdk iop/cdvd/cdvdfsv cdvdfsv.c, AFL-2.0): one serves init (0x80000592), sceCdDiskReady (0x8000059A) and
     // the S commands (0x80000593); one the file search (0x80000597) and the N commands (0x80000595), so a search or a poll that comes
     // during a read waits until the read has ended; one 0x8000059C. Each thread takes one call after the other (sif.cpp, g_hle_waiting).
-    constexpr std::uint32_t kInitThread = 0x80000592u, kNcmdThread = 0x80000595u;
-    sif::register_hle_server(0x80000592u, [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
+    constexpr std::uint32_t kInitThread = kInitServer, kNcmdThread = kNcmdServer;
+    // sceCdInit(SCECdINIT, 0) answers only when the drive is ready (ps2sdk cdvdman.c sceCdInit: it looks every 10 ms until the drive has no
+    // command left), so a command the EE started without waiting for it (sceCdPause, sceCdRead) has ended when the game goes on. Answered at
+    // once, the game's next command finds the library still busy and is refused; a loop of that kind is what the
+    // log of Castlevania: Lament of Innocence shows. The other modes (SCECdINoD 1, SCECdEXIT 5) and an idle drive are answered at once.
+    sif::register_hle_server(kInitServer, [](std::uint32_t, std::uint32_t args, std::uint32_t size, std::uint32_t ret, std::uint32_t ret_size) {
         if (ret_size >= 16) set_ee32(ret + 12, 0xFF);
-        return true;
+        const bool waits = size < 4 || ee32(args) == 0;
+        return !(waits && sif::held_method(kNcmdServer));
     }, kInitThread);
     sif::register_hle_server(0x80000593u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         switch (method) {
@@ -304,12 +322,17 @@ void install_cdvdfsv() {
         set_ee32(ret, entry ? 1u : 0u);
         return true;
     }, kNcmdThread);
-    const auto ready = [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t ret, std::uint32_t) {
-        set_ee32(ret, 2);
-        return true;
+    // sceCdDiskReady (ps2sdk cdvdman.c, AFL-2.0) while an N command of the EE runs: mode 0 answers 2 only when the command has ended, mode 8
+    // gives the drive's status byte (here 2, as ever), every other mode says at once 6 (SCECdNotReady). An idle drive answers 2. A request
+    // without a mode counts as mode 0, as for sceCdInit. Commands of the IOP's own library are not looked at.
+    const auto ready = [](std::uint32_t, std::uint32_t args, std::uint32_t size, std::uint32_t ret, std::uint32_t) {
+        const std::uint32_t mode = size >= 4 ? ee32(args) : 0u;
+        const bool busy = mode != 8 && sif::held_method(kNcmdServer);
+        set_ee32(ret, busy && mode != 0 ? 6u : 2u);  // for a call that waits, what it will find when its end arrives
+        return !(busy && mode == 0);
     };
-    sif::register_hle_server(0x8000059Au, ready, kInitThread);
-    sif::register_hle_server(0x8000059Cu, ready);
+    sif::register_hle_server(kReadyServer, ready, kInitThread);
+    sif::register_hle_server(kReadyServer2, ready);
 }
 
 }

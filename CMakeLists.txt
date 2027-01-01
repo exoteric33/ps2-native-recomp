@@ -1409,12 +1409,37 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2vifdefertest PRIVATE synchronization)
     endif()
+    # Export EEmem and IOPmem pointers in ELF executables' dynamic symbol table (issue #133). On Windows __declspec(dllexport)
+    # populates the PE export directory automatically, and on macOS default-visibility globals are exported in Mach-O.
+    function(ps2_export_mem_symbols target)
+        if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+            include(CheckLinkerFlag)
+            check_linker_flag(CXX "-Wl,--export-dynamic-symbol=EEmem" PS2_HAS_EXPORT_DYNAMIC_SYMBOL)
+            if(PS2_HAS_EXPORT_DYNAMIC_SYMBOL)
+                target_link_options(${target} PRIVATE -Wl,--export-dynamic-symbol=EEmem -Wl,--export-dynamic-symbol=IOPmem)
+            else()
+                target_link_options(${target} PRIVATE -rdynamic)
+            endif()
+        endif()
+    endfunction()
+
     # QFSRV (mmi.hpp) equals the byte-buffer form it replaced for every shift amount, also written over its inputs, no game needed: ninja ps2mmitest
     add_executable(ps2mmitest EXCLUDE_FROM_ALL tests/mmi_qfsrv.cpp)
     target_link_libraries(ps2mmitest PRIVATE ps2runtime)
     if(WIN32)
         target_link_libraries(ps2mmitest PRIVATE synchronization)
     endif()
+    # PCSX2-compatible EEmem and IOPmem pointer exports (issue #133), no game needed: ninja ps2memexporttest
+    add_executable(ps2memexporttest EXCLUDE_FROM_ALL tests/mem_export.cpp host/mem_export.cpp)
+    target_include_directories(ps2memexporttest PRIVATE runtime/src)
+    target_compile_options(ps2memexporttest PRIVATE -Wall -Wextra)
+    target_link_libraries(ps2memexporttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2memexporttest PRIVATE synchronization)
+    else()
+        target_link_libraries(ps2memexporttest PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    ps2_export_mem_symbols(ps2memexporttest)
 endif()
 
 if(PS2_GENERATED)
@@ -1447,8 +1472,9 @@ if(PS2_GENERATED)
         return()
     endif()
 
-    add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
+    add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp host/mem_export.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt; mem_export.cpp: EEmem/IOPmem (#133)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime Threads::Threads)
+    ps2_export_mem_symbols(ps2run)
     # The version in the log: port.sh writes build_stamp.h, and only this file sees its folder. An empty one is made when there is none, so
     # that ninja knows the file and compiles this source again once port.sh writes it.
     if(NOT EXISTS "${PS2_GENERATED}/build_stamp.h")

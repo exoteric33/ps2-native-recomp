@@ -3,7 +3,7 @@
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
-main processor is translated to C++ and compiled, and the rest of the console is emulated. 110 games work as far as they
+main processor is translated to C++ and compiled, and the rest of the console is emulated. 114 games work as far as they
 have been tested, 35 of them out of the box, with no game-specific code in the runtime. God of War II has been played from start to
 end. **This project is at an early stage** and still changes a lot.
 
@@ -48,7 +48,7 @@ Want to help? The [pinned issue](https://github.com/exoteric33/ps2-native-recomp
 
 ## How far it is
 
-Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 104
+Still early: the project went public on 28 October 2026. God of War II has been played from start to end. 113
 other games play as far as testers got, among them God of War, Gran Turismo 4, Resident Evil 4, Silent Hill 2,
 Shadow of the Colossus and Tekken 4 (the full list is in [*What runs*](#what-runs)). Most PS2 games have not been tried
 yet, and some still stop at a black screen or crash. All 55 programs of a free PS2 test suite print exactly what a
@@ -206,6 +206,9 @@ Tried with real discs (mine are mostly US releases), as far as each was played; 
 | Ace Combat 5: The Unsung War (USA) | plays well, not played through yet: 10 minutes at full speed at 3x in 16:9 with the new renderer; "works great" (Windows 11, a Ryzen 7 8840U with its Radeon 780M graphics, a game controller) | a player, from the app |
 | Ace Combat Zero: The Belkan War (USA) | plays well, not played through yet: 9 minutes at full speed with the new renderer; "works great" (Windows 11, a Ryzen 7 8840U with its Radeon 780M graphics, a game controller) | a player, from the app |
 | Call of Duty: World at War - Final Fronts (USA) | plays well, not played through yet: 42 minutes at full speed at 4x with the new renderer, and it saves to its memory card; "works great" (Windows 11, a Ryzen 7 8840U with its Radeon 780M graphics, a game controller) | a player, from the app |
+| Minority Report: Everybody Runs (Europe) | runs, not played through yet: the menus, a new game that saves to its memory card, and the fights of the first level in 3D with the new renderer; until the update of 2026-12-23 it hung on black after the memory card screen (Windows 11; [#253](https://github.com/exoteric33/ps2-native-recomp/issues/253)) | Grim140, ripsnortntear |
+| Street Fighter Alpha Anthology (USA) | runs, not played through yet: the first Street Fighter Alpha from the menu into a fight at 60 fps with the new renderer, also with the patch that lets the fights fill the screen (Windows 11; [#151](https://github.com/exoteric33/ps2-native-recomp/issues/151)) | Juan1980zero, ripsnortntear |
+| Atelier Iris 2: The Azoth of Destiny (Europe) | runs, not played through yet: the options, the opening scenes and the first battle with the new renderer; the USA version showed a black screen in these places, the fix for that is in since the update of 2026-12-07 and not tried again by its tester yet (Windows 11; [#111](https://github.com/exoteric33/ps2-native-recomp/issues/111)) | MomoKozuki, ripsnortntear |
 
 Known not to work yet (reported by playtesters, on my list to fix):
 

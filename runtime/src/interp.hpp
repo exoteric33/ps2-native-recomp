@@ -51,7 +51,8 @@ std::uint32_t modules_epoch();
 bool code_translated(std::uint32_t pc);
 
 // Stops the game with the "no translated code" lines: the program went to an address where there is no code.
-void missing_code(Cpu &c, std::uint32_t pc);
+// `from`: the address of the jump, 0 when it is not known (the log then reads it from the registers, stop_report.cpp).
+void missing_code(Cpu &c, std::uint32_t pc, std::uint32_t from = 0);
 
 // A jump through a register lands where no unit serves the target. In asynchronous mode the
 // translation of it is started, as for a miss that dispatch() sees.

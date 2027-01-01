@@ -172,6 +172,7 @@ else()
         runtime/src/snapshot_pages.cpp
         runtime/src/snapshot.cpp
         runtime/src/kernel.cpp
+        runtime/src/stop_report.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
         runtime/src/disc.cpp
@@ -364,6 +365,14 @@ if(NOT EMSCRIPTEN)
     # million times on the emulation thread's 64 MB stack, no game needed: ninja ps2dispatchstacktest
     add_executable(ps2dispatchstacktest EXCLUDE_FROM_ALL tests/dispatch_stack.cpp)
     target_link_libraries(ps2dispatchstacktest PRIVATE ps2runtime Threads::Threads)
+    # What the log says when the game jumps to an address without code: made-up code, objects and stacks, and random
+    # rubbish in all of them, no game needed: ninja ps2stopreporttest
+    add_executable(ps2stopreporttest EXCLUDE_FROM_ALL tests/stop_report.cpp)
+    target_include_directories(ps2stopreporttest PRIVATE runtime/src)
+    target_link_libraries(ps2stopreporttest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2stopreporttest PRIVATE synchronization)
+    endif()
     add_executable(ps2snapshottest EXCLUDE_FROM_ALL tests/snapshot.cpp tests/snapshot_gs.cpp tests/snapshot_iop.cpp)
     target_include_directories(ps2snapshottest PRIVATE runtime/src)
     target_link_libraries(ps2snapshottest PRIVATE ps2runtime Threads::Threads)

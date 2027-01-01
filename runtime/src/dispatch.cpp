@@ -9,6 +9,7 @@
 #include "ps2/system.hpp"
 #include "dispatch_cache.hpp"
 #include "code_watch.hpp"
+#include "stop_report.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1278,7 +1279,7 @@ void interp_note_miss(std::uint32_t pc) {
 
 void delay_slot_at(Cpu &c, std::uint32_t to);   // interp.cpp
 
-void missing_code(Cpu &c, std::uint32_t pc) {
+void missing_code(Cpu &c, std::uint32_t pc, std::uint32_t from) {
     record_miss(pc);
     char reason[64];
     std::snprintf(reason, sizeof reason, "missing code at 0x%08X (ra 0x%08X)", pc, c.r[31].w[0]);
@@ -1286,6 +1287,8 @@ void missing_code(Cpu &c, std::uint32_t pc) {
     for (int i = 1; i < 32; i += 4)
         std::fprintf(stderr, "[ee]   r%-2d %08X %08X %08X %08X\n", i, c.r[i].w[0], c.r[i + 1].w[0], c.r[i + 2].w[0], i + 3 < 32 ? c.r[i + 3].w[0] : 0u);
     halt(reason);
+    // After the "halted" line: the app's report keeps the lines behind it
+    if (!snapshot::speculating()) std::fputs(stop_report::text(c, pc, from).c_str(), stderr);
     c.pc = pc | kUnwind;
 }
 

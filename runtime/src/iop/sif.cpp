@@ -5,6 +5,7 @@
 #include "io.hpp"
 #include "kernel.hpp"
 #include "romdir.hpp"
+#include "../stop_report.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
@@ -427,8 +428,16 @@ Rend make_rend(const Header &h, std::uint32_t record, std::uint32_t packet, std:
     return r;
 }
 
+std::uint32_t server_id_of_endpoint(std::uint32_t endpoint);
+
 void reply_call(const Call &call) {
     g_open_calls.erase(call.packet_addr);
+    {   // for the log of a stop
+        const bool word = call.recv && call.recv_size >= 4u;
+        const std::uint32_t server = server_id_of_endpoint(call.server_data), first = word ? ee_read<std::uint32_t>(call.recv) : 0u;
+        stop_report::answered(server, call.rpc_number, word, first);
+        if (server == 0x80000597u && word && !first) stop_report::failed("disc file search", "", 0);
+    }
     Rend r = make_rend(call.header, call.record_id, call.packet_addr, call.rpc_id, call.client_data, 0x8000000Au);
     send(&r, sizeof r);
 }
@@ -595,6 +604,7 @@ void call(const std::uint8_t *packet) {
         const auto it = g_servers.find(sid);
         if (it == g_servers.end() || !it->second.hle) {
             std::fprintf(stderr, "[sif] call %u to unknown endpoint 0x%08X\n", c.rpc_number, c.server_data);
+            stop_report::failed("call to a server that does not exist, function", "", static_cast<std::int32_t>(c.rpc_number));
             reply_call(c);
             return;
         }
@@ -1321,6 +1331,7 @@ bool fileio_async(std::uint32_t method, std::uint32_t args, std::uint32_t, std::
     case 0: {
         const std::int32_t fd = iop::io::open(text(20), word(12));
         std::fprintf(stderr, "[fileio] open %s -> %d\n", text(20).c_str(), fd);
+        if (fd < 0) stop_report::failed("open", text(20), fd);
         fileio_reply(args, 0, {static_cast<std::uint32_t>(fd), 0, 0, 0});
         return true;
     }
@@ -1507,6 +1518,7 @@ bool load_ee_elf(std::uint32_t args, std::uint32_t ret, std::uint32_t ret_size) 
             answer[0] = 0;
             answer[3] = static_cast<std::uint32_t>(error);
             std::fprintf(stderr, "[loadfile] EE program %s (%s): %s, not loaded\n", path.c_str(), section.c_str(), why);
+            stop_report::failed("load of program", path, error);
         }
         const std::uint32_t n = std::min<std::uint32_t>(ret_size ? ret_size : 8u, sizeof answer);
         for (std::uint32_t i = 0; i < n; ++i) g_ram[(ret + i) & (kRamSize - 1)] = reinterpret_cast<const std::uint8_t *>(answer)[i];
@@ -1595,6 +1607,7 @@ void install_servers() {
                 complete_call(0x80000006u);
             });
             if (id < 0) {
+                stop_report::failed("module", path, id);
                 store<std::int32_t>(g_ram + ret, id);
                 store<std::int32_t>(g_ram + ret + 4, 0);
                 return true;
@@ -1643,6 +1656,7 @@ void install_servers() {
                 complete_call(0x80000006u);
             }) : -1;
             if (id < 0) {
+                stop_report::failed("module from memory", "", id);
                 store<std::int32_t>(g_ram + ret, id);
                 store<std::int32_t>(g_ram + ret + 4, 0);
                 return true;
@@ -1690,6 +1704,7 @@ void install_servers() {
             const std::string name = ee_text(args + fileio_open_name(args));
             result = iop::io::open(name, word(0));
             std::fprintf(stderr, "[fileio] open %s -> %d\n", name.c_str(), result);
+            if (result < 0) stop_report::failed("open", name, result);
             break;
         }
         case 1: result = iop::io::close(static_cast<int>(word(0))); break;
@@ -1758,6 +1773,7 @@ void install_servers() {
                 result = 0;
             }
             store<std::int32_t>(g_ram + ret, result);
+            if (result < 0) stop_report::failed("load into IOP memory", path, result);
             break;
         }
         // sceSifAllocSysMemory: size first, then the allocation type and address, which a
@@ -1771,6 +1787,7 @@ void install_servers() {
             store<std::uint32_t>(g_ram + ret, 0);
             break;
         }
+        if ((method == 1 || method == 4) && !load<std::uint32_t>(g_ram + ret)) stop_report::failed("IOP memory request", "", 0);
         return true;
     });
 }
@@ -1881,6 +1898,9 @@ void pump() {
             if (g_absent_servers.emplace(it->first, 0).second)
                 std::fprintf(stderr, "[sif] bind to 0x%08X timed out; later binds to it are answered after one frame until it registers\n",
                              it->first);
+            char id[16];
+            std::snprintf(id, sizeof id, "0x%08X", it->first);
+            stop_report::failed("bind to the missing server", id, 0);
             Rend r = it->second.reply;
             r.server_data = 0;
             g_outgoing.emplace_back(reinterpret_cast<const std::uint8_t *>(&r), reinterpret_cast<const std::uint8_t *>(&r) + sizeof r);

@@ -13,6 +13,7 @@
 #include "ipu/ipu.hpp"
 #include "ps2/crash.hpp"
 #include "r5900.hpp"
+#include "stop_report.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1169,9 +1170,10 @@ void dump() {
                      id == g_current ? g_cpu.pc : t.context.pc, id == g_current ? g_cpu.r[31].w[0] : t.context.r[31].w[0], state_words(t).c_str());
         const std::uint32_t sp = id == g_current ? g_cpu.r[29].w[0] : t.context.r[29].w[0];
         std::fprintf(stderr, "[thread]   stack:");
-        for (std::uint32_t i = 0; i < 512 && sp + i * 4 < kRamSize; ++i) {
+        // the addresses on it that a call comes back to, of the program or of code loaded later (some may be old)
+        for (std::uint32_t i = 0, shown = 0; i < 512 && shown < 40 && sp < kRamSize - i * 4 - 3; ++i) {
             const std::uint32_t v = load<std::uint32_t>(g_ram + sp + i * 4);
-            if (v >= 0x00100000u && v < 0x00617A14u && has_code(v) && (v & 3u) == 0) std::fprintf(stderr, " %08X", v);
+            if (stop_report::return_address(v)) std::fprintf(stderr, " %08X", v), ++shown;
         }
         std::fprintf(stderr, "\n");
     }
@@ -1833,6 +1835,8 @@ const char *syscall_name(std::uint32_t n) {
 
 }
 
+const char *syscall_text(std::uint32_t number) { return syscall_name(number); }
+
 }
 
 namespace ps2 {
@@ -1840,7 +1844,11 @@ namespace ps2 {
 void syscall(Cpu &c, std::uint32_t pc) {
     const fp::HostFloats host;  // (ps2/fpu.hpp)
     ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)
+    const int thread = kernel::g_current;
+    const std::uint32_t number = c.r[3].w[0];
+    const std::uint64_t ticket = stop_report::syscall_begins(number & 0x80000000u ? 0u - number : number, pc, c.r[4].w[0], c.r[5].w[0], thread);
     kernel::handle_syscall(c, pc);
+    if (kernel::g_current == thread) stop_report::syscall_done(ticket, c.r[2].w[0]);   // else the registers are another thread's
     // On the console a system call returns with ERET, and an interrupt that is pending and enabled at that moment is taken at
     // once, before the next instruction of the caller. That matters when the call itself unmasked it: EnableDmac(1) with the
     // channel's status bit already set (a transfer that ended while the channel was masked) runs the DMAC handler right on

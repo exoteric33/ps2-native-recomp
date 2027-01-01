@@ -950,7 +950,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                 // A jump through a register: a jump table, or a call that never comes back. Translated code where it lands, the
                 // dispatcher decides (it also starts the translation of what is missing); otherwise the interpreter goes on here.
                 if (!forced_any && !code_translated(target)) {
-                    if (ee::live::nothing_at(target)) [[unlikely]] return missing_code(c, target);
+                    if (ee::live::nothing_at(target)) [[unlikely]] return missing_code(c, target, i.pc);
                     interp_note_miss(target);
                     pc = target;
                     check = false;

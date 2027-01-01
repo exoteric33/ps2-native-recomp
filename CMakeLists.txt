@@ -1418,7 +1418,11 @@ if(NOT EMSCRIPTEN)
             if(PS2_HAS_EXPORT_DYNAMIC_SYMBOL)
                 target_link_options(${target} PRIVATE -Wl,--export-dynamic-symbol=EEmem -Wl,--export-dynamic-symbol=IOPmem)
             else()
-                target_link_options(${target} PRIVATE -rdynamic)
+                # An older linker takes the two names from a file. Not -rdynamic: it gives out some 9,000 names, and a library of
+                # live-translated code could then end up with the runner's functions in place of its own.
+                # The name has no folder: the linker starts in this one, and -Wl, would split a path with a comma.
+                file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/mem_export.list" "{ EEmem; IOPmem; };\n")
+                target_link_options(${target} PRIVATE -Wl,--dynamic-list=mem_export.list)
             endif()
         endif()
     endfunction()

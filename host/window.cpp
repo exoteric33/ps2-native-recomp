@@ -2205,15 +2205,20 @@ void menu_after_loss() {
     close_menu("the graphics driver lost the device");
 }
 
+// For a text that cannot be painted into the window, because the graphics device that would do it is gone.
+void say_in_a_box(const char *title, const std::string &text) {
+    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_HIDDEN) return;  // a test
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SDL_ShowCursor(SDL_ENABLE);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, title, text.c_str(), g_window);
+}
+
 // The run ended because no renderer is left. After the emulation has stopped, on the window's thread.
 void say_graphics_gone() {
     std::string text;
     if (!ps2::graphics_gone(text)) return;
     std::fprintf(stderr, "[window] %s\n", text.c_str());
-    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_HIDDEN) return;  // a test
-    SDL_SetRelativeMouseMode(SDL_FALSE);
-    SDL_ShowCursor(SDL_ENABLE);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "The game has to close", text.c_str(), g_window);
+    say_in_a_box("The game has to close", text);
 }
 
 void show_notice() {
@@ -3287,9 +3292,27 @@ void netplay_waits(const std::string &text) {
     menu_paint();
 }
 
+// A question is as large as its longest row lets it be: in rows of 45 letters it has letters of double size in a window of 640 pixels.
+std::string in_short_rows(const std::string &text) {
+    std::string out;
+    std::size_t row = 0;  // letters in the last row of `out`
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t end = std::min(text.find_first_of(" \n", at), text.size());
+        if (row && row + 1 + end - at > 45) out += '\n', row = 0;
+        else if (row) out += ' ', ++row;
+        out.append(text, at, end - at);
+        row += end - at;
+        if (end < text.size() && text[end] == '\n') out += '\n', row = 0;
+        at = end + 1;
+    }
+    return out;
+}
+
 void netplay_ended(const std::string &why) {
     g_note_text.clear();
-    if (!g_window_closing.load(std::memory_order_acquire)) wait_for_answer("Netplay has ended\n" + why, "", "Close the game", 30000);
+    if (g_window_closing.load(std::memory_order_acquire)) return;
+    if (ps2::gs::backend_is_lost()) return say_in_a_box("Netplay has ended", why);  // here as well, a moment after the other player's
+    wait_for_answer("Netplay has ended\n" + in_short_rows(why), "", "Close the game", 30000);
 }
 #endif
 

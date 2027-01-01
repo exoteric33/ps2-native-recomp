@@ -61,6 +61,8 @@ constexpr std::size_t kMaxRefused = 64;
 constexpr unsigned kMaxPlayerLines = 200;  // in the log, for one session
 // Why a player is not let in (the status of kReject)
 constexpr std::uint32_t kOtherRegion = 1, kOtherGame = 2, kOtherWayToPlay = 4, kOtherStart = 5, kNoAnswer = 6;
+// Why a player leaves (the status of kLeave; 0: no reason given, as from programs that do not know this one)
+constexpr std::uint32_t kGraphicsLost = 1;
 constexpr std::array<std::uint8_t, 8> kLobbyMagic{'P', 'S', '2', 'L', 'B', 'R', '0', '2'};
 constexpr std::uint8_t kLegacyLobbyVersion = 1;
 constexpr std::uint8_t kGlobalLobbyVersion = 2;
@@ -416,6 +418,7 @@ struct NetplaySession::Impl {
     std::set<std::string> let_in;          // parts that were different at the start and did not end it, for the message if the games part
     std::atomic<bool> told_version{false};
     std::atomic<bool> left{false};         // the other player closed the game
+    std::atomic<std::uint32_t> left_why{0};  // the reason that came with it, set before `left`
     std::atomic<bool> dropped{false};      // the connection to the other player is gone; only the start asks this
     struct Refused { std::uint32_t status; std::chrono::steady_clock::time_point until; std::uint64_t part = 0; };
     std::map<librats::PeerId, Refused> refused;           // host: who was sent away a moment ago
@@ -475,6 +478,7 @@ struct NetplaySession::Impl {
             std::lock_guard<std::mutex> lock(ping_mutex);
             if (ms >= 0 && ms < 10000 && round_trips.size() < 64) round_trips.push_back(ms);
         } else {
+            left_why = get_u32(bytes.data() + 32);
             left = true;
         }
         return true;
@@ -776,13 +780,13 @@ struct NetplaySession::Impl {
         if (delay == kAuto) delay = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::ceil(way / (pal ? 20.0 : 1000.0 / 60.0))) + 1, 2, kMaxDelay);
         return way;
     }
-    void reset() {
+    void reset(std::uint32_t why = 0) {
         advertise_lobby.store(false, std::memory_order_release);
         lobby_advert_ready.store(false, std::memory_order_release);
         lobby_session_in_progress.store(false, std::memory_order_release);
         meet.reset();
         if (node) {
-            if (opened && send_control(kLeave)) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // or the other one waits 30 s
+            if (opened && send_control(kLeave, 0, why)) std::this_thread::sleep_for(std::chrono::milliseconds(100));  // or the other one waits 30 s
             node->stop();
             node.reset();
         }
@@ -866,7 +870,10 @@ struct NetplaySession::Impl {
         }
     }
     // why nothing can be sent any more, or nothing comes
-    const char *gone() const { return left ? "The other player has left the game." : "The connection to the other player is lost."; }
+    const char *gone() const {
+        if (!left) return "The connection to the other player is lost.";
+        return left_why == kGraphicsLost ? "The other player's graphics driver stopped, so the session has to end." : "The other player has left the game.";
+    }
     template<class Ready>
     bool wait_for(Ready ready, std::string &error) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -1341,6 +1348,6 @@ bool NetplaySession::turn(std::uint64_t frame_number, const std::vector<NetplayP
     return true;
 }
 
-void NetplaySession::close() { if (impl_) impl_->reset(); }
+void NetplaySession::close(bool graphics_lost) { if (impl_) impl_->reset(graphics_lost ? kGraphicsLost : 0); }
 
 }  // namespace ps2::host

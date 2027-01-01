@@ -1503,7 +1503,8 @@ int main(int argc, char **argv) {
 #endif
         ps2::flush_memory_card();  // a save in the last 50 frames is not written by the usual timer yet
 #ifdef PS2_NETPLAY
-        netplay.close();  // so that the other player hears at once that this one has left
+        std::string gone;
+        netplay.close(ps2::graphics_gone(gone));  // so that the other player hears at once that this one has left, and why
 #endif
         if (ps2::replay_active()) return ps2::replay_status();  // 0 same to the end, 3 another way, 4 the game ended early, 5 wrong start
         return result;

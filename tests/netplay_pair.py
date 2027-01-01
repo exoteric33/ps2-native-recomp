@@ -23,19 +23,28 @@ before the end of the run); the host's file must have it afterwards, and player 
   cardrollback  two different cards with --netplay-rollback 4, a tenth of the frames
   cardkill      player 2's program is ended hard after the change
   cardcrash     player 2's program crashes right after the change
-  cardlost      the host's program is ended hard: the connection is lost"""
+  cardlost      the host's program is ended hard: the connection is lost
+
+One player's graphics device is lost on purpose (PS2_GPU_LOSE, PS2_GS_LOSE), a moment after the card changed and before it would be written by
+itself. Both programs say why and end, and the host's file has the change:
+  lost1, lost2        player 1's or player 2's, both with the classic renderer
+  lostnew1, lostnew2  the same with the new one (PS2_GS=pcsx2)
+  lostboth            both players' at once: both end with one of the two sentences
+  lostrollback        player 2's with --netplay-rollback 4, a tenth of the frames: the processor draws there, so there is no device to lose and the
+                      games go on to their end
+"""
 import argparse, hashlib, os, random, re, shutil, subprocess, sys, time
 
 cut = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
 p = argparse.ArgumentParser()
-p.add_argument("folder"); p.add_argument("--frames", type=int, default=3000); p.add_argument("--only", default=""); p.add_argument("--limit", type=int, default=900)
+p.add_argument("folder"); p.add_argument("--frames", type=int, default=3000); p.add_argument("--only", default=""); p.add_argument("--limit", type=int, default=900); p.add_argument("--port", type=int, default=29000)
 p.add_argument("--other"); p.add_argument("--other-code")
 a = p.parse_args(sys.argv[1:cut])
 cmd = sys.argv[cut + 1:]
 if not cmd: p.error("no program after --")
 cmd = [os.path.abspath(c) if os.path.exists(c) else c for c in cmd]
 root, here = os.path.abspath(a.folder), os.path.dirname(os.path.abspath(__file__))
-failed, port = 0, 29000
+failed, port = 0, a.port  # (two runs of this script at once need ports that are apart)
 
 
 def check(ok, what, seen=""):
@@ -84,6 +93,49 @@ def files(d):  # what lies in the folder of a player's card: names, dates, bytes
             f = os.path.join(folder, n)
             with open(f, "rb") as data: out[os.path.relpath(f, d)] = (os.stat(f).st_mtime_ns, hashlib.sha256(data.read()).hexdigest())
     return out
+
+
+GRAPHICS = "The graphics driver stopped, so the session has to end."
+OTHER_GRAPHICS = "The other player's graphics driver stopped, so the session has to end."
+
+
+def lost(case, sides, new=False):
+    global port
+    port += 2
+    print("== " + case, flush=True)
+    began, saves, at = time.time(), 300, 320  # (an unwritten change goes to the file 50 frames after it)
+    lose = {"PS2_GS_LOSE": "%d:report" % at} if new else {"PS2_GPU_LOSE": "%d:removed" % at}
+    env = [{"PS2_TEST_CARD_DIRTY": str(saves), "PS2_GS": "pcsx2" if new else "classic", **(lose if n in sides else {})} for n in (1, 2)]
+    hd, host = start(case, "host", 1, 60000, ["--netplay-host", "--netplay-port", str(port)], env[0], card=card)
+    guest = None
+    try:
+        while time.time() < began + 120 and "Waiting for player 2" not in text(hd) and host.poll() is None: time.sleep(.2)
+        time.sleep(2)
+        gd, guest = start(case, "guest", 2, 60000, ["--netplay-connect", "127.0.0.1", "--netplay-port", str(port)], env[1], card=blank)
+        own = files(gd)
+        runs = ((1, hd, host), (2, gd, guest))
+        while time.time() < began + 240 and not any("the device is lost" in text(d) for _, d, _ in runs) and None in (host.poll(), guest.poll()): time.sleep(.05)
+        since, said, ended = time.time(), {}, {}
+        while time.time() < since + 90 and len(ended) < 2:
+            for n, d, q in runs:
+                if n not in said:
+                    found = re.search(r"^\[netplay\] (%s|%s)" % (re.escape(GRAPHICS), re.escape(OTHER_GRAPHICS)), text(d), re.M)
+                    if found: said[n] = (found[1], time.time() - since)
+                if n not in ended and q.poll() is not None: ended[n] = time.time() - since
+            time.sleep(.05)
+        for n, d, q in runs:
+            check("the device is lost" in text(d) if n in sides else "the device is lost" not in text(d), "player %d's device is %s" % (n, "lost" if n in sides else "there"), tail(d))
+            right = (GRAPHICS, OTHER_GRAPHICS) if len(sides) == 2 else (GRAPHICS,) if n in sides else (OTHER_GRAPHICS,)
+            check(n in said and said[n][0] in right and said[n][1] < 10, "player %d reads, after %.1f s: %s" % ((n, said[n][1], said[n][0]) if n in said else (n, 60, "nothing")), tail(d))
+            # (the player whose picture still works has 30 s to read it in the window, and a program that lost its device took up to 38 s to
+            # be gone after its last line when several games and builds ran on the laptop: only the time of the sentence says that nobody waits)
+            check(q.returncode == 0 and ended[n] < 60, "player %d's program ends by itself (%s), after %.1f s" % (n, q.returncode, ended.get(n, 60)), tail(d))
+        with open(hd + "/cards/card.ps2", "rb") as f: check(b"card flush test, frame %d" % saves in f.read(), "the host's file has the last change")
+        check(files(gd) == own, "player 2's card folder is as it was: %d files" % len(own), str(files(gd)))
+        for n, d, _ in runs: print("         player %d: %s" % (n, "; ".join(re.findall(r"^\[ee\] stopped after \d+ frames", text(d), re.M)) or "did not stop"))
+    finally:
+        for q in (host, guest):
+            if q and q.poll() is None: q.kill(); q.wait()
 
 
 def pair(case, frames, args=(), env=None, before=(), both=(), refused=None, may=(), exe=None, cards=("new", "new"), saves=0, ends=None):
@@ -176,6 +228,12 @@ cases = {
     "cardkill": lambda: pair("cardkill", 20 * a.frames, saves=half, ends="kill", **other),
     "cardcrash": lambda: pair("cardcrash", 20 * a.frames, saves=half, ends="crash", **other),
     "cardlost": lambda: pair("cardlost", 20 * a.frames, saves=half, ends="lost", **other),
+    "lost1": lambda: lost("lost1", (1,)),
+    "lost2": lambda: lost("lost2", (2,)),
+    "lostnew1": lambda: lost("lostnew1", (1,), new=True),
+    "lostnew2": lambda: lost("lostnew2", (2,), new=True),
+    "lostboth": lambda: lost("lostboth", (1, 2)),
+    "lostrollback": lambda: pair("lostrollback", max(120, a.frames // 10), both=["--netplay-rollback", "4"], env={"PS2_GPU_LOSE": "60:removed"}),
     "wide": lambda: pair("wide", 300, ["--widescreen"], refused=("wide", "One game is set to widescreen and the other is not: choose the same on both PCs.")),
     "switches": lambda: pair("switches", 300, env={"PS2_DMA_STALL": "0"}, refused=("switches", "A switch that changes the console's timing is set in one game only (switches.txt")),
 }

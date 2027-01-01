@@ -107,7 +107,8 @@ public:
     // other player's if it is not there yet. `parts` stands for the machine up to here and is looked at every 50 PAL or 60 NTSC frames (else it
     // may be empty); a difference is reported some frames later, as with check().
     bool turn(std::uint64_t frame, const std::vector<NetplayPart> &parts, NetplayPad &local, NetplayPad &remote, std::string &error);
-    void close();
+    // The other player is told that this one leaves, and with `graphics_lost` that it is because the graphics driver stopped here.
+    void close(bool graphics_lost = false);
 
 private:
     struct Impl;

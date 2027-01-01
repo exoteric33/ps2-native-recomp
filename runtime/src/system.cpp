@@ -623,7 +623,11 @@ void vblank() {
     report_load();
     time_frames();
     if (g_options.netplay_turn) {
-        if (!netplay_turn()) return;
+        // A lost graphics device ends the session at the next safe point (quick::end_session). No turn before that: it could wait for the other
+        // player, and what a lost device gave the game to read back would be told to him as a difference between the two games. Rollback draws
+        // with the processor and has no device to lose.
+        if (gs::backend_is_lost()) g_state_request = true;
+        else if (!netplay_turn()) return;
     } else if (!g_options.netplay_frame) {
         if (g_options.before_latch) g_options.before_latch();
         apply_presses();
@@ -992,6 +996,7 @@ void pads_hook(PadSample (&)[kPads], unsigned &) {}
 void frame_check() {}
 bool vblank_tick() { return false; }
 void service() {}
+void end_session() {}
 void finish() {}
 void on_present(const gs::DisplayRegs &) {}
 void picture_tick() {}
@@ -1804,6 +1809,7 @@ int run() {
                 save_state(g_options.save_state_path);
             }
             if (!g_options.netplaying()) quick::service();
+            else if (gs::backend_is_lost()) quick::end_session();
         }
         if (g_options.netplay_frame) {
             if (!run_window_checked() && !g_halted) halt("Netplay synchronization failed.");

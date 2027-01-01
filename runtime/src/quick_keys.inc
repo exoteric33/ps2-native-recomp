@@ -1089,6 +1089,20 @@ bool leave_lost_renderer() {
     return false;
 }
 
+// The same in a netplay session. Both players must draw with the same renderer, so this one cannot change to the other: the session ends, and
+// host/main.cpp tells the other player why. At the safe point, after the card is written.
+void end_session() {
+    sync_vu_thread();
+    flush_memory_card();
+    const std::string text = "The graphics driver stopped, so the session has to end.";
+    std::fprintf(stderr, "[netplay] %s\n", text.c_str());
+    {
+        std::lock_guard<std::mutex> hold(g_gone_lock);
+        g_gone = text + "\n\nStart the game again on both PCs. If it happens again, choose a lower resolution or the other renderer in the F1 menu, the same on both.";
+    }
+    halt("the graphics driver stopped");
+}
+
 // the game goes on with the other renderer
 void change_renderer() {
     sync_vu_thread();

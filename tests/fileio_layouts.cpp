@@ -8,6 +8,9 @@
 // of the vendor's older EE library (Dark Cloud, after a reboot with IOPRP211.IMG): the flags at +0, the mode at +4, the name at +8 and a
 // packet of the name's length plus 9 bytes, answered as the call's own reply. Read as the newer layout its name was ".HD2;1" with the
 // flags "m0:\" and the game stopped; it is tried in the newer protocol and again in the synchronous one (no reboot).
+// Then the same library with packets longer than their fields (Le Mans 24 Hours, IOPRP214.IMG): one buffer for all calls, so the rest of the
+// open's name lies behind a read's fields, where the newer layout has the address and the size ("REGI", "ON.T"); and the newer layout with the
+// header its libraries really send (a semaphore's number, the result's address, its size 4).
 // Build: ninja ps2fileiolayoutstest, run build/.../ps2fileiolayoutstest (prints "FILEIO layouts: 0 failed").
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
@@ -109,6 +112,21 @@ std::vector<std::uint8_t> vendor_open(const std::string &name, std::uint32_t fla
 
 std::string dest_text(std::size_t n) { return std::string(reinterpret_cast<const char *>(ps2::g_ram + kDest), n); }
 
+// The vendor's older library with one buffer for all calls: a call fills in its own words and sends `size` bytes, leftovers included.
+std::vector<std::uint8_t> g_shared(64, 0);
+std::uint32_t shared_call(std::uint32_t method, const std::vector<std::uint32_t> &words, std::size_t size) {
+    std::memcpy(g_shared.data(), words.data(), words.size() * 4);
+    return ee_call(method, std::vector<std::uint8_t>(g_shared.begin(), g_shared.begin() + static_cast<std::ptrdiff_t>(size)));
+}
+std::uint32_t shared_name(std::uint32_t method, const std::vector<std::uint8_t> &packet) {
+    std::copy(packet.begin(), packet.end(), g_shared.begin());
+    return ee_call(method, packet);
+}
+
+// The newer layout with its real header: a semaphore's number, the address of the result on the stack, the result's size.
+constexpr std::uint32_t kSema = 5, kStack = 0x1FFF000;
+Packet real_packet(std::size_t size) { return Packet(size).u32(0, kSema).u32(4, kStack).u32(8, 4); }
+
 // ps2sdk SifIopReset("rom0:UDNL IOPRP205.IMG", 0): the reboot request that switches the runtime to the newer protocol.
 void reboot_with_image() {
     constexpr std::uint32_t kReboot = 0x00120000, kRebootList = 0x00121000, kBootEnd = 0x40000;
@@ -196,6 +214,87 @@ int main() {
     ee_call(1, Packet(4).u32(0, fd).bytes);
     check(ee_call(0, vendor_open("cdrom0:\\NOSUCH.BIN;1", 1, 0x1FF)) == 0xFFFFFFFEu, "vendor layout: a missing file is -2");
     check(result_untouched(), "vendor layout: still nothing in the newer protocol's buffer");
+
+    // --- the vendor's older library with long packets and leftovers, every length a library could send
+    for (const std::size_t size : {24u, 28u, 32u, 48u, 64u}) {
+        for (int i = 0; i < 12; ++i) ps2::st32(kResult + 4 * i, kSentinel);
+        std::fill(g_shared.begin(), g_shared.end(), std::uint8_t{0});
+        const auto say = [size](const char *what) { return "long old packets (" + std::to_string(size) + " bytes): " + what; };
+        const auto want = [&](bool ok, const char *what) { check(ok, say(what).c_str()); };
+        fd = shared_name(0, vendor_open("cdrom0:\\SYSTEM.CNF;1", 1, 0x1FF));
+        want(fd >= 3 && fd < 64, "open");
+        std::memset(ps2::g_ram + kDest, 0, 64);
+        want(shared_call(2, {fd, kDest, 5, kDest + 0x100}, size) == 5, "read right after the open (Le Mans: the name's rest was the address)");
+        want(dest_text(5) == "BOOT2", "the file's bytes arrive");
+        want(shared_call(2, {fd, kDest, 4, kDest + 0x100}, size) == 4, "a read of 4 bytes");
+        want(dest_text(4) == " = c", "the next bytes arrive");
+        want(shared_call(4, {fd, 0, 2}, size) == sizeof kCnf - 1, "lseek to the end after a read");
+        want(shared_call(4, {fd, 1, 0}, size) == 1, "lseek from the start");
+        want(shared_call(3, {1, kDest + 13, 3, 3, 0x00414141}, size) == 3, "write");
+        want(shared_call(3, {1, kDest + 12, 4, 4, 0x41414141}, size) == 4, "write of 4 bytes");
+        want(shared_call(4, {fd, 6, 0}, size) == 6, "lseek after a write");
+        want(shared_call(2, {fd, kDest, 1, kDest + 0x100}, size) == 1, "read after a write");
+        want(shared_call(1, {fd}, size) == 0, "close after a read");
+        want(shared_call(1, {fd}, size) == 0xFFFFFFF7u, "a second close is -9");
+        fd = shared_name(0, vendor_open("cdrom0:\\SYSTEM.CNF;1", 1, 0x1FF));
+        want(shared_call(4, {fd, 0, 2}, size) == sizeof kCnf - 1, "lseek right after the open");
+        want(shared_call(1, {fd}, size) == 0, "close after the lseek");
+        fd = shared_name(0, Packet(64).u32(0, 1).text(4, "cdrom0:\\SYSTEM.CNF;1").bytes);
+        want(shared_call(1, {fd}, size) == 0, "close right after an open with the name at +4");
+        const std::uint32_t folder = shared_name(9, Packet(64).text(0, "cdrom0:\\").bytes);
+        want(static_cast<std::int32_t>(folder) >= 0, "dopen");
+        ps2::st32(kDest + 8, kSentinel);
+        want(static_cast<std::int32_t>(shared_call(11, {folder, kDest}, size)) > 0, "dread right after the dopen");
+        want(word(kDest + 8) != kSentinel, "the folder's entry arrives");
+        want(shared_call(10, {folder}, size) == 0, "dclose");
+        want(result_untouched(), "nothing is written to the newer protocol's buffer");
+    }
+
+    // --- the newer layout with its real header, also over the leftovers of an old open
+    fd = new_call(0, real_packet(1048).u32(12, 1).text(20, "cdrom0:\\SYSTEM.CNF;1"));
+    check(fd >= 3 && fd < 64, "newer layout, real header: open");
+    for (const std::uint32_t n : {1u, 2u, 4u, 5u, 16u}) {
+        new_call(4, real_packet(28).u32(12, fd).u32(16, 0).u32(20, 0).u32(24, 1));
+        check(new_call(2, real_packet(32).u32(12, fd).u32(16, kDest).u32(20, n).u32(28, 1)) == n, "newer layout, real header: read");
+    }
+    check(new_call(4, real_packet(28).u32(12, fd).u32(16, 0x100000).u32(20, 0)) == 0x100000u || word(kResult + 16) != kSentinel,
+          "newer layout, real header: lseek with an offset that looks like an address");
+    check(new_call(4, real_packet(28).u32(12, fd).u32(16, 0).u32(20, 2)) == sizeof kCnf - 1, "newer layout, real header: lseek to the end");
+    check(new_call(3, real_packet(48).u32(12, 5).u32(16, kDest).u32(20, 4)) == 4, "newer layout, real header: write");
+    check(new_call(3, real_packet(48).u32(12, 5)) == 0, "newer layout, real header: write of nothing from address 0");
+    // what a working game may also send: a negative offset, nothing to read, no address, the descriptors 0 to 2, an address outside memory
+    const auto newer = [](std::uint32_t method, const Packet &p, const std::string &what) {
+        const std::uint32_t answer = new_call(method, p);
+        check(!result_untouched() && word(kResult + 4) == method, ("newer layout, answered in its buffer: " + what).c_str());
+        check(word(kRecv) == 1, ("newer layout, not answered the old way: " + what).c_str());
+        return answer;
+    };
+    newer(4, real_packet(28).u32(12, fd).u32(16, 0xFFFFFFFCu).u32(20, 1), "lseek by -4");
+    newer(2, real_packet(32).u32(12, fd).u32(16, kDest).u32(20, 0), "read of 0 bytes");
+    newer(2, real_packet(32).u32(12, fd).u32(16, 0).u32(20, 0), "read of 0 bytes to address 0");
+    for (const std::uint32_t low : {0u, 1u, 2u}) {
+        newer(3, real_packet(48).u32(12, low).u32(16, kDest).u32(20, 0), "write of 0 bytes to descriptor " + std::to_string(low));
+        newer(3, real_packet(48).u32(12, low), "write from address 0 to descriptor " + std::to_string(low));
+        newer(4, real_packet(28).u32(12, low).u32(16, 0).u32(20, 0), "lseek of descriptor " + std::to_string(low));
+    }
+    newer(3, real_packet(48).u32(12, 5).u32(16, 0x1000).u32(20, 0), "write from a low address");
+    // a file whose open failed: the error code stands where the descriptor was
+    for (const std::uint32_t bad : {0xFFFFFFFFu, 0xFFFFFFFEu, 0xFFFFFFF3u, 0xFFFEFFFCu}) {
+        const std::string name = " of descriptor " + std::to_string(static_cast<std::int32_t>(bad));
+        newer(1, real_packet(20).u32(12, bad), "close" + name);
+        newer(2, real_packet(32).u32(12, bad).u32(16, kDest).u32(20, 16), "read" + name);
+        newer(2, real_packet(32).u32(12, bad).u32(16, kDest).u32(20, 4), "read of 4 bytes" + name);
+        newer(3, real_packet(48).u32(12, bad).u32(16, kDest).u32(20, 4), "write" + name);
+        newer(4, real_packet(28).u32(12, bad).u32(16, 0).u32(20, 2), "lseek" + name);
+        newer(10, real_packet(20).u32(12, bad), "dclose" + name);
+        newer(11, real_packet(32).u32(12, bad).u32(16, kDest), "dread" + name);
+    }
+    check(new_call(1, real_packet(20).u32(12, fd).u32(16, 1)) == 0, "newer layout, real header: close");
+    const std::uint32_t folder = new_call(9, real_packet(21).text(12, "cdrom0:\\"));
+    check(static_cast<std::int32_t>(folder) >= 0, "newer layout, real header: dopen");
+    check(static_cast<std::int32_t>(new_call(11, real_packet(32).u32(12, folder).u32(16, kDest))) > 0 && word(kResult + 20) == kDest,
+          "newer layout, real header: dread answers into the newer protocol's buffer");
+    check(new_call(10, real_packet(20).u32(12, folder)) == 0, "newer layout, real header: dclose");
 
     // --- the synchronous protocol (FILEIO before 2.0, no reboot): both old opens find their name
     iop::reset();

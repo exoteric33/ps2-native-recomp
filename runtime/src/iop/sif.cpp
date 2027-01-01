@@ -1430,25 +1430,64 @@ bool ee_device_path(std::uint32_t at) {
 // older library). Only a device name at +8 without one at +4 is the second form; anything else is read as ps2sdk's, as before.
 std::uint32_t fileio_open_name(std::uint32_t args) { return !ee_device_path(args + 4) && ee_device_path(args + 8) ? 8u : 4u; }
 
+// An address the EE can hand over for a buffer: main memory (cached, uncached, accelerated or kseg0) above the kernel, or the scratchpad.
+bool ee_buffer(std::uint32_t at) {
+    if (at >> 14 == 0x70000000u >> 14) return true;
+    const std::uint32_t segment = at >> 28, physical = at & 0x0FFFFFFFu;
+    return (segment == 0 || segment == 2 || segment == 3 || segment == 8) && physical >= 0x80000u && physical < kRamSize;
+}
+
+// The calls with only numbers (close, read, write, lseek, dread, dclose) when the packet is long enough for both layouts: true when its
+// contents can only be the old one. A library may send more than the fields it filled in, and what lies behind them is left over from the
+// call before (Le Mans 24 Hours, IOPRP214.IMG: a read right after the open of "cdrom0:\REGION.TXT;1" had "REGI" and "ON.T" at +16 and +20,
+// which were taken for the address and the size).
+// The newer layout in every game library looked at (18 programs, versions 2.24 to 3.00, all of these calls): a semaphore's number at +0, the
+// address of the result at +4, the result's size at +8, always 4, and the descriptor at +12. The old one: the descriptor, the buffer's address (an
+// lseek's offset), the size (an lseek's whence), then for the vendor's read the address of its work area and for its write a count below 16
+// with up to 16 bytes of data behind it. A packet that fits neither is read as the newer layout. So is one with an error code for a descriptor
+// (a file whose open failed: -2, or 0xFFFEFFFC from the library itself): no old packet has such a word at +12, and the game waits for the newer
+// answer.
+bool fileio_old_fields(std::uint32_t method, std::uint32_t args, std::uint32_t size) {
+    const auto word = [args](std::uint32_t offset) { return ee_read<std::uint32_t>(args + offset); };
+    if (word(12) >= 256 && word(12) < 0xF0000000u) return true;  // neither a descriptor nor an error code where the newer layout has it
+    if (word(8) == 4) {  // the newer header, or an old write of 4 bytes: its count is that of the bytes up to the next 16-byte line
+        const std::uint32_t head = std::min<std::uint32_t>(-word(4) & 15u, 4u);
+        return method == 3 && word(12) == head && !ee_buffer(word(16)) && (size < 48 || word(16));
+    }
+    if (ee_buffer(word(4)) || ee_device_path(args + 4) || ee_device_path(args + 8)) return true;  // an old read or write, or the rest of an old open
+    return method == 4 && (word(8) == 1 || word(8) == 2 || word(20) > 2);         // an old whence, or none where the newer layout has it
+}
+
 // Open and stat carry a name: the old layout has a device name at +4 (the open of the vendor's older library at +8) and no device name
-// where the newer one keeps its name. The calls with only numbers (close, read, write, lseek) are old when the packet is too short for
-// the newer layout (or, for write, no longer than the old one's 28 bytes), the word at +0 can be a descriptor (the newer layout has the
-// buffer's address there) and it is not that buffer.
+// where the newer one keeps its name. The calls with only numbers are old when the word at +0 can be a descriptor and the packet is too
+// short for the newer layout (for write: no longer than ps2sdk's 28 bytes) or holds the old fields.
 bool fileio_old_layout(std::uint32_t method, std::uint32_t args, std::uint32_t size) {
     const std::uint32_t first = ee_read<std::uint32_t>(args);
     const bool descriptor = first < 256 && !(g_fileio_result && first == g_fileio_result);
+    const auto numbers = [&](bool too_short) { return descriptor && (too_short || fileio_old_fields(method, args, size)); };
     switch (method) {
     case 0: return (ee_device_path(args + 4) || ee_device_path(args + 8)) && !ee_device_path(args + 20);
     case 12: return ee_device_path(args + 4) && !ee_device_path(args + 16);
     case 9: return ee_device_path(args) && !ee_device_path(args + 12);  // dopen: only the name, or the name behind the header
     case 1:
-    case 10: return descriptor && size < 16;
+    case 10: return numbers(size < 16);
     case 2:
     case 11:  // dread: 16 bytes in ps2sdk's library, 32 in the newer one
-    case 4: return descriptor && size < 24;
-    case 3: return descriptor && size <= 28;
+    case 4: return numbers(size < 24);
+    case 3: return numbers(size <= 28);
     default: return false;
     }
+}
+
+// One line for the first call of each kind whose packet is as long as the newer layout's but was read as the old one: what it held.
+void fileio_log_long_old(std::uint32_t method, std::uint32_t args, std::uint32_t size) {
+    static std::uint32_t told = 0;
+    const std::uint32_t shortest = method == 1 || method == 10 ? 16 : method == 3 ? 29 : 24;
+    if (method == 0 || method == 9 || method > 11 || size < shortest || (told >> method & 1) || snapshot::speculating()) return;
+    told |= 1u << method;
+    std::fprintf(stderr, "[fileio] call %u with %u bytes is in the old layout by what it holds:", method, size);
+    for (std::uint32_t i = 0; i < 24 && i + 4 <= size; i += 4) std::fprintf(stderr, " %08X", ee_read<std::uint32_t>(args + i));
+    std::fprintf(stderr, "\n");
 }
 
 // LOADFILE call 1, sceSifLoadElf / sceSifLoadElfPart: the IOP reads an EE program from the disc and copies it into the EE's memory
@@ -1641,6 +1680,7 @@ void install_servers() {
                 told = true;
                 std::fprintf(stderr, "[fileio] a call in the old packet layout under the asynchronous protocol: answered the old way\n");
             }
+            fileio_log_long_old(method, args, size);
         }
         const auto word = [args](int i) { return ee_read<std::uint32_t>(args + 4u * static_cast<std::uint32_t>(i)); };
         const auto text = [args](int i) { return ee_text(args + 4u * static_cast<std::uint32_t>(i)); };

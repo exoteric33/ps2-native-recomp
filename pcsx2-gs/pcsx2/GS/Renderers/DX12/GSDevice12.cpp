@@ -13,6 +13,7 @@
 #include "ShaderCacheVersion.h"
 #ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see DropCommandList and CopyRect
 #include "ps2_loss.h"
+#include "ps2_swap_chain.h"
 #endif
 
 #include "common/Console.h"
@@ -1250,8 +1251,17 @@ bool GSDevice12::CreateSwapChain()
 		hr = m_dxgi_factory->CreateSwapChainForHwnd(
 			m_command_queue.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
 
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the window's last swap chain can still be on its way out; PCSX2 went on without one and crashed
+		hr = ps2_gs_swap_chain("D3D12", "d3d12", hr, [&] {
+			return m_dxgi_factory->CreateSwapChainForHwnd(
+				m_command_queue.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+		}, [&] { m_swap_chain.reset(); });
+#endif
 		if (FAILED(hr))
-			Console.Warning("D3D12: Failed to create windowed swap chain.");
+		{
+			Console.Error("D3D12: Failed to create windowed swap chain: 0x%08X", hr);
+			return false;
+		}
 	}
 
 	// MWA needs to be called on the correct factory.

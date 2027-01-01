@@ -101,6 +101,11 @@ Mistakes in the original that only show in a build like ours
                                     PrepareDownloadTexture checks the texture it made, not the pointer to its place (never null): a readback
                                     texture that could not be made crashed on its first use
 
+  pcsx2/GS/Renderers/DX12/GSDevice12.cpp, pcsx2/GS/Renderers/DX11/GSDevice11.cpp, pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+                                    CreateSwapChain: a window whose last swap chain is still on its way out is asked for again for half a second.
+                                    Refused for good, Direct3D 12 went on without a swap chain and crashed (Direct3D 11 did with the older kind
+                                    chosen in the settings), and Vulkan destroyed the surface twice
+
 A mistake in the original that shows with texture packs
   pcsx2/GS/Renderers/HW/GSTextureCache.cpp
                                     InjectHashCacheTexture: a pack's texture that was loaded in the background was drawn with the alpha range of

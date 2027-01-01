@@ -15,6 +15,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see CreateSwapChain
+#include "gs/swap_chain.hpp"
+#include <chrono>
+#include <thread>
+#endif
 
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
 #include <X11/Xlib.h>
@@ -145,7 +150,11 @@ std::unique_ptr<VKSwapChain> VKSwapChain::Create(const WindowInfo& wi, VkSurface
 	std::unique_ptr<VKSwapChain> swap_chain =
 		std::unique_ptr<VKSwapChain>(new VKSwapChain(wi, surface, present_mode, exclusive_fullscreen_control));
 	if (!swap_chain->CreateSwapChain())
+	{
+		// ps2-native-recomp: whoever asked destroys the surface then; it was destroyed twice
+		swap_chain->m_surface = VK_NULL_HANDLE;
 		return nullptr;
+	}
 
 	return swap_chain;
 }
@@ -432,6 +441,27 @@ bool VKSwapChain::CreateSwapChain()
 #endif
 
 	res = vkCreateSwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), &swap_chain_info, nullptr, &m_swap_chain);
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the window's last swap chain can still be on its way out
+	for (int i = 1;; i++)
+	{
+		if (res == VK_SUCCESS && ps2::gs::swap_chain::test_refuses("vulkan"))
+		{
+			vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, nullptr);
+			res = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+		}
+		if (res == VK_SUCCESS && i > 1)
+			Console.WriteLn("VK: the window's swap chain came at try %d", i);
+		if (res != VK_SUCCESS)
+			m_swap_chain = VK_NULL_HANDLE;
+		if ((res != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && res != VK_ERROR_INITIALIZATION_FAILED) || i == ps2::gs::swap_chain::kTries)
+			break;
+		if (i == 1)
+			LOG_VULKAN_ERROR(res, "the window's swap chain was refused, asking again: ");
+		swap_chain_info.oldSwapchain = VK_NULL_HANDLE; // a refused call has retired it
+		std::this_thread::sleep_for(std::chrono::milliseconds(ps2::gs::swap_chain::kWaitMs));
+		res = vkCreateSwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), &swap_chain_info, nullptr, &m_swap_chain);
+	}
+#endif
 	if (res != VK_SUCCESS)
 	{
 		LOG_VULKAN_ERROR(res, "vkCreateSwapchainKHR failed: ");

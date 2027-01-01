@@ -291,6 +291,9 @@ extern "C" bool ps2_pcsx2_gs_open(const char* renderer, std::uint8_t* registers)
 	const bool automatic = type == GSRendererType::Auto;
 	if (automatic)
 		type = GSUtil::GetPreferredRenderer();
+	// PS2_TEST_AUTO_API=d3d12, for tests only: the automatic choice of an NVIDIA or AMD card, on any chip
+	if (const char* chosen = std::getenv("PS2_TEST_AUTO_API"); automatic && chosen && !std::strcmp(chosen, "d3d12"))
+		type = GSRendererType::DX12;
 #if !defined(_WIN32) && !defined(__APPLE__)
 	if (type == GSRendererType::VK && !ps2_shaderc_library())
 	{

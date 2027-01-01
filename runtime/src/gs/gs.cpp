@@ -4,6 +4,7 @@
 #include "gif.hpp"
 #include "queue.hpp"
 #include "raster.hpp"
+#include "swap_chain.hpp"
 #include "../code_watch.hpp"
 #include "../hw.hpp"
 #include "../kernel.hpp"
@@ -2355,6 +2356,10 @@ double gpu_busy_ms() {
 
 DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0], g_dispfb[1]}, {g_display[0], g_display[1]}}; }
 
+#ifdef PS2_GPU
+static bool window_again();  // below, with the change of the renderer
+#endif
+
 bool present() { return present(display_regs()); }
 
 bool present(const DisplayRegs &r) {
@@ -2363,7 +2368,7 @@ bool present(const DisplayRegs &r) {
         return true;
     }
 #ifdef PS2_GPU
-    if (!gpu::has_surface()) return false;
+    if (!gpu::has_surface() && !window_again()) return false;
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
     if (circuit < 0) return true;
     const std::uint64_t fb = r.dispfb[circuit], disp = r.display[circuit];
@@ -2911,6 +2916,18 @@ void while_busy(const std::function<void()> &work) {
     else work();
 }
 
+// No renderer got the window when it changed: the painter draws without it and asks for it again, after one second, then two, up to sixteen.
+struct WindowGone {
+    bool gone = false;
+    std::chrono::steady_clock::time_point next;
+    std::chrono::seconds wait{1};
+} g_window_gone;
+
+void window_is_gone() {
+    std::fprintf(stderr, "[gs] the painter did not get the window back: no picture until it does, it keeps asking\n");
+    g_window_gone = {true, std::chrono::steady_clock::now() + std::chrono::seconds(1), std::chrono::seconds(1)};
+}
+
 bool window_to_painter() {
 #ifdef PS2_GPU
     if (!g_window.known) return true;
@@ -2990,9 +3007,10 @@ bool change_renderer(bool other, std::string &why) {
 #ifdef PS2_GPU
             if (gpu::lost()) return false;
 #endif
-            if (!window_to_painter()) std::fprintf(stderr, "[gs] the painter did not get the window back: no picture until the next start\n");
+            if (!window_to_painter()) window_is_gone();
             return false;
         }
+        g_window_gone.gone = false;
         g_backend.store(g_offered);
         g_backend_vsynced = false;
         g_offered->load(g_state, g_memory, extras);
@@ -3035,8 +3053,18 @@ bool change_renderer(bool other, std::string &why) {
             if (open_for_window(asked)) {
                 g_backend.store(g_offered);
                 g_offered->load(g_state, g_memory, extras);
+                return false;
             }
+#ifdef PS2_GPU
+            // neither of them: the game goes on without a picture until the window is free
+            ready = false;
+            while_busy([&] { ready = gpu::suspended() && gpu::resume(scale); });
+            if (!ready) return false;
+            why.clear();
+            window_is_gone();
+#else
             return false;
+#endif
         }
         fill_painter(extras);
         set_video_scale(scale);
@@ -3049,6 +3077,21 @@ bool change_renderer(bool other, std::string &why) {
 }
 
 }
+
+#ifdef PS2_GPU
+static bool window_again() {
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_window_gone.gone || now < g_window_gone.next) return false;
+    swap_chain::tries = 1;  // the game waits for it
+    const bool got = window_to_painter();
+    swap_chain::tries = swap_chain::kTries;
+    g_window_gone.gone = !got;
+    g_window_gone.wait = std::min(g_window_gone.wait * 2, std::chrono::seconds(16));
+    g_window_gone.next = now + g_window_gone.wait;
+    if (got) std::fprintf(stderr, "[gs] the painter has the window again\n");
+    return got;
+}
+#endif
 
 static bool g_renderer_ok = false;
 

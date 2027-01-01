@@ -43,12 +43,14 @@
 #include <pthread.h>
 #endif
 
+
 #include "texel_bounds.hpp"
 #include "trusted.hpp"
 #include "xxh3.hpp"
 #include "hwcache.hpp"
 #include "hwstat.hpp"
 #include "gpu_loss.hpp"
+#include "../swap_chain.hpp"
 #include "wgpu_guard.hpp"  // after every header that names a wgpu function
 #include "mip_span.hpp"
 #include "../lod.hpp"
@@ -7747,7 +7749,7 @@ void stats() {
     }
 }
 
-void configure_surface() {
+template <typename Configure> void configure_surface_with(Configure &&configure) {
     post::drain();  // no present of the old swap chain may be in flight
     ++g_picture_epoch;
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
@@ -7766,7 +7768,58 @@ void configure_surface() {
         config.nextInChain = &extras.chain;
     }
 #endif
-    wgpuSurfaceConfigure(g_surface, &config);
+    configure(config);
+}
+
+void configure_surface() {
+    configure_surface_with([](const WGPUSurfaceConfiguration &config) { wgpuSurfaceConfigure(g_surface, &config); });
+}
+
+// The first swap chain of a new surface. Windows refuses it while another one is on the window, and wgpu answers that with the end of the program.
+// That call is left (gpu_loss.cpp), and the device is as good as before: false, and another renderer may have the window. Each try has a thread of
+// its own, because Rust releases nothing more on a thread on which a call was left. This thread can be the window's: it answers what Windows
+// sends to the window meanwhile.
+#ifdef _WIN32
+extern "C" {
+__declspec(dllimport) void *__stdcall CreateEventW(void *, int, int, const wchar_t *);
+__declspec(dllimport) int __stdcall SetEvent(void *);
+__declspec(dllimport) int __stdcall CloseHandle(void *);
+__declspec(dllimport) unsigned long __stdcall MsgWaitForMultipleObjects(unsigned long, void *const *, int, unsigned long, unsigned long);
+__declspec(dllimport) int __stdcall PeekMessageW(void *, void *, unsigned, unsigned, unsigned);
+}
+#endif
+bool configure_new_surface() {
+#ifdef _WIN32
+    // wgpu's answer is only "Validation Error"; what Windows said is in its own log
+    wgpuSetLogCallback([](WGPULogLevel, WGPUStringView m, void *) { std::fprintf(stderr, "[gpu] wgpu: %.*s\n", static_cast<int>(m.length == WGPU_STRLEN ? std::strlen(m.data) : m.length), m.data); }, nullptr);
+    for (int i = 1;; ++i) {
+        bool done = false;
+        wgpuSetLogLevel(i == 1 ? WGPULogLevel_Error : WGPULogLevel_Off);
+        if (!swap_chain::test_refuses("classic"))
+            configure_surface_with([&done](const WGPUSurfaceConfiguration &config) {
+                void *finished = CreateEventW(nullptr, 1, 0, nullptr);
+                std::thread asks([&] {
+                    done = loss::protect([](void *c) { (wgpuSurfaceConfigure)(g_surface, static_cast<const WGPUSurfaceConfiguration *>(c)); }, const_cast<WGPUSurfaceConfiguration *>(&config));
+                    if (finished) SetEvent(finished);
+                });
+                alignas(16) char message[128];  // a MSG, never read
+                constexpr unsigned long kForever = 0xFFFFFFFF, kSent = 0x0040;  // INFINITE, QS_SENDMESSAGE; PeekMessage answers those and, with PM_NOREMOVE, leaves the others
+                while (finished && MsgWaitForMultipleObjects(1, &finished, 0, kForever, kSent) == 1) PeekMessageW(message, nullptr, 0, 0, static_cast<unsigned>(kSent) << 16);
+                asks.join();
+                if (finished) CloseHandle(finished);
+            });
+        wgpuSetLogLevel(WGPULogLevel_Off);
+        if (done && i > 1) std::fprintf(stderr, "[gpu] the window's swap chain came at try %d\n", i);
+        if (done) return true;
+        if (loss::check()) return false;
+        if (i == 1) std::fprintf(stderr, "[gpu] the window's swap chain was refused%s\n", swap_chain::tries > 1 ? ", asking again" : "");
+        if (i >= swap_chain::tries) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(swap_chain::kWaitMs));
+    }
+#else
+    configure_surface();
+    return !loss::dead();
+#endif
 }
 
 const char *present_mode_name(WGPUPresentMode mode) {
@@ -7859,7 +7912,10 @@ bool attach_surface(const SurfaceTarget &target) {
     wgpuSurfaceCapabilitiesFreeMembers(caps);
     g_surface_width = target.width;
     g_surface_height = target.height;
-    configure_surface();
+    if (!configure_new_surface()) {
+        if (!loss::dead()) wgpuSurfaceRelease(g_surface), g_surface = nullptr;
+        return false;
+    }
 
     // PS2_BLIT_SHADER=<file>: the present pass from this WGSL text instead of the built-in blit.wgsl (measuring aid, as PS2_GS_SHADER)
     std::string blit_text;

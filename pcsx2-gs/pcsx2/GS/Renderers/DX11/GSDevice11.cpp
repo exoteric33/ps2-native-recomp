@@ -9,6 +9,9 @@
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
 #include "Host.h"
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: see CreateSwapChain
+#include "ps2_swap_chain.h"
+#endif
 
 #include "common/BitUtils.h"
 #include "common/Error.h"
@@ -865,6 +868,12 @@ bool GSDevice11::CreateSwapChain()
 			m_using_flip_model_swap_chain ? "flip-discard" : "discard");
 		hr = m_dxgi_factory->CreateSwapChainForHwnd(
 			m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: the window's last swap chain can still be on its way out
+		hr = ps2_gs_swap_chain("D3D11", "d3d11", hr, [&] {
+			return m_dxgi_factory->CreateSwapChainForHwnd(
+				m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+		}, [&] { m_swap_chain.reset(); });
+#endif
 	}
 
 	if (FAILED(hr) && m_using_flip_model_swap_chain)
@@ -877,11 +886,20 @@ bool GSDevice11::CreateSwapChain()
 
 		hr = m_dxgi_factory->CreateSwapChainForHwnd(
 			m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
-		if (FAILED(hr))
+#ifdef PCSX2_GS_LIBRARY // ps2-native-recomp: a test refuses this one, too
+		if (SUCCEEDED(hr) && ps2::gs::swap_chain::test_refuses("d3d11"))
 		{
-			Console.Error("D3D11: CreateSwapChainForHwnd failed: 0x%08X", hr);
-			return false;
+			m_swap_chain.reset();
+			hr = E_ACCESSDENIED;
 		}
+#endif
+	}
+
+	// (ps2-native-recomp: here, not only after the second kind, so that no kind goes on without a swap chain)
+	if (FAILED(hr))
+	{
+		Console.Error("D3D11: CreateSwapChainForHwnd failed: 0x%08X", hr);
+		return false;
 	}
 
 	// MWA needs to be called on the correct factory.

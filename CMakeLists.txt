@@ -1336,6 +1336,12 @@ if(NOT EMSCRIPTEN)
         add_executable(ps2classiclosstest EXCLUDE_FROM_ALL tests/classic_loss.cpp)
         target_link_libraries(ps2classiclosstest PRIVATE ps2runtime)
         ps2_link_pcsx2_gs(ps2classiclosstest)
+        # a renderer does not get the window: ninja ps2rendererwindowtest, then ps2rendererwindowtest held d3d12 dx12 threads
+        if(WIN32)
+            add_executable(ps2rendererwindowtest EXCLUDE_FROM_ALL tests/renderer_window.cpp)
+            target_link_libraries(ps2rendererwindowtest PRIVATE ps2runtime)
+            ps2_link_pcsx2_gs(ps2rendererwindowtest)
+        endif()
         # a film without a window must not fill the memory: ninja ps2pcsx2memorytest, then ps2pcsx2memorytest d3d11|d3d12|vulkan
         add_executable(ps2pcsx2memorytest EXCLUDE_FROM_ALL tests/pcsx2_memory.cpp)
         target_link_libraries(ps2pcsx2memorytest PRIVATE ps2runtime)
